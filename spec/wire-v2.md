@@ -342,6 +342,7 @@ endpoint_id = Ed25519_PublicKey(epoch_seed)
 ```
 
 - Listeners bind the current epoch `E` continuously and bind one adjacent overlap epoch during the `+-300 s` boundary band (`E - 1` when `offset < 300` and `E > 0`; `E + 1` when `offset >= 3300`). Outside that band only `E` is bound.
+- When an epoch leaves the `+-300 s` boundary band during normal hourly rotation, the listener stops accepting new connections on the expired epoch and drains it so already-established sessions remain open until closed. Peer revocation, group removal, mailbox secret rotation, and explicit shutdown close both active and draining epoch endpoints immediately.
 - Dialers MUST try `E` first, then retry the adjacent overlap epoch if within `+-300 s` of the hour edge and the primary dial fails.
 - Dialers MUST bind a fresh ephemeral client `EndpointId` per dial, never reuse client `EndpointId`s across dials, and close the ephemeral endpoint when the stream closes or fails.
 
@@ -349,12 +350,17 @@ endpoint_id = Ed25519_PublicKey(epoch_seed)
 
 - `Pkarr` and DNS address lookup MUST be disabled on all `iroh://v2` listeners and dialers and on ephemeral Day-1 `serve_p2p` listeners.
 - `iroh://v2` dialers try authorized `?relay=` URL(s) from the hint that appear in the configured `relay_map` first, then fall back across remaining `relay_map` URLs on miss.
-- **Port mapping defaults:** Dialers and mobile listeners (`ios`, `android`) MUST default UPnP/PCP/NAT-PMP `port_mapping` to `false`. Desktop and server listeners keep `port_mapping = true` by default. Explicit configuration overrides the split default.
+- **Port mapping defaults:** Dialers and mobile listeners (`ios`, `android`) MUST default UPnP/PCP/NAT-PMP `port_mapping` to `false`. Desktop and server listeners keep `port_mapping = true` by default. Explicit `p2p_port_mapping = true` configuration overrides the split default for both listeners and dialers. On desktop and server listeners with `port_mapping = true`, each bound epoch endpoint requests its own mapping, so `2N` boundary overlap listeners refresh or replace UPnP/NAT-PMP/PCP mappings hourly; configure `p2p_port_mapping = false` or `PowerProfile::LowPower` to opt out.
 
 ### 7.4 Day-2 Wire v1 Route Suppression
 
 When connecting to an active peer under Wire v2 (`DialWire::V2`), after egress and peer authorization checks pass:
 
 - Stored (`RouteSource::Signed` or `RouteSource::Committed`) v1 `iroh://<id>` candidates are suppressed with `superseded_by_v2_route` whenever at least one authorized `iroh://v2` candidate is present.
-- Stored v1 `/v1/relay` candidates on the exact same canonical origin `(scheme, canonical_host, effective_port)` as a surviving authorized `/v2/relay` candidate are suppressed with `superseded_by_v2_route`. Cross-origin `/v1/relay` candidates are preserved.
-- Explicit `operator` single-endpoint overrides and fresh `uri` recovery hints are never suppressed by this rule.
+- Stored (`RouteSource::Signed` or `RouteSource::Committed`) v1 `/v1/relay` candidates on the exact same canonical origin `(scheme, canonical_host, effective_port)` as a surviving authorized `/v2/relay` candidate are suppressed with `superseded_by_v2_route`. Cross-origin `/v1/relay` candidates are preserved.
+- This suppression is fail-closed by design so a failed v2 route does not silently fall back to static v1 identifiers. Stored `RouteSource::Operator` routes, explicit `operator` single-endpoint overrides, and fresh `uri` recovery hints are never suppressed by this rule.
+
+### 7.5 Residual Metadata and Availability Limits
+
+- **Source-IP linkability across epochs:** Rotating `EndpointId`s prevents long-term key correlation at relays, but a relay or passive network observer can still correlate consecutive hourly epochs or reconnection attempts originating from the same stable source IP address unless the device changes network or uses an external network-layer anonymity or VPN transport.
+- **Group insider availability disruption:** As with `/v2/relay` mailboxes (`spec/groups-v1.md` Section 8.2), any group member holding the current-`seq` rendezvous key can derive and bind another member's `group_mailbox(member_device_id)` hourly `EndpointId` on a relay, displacing that member's registration and disrupting reachability. This affects availability only: `Noise_XXhfs` authentication and manifest static-key pins prevent impersonation.

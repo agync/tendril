@@ -7,3 +7,4 @@ Specifications, conformance vector schemas, and language-binding reference surfa
 - [Web and mobile bindings](web-and-mobile.md) - Browser WASM SDK (`lowPower`, LKG affinity, `idleTimeoutMs`), demo application, Android Kotlin JNI wrapper (`TendrilEndpointOptions`, event-only `TendrilForegroundService`), Swift SPM package (`TendrilPowerProfile`, extension activity guards), browser pairing URI and route handling, and Gate #7/#8 measurements.
 - [Pairing URI measurements](pairing-measurements.md) - Measured pairing URI sizes and QR versions for realistic route sets, plus a two host check of the route ladder and signed route updates.
 - [Upgrading to 0.2](upgrading-0.2.md) - Breaking changes between 0.1 and 0.2 and what callers need to change.
+- [Upgrading to 0.3](upgrading-0.3.md) - Breaking changes between 0.2 and 0.3 and what callers need to change.
