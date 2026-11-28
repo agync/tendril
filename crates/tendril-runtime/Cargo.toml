@@ -82,7 +82,7 @@ tokio = { workspace = true, features = ["test-util"] }
 [lints.rust]
 # Mirrors the workspace lints: Cargo cannot combine `workspace = true` with an override, so this
 # crate repeats them with `unsafe_code` at `deny` instead of `forbid`. Only
-# `providers/local/windows.rs` allows it, for the Win32 pipe DACL and token checks.
+# `providers/ipc/windows.rs` allows it, for the Win32 pipe DACL and token checks.
 unsafe_code = "deny"
 
 [lints.clippy]

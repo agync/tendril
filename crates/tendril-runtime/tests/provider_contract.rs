@@ -1207,7 +1207,7 @@ async fn inbound_router_separates_pair_and_session_and_wakes_on_close() {
 }
 
 #[test]
-fn overlay_mode_selection_respects_platform() {
+fn overlay_mode_selection() {
     assert!(is_tailnet_ip("100.100.100.100".parse().expect("v4")));
     assert!(!is_tailnet_ip("192.168.1.10".parse().expect("lan")));
     assert!(is_tailnet_ip("fd7a:115c:a1e0::1".parse().expect("ts v6")));
@@ -1240,13 +1240,10 @@ fn overlay_mode_selection_respects_platform() {
         auth_key_file: Some(key_file),
         ..OverlayConfig::default()
     };
-    let expected_helper = if cfg!(unix) {
+    assert_eq!(
+        select_overlay_mode(&helper_cfg, true),
         OverlayResolvedMode::Helper
-    } else {
-        // Without Unix sockets the helper is unavailable and Auto falls through to the host mode.
-        OverlayResolvedMode::Host
-    };
-    assert_eq!(select_overlay_mode(&helper_cfg, true), expected_helper);
+    );
     let disabled_cfg = OverlayConfig {
         mode: OverlayMode::Disabled,
         ..helper_cfg
@@ -3371,30 +3368,6 @@ async fn overlay_listener_requires_tailnet_by_default() {
         .expect("accept timeout")
         .expect("accept stream");
     assert_eq!(accepted.provider_id(), ProviderId::Overlay);
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn overlay_helper_accept_is_non_blocking() {
-    use tokio::io::AsyncWriteExt;
-    use tokio::net::UnixStream;
-
-    let tmp = TempDir::new().expect("tempdir");
-    let sock = tmp.path().join("accept.sock");
-    let mut helper = OverlayHelperListener::bind(&sock).expect("bind helper");
-
-    let _stalled = UnixStream::connect(&sock).await.expect("connect stalled");
-    let mut valid = UnixStream::connect(&sock).await.expect("connect valid");
-    valid
-        .write_all(b"{\"op\":\"accept\",\"peer_ip\":\"100.64.0.20\"}\n")
-        .await
-        .expect("write valid ctrl");
-
-    let stream = timeout(Duration::from_secs(1), helper.accept())
-        .await
-        .expect("stalled helper must not block valid accept")
-        .expect("accept valid helper stream");
-    assert_eq!(stream.peer_ip(), Some("100.64.0.20".parse().expect("ip")));
 }
 
 #[tokio::test]

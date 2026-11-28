@@ -1,4 +1,4 @@
-//! Windows named-pipe backend for the `local` provider.
+//! Windows named-pipe backend for local IPC.
 //!
 //! The pipe is created with a DACL that grants access to its owner only, and the first instance is
 //! created with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so another local user cannot connect to the
@@ -14,11 +14,12 @@ use std::ffi::c_void;
 use std::io;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::ptr;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use async_trait::async_trait;
-use tendril_core::policy::ProviderId;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::windows::named_pipe::{
     ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
 };
@@ -38,7 +39,6 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::error::RuntimeError;
-use crate::provider::{DEFAULT_WRITE_TIMEOUT, IoPathStream, PathDialer, PathListener, PathStream};
 
 const PIPE_PREFIX: &str = r"\\.\pipe\";
 /// A protected DACL granting generic-all to the pipe owner and to nobody else.
@@ -46,43 +46,82 @@ const OWNER_ONLY_SDDL: &str = "D:P(A;;GA;;;OW)";
 const BUSY_RETRY: Duration = Duration::from_millis(5);
 const BUSY_BUDGET: Duration = Duration::from_secs(1);
 
-/// Listener accepting local IPC streams on a named pipe with an owner-only DACL.
-pub struct LocalListener {
-    path: PathBuf,
-    pending: Option<NamedPipeServer>,
-    write_timeout: Duration,
+/// A stream accepted or dialed over a named pipe.
+pub(crate) enum IpcStream {
+    Accepted(NamedPipeServer),
+    Dialed(NamedPipeClient),
 }
 
-impl LocalListener {
+impl AsyncRead for IpcStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Accepted(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Dialed(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for IpcStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Accepted(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Dialed(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Accepted(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Dialed(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Accepted(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Dialed(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Listener accepting local IPC streams on a named pipe with an owner-only DACL.
+pub(crate) struct IpcListener {
+    path: PathBuf,
+    pending: Option<NamedPipeServer>,
+}
+
+impl IpcListener {
     /// Creates the first pipe instance at `path` (`\\.\pipe\<name>`), refusing a squatted name.
-    pub fn bind(path: impl AsRef<Path>) -> Result<Self, RuntimeError> {
-        let path = path.as_ref().to_path_buf();
-        require_pipe_path(&path)?;
-        let pending = create_instance(&path, true)?;
+    ///
+    /// The pipe name is released when the last handle closes, so `unlink_on_drop` has no Windows
+    /// meaning and a name held by a live stream cannot be rebound until that stream closes. A
+    /// listener dropped inside an aborted task can also keep the name for a moment.
+    pub(crate) fn bind(
+        path: &Path,
+        _private_parent: bool,
+        _unlink_on_drop: bool,
+    ) -> Result<Self, RuntimeError> {
+        require_pipe_path(path)?;
+        let pending = create_instance(path, true)?;
         Ok(Self {
-            path,
+            path: path.to_path_buf(),
             pending: Some(pending),
-            write_timeout: DEFAULT_WRITE_TIMEOUT,
         })
     }
 
-    /// Overrides the write backpressure timeout applied to accepted streams.
-    #[must_use]
-    pub fn with_write_timeout(mut self, write_timeout: Duration) -> Self {
-        self.write_timeout = write_timeout;
-        self
-    }
-
-    /// Returns the pipe path bound by this listener.
-    #[must_use]
-    pub fn socket_path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
-}
 
-#[async_trait]
-impl PathListener for LocalListener {
-    async fn accept(&mut self) -> Result<Box<dyn PathStream>, RuntimeError> {
+    pub(crate) async fn accept(&mut self) -> Result<IpcStream, RuntimeError> {
         if self.pending.is_none() {
             self.pending = Some(create_instance(&self.path, false)?);
         }
@@ -90,8 +129,14 @@ impl PathListener for LocalListener {
         let pending = self.pending.as_ref().ok_or(RuntimeError::Closed)?;
         let connected = pending.connect().await;
         if let Err(err) = connected {
-            // A real connect error leaves this instance unusable; recreate it on the next accept.
-            self.pending = None;
+            // Re-arm before dropping the failed instance so the name is never left unowned, which
+            // another local user could take in the gap.
+            match create_instance(&self.path, false) {
+                Ok(next) => self.pending = Some(next),
+                Err(rearm) => {
+                    tracing::warn!(error = %rearm, "local ipc: cannot re-arm after a connect error");
+                }
+            }
             return Err(err.into());
         }
         let server = self.pending.take().ok_or(RuntimeError::Closed)?;
@@ -99,55 +144,19 @@ impl PathListener for LocalListener {
         // stream just accepted and let the next accept retry.
         match create_instance(&self.path, false) {
             Ok(next) => self.pending = Some(next),
-            Err(err) => tracing::warn!(error = %err, "local pipe: next instance failed"),
+            Err(err) => tracing::warn!(error = %err, "local ipc: next pipe instance failed"),
         }
-        Ok(Box::new(IoPathStream::new(
-            ProviderId::Local,
-            None,
-            self.write_timeout,
-            server,
-        )))
-    }
-
-    fn local_endpoint(&self) -> String {
-        self.path.to_string_lossy().into_owned()
+        Ok(IpcStream::Accepted(server))
     }
 }
 
 /// Dialer connecting to local named-pipe listeners.
-#[derive(Debug, Clone)]
-pub struct LocalDialer {
-    write_timeout: Duration,
-}
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct IpcDialer;
 
-impl Default for LocalDialer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl LocalDialer {
-    /// Constructs a `LocalDialer` with [`DEFAULT_WRITE_TIMEOUT`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            write_timeout: DEFAULT_WRITE_TIMEOUT,
-        }
-    }
-
-    /// Overrides the per-write backpressure timeout.
-    #[must_use]
-    pub fn with_write_timeout(mut self, write_timeout: Duration) -> Self {
-        self.write_timeout = write_timeout;
-        self
-    }
-
-    /// Connects directly to `pipe_path` and verifies the server runs as the current user.
-    pub async fn connect(
-        &self,
-        pipe_path: impl AsRef<Path>,
-    ) -> Result<Box<dyn PathStream>, RuntimeError> {
-        let path = pipe_path.as_ref();
+impl IpcDialer {
+    pub(crate) async fn connect(&self, path: impl AsRef<Path>) -> Result<IpcStream, RuntimeError> {
+        let path = path.as_ref();
         require_pipe_path(path)?;
         let deadline = tokio::time::Instant::now() + BUSY_BUDGET;
         let client = loop {
@@ -165,27 +174,7 @@ impl LocalDialer {
             }
         };
         verify_server_user(&client)?;
-        Ok(Box::new(IoPathStream::new(
-            ProviderId::Local,
-            None,
-            self.write_timeout,
-            client,
-        )))
-    }
-}
-
-#[async_trait]
-impl PathDialer for LocalDialer {
-    fn provider_id(&self) -> ProviderId {
-        ProviderId::Local
-    }
-
-    async fn dial(&self, endpoint: &str) -> Result<Box<dyn PathStream>, RuntimeError> {
-        let path = endpoint
-            .strip_prefix("local:")
-            .or_else(|| endpoint.strip_prefix("unix://"))
-            .unwrap_or(endpoint);
-        self.connect(path).await
+        Ok(IpcStream::Dialed(client))
     }
 }
 
@@ -329,6 +318,8 @@ fn token_user_sid(buffer: &[usize]) -> PSID {
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
 
     static SEQ: AtomicU32 = AtomicU32::new(0);
@@ -344,27 +335,27 @@ mod tests {
     #[tokio::test]
     async fn pipe_round_trip_rearms_and_refuses_a_squatted_name() {
         let path = pipe_path("roundtrip");
-        let mut listener = LocalListener::bind(&path).expect("bind");
-        assert_eq!(listener.local_endpoint(), path.to_string_lossy());
+        let mut listener = IpcListener::bind(&path, false, true).expect("bind");
+        assert_eq!(listener.path(), path.as_path());
         assert!(
-            matches!(LocalListener::bind(&path), Err(RuntimeError::Storage(_))),
+            matches!(
+                IpcListener::bind(&path, false, true),
+                Err(RuntimeError::Storage(_))
+            ),
             "a second bind must refuse the existing pipe name"
         );
 
-        let dialer = LocalDialer::new();
-        let endpoint = path.to_string_lossy().into_owned();
         for round in 0..2 {
-            let (accepted, dialed) = tokio::join!(listener.accept(), dialer.dial(&endpoint));
-            let mut server = accepted.expect("accept");
-            let mut client = dialed.expect("dial");
+            let (accepted, dialed) = tokio::join!(listener.accept(), IpcDialer.connect(&path));
+            let (mut server, mut client) = (accepted.expect("accept"), dialed.expect("dial"));
 
-            client.send_chunk(b"hello-pipe").await.expect("send");
+            client.write_all(b"hello-pipe").await.expect("send");
             let mut buf = [0u8; 32];
-            let n = server.recv_chunk(&mut buf).await.expect("recv");
+            let n = server.read(&mut buf).await.expect("recv");
             assert_eq!(&buf[..n], b"hello-pipe", "round {round}");
 
-            server.send_chunk(b"reply").await.expect("send reply");
-            let n = client.recv_chunk(&mut buf).await.expect("recv reply");
+            server.write_all(b"reply").await.expect("send reply");
+            let n = client.read(&mut buf).await.expect("recv reply");
             assert_eq!(&buf[..n], b"reply", "round {round}");
         }
     }
@@ -372,24 +363,44 @@ mod tests {
     #[tokio::test]
     async fn non_pipe_paths_are_refused() {
         assert!(matches!(
-            LocalDialer::new().dial(r"\\server\pipe\tendril").await,
+            IpcDialer.connect(r"\\server\pipe\tendril").await,
             Err(RuntimeError::Protocol(_))
         ));
         assert!(matches!(
-            LocalListener::bind(r"C:\tendril.sock"),
+            IpcListener::bind(Path::new(r"C:\tendril.sock"), false, true),
             Err(RuntimeError::Protocol(_))
         ));
     }
 
     #[tokio::test]
-    async fn dial_endpoint_routes_pipe_paths_to_the_local_provider() {
-        let missing = pipe_path("missing");
-        let endpoint = format!("local:{}", missing.to_string_lossy());
-        let err = match crate::providers::dial_endpoint(&endpoint, None).await {
-            Ok(_) => panic!("no listener at this pipe"),
-            Err(err) => err,
+    async fn rebind_waits_for_every_instance_to_close() {
+        let path = pipe_path("rebind");
+        let mut listener = IpcListener::bind(&path, false, true).expect("bind");
+        let client = IpcDialer.connect(&path).await.expect("dial");
+        let server = listener.accept().await.expect("accept");
+        drop(listener);
+        assert!(
+            matches!(
+                IpcListener::bind(&path, false, true),
+                Err(RuntimeError::Storage(_))
+            ),
+            "open instances must keep the pipe name"
+        );
+
+        drop(server);
+        drop(client);
+        // The name is released once the last instance closes.
+        let mut attempts = 0;
+        let _listener = loop {
+            match IpcListener::bind(&path, false, true) {
+                Ok(listener) => break listener,
+                Err(err) => {
+                    attempts += 1;
+                    assert!(attempts < 100, "rebind after close failed: {err}");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
         };
-        assert!(matches!(err, RuntimeError::Io(_)), "{err:?}");
     }
 
     #[tokio::test]
@@ -404,7 +415,7 @@ mod tests {
         use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 
         let path = pipe_path("dacl");
-        let listener = LocalListener::bind(&path).expect("bind");
+        let listener = IpcListener::bind(&path, false, true).expect("bind");
         let server = listener.pending.as_ref().expect("pending instance");
 
         let mut owner: PSID = ptr::null_mut();

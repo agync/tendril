@@ -92,7 +92,6 @@ pub use providers::{
     WebRtcReadHalf, WebRtcStream, WebRtcUpgradeEndpoint, WebRtcUpgradeHandle,
     WebRtcUpgradeListener, WebRtcWriteHalf,
 };
-#[cfg(unix)]
 pub use providers::{OverlayHelperDialer, OverlayHelperListener};
 #[cfg(feature = "webtransport")]
 pub use providers::{WtDialer, WtListener};

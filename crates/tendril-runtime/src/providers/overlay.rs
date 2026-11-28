@@ -1,50 +1,32 @@
 //! Tailscale / WireGuard overlay path provider (`overlay`).
 //!
 //! Supports direct binding/dialing over host tailnet interfaces as well as a scoped helper mode
-//! communicating purely over `0o600` Unix domain sockets without exposing localhost TCP ports.
-//! The helper mode is Unix-only; other targets build the host mode alone.
+//! communicating purely over local IPC (a `0o600` Unix socket or an owner-only named pipe)
+//! without exposing localhost TCP ports.
 
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tendril_core::policy::ProviderId;
-use tokio::net::{TcpListener, TcpStream};
-use tokio::time::{Instant, timeout};
-
-#[cfg(unix)]
-use std::fs;
-#[cfg(unix)]
-use std::path::Path;
-#[cfg(unix)]
-use std::sync::Arc;
-
-#[cfg(unix)]
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
+use tendril_core::policy::ProviderId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-#[cfg(unix)]
-use tokio::net::UnixStream;
-#[cfg(unix)]
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc};
-#[cfg(unix)]
 use tokio::task::JoinHandle;
-#[cfg(unix)]
-use tokio::time::timeout_at;
+use tokio::time::{Instant, timeout, timeout_at};
 
+use super::ipc::{IpcDialer, IpcListener, IpcStream};
 use crate::error::RuntimeError;
 use crate::provider::{DEFAULT_WRITE_TIMEOUT, IoPathStream, PathDialer, PathListener, PathStream};
 
-#[cfg(unix)]
 const HELPER_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-#[cfg(unix)]
 const MAX_HELPER_DIAL_BUDGET: Duration = Duration::from_secs(300);
-#[cfg(unix)]
 const MAX_HELPER_LINE_LEN: usize = 1024;
-#[cfg(unix)]
 const MAX_CONCURRENT_HELPER_ACCEPTS: usize = 64;
 
 /// Requested overlay resolution strategy.
@@ -95,11 +77,11 @@ impl OverlayConfig {
 
 /// Resolves whether overlay runs via a scoped helper, host tailnet socket, or stays unavailable.
 ///
-/// The helper speaks over Unix domain sockets, so on targets without them `OverlayMode::Helper`
-/// and the helper arm of `OverlayMode::Auto` resolve to [`OverlayResolvedMode::Unavailable`].
+/// The helper speaks over local IPC (a Unix socket or a named pipe). Without a configured helper
+/// binary and credential, helper modes resolve to [`OverlayResolvedMode::Unavailable`].
 #[must_use]
 pub fn select_overlay_mode(config: &OverlayConfig, host_reachable: bool) -> OverlayResolvedMode {
-    let helper_available = cfg!(unix) && config.helper_configured();
+    let helper_available = config.helper_configured();
     match config.mode {
         OverlayMode::Disabled => OverlayResolvedMode::Unavailable,
         OverlayMode::Helper => {
@@ -330,7 +312,6 @@ impl PathDialer for OverlayDialer {
     }
 }
 
-#[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize)]
 struct HelperControlMsg {
     op: Option<String>,
@@ -340,9 +321,8 @@ struct HelperControlMsg {
     error: Option<String>,
 }
 
-#[cfg(unix)]
 async fn read_line_bounded(
-    stream: &mut UnixStream,
+    stream: &mut IpcStream,
     limit: Duration,
 ) -> Result<Vec<u8>, RuntimeError> {
     let deadline = Instant::now() + limit;
@@ -367,9 +347,8 @@ async fn read_line_bounded(
     }
 }
 
-#[cfg(unix)]
 async fn accept_one_helper(
-    mut stream: UnixStream,
+    mut stream: IpcStream,
     write_timeout: Duration,
 ) -> Option<Box<dyn PathStream>> {
     let line = read_line_bounded(&mut stream, HELPER_CONTROL_TIMEOUT)
@@ -396,27 +375,28 @@ async fn accept_one_helper(
     )))
 }
 
-/// Scoped overlay listener receiving helper-bridged connections over a `0o600` Unix socket.
-#[cfg(unix)]
+/// Scoped overlay listener receiving helper-bridged connections over local IPC.
 pub struct OverlayHelperListener {
     socket_path: PathBuf,
     accepted_rx: mpsc::Receiver<Box<dyn PathStream>>,
     accept_task: JoinHandle<()>,
 }
 
-#[cfg(unix)]
 impl OverlayHelperListener {
-    /// Binds an IPC socket for inbound overlay helper streams inside a `0o700` parent directory.
+    /// Binds the helper IPC endpoint: a socket path on Unix, a `\\.\pipe\<name>` path on Windows.
     pub fn bind(socket_path: impl AsRef<Path>) -> Result<Self, RuntimeError> {
         let socket_path = socket_path.as_ref().to_path_buf();
-        let listener = super::bind_private_unix_listener(&socket_path, true)?;
+        // The accept task owns the transport; this handle unlinks the socket synchronously on
+        // Unix. On Windows the pipe name is released only when every instance closes, so a rebind
+        // during a live session fails closed.
+        let mut listener = IpcListener::bind(&socket_path, true, false)?;
         let write_timeout = DEFAULT_WRITE_TIMEOUT;
         let (accepted_tx, accepted_rx) = mpsc::channel(MAX_CONCURRENT_HELPER_ACCEPTS);
         let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HELPER_ACCEPTS));
         let accept_task = tokio::spawn(async move {
             loop {
                 match listener.accept().await {
-                    Ok((stream, _addr)) => {
+                    Ok(stream) => {
                         let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
                             drop(stream);
                             continue;
@@ -432,7 +412,7 @@ impl OverlayHelperListener {
                         });
                     }
                     Err(err) => {
-                        tracing::warn!(error = %err, "overlay helper unix accept error");
+                        tracing::warn!(error = %err, "overlay helper ipc accept error");
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                 }
@@ -445,22 +425,21 @@ impl OverlayHelperListener {
         })
     }
 
-    /// Returns the filesystem Unix socket path bound for helper IPC.
+    /// Returns the socket or pipe path bound for helper IPC.
     #[must_use]
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
 }
 
-#[cfg(unix)]
 impl Drop for OverlayHelperListener {
     fn drop(&mut self) {
         self.accept_task.abort();
-        let _ = fs::remove_file(&self.socket_path);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&self.socket_path);
     }
 }
 
-#[cfg(unix)]
 #[async_trait]
 impl PathListener for OverlayHelperListener {
     async fn accept(&mut self) -> Result<Box<dyn PathStream>, RuntimeError> {
@@ -472,8 +451,7 @@ impl PathListener for OverlayHelperListener {
     }
 }
 
-/// Dialer connecting through a scoped overlay helper `0o600` Unix socket (zero localhost TCP ports).
-#[cfg(unix)]
+/// Dialer connecting through a scoped overlay helper (no localhost TCP ports).
 #[derive(Debug, Clone)]
 pub struct OverlayHelperDialer {
     socket_path: PathBuf,
@@ -481,9 +459,9 @@ pub struct OverlayHelperDialer {
     connect_timeout: Duration,
 }
 
-#[cfg(unix)]
 impl OverlayHelperDialer {
-    /// Creates a dialer targeting the helper's Unix control/stream socket.
+    /// Creates a dialer targeting the helper's control/stream endpoint: a socket path on Unix, a
+    /// `\\.\pipe\<name>` path on Windows.
     #[must_use]
     pub fn new(socket_path: impl AsRef<Path>) -> Self {
         Self {
@@ -506,7 +484,7 @@ impl OverlayHelperDialer {
         addr: SocketAddr,
         budget: Duration,
     ) -> Result<Box<dyn PathStream>, RuntimeError> {
-        let mut stream = UnixStream::connect(&self.socket_path).await?;
+        let mut stream = IpcDialer.connect(&self.socket_path).await?;
         let req = serde_json::json!({
             "op": "dial",
             "target": addr.to_string(),
@@ -541,7 +519,6 @@ impl OverlayHelperDialer {
     }
 }
 
-#[cfg(unix)]
 #[async_trait]
 impl PathDialer for OverlayHelperDialer {
     fn provider_id(&self) -> ProviderId {
@@ -566,5 +543,131 @@ impl PathDialer for OverlayHelperDialer {
             }
         }
         Err(last)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    /// A unique helper endpoint: a socket under a temp dir on Unix, a pipe name on Windows.
+    fn helper_endpoint(tag: &str) -> (std::path::PathBuf, Option<tempfile::TempDir>) {
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            (dir.path().join(format!("{tag}.sock")), Some(dir))
+        }
+        #[cfg(windows)]
+        {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static SEQ: AtomicU32 = AtomicU32::new(0);
+            (
+                std::path::PathBuf::from(format!(
+                    r"\\.\pipe\tendril-helper-test-{}-{}-{tag}",
+                    std::process::id(),
+                    SEQ.fetch_add(1, Ordering::Relaxed)
+                )),
+                None,
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn helper_accept_round_trip_over_local_ipc() {
+        let (endpoint, _dir) = helper_endpoint("roundtrip");
+        let mut listener = OverlayHelperListener::bind(&endpoint).expect("bind helper");
+        let mut client = IpcDialer.connect(&endpoint).await.expect("dial helper");
+        client
+            .write_all(b"{\"op\":\"accept\",\"peer_ip\":\"100.64.0.20\"}\n")
+            .await
+            .expect("write ctrl");
+        let ack = read_line_bounded(&mut client, HELPER_CONTROL_TIMEOUT)
+            .await
+            .expect("ack");
+        assert_eq!(std::str::from_utf8(&ack).expect("utf8"), "{\"ok\":true}");
+
+        let mut stream = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("accept timeout")
+            .expect("accept");
+        assert_eq!(stream.peer_ip(), Some("100.64.0.20".parse().expect("ip")));
+
+        stream.send_chunk(b"bridged").await.expect("send");
+        let mut buf = [0u8; 7];
+        client.read_exact(&mut buf).await.expect("read bridged");
+        assert_eq!(&buf, b"bridged");
+    }
+
+    #[tokio::test]
+    async fn helper_accept_is_not_blocked_by_a_stalled_client() {
+        let (endpoint, _dir) = helper_endpoint("stalled");
+        let mut listener = OverlayHelperListener::bind(&endpoint).expect("bind helper");
+        let _stalled = IpcDialer.connect(&endpoint).await.expect("stalled");
+        let mut valid = IpcDialer.connect(&endpoint).await.expect("valid");
+        valid
+            .write_all(b"{\"op\":\"accept\",\"peer_ip\":\"100.64.0.21\"}\n")
+            .await
+            .expect("write ctrl");
+
+        let stream = timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .expect("a stalled client must not block a valid accept")
+            .expect("accept");
+        assert_eq!(stream.peer_ip(), Some("100.64.0.21".parse().expect("ip")));
+    }
+
+    #[tokio::test]
+    async fn helper_dial_sends_the_control_line_and_returns_the_stream() {
+        let (endpoint, _dir) = helper_endpoint("dial");
+        let mut helper = IpcListener::bind(&endpoint, true, false).expect("bind helper");
+        let server = tokio::spawn(async move {
+            let mut stream = helper.accept().await.expect("accept");
+            let line = read_line_bounded(&mut stream, HELPER_CONTROL_TIMEOUT)
+                .await
+                .expect("control line");
+            let request: serde_json::Value = serde_json::from_slice(&line).expect("json");
+            assert_eq!(request["op"], "dial");
+            assert_eq!(request["target"], "127.0.0.1:9443");
+            stream.write_all(b"{\"ok\":true}\n").await.expect("reply");
+            stream
+        });
+
+        let dialer = OverlayHelperDialer::new(&endpoint);
+        let mut stream = dialer
+            .dial("overlay-helper://127.0.0.1:9443")
+            .await
+            .expect("dial");
+        let mut helper_stream = server.await.expect("server task");
+        stream.send_chunk(b"proxied").await.expect("send");
+        let mut buf = [0u8; 7];
+        helper_stream
+            .read_exact(&mut buf)
+            .await
+            .expect("read proxied");
+        assert_eq!(&buf, b"proxied");
+    }
+
+    #[tokio::test]
+    async fn helper_dial_reports_a_rejection() {
+        let (endpoint, _dir) = helper_endpoint("reject");
+        let mut helper = IpcListener::bind(&endpoint, true, false).expect("bind helper");
+        let server = tokio::spawn(async move {
+            let mut stream = helper.accept().await.expect("accept");
+            let _ = read_line_bounded(&mut stream, HELPER_CONTROL_TIMEOUT).await;
+            stream
+                .write_all(b"{\"ok\":false,\"error\":\"denied\"}\n")
+                .await
+                .expect("reply");
+        });
+
+        let dialer = OverlayHelperDialer::new(&endpoint);
+        let err = match dialer.dial("overlay-helper://127.0.0.1:9444").await {
+            Ok(_) => panic!("helper rejected the dial"),
+            Err(err) => err,
+        };
+        assert_eq!(err.to_string(), "protocol error: denied");
+        server.await.expect("server task");
     }
 }
