@@ -1,0 +1,616 @@
+{
+  "constants": {
+    "argon2id": {
+      "len": 32,
+      "m_kib": 19456,
+      "p": 1,
+      "t": 2,
+      "version": 19
+    },
+    "ed25519_info": "tendril-meeting-v1-ed25519",
+    "epoch_secs": 900,
+    "max_code_ttl_secs": 900,
+    "preamble_hex": "544e44020201",
+    "salt_domain_hex": "74656e6472696c2d6d656574696e672d73616c742d763100",
+    "skew_cover_secs": 120
+  },
+  "derivations": [
+    {
+      "code": "TND-4F9K-22XQ-8N3P",
+      "code_normalized": "TND4F9K22XQ8N3P",
+      "epoch": 2000000,
+      "mailbox_pub_hex": "85a8d2c57c1d3474ed5d380103705645eb93ca6c26d29102454150ee97a0e7ab",
+      "mailbox_seed_hex": "35233d858ba212224d1cfba3a4120342880a27eff26cd9c52ad7160fce29511d",
+      "meeting_key_hex": "f207b75fbd4d5f4fc4d40327200dbf819203d220378833aa8d139a05d87b8674",
+      "name": "base",
+      "relay_host_canonical": "relay.example.com",
+      "relay_host_input": "relay.example.com",
+      "relay_host_input_kind": "host",
+      "salt_hex": "8e821339859cad69caa790b261d57c70"
+    },
+    {
+      "code": "TND-4F9K-22XQ-8N3P",
+      "code_normalized": "TND4F9K22XQ8N3P",
+      "epoch": 2000001,
+      "mailbox_pub_hex": "05737694511b3abfb97039be0a1279a8f9450d56a51e3887eba923d26735a5fb",
+      "mailbox_seed_hex": "3e968870c1391a067fbeebc85b4ac4dcfff82f2f526e9e895a917d972d761201",
+      "meeting_key_hex": "683eb3155bd837d0555e129b959ed8aa65a9075ef7eff5ead3c53f8998af3c59",
+      "name": "next_epoch",
+      "relay_host_canonical": "relay.example.com",
+      "relay_host_input": "relay.example.com",
+      "relay_host_input_kind": "host",
+      "salt_hex": "df1d9717be235d888881a69690c79d91"
+    },
+    {
+      "code": "TND-4F9K-22XQ-8N3P",
+      "code_normalized": "TND4F9K22XQ8N3P",
+      "epoch": 2000000,
+      "mailbox_pub_hex": "879535f43afbe9307c94e1ad212ae01e7c715290f5a4d40c3aa39e3005d56259",
+      "mailbox_seed_hex": "63c09210a07395db0b1f314ae9e6ce37c562002eeab7eb2034240b309e769310",
+      "meeting_key_hex": "71db67bdc38a91b62a5f9c56bea60cd843d8fc8b0603d7f14a1923bb585abdc3",
+      "name": "other_host",
+      "relay_host_canonical": "relay.example.net",
+      "relay_host_input": "relay.example.net",
+      "relay_host_input_kind": "host",
+      "salt_hex": "08c1109b85f72c0e5ca8b7e13b287d87"
+    },
+    {
+      "code": "TND-4F9K-22XQ-8N3P",
+      "code_normalized": "TND4F9K22XQ8N3P",
+      "epoch": 2000000,
+      "mailbox_pub_hex": "85a8d2c57c1d3474ed5d380103705645eb93ca6c26d29102454150ee97a0e7ab",
+      "mailbox_seed_hex": "35233d858ba212224d1cfba3a4120342880a27eff26cd9c52ad7160fce29511d",
+      "meeting_key_hex": "f207b75fbd4d5f4fc4d40327200dbf819203d220378833aa8d139a05d87b8674",
+      "name": "url_input",
+      "relay_host_canonical": "relay.example.com",
+      "relay_host_input": "wss://Relay.Example.COM.:8443/v1/relay",
+      "relay_host_input_kind": "url",
+      "salt_hex": "8e821339859cad69caa790b261d57c70"
+    },
+    {
+      "code": "TND-4F9K-22XQ-8N3P",
+      "code_normalized": "TND4F9K22XQ8N3P",
+      "epoch": 0,
+      "mailbox_pub_hex": "de735cf545f84a9ac3b2af0826547aafe9ca9f6e83c0655be1497adab54296b1",
+      "mailbox_seed_hex": "1d6105271bf2dadcd89687362fe7472c2472c0b7e6c7baa6713652789d2a07d9",
+      "meeting_key_hex": "a18fe46bc8e9240ecb72eda810ab5329c0d566b8cd8d131487a86b3a07a149d9",
+      "name": "epoch_zero",
+      "relay_host_canonical": "relay.example.com",
+      "relay_host_input": "relay.example.com",
+      "relay_host_input_kind": "host",
+      "salt_hex": "85c7a52ce47d9e511746da138f1162ac"
+    },
+    {
+      "code": "TND-4F9K-22XQ-8N3P",
+      "code_normalized": "TND4F9K22XQ8N3P",
+      "epoch": 2000000,
+      "mailbox_pub_hex": "d08e61ce970aee04a1c92c9389faafde119add1b47a048f14d14a0e64d05b6f1",
+      "mailbox_seed_hex": "5bbabc7b9ca72e5f1e21d2258d9c00160ea773a611596dabe86f3d5041f9bdea",
+      "meeting_key_hex": "80c1996f505deb8b6f5052ca3902540d11d9592586c35769d9a8dd67188b5700",
+      "name": "ipv4_host",
+      "relay_host_canonical": "192.0.2.10",
+      "relay_host_input": "192.0.2.10",
+      "relay_host_input_kind": "host",
+      "salt_hex": "7eafb7adf5d15c442d3fdcdcb0dd8947"
+    },
+    {
+      "code": "TND-4F9K-22XQ-8N3P",
+      "code_normalized": "TND4F9K22XQ8N3P",
+      "epoch": 2000000,
+      "mailbox_pub_hex": "39992c49c2afc90412674ef8e11c96c5985ad64c8633399b9f1602fd040aabef",
+      "mailbox_seed_hex": "a3510e3464936b5b8697a8b3b0d2e686c2d1365e57103207b044ece7ba174cf2",
+      "meeting_key_hex": "0d6507bf10eb54c32c764114dbf7ff16036462013099ca61d5f61bf05173e56a",
+      "name": "ipv6_host",
+      "relay_host_canonical": "[2001:db8::1]",
+      "relay_host_input": "[2001:db8::1]",
+      "relay_host_input_kind": "host",
+      "salt_hex": "54c538afed48aaf6367ddb87da5c4b07"
+    },
+    {
+      "code": "TND-4F9K-22XQ-8N3P",
+      "code_normalized": "TND4F9K22XQ8N3P",
+      "epoch": 2000000,
+      "mailbox_pub_hex": "39992c49c2afc90412674ef8e11c96c5985ad64c8633399b9f1602fd040aabef",
+      "mailbox_seed_hex": "a3510e3464936b5b8697a8b3b0d2e686c2d1365e57103207b044ece7ba174cf2",
+      "meeting_key_hex": "0d6507bf10eb54c32c764114dbf7ff16036462013099ca61d5f61bf05173e56a",
+      "name": "ipv6_uncompressed",
+      "relay_host_canonical": "[2001:db8::1]",
+      "relay_host_input": "[2001:DB8:0:0::1]",
+      "relay_host_input_kind": "host",
+      "salt_hex": "54c538afed48aaf6367ddb87da5c4b07"
+    },
+    {
+      "code": "TND-4F9K-22XQ-8N3P",
+      "code_normalized": "TND4F9K22XQ8N3P",
+      "epoch": 2000000,
+      "mailbox_pub_hex": "4d417dcac5f7bcf0f7edd7adca50316ba596be8c25b5623fb0fb71e4ee4e6b17",
+      "mailbox_seed_hex": "4858ea0774690afddf4bca3e479b9c7dd483e42a819295b339961c30acb825b7",
+      "meeting_key_hex": "a4e5fcbc7dfde556ac7daad2d06cc5b1dbddf1e0ca2c425ba79bcae43ca9d6f0",
+      "name": "idn_url_input",
+      "relay_host_canonical": "xn--bcher-kva.example",
+      "relay_host_input": "wss://Bücher.example:8443/v1/relay",
+      "relay_host_input_kind": "url",
+      "salt_hex": "0c5c489aca1a20bfba9d3cf018854154"
+    },
+    {
+      "code": "TND-4F9K-22XQ-8N3P",
+      "code_normalized": "TND4F9K22XQ8N3P",
+      "epoch": 2000000,
+      "mailbox_pub_hex": "4d417dcac5f7bcf0f7edd7adca50316ba596be8c25b5623fb0fb71e4ee4e6b17",
+      "mailbox_seed_hex": "4858ea0774690afddf4bca3e479b9c7dd483e42a819295b339961c30acb825b7",
+      "meeting_key_hex": "a4e5fcbc7dfde556ac7daad2d06cc5b1dbddf1e0ca2c425ba79bcae43ca9d6f0",
+      "name": "idn_a_label",
+      "relay_host_canonical": "xn--bcher-kva.example",
+      "relay_host_input": "xn--bcher-kva.example",
+      "relay_host_input_kind": "host",
+      "salt_hex": "0c5c489aca1a20bfba9d3cf018854154"
+    }
+  ],
+  "dial_plans": [
+    {
+      "first": 2000000,
+      "name": "epoch_start",
+      "now_unix": 1800000000,
+      "second": 1999999
+    },
+    {
+      "first": 2000000,
+      "name": "first_half_end",
+      "now_unix": 1800000449,
+      "second": 1999999
+    },
+    {
+      "first": 2000000,
+      "name": "second_half_start",
+      "now_unix": 1800000450,
+      "second": 2000001
+    },
+    {
+      "first": 2000000,
+      "name": "epoch_end",
+      "now_unix": 1800000899,
+      "second": 2000001
+    },
+    {
+      "first": 0,
+      "name": "clock_zero",
+      "now_unix": 0,
+      "second": null
+    },
+    {
+      "first": 0,
+      "name": "epoch_zero_first_half",
+      "now_unix": 449,
+      "second": null
+    },
+    {
+      "first": 0,
+      "name": "epoch_zero_second_half",
+      "now_unix": 450,
+      "second": 1
+    },
+    {
+      "first": 20496382304121724,
+      "name": "u64_max",
+      "now_unix": 18446744073709551615,
+      "second": 20496382304121723
+    },
+    {
+      "first": 20496382304121723,
+      "name": "top_epoch_second_half",
+      "now_unix": 18446744073709551599,
+      "second": 20496382304121724
+    }
+  ],
+  "host_rejections": [
+    {
+      "expected_error": "invalid_pairing_uri",
+      "input_kind": "host",
+      "name": "u_label_host",
+      "relay_host_input": "bücher.example"
+    },
+    {
+      "expected_error": "invalid_pairing_uri",
+      "input_kind": "host",
+      "name": "host_with_port",
+      "relay_host_input": "relay.example.com:8443"
+    },
+    {
+      "expected_error": "invalid_pairing_uri",
+      "input_kind": "host",
+      "name": "host_with_path",
+      "relay_host_input": "relay.example.com/v1/relay"
+    },
+    {
+      "expected_error": "invalid_pairing_uri",
+      "input_kind": "host",
+      "name": "host_with_userinfo",
+      "relay_host_input": "user@relay.example.com"
+    },
+    {
+      "expected_error": "invalid_pairing_uri",
+      "input_kind": "host",
+      "name": "host_is_url",
+      "relay_host_input": "wss://relay.example.com/v1/relay"
+    },
+    {
+      "expected_error": "invalid_pairing_uri",
+      "input_kind": "host",
+      "name": "empty_host",
+      "relay_host_input": ""
+    },
+    {
+      "expected_error": "invalid_pairing_uri",
+      "input_kind": "host",
+      "name": "ipv6_unbracketed",
+      "relay_host_input": "2001:db8::1"
+    },
+    {
+      "expected_error": "invalid_pairing_uri",
+      "input_kind": "host",
+      "name": "ipv6_unbracketed_uppercase",
+      "relay_host_input": "2001:DB8:0:0::1"
+    },
+    {
+      "expected_error": "invalid_pairing_uri",
+      "input_kind": "url",
+      "name": "https_scheme",
+      "relay_host_input": "https://relay.example.com/v1/relay"
+    },
+    {
+      "expected_error": "invalid_pairing_uri",
+      "input_kind": "url",
+      "name": "url_userinfo",
+      "relay_host_input": "wss://user:pw@relay.example.com/v1/relay"
+    },
+    {
+      "expected_error": "invalid_pairing_uri",
+      "input_kind": "url",
+      "name": "url_empty_authority",
+      "relay_host_input": "wss:///v1/relay"
+    },
+    {
+      "expected_error": "invalid_pairing_uri",
+      "input_kind": "url",
+      "name": "url_without_slashes",
+      "relay_host_input": "wss:relay.example.com/v1/relay"
+    },
+    {
+      "expected_error": "invalid_pairing_uri",
+      "input_kind": "url",
+      "name": "url_is_bare_host",
+      "relay_host_input": "relay.example.com"
+    }
+  ],
+  "meeting_ticket": {
+    "epoch": 2000000,
+    "expires_at": 1800000500,
+    "issued_at": 1800000200,
+    "issuer_pub_hex": "e2fe2a39b7326642827d6d82d497622cd6c297fe78270eaa436b01f086b6f3cb",
+    "issuer_seed_hex": "7171717171717171717171717171717171717171717171717171717171717171",
+    "jcs": "{\"issuer_pub\":\"4v4qObcyZkKCfW2C1JdiLNbCl_54Jw6qQ2sB8Ia288s\",\"not_after\":1800000620,\"not_before\":1800000080,\"relay_host\":\"relay.example.com\",\"role\":\"register\",\"target_pub\":\"hajSxXwdNHTtXTgBA3BWReuTymwm0pECRUFQ7peg56s\",\"v\":1}",
+    "mailbox_pub_hex": "85a8d2c57c1d3474ed5d380103705645eb93ca6c26d29102454150ee97a0e7ab",
+    "not_after": 1800000620,
+    "not_before": 1800000080,
+    "relay_host": "relay.example.com",
+    "sig_hex": "e949ffbd60853adbf6ddeea00a2e9f30c44183f20fe86b767ad782a7185dcda18ed4731cf0b944e2c61784c4ddd69377b2d30f9aed13a5776567f1adda21100e",
+    "signed_bytes_hex": "74656e6472696c2d72656c61792d7469636b65742d7631007b226973737565725f707562223a22347634714f6263795a6b4b4366573243314a64694c4e62436c5f35344a7736715132734238496132383873222c226e6f745f6166746572223a313830303030303632302c226e6f745f6265666f7265223a313830303030303038302c2272656c61795f686f7374223a2272656c61792e6578616d706c652e636f6d222c22726f6c65223a227265676973746572222c227461726765745f707562223a2268616a53785877644e485474585467424133425752657554796d776d307045435255465137706567353673222c2276223a317d",
+    "ticket": {
+      "issuer_pub": "4v4qObcyZkKCfW2C1JdiLNbCl_54Jw6qQ2sB8Ia288s",
+      "not_after": 1800000620,
+      "not_before": 1800000080,
+      "relay_host": "relay.example.com",
+      "role": "register",
+      "sig": "6Un_vWCFOtv23e6gCi6fMMRBg_IP6Gt2eteCpxhdzaGO1HMc8LlE4sYXhMTd1pN3stMPmu0TpXdlZ_Gt2iEQDg",
+      "target_pub": "hajSxXwdNHTtXTgBA3BWReuTymwm0pECRUFQ7peg56s",
+      "v": 1
+    }
+  },
+  "registration_spans": [
+    {
+      "epochs": [
+        {
+          "close_at": 1800000120,
+          "epoch": 1999999,
+          "not_after": 1800000120,
+          "not_before": 1799999880
+        },
+        {
+          "close_at": 1800000900,
+          "epoch": 2000000,
+          "not_after": 1800001020,
+          "not_before": 1799999880
+        },
+        {
+          "close_at": 1800000900,
+          "epoch": 2000001,
+          "not_after": 1800001020,
+          "not_before": 1799999880
+        }
+      ],
+      "expires_at": 1800000900,
+      "issued_at": 1800000000,
+      "name": "ttl900_at_epoch_start",
+      "ttl_secs": 900
+    },
+    {
+      "epochs": [
+        {
+          "close_at": 1800000120,
+          "epoch": 1999999,
+          "not_after": 1800000239,
+          "not_before": 1799999999
+        },
+        {
+          "close_at": 1800001019,
+          "epoch": 2000000,
+          "not_after": 1800001020,
+          "not_before": 1799999999
+        },
+        {
+          "close_at": 1800001019,
+          "epoch": 2000001,
+          "not_after": 1800001139,
+          "not_before": 1799999999
+        }
+      ],
+      "expires_at": 1800001019,
+      "issued_at": 1800000119,
+      "name": "ttl900_skew_edge_low",
+      "ttl_secs": 900
+    },
+    {
+      "epochs": [
+        {
+          "close_at": 1800001020,
+          "epoch": 2000000,
+          "not_after": 1800001020,
+          "not_before": 1800000000
+        },
+        {
+          "close_at": 1800001020,
+          "epoch": 2000001,
+          "not_after": 1800001140,
+          "not_before": 1800000000
+        }
+      ],
+      "expires_at": 1800001020,
+      "issued_at": 1800000120,
+      "name": "ttl900_boundary_low",
+      "ttl_secs": 900
+    },
+    {
+      "epochs": [
+        {
+          "close_at": 1800001020,
+          "epoch": 2000000,
+          "not_after": 1800001020,
+          "not_before": 1800000659
+        },
+        {
+          "close_at": 1800001679,
+          "epoch": 2000001,
+          "not_after": 1800001799,
+          "not_before": 1800000659
+        }
+      ],
+      "expires_at": 1800001679,
+      "issued_at": 1800000779,
+      "name": "ttl900_mid_epoch",
+      "ttl_secs": 900
+    },
+    {
+      "epochs": [
+        {
+          "close_at": 1800001020,
+          "epoch": 2000000,
+          "not_after": 1800001020,
+          "not_before": 1800000660
+        },
+        {
+          "close_at": 1800001680,
+          "epoch": 2000001,
+          "not_after": 1800001800,
+          "not_before": 1800000660
+        },
+        {
+          "close_at": 1800001680,
+          "epoch": 2000002,
+          "not_after": 1800001800,
+          "not_before": 1800000660
+        }
+      ],
+      "expires_at": 1800001680,
+      "issued_at": 1800000780,
+      "name": "ttl900_boundary_high",
+      "ttl_secs": 900
+    },
+    {
+      "epochs": [
+        {
+          "close_at": 1800000500,
+          "epoch": 2000000,
+          "not_after": 1800000620,
+          "not_before": 1800000080
+        }
+      ],
+      "expires_at": 1800000500,
+      "issued_at": 1800000200,
+      "name": "ttl300_one_epoch",
+      "ttl_secs": 300
+    },
+    {
+      "epochs": [
+        {
+          "close_at": 960,
+          "epoch": 0,
+          "not_after": 1020,
+          "not_before": 0
+        },
+        {
+          "close_at": 960,
+          "epoch": 1,
+          "not_after": 1080,
+          "not_before": 0
+        }
+      ],
+      "expires_at": 960,
+      "issued_at": 60,
+      "name": "ttl900_saturating_start",
+      "ttl_secs": 900
+    },
+    {
+      "epochs": [
+        {
+          "close_at": 120,
+          "epoch": 0,
+          "not_after": 240,
+          "not_before": 0
+        }
+      ],
+      "expires_at": 120,
+      "issued_at": 119,
+      "name": "ttl1_before_skew",
+      "ttl_secs": 1
+    },
+    {
+      "expected_error": "protocol_violation",
+      "expires_at": 1800000901,
+      "issued_at": 1800000000,
+      "name": "ttl901_refused",
+      "ttl_secs": 901
+    },
+    {
+      "expected_error": "protocol_violation",
+      "expires_at": 1800000000,
+      "issued_at": 1800000000,
+      "name": "ttl0_refused",
+      "ttl_secs": 0
+    },
+    {
+      "epochs": [
+        {
+          "close_at": 18446744073709549920,
+          "epoch": 20496382304121721,
+          "not_after": 18446744073709549920,
+          "not_before": 18446744073709549495
+        },
+        {
+          "close_at": 18446744073709550515,
+          "epoch": 20496382304121722,
+          "not_after": 18446744073709550635,
+          "not_before": 18446744073709549495
+        }
+      ],
+      "expires_at": 18446744073709550515,
+      "issued_at": 18446744073709549615,
+      "name": "top_of_range_valid",
+      "ttl_secs": 900
+    },
+    {
+      "epochs": [
+        {
+          "close_at": 18446744073709550820,
+          "epoch": 20496382304121722,
+          "not_after": 18446744073709550820,
+          "not_before": 18446744073709550495
+        },
+        {
+          "close_at": 18446744073709551495,
+          "epoch": 20496382304121723,
+          "not_after": 18446744073709551615,
+          "not_before": 18446744073709550495
+        },
+        {
+          "close_at": 18446744073709551495,
+          "epoch": 20496382304121724,
+          "not_after": 18446744073709551615,
+          "not_before": 18446744073709550495
+        }
+      ],
+      "expires_at": 18446744073709551495,
+      "issued_at": 18446744073709550615,
+      "name": "top_epoch_registered",
+      "ttl_secs": 880
+    },
+    {
+      "expected_error": "protocol_violation",
+      "expires_at": 18446744073709551615,
+      "issued_at": 18446744073709551605,
+      "name": "top_of_range_overflow_refused",
+      "ttl_secs": 10
+    }
+  ],
+  "rejections": [
+    {
+      "code": "TND-4F9K-22XQ",
+      "expected_error": "pairing_code_invalid",
+      "name": "lan_two_group"
+    },
+    {
+      "code": "tnd-4f9k-22xq-8n3p",
+      "expected_error": "pairing_code_invalid",
+      "name": "lowercase"
+    },
+    {
+      "code": "TND-4f9K-22XQ-8N3P",
+      "expected_error": "pairing_code_invalid",
+      "name": "mixed_case"
+    },
+    {
+      "code": "TND-4F9K-22XQ-0N3P",
+      "expected_error": "pairing_code_invalid",
+      "name": "digit_zero"
+    },
+    {
+      "code": "TND-4F9K-22XQ-1N3P",
+      "expected_error": "pairing_code_invalid",
+      "name": "digit_one"
+    },
+    {
+      "code": "TND-4F9K-22XQ-IN3P",
+      "expected_error": "pairing_code_invalid",
+      "name": "letter_i"
+    },
+    {
+      "code": "TND-4F9K-22XQ-LN3P",
+      "expected_error": "pairing_code_invalid",
+      "name": "letter_l"
+    },
+    {
+      "code": "TND-4F9K-22XQ-ON3P",
+      "expected_error": "pairing_code_invalid",
+      "name": "letter_o"
+    },
+    {
+      "code": "correct horse battery staple",
+      "expected_error": "pairing_code_invalid",
+      "name": "passphrase"
+    },
+    {
+      "code": "TND-4F9K-22XQ-8N3P-7777",
+      "expected_error": "pairing_code_invalid",
+      "name": "four_groups"
+    },
+    {
+      "code": "TND4F9K22XQ8N3P",
+      "expected_error": "pairing_code_invalid",
+      "name": "no_dashes"
+    },
+    {
+      "code": "TND-4F9K-22XQ-8N3",
+      "expected_error": "pairing_code_invalid",
+      "name": "short_group"
+    },
+    {
+      "code": " TND-4F9K-22XQ-8N3P",
+      "expected_error": "pairing_code_invalid",
+      "name": "leading_space"
+    },
+    {
+      "code": "",
+      "expected_error": "pairing_code_invalid",
+      "name": "empty"
+    }
+  ]
+}

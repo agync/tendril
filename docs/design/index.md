@@ -2,7 +2,7 @@
 
 Normative protocol design covering framing, pairing, key rotation, and capability authorization.
 
-- [Wire protocol and pairing](wire-and-pairing.md) - Preamble framing, Noise XXhfs hybrid PQ handshake, transcript-bound pairing proof, signed multi-route pairing URIs (`rp`, `rq`, `rs`), hybrid key rotation chains, and inner encrypted transport frames including signed `0x0C` route announcements.
+- [Wire protocol and pairing](wire-and-pairing.md) - Preamble framing, Noise XXhfs hybrid PQ handshake, transcript-bound pairing proof, signed multi-route pairing URIs (`rp`, `rq`, `rs`), meeting mailbox derivation, hybrid key rotation chains, and inner encrypted transport frames including signed `0x0C` route announcements.
 - [Machine-to-machine enrollment](m2m-enrollment.md) - Opt-in headless enrollment using signed single-use tokens, hybrid Ed25519 + ML-DSA-65 transcript proofs, external trust anchors, and atomic burn-log replay protection.
 - [Capability grants and revocation](grants.md) - Default-deny capability grammar, RFC 8785 JCS signing, recursive delegation checks, and monotonic revocation lists.
 - [Small peer mesh groups](groups.md) - Signed membership manifest for up to 32 devices, first-contact pin, revocation with rendezvous-key rotation, lazy pairwise `GroupPool` and `GroupHub` runtime, bounds, and known limits.

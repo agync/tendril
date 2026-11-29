@@ -1,7 +1,7 @@
 ---
 type: Design
 title: Wire protocol and pairing
-description: Preamble framing, Noise XXhfs hybrid PQ handshake, transcript-bound pairing proof, signed multi-route pairing URIs, refusal close codes for revoked and pending peers, hybrid key rotation chains, and inner encrypted transport frames including signed route announcements.
+description: Preamble framing, Noise XXhfs hybrid PQ handshake, transcript-bound pairing proof, signed multi-route pairing URIs, meeting mailbox derivation from a typed code, refusal close codes for revoked and pending peers, hybrid key rotation chains, and inner encrypted transport frames including signed route announcements.
 status: stable
 tags: [design, wire, pairing]
 ---
@@ -61,6 +61,32 @@ A URI is at most `1,024` bytes. A builder aims for `711` bytes (QR Version 21, E
 **Commit boundary.** An attempt becomes irrevocable immediately before the first write that carries any `msg3` byte. After that point every outcome ends the attempt: no other rung is dialed, no `msg3` is rebuilt, and nothing is persisted on the client. A result marked `committed` tells the caller the code may be spent and the recovery is a new code.
 
 **What a pairing stores.** Persistence follows the client's route policy (`allSigned` by default). Only a statement that verified under the host's authenticated key, and whose signed code equals the code used, yields `signed` routes. A merge never lowers the stored route sequence. See [Seamless pairing defaults](../usage/seamless-pairing.md) for the policy table.
+
+## Meeting mailboxes
+
+A client that holds only a typed `Remote3Group` code and a relay origin has no pairing URI, so it has no `rp` to name the host's identity mailbox. A meeting mailbox replaces `rp` with a per-epoch key pair that both sides derive from the code and the relay host (`spec/pairing-v1.md` Section 8). It selects a mailbox and authenticates nothing: the host key still arrives only inside the PAKE `HostHello`, and the pairing stays `pending` until both sides compare the SAS.
+
+```mermaid
+flowchart LR
+  C[typed code + relay host + epoch E] --> S["meeting_salt(E) = SHA-256(domain, host, E)[0..16]"]
+  C --> K["meeting_key(E) = Argon2id(code, salt)"]
+  S --> K
+  K --> H["mailbox_seed(E) = HKDF(key, salt, info)"]
+  H --> P["Ed25519 mailbox_pub(E)"]
+```
+
+| Item | Rule |
+|---|---|
+| Epoch | `floor(unix / 900)`, so a mailbox rotates every 15 minutes. |
+| Host input | The canonical relay host (lowercase A-labels, no trailing dot, bracketed IPv6), never the port or path, and never a value the relay supplies. |
+| Cost | Argon2id at the production PAKE parameters (`t = 2`, `m = 19456 KiB`, `p = 1`) for every derivation. |
+| Code | A typed `Remote3Group` code drawn from the 31-character issuance alphabet. Codes with `0`, `1`, `I`, `L` or `O` are refused before any derivation. |
+| Host span | One mailbox for each epoch from `issued - 120 s` to `expires + 120 s`: one to three epochs for a code that lives at most 900 s. The host refuses a longer lifetime. |
+| Client dial | The current epoch first. Only on relay error `offline` the previous epoch in the first half of the current one, or the next epoch in the second half. At most two derivations, one stream, no `init_frame`. |
+
+Edges are covered by the clock-skew windows: for host and client clocks up to 120 s apart the first dial hits a registered epoch, and under 450 s apart the host's own epoch is one of the two dialed. Epoch 0 has no previous epoch, so a client there dials one mailbox. The derivation, the epoch tables and a delegated `register` ticket are pinned by `spec/vectors/meeting.json`, and the Go suite recomputes them without the Rust core (see [Conformance vectors](../reference/conformance-vectors.md)).
+
+A meeting mailbox and its relay origin are never persisted as a route or advertised in a URI, announcement or route set. The mailbox private key stays on the host side of the core and is not exposed to bindings.
 
 ## Signed route announcements (`0x0C`)
 

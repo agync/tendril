@@ -22,13 +22,17 @@ Every language binding and independent implementation must match all canonical v
 | `spec/vectors/m2m_enrollment.json` | Signed single-use `pair.enroll` token, 3373-byte hybrid `enroll_proof`, M2M `PairClaim` and `PairResponse`, route request claim and host-signed `route_set` reply | Single-use replay rejection, session-grant purpose-separation rejection, and an enrollment reply `route_set` signed by another key (`bad_signature`) |
 | `spec/vectors/wire_v2.json` | Wire `0x02` preamble binding, PAKE `Argon2id` + HKDF derivation, pseudonymous rendezvous MAC, `/v2/relay` epoch `mailbox_id`/`dial_token`, `0x09 PADDED` buckets | Stale/replayed rendezvous rejection, downgrade floor rejection, and invalid padding rejection |
 | `spec/vectors/routes.json` | `0x0C ROUTE_SET` body and signed bytes, deterministic 3373-byte hybrid signatures, `SessionHello.route_seq`, and the pairing URI route statement `rs` (`pairing_route_statement`) | Structurally invalid route sets (`decode_rejections`: trailing byte, truncation, bad version, count over 6, empty hint, sequence bounds, duplicate, fragment and IPC hints) rejected by every decoder |
+| `spec/vectors/meeting.json` | Meeting mailbox derivation: `meeting_salt`, `Argon2id` `meeting_key`, HKDF `mailbox_seed`, Ed25519 `mailbox_pub`; host registration spans, ticket windows and `close_at` (including the top of the `u64` range); client dial plans; signed `register` meeting ticket | Typed codes that are not `Remote3Group` or use `0`, `1`, `I`, `L` or `O` (`pairing_code_invalid`), relay hosts and URLs that are not a plain A-label host or a `ws`/`wss` URL without userinfo (`invalid_pairing_uri`), and a code `ttl` of `0` or above 900 s or an expiry that overflows the epoch range |
 
 ## Verification commands
 
 ```bash
 cargo run -p tendril-core --example gen_vectors   # regenerate spec/vectors/*.json
+cargo run -p tendril-core --example gen_meeting_vectors   # regenerate spec/vectors/meeting.json
 make vectors/check                                # run Rust and Go verifiers
 make check                                        # run full workspace quality gate
 ```
 
-Both `crates/tendril-core/tests/vectors.rs` (Rust) and `spec/vectors/verify_go/vectors_test.go` (Go) execute during `make vectors/check`.
+Both `crates/tendril-core/tests/vectors.rs` (Rust) and `spec/vectors/verify_go/*_test.go` (Go) execute during `make vectors/check`.
+
+The `dial_plans` and `registration_spans` blocks of `meeting.json` contain `u64` values above 2^53. Bindings replay only `derivations`, `rejections` and `host_rejections`. A JavaScript replay of the other blocks needs `BigInt`.
