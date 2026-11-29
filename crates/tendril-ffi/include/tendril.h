@@ -385,6 +385,41 @@ int32_t tendril_endpoint_mint_relay_ticket(TendrilEndpoint *ep, const char *rela
 int32_t tendril_endpoint_serve_relay_v2(TendrilEndpoint *ep, const char *relay_url, const char *expected_host, const char *peer_id_opt, char **out_endpoint);
 int32_t tendril_endpoint_pair_v2_initiate(TendrilEndpoint *ep, const char *endpoint, const char *relay_host_opt, const char *code, const char *name, const char *kind, const char *pinned_host_json_opt, char **out_json);
 int32_t tendril_endpoint_pair_v2_accept(TendrilEndpoint *ep, uint64_t timeout_ms, char **out_json);
+
+/* Meeting mailboxes from a typed code (spec/pairing-v1.md Section 8). Argument failures return
+ * TENDRIL_ERR_INVALID_ARG: a NULL pointer, malformed options_json, a ttl_secs outside 1..=900, a bad
+ * issuer seed, a meeting_id that is not 32 hex digits, and a malformed typed code. Only the last
+ * sets tendril_last_error_code (pairing_code_invalid); the rest leave it empty. Every other failure
+ * returns TENDRIL_ERR_PROTOCOL with a stable code such as meeting_relay_unsupported,
+ * meeting_not_found or invalid_pairing_uri (an unusable relay URL or host). */
+/* Opens a meeting on relay_url: issues a code and registers every epoch it spans; returns only after
+ * all are registered. options_json: NULL or {"expected_host": str, "ttl_secs": 1..=900,
+ * "issuer_seed_b64": str (32 bytes, URL-safe base64), "require_relay_admission": bool}.
+ * out_json: {"meeting_id": "<32 hex>", "code": "TND-XXXX-XXXX-XXXX", "issued_at": u64,
+ * "expires_at": u64, "epochs": [u64], "admission": "ticket" | "open"}. Blocks. */
+int32_t tendril_endpoint_meeting_open(TendrilEndpoint *ep, const char *relay_url, const char *options_json, char **out_json);
+/* Waits for the next meeting event: {"event": "paired", "peer_id": str, "sas": str} |
+ * {"event": "failed", "reason": "relay_unsupported" | "quota_exhausted" | "relay_full" |
+ * "relay_error" | "admission_required" | "displaced" | "decoy_cap" | "code_spent"} |
+ * {"event": "expired"}. A failed or expired event ends the meeting (the next call reports
+ * meeting_not_found). TENDRIL_WOULD_BLOCK on timeout leaves the last-error code empty, as
+ * tendril_endpoint_pair_v2_accept does. A later meeting call drops a meeting 10 s after its code
+ * expired when no wait is in flight on it and it holds no unread paired event; its unread failed
+ * and expired events are dropped with it. At most 32 meetings are open per endpoint. */
+int32_t tendril_endpoint_meeting_wait(TendrilEndpoint *ep, const char *meeting_id, uint64_t timeout_ms, char **out_json);
+/* Releases a meeting and burns an unused code. An unknown or ended meeting is a no-op. */
+int32_t tendril_endpoint_meeting_close(TendrilEndpoint *ep, const char *meeting_id);
+/* Client. options_json: NULL or {"expected_host": str, "name": str, "kind": str}.
+ * out_json: {"host_id": str, "host_device_id": str, "sas": str, "state": "pending" | "active"}.
+ * Blocks. The host is recorded unconfirmed and needs its SAS to confirm. */
+int32_t tendril_endpoint_pair_meeting(TendrilEndpoint *ep, const char *relay_url, const char *code, const char *options_json, char **out_json);
+/* Diagnostic and vector helper: writes the 32-byte mailbox public key only. relay_host is a bare
+ * host, relay_url a ws:// or wss:// URL. Blocks for one 19 MiB Argon2id pass (about 50 to 150 ms). */
+int32_t tendril_meeting_mailbox_pub(const char *code, const char *relay_host, uint64_t epoch, uint8_t *out_pub_32);
+/* As tendril_meeting_mailbox_pub, but relay_url is a ws:// or wss:// URL whose host is taken as the
+ * core reads it (A-label form, port, path and query ignored). A malformed code returns
+ * TENDRIL_ERR_INVALID_ARG; a malformed URL returns TENDRIL_ERR_PROTOCOL with invalid_pairing_uri. */
+int32_t tendril_meeting_mailbox_pub_for_url(const char *code, const char *relay_url, uint64_t epoch, uint8_t *out_pub_32);
 TendrilSession *tendril_session_connect_v2(TendrilEndpoint *ep, const char *endpoint, const char *relay_host_opt, const char *target_host_id, const char *grant_json_opt);
 TendrilSession *tendril_session_accept_v2(TendrilEndpoint *ep, uint64_t timeout_ms);
 

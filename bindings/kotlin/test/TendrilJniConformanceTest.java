@@ -260,7 +260,11 @@ public final class TendrilJniConformanceTest {
       if (isFloat) {
         return Double.parseDouble(raw);
       }
-      return Long.parseLong(raw);
+      try {
+        return Long.parseLong(raw);
+      } catch (NumberFormatException e) {
+        return new java.math.BigInteger(raw);
+      }
     }
   }
 
@@ -2567,6 +2571,159 @@ public final class TendrilJniConformanceTest {
     }
   }
 
+  // ---- Meeting mailboxes -------------------------------------------------------------------
+
+  private static String meetingCodeOf(Runnable call) {
+    try {
+      call.run();
+    } catch (TendrilMeetingException e) {
+      return e.getCode();
+    }
+    throw new AssertionError("call did not fail with a TendrilMeetingException");
+  }
+
+  /** B1: the derivation, rejection and host rejection vectors reach the right core function. */
+  private static void verifyMeetingVectors(Path root) throws IOException {
+    Map<String, Object> vectors = loadVector(root, "meeting.json");
+
+    for (Object raw : asArr(vectors.get("derivations"))) {
+      Map<String, Object> c = asObj(raw);
+      String name = asStr(c.get("name"));
+      String code = asStr(c.get("code"));
+      String input = asStr(c.get("relay_host_input"));
+      long epoch = ((Number) c.get("epoch")).longValue();
+      byte[] got =
+          "url".equals(c.get("relay_host_input_kind"))
+              ? TendrilNative.meetingMailboxPubForUrl(code, input, epoch)
+              : TendrilNative.meetingMailboxPub(code, input, epoch);
+      check(
+          asStr(c.get("mailbox_pub_hex")).equals(hexEncode(got)),
+          "meeting mailbox_pub mismatch: " + name);
+    }
+
+    for (Object raw : asArr(vectors.get("rejections"))) {
+      Map<String, Object> c = asObj(raw);
+      String code = asStr(c.get("code"));
+      for (boolean forUrl : new boolean[] {false, true}) {
+        String got =
+            meetingCodeOf(
+                () -> {
+                  if (forUrl) {
+                    TendrilNative.meetingMailboxPubForUrl(code, "wss://relay.example.com/v1/relay", 2000000L);
+                  } else {
+                    TendrilNative.meetingMailboxPub(code, "relay.example.com", 2000000L);
+                  }
+                });
+        check(asStr(c.get("expected_error")).equals(got), "meeting rejection mismatch: " + c.get("name"));
+      }
+    }
+
+    for (Object raw : asArr(vectors.get("host_rejections"))) {
+      Map<String, Object> c = asObj(raw);
+      String input = asStr(c.get("relay_host_input"));
+      boolean forUrl = "url".equals(c.get("input_kind"));
+      String got =
+          meetingCodeOf(
+              () -> {
+                if (forUrl) {
+                  TendrilNative.meetingMailboxPubForUrl("TND-4F9K-22XQ-8N3P", input, 2000000L);
+                } else {
+                  TendrilNative.meetingMailboxPub("TND-4F9K-22XQ-8N3P", input, 2000000L);
+                }
+              });
+      check(asStr(c.get("expected_error")).equals(got), "meeting host rejection mismatch: " + c.get("name"));
+    }
+  }
+
+  /** B2: open, pair, wait, confirm needs the SAS, and the typed failures. */
+  private static void verifyMeetingFlow(Path root) throws Exception {
+    long host = TendrilNative.endpointNew(null, "jni-meeting-host");
+    long client = TendrilNative.endpointNew(null, "jni-meeting-client");
+    try (RelayProcess relay =
+        new RelayProcess(
+            ensureRelayBinary(root),
+            null,
+            "--allow-mailbox",
+            asStr(asObj(Json.parse(TendrilNative.endpointInfoJson(host))).get("relay_pub")),
+            "--auth-scope",
+            "register-only",
+            "--delegated-meeting-tickets")) {
+      Map<String, Object> opened =
+          asObj(Json.parse(TendrilNative.endpointMeetingOpen(host, relay.v1Url, null)));
+      String id = asStr(opened.get("meeting_id"));
+      String code = asStr(opened.get("code"));
+      check(id.length() == 32 && code.startsWith("TND-"), "meeting id or code shape");
+      check("ticket".equals(opened.get("admission")), "meeting admission");
+      check(
+          ((Number) opened.get("expires_at")).longValue() - ((Number) opened.get("issued_at")).longValue() == 900L,
+          "meeting lifetime");
+
+      check(
+          "would_block".equals(asObj(Json.parse(TendrilNative.endpointMeetingWait(host, id, 50L))).get("status")),
+          "wait times out as would_block");
+
+      Map<String, Object> paired =
+          asObj(
+              Json.parse(
+                  TendrilNative.endpointPairMeeting(
+                      client, relay.v1Url, code, "{\"name\":\"jni-phone\",\"kind\":\"android\"}")));
+      check("pending".equals(paired.get("state")), "client records the host pending");
+      check(hostIdOf(host).equals(paired.get("host_id")), "paired host id");
+
+      Map<String, Object> event =
+          asObj(Json.parse(TendrilNative.endpointMeetingWait(host, id, 20_000L)));
+      check("paired".equals(event.get("event")), "paired event: " + event);
+      check(asStr(paired.get("sas")).equals(event.get("sas")), "both sides show one SAS");
+      String peer = asStr(event.get("peer_id"));
+      check(deviceIdOf(client).equals(peer), "paired peer id");
+
+      boolean needsSas = false;
+      try {
+        TendrilNative.endpointConfirmPeer(host, peer, null);
+      } catch (IllegalStateException e) {
+        needsSas = true;
+      }
+      check(needsSas, "a meeting peer is not confirmed without its SAS");
+      TendrilNative.endpointConfirmPeer(host, peer, asStr(event.get("sas")));
+
+      TendrilNative.endpointMeetingClose(host, id);
+      check(
+          "meeting_not_found".equals(meetingCodeOf(() -> TendrilNative.endpointMeetingWait(host, id, 1L))),
+          "a closed meeting is not found");
+      TendrilNative.endpointMeetingClose(host, id);
+
+      check(
+          "meeting_not_found".equals(meetingCodeOf(() -> TendrilNative.endpointPairMeeting(client, relay.v1Url, code, null))),
+          "a closed meeting does not pair again");
+    } finally {
+      TendrilNative.endpointFree(client);
+      TendrilNative.endpointFree(host);
+    }
+
+    long ep = TendrilNative.endpointNew(null, "jni-meeting-errors");
+    try {
+      check(
+          "pairing_code_invalid".equals(
+              meetingCodeOf(() -> TendrilNative.endpointPairMeeting(ep, "ws://127.0.0.1:9/v1/relay", "TND-4F9K-22XQ", null))),
+          "a short code is invalid");
+      check(
+          "invalid_pairing_uri".equals(
+              meetingCodeOf(() -> TendrilNative.endpointMeetingOpen(ep, "wss://relay.example.com/v2/relay", null))),
+          "a /v2/relay url is invalid");
+      boolean badOptions = false;
+      try {
+        TendrilNative.endpointMeetingOpen(ep, "wss://relay.example.com/v1/relay", "{\"ttl_secs\":901}");
+      } catch (TendrilMeetingException e) {
+        throw new AssertionError("an argument failure has no meeting code", e);
+      } catch (IllegalStateException e) {
+        badOptions = true;
+      }
+      check(badOptions, "ttl above 900 is refused");
+    } finally {
+      TendrilNative.endpointFree(ep);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path root = Paths.get("").toAbsolutePath().normalize();
     Path peerBin = root.resolve("target").resolve("debug").resolve("tendril-conformance-peer");
@@ -2576,6 +2733,7 @@ public final class TendrilJniConformanceTest {
       return;
     }
     verifyVectors(root);
+    verifyMeetingVectors(root);
     System.out.println("JNI_VECTORS_OK=true");
     verifyLiveInterop(peerBin);
     verifyServeP2pLoopback();
@@ -2594,5 +2752,7 @@ public final class TendrilJniConformanceTest {
     System.out.println("JNI_PAIRING_URI_ROUTES_OK=true");
     verifyRefusal();
     System.out.println("JNI_REFUSAL_OK=true");
+    verifyMeetingFlow(root);
+    System.out.println("JNI_MEETING_OK=true");
   }
 }

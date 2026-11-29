@@ -18,6 +18,10 @@ public enum TendrilError: Error, Equatable, Sendable {
   /// up, `sendData`, `rekey` and `close` throw it and `pollEvent` delivers a `closed` event
   /// that `TendrilRefusal(closedEventJson:)` turns into the same value.
   case refused(TendrilRefusal)
+  /// A meeting call failed with a stable core code such as `meeting_relay_unsupported`,
+  /// `meeting_not_found`, `pairing_code_invalid` or `invalid_pairing_uri`. A failure with no
+  /// stable code is `ffi` or `invalidArgument`, and a wait that times out is `wouldBlock`.
+  case meeting(code: String)
 }
 
 /// Why a host refused this device. Read the app guidance on each case.
@@ -307,6 +311,23 @@ private func ffiError(_ code: Int32, fallback: String) -> TendrilError {
   let stableCode = lastFfiErrorCode()
   if let refusal = TendrilRefusal(code: stableCode) {
     return .refused(refusal)
+  }
+  return .ffi(code: code, message: msg.isEmpty ? fallback : msg)
+}
+
+/// `ffiError` for the meeting calls: a failure with a stable core code is `.meeting(code:)`.
+private func meetingError(_ code: Int32, fallback: String) -> TendrilError {
+  if code == TENDRIL_WOULD_BLOCK.rawValue {
+    return .wouldBlock
+  }
+  if code == TENDRIL_EOF.rawValue {
+    return .eof
+  }
+  // Both reads happen back to back on the failing thread; every other FFI call clears them.
+  let msg = lastFfiError()
+  let stableCode = lastFfiErrorCode()
+  if !stableCode.isEmpty {
+    return .meeting(code: stableCode)
   }
   return .ffi(code: code, message: msg.isEmpty ? fallback : msg)
 }
@@ -696,7 +717,191 @@ internal final class SealedSwiftStateStore: @unchecked Sendable {
 }
 #endif
 
+/// Settings of `TendrilEndpoint.openMeeting`. The defaults sign with the endpoint identity and
+/// issue a code that lives 900 s.
+public struct TendrilMeetingOptions: Sendable, Equatable {
+  /// The relay host to bind the meeting to; `nil` takes the host of the relay URL.
+  public var expectedHost: String?
+  /// Code lifetime in seconds, 1 to 900; `nil` means 900.
+  public var ttlSecs: UInt64?
+  /// A dedicated 32-byte Ed25519 issuer seed for a relay that allowlists a key other than the
+  /// endpoint's. `nil` signs with the endpoint identity. The binding wipes the `Data` it builds
+  /// from the seed, but Swift `String` copies of it (the base64 form and the options JSON) cannot
+  /// be wiped, so the seed outlives the call in memory.
+  public var issuerSeed: Data?
+  /// Refuses a relay that admits `register` without a ticket.
+  public var requireRelayAdmission: Bool
+
+  public init(
+    expectedHost: String? = nil,
+    ttlSecs: UInt64? = nil,
+    issuerSeed: Data? = nil,
+    requireRelayAdmission: Bool = false
+  ) {
+    self.expectedHost = expectedHost
+    self.ttlSecs = ttlSecs
+    self.issuerSeed = issuerSeed
+    self.requireRelayAdmission = requireRelayAdmission
+  }
+}
+
+/// How the relay admitted the registrations of a meeting.
+public enum TendrilMeetingAdmission: String, Sendable, Equatable, Decodable {
+  /// Every registration presented a ticket.
+  case ticket
+  /// At least one registration was admitted without a ticket.
+  case open
+}
+
+/// A meeting whose every epoch is registered and whose code is ready to show.
+public struct TendrilMeeting: Sendable, Equatable, Decodable {
+  public let meetingId: String
+  public let code: String
+  public let issuedAt: UInt64
+  public let expiresAt: UInt64
+  public let epochs: [UInt64]
+  public let admission: TendrilMeetingAdmission
+}
+
+/// An event of a meeting from `TendrilEndpoint.waitMeeting`. `failed` and `expired` end the
+/// meeting.
+public enum TendrilMeetingEvent: Sendable, Equatable {
+  /// A client paired and is recorded `pending`. Confirm it with `confirmPeer(peerId:sas:)`: the
+  /// SAS is required.
+  case paired(peerId: String, sas: String)
+  /// The meeting failed: `relay_unsupported`, `quota_exhausted`, `relay_full`, `relay_error`,
+  /// `admission_required`, `displaced`, `decoy_cap` or `code_spent`.
+  case failed(reason: String)
+  case expired
+}
+
+/// Settings of `TendrilEndpoint.pairMeeting`.
+public struct TendrilMeetingPairOptions: Sendable, Equatable {
+  /// The relay host to verify and salt with; `nil` takes the host of the relay URL.
+  public var expectedHost: String?
+  /// The labels of this device on the host; `nil` uses `ffi-device` and `ffi`.
+  public var name: String?
+  public var kind: String?
+
+  public init(expectedHost: String? = nil, name: String? = nil, kind: String? = nil) {
+    self.expectedHost = expectedHost
+    self.name = name
+    self.kind = kind
+  }
+}
+
+/// The host a meeting pairing recorded.
+public struct TendrilMeetingPairResult: Sendable, Equatable, Decodable {
+  public enum State: String, Sendable, Equatable, Decodable {
+    /// A new host claim. It needs the SAS to confirm.
+    case pending
+    /// A host that was already confirmed under the same keys.
+    case active
+  }
+
+  public let hostId: String
+  public let hostDeviceId: String
+  public let sas: String
+  public let state: State
+}
+
+private func encodeMeetingOptionsJson(_ options: TendrilMeetingOptions) throws -> String {
+  var raw: [String: Any] = [:]
+  if let host = options.expectedHost, !host.isEmpty {
+    raw["expected_host"] = host
+  }
+  if let ttl = options.ttlSecs {
+    raw["ttl_secs"] = ttl
+  }
+  if let seed = options.issuerSeed {
+    guard seed.count == 32 else {
+      throw TendrilError.invalidArgument("expected 32-byte issuerSeed")
+    }
+    raw["issuer_seed_b64"] = seed.base64EncodedString()
+      .replacingOccurrences(of: "+", with: "-")
+      .replacingOccurrences(of: "/", with: "_")
+      .replacingOccurrences(of: "=", with: "")
+  }
+  if options.requireRelayAdmission {
+    raw["require_relay_admission"] = true
+  }
+  // Best effort: the options JSON carries the issuer seed, so zero the intermediate `Data`. The
+  // base64 `String`, the `raw` dictionary and the returned `String` are immutable Swift values
+  // that cannot be wiped and stay in memory until the allocator reuses them.
+  var data = try JSONSerialization.data(withJSONObject: raw, options: [.sortedKeys])
+  defer { data.resetBytes(in: 0..<data.count) }
+  return String(decoding: data, as: UTF8.self)
+}
+
+private func encodeMeetingPairOptionsJson(_ options: TendrilMeetingPairOptions) throws -> String {
+  var raw: [String: Any] = [:]
+  if let host = options.expectedHost, !host.isEmpty {
+    raw["expected_host"] = host
+  }
+  if let name = options.name, !name.isEmpty {
+    raw["name"] = name
+  }
+  if let kind = options.kind, !kind.isEmpty {
+    raw["kind"] = kind
+  }
+  let data = try JSONSerialization.data(withJSONObject: raw, options: [.sortedKeys])
+  return String(decoding: data, as: UTF8.self)
+}
+
+private struct MeetingEventPayload: Decodable {
+  let event: String
+  let peerId: String?
+  let sas: String?
+  let reason: String?
+}
+
+private func decodeMeetingJson<T: Decodable>(_ json: String, as type: T.Type) throws -> T {
+  let decoder = JSONDecoder()
+  decoder.keyDecodingStrategy = .convertFromSnakeCase
+  do {
+    return try decoder.decode(T.self, from: Data(json.utf8))
+  } catch {
+    throw TendrilError.ffi(code: TENDRIL_ERR_INTERNAL.rawValue, message: "unexpected meeting result")
+  }
+}
+
 public enum TendrilCrypto {
+  /// The 32-byte mailbox public key of a meeting epoch for a typed `code` and a bare `relayHost`
+  /// (not a URL). It is a diagnostic and vector helper: it runs one 19 MiB Argon2id pass, so it
+  /// blocks for about 50 to 150 ms. Only the public key leaves the core.
+  public static func meetingMailboxPub(code: String, relayHost: String, epoch: UInt64) throws -> Data {
+    try meetingMailboxPub(code: code, relay: relayHost, relayName: "relayHost", epoch: epoch, forUrl: false)
+  }
+
+  /// `meetingMailboxPub` for a `ws://` or `wss://` relay URL, whose host is canonicalized as the
+  /// core reads it.
+  public static func meetingMailboxPub(code: String, relayUrl: String, epoch: UInt64) throws -> Data {
+    try meetingMailboxPub(code: code, relay: relayUrl, relayName: "relayUrl", epoch: epoch, forUrl: true)
+  }
+
+  private static func meetingMailboxPub(
+    code: String,
+    relay: String,
+    relayName: String,
+    epoch: UInt64,
+    forUrl: Bool
+  ) throws -> Data {
+    var out = [UInt8](repeating: 0, count: 32)
+    let rc = try withValidatedCString(code, name: "code") { cCode in
+      try withValidatedCString(relay, name: relayName) { cRelay in
+        out.withUnsafeMutableBufferPointer { buf in
+          forUrl
+            ? tendril_meeting_mailbox_pub_for_url(cCode, cRelay, epoch, buf.baseAddress)
+            : tendril_meeting_mailbox_pub(cCode, cRelay, epoch, buf.baseAddress)
+        }
+      }
+    }
+    guard rc == TENDRIL_OK.rawValue else {
+      throw meetingError(rc, fallback: "tendril_meeting_mailbox_pub failed")
+    }
+    return Data(out)
+  }
+
   public static func deviceId(staticPub: Data) throws -> String {
     guard staticPub.count == 32 else {
       throw TendrilError.invalidArgument("expected 32-byte staticPub")
@@ -1411,6 +1616,107 @@ public final class TendrilEndpoint: @unchecked Sendable {
         return takeOutCString(out)
       }
     }
+  }
+
+  /// Issues a typed meeting code and registers its mailboxes on the relay at `relayUrl`. It
+  /// blocks until the relay admitted every registration, so call it off the main thread. Failures
+  /// throw `TendrilError.meeting(code:)`.
+  public func openMeeting(relayUrl: String, options: TendrilMeetingOptions? = nil) throws -> TendrilMeeting {
+    let optionsJson = try options.map { try encodeMeetingOptionsJson($0) }
+    let json: String = try withExpiringStateActivityIfNeeded(allowExpireClose: true) {
+      try self.withHandle { h in
+        var out: UnsafeMutablePointer<CChar>?
+        let rc = try withValidatedCString(relayUrl, name: "relayUrl") { cRelay in
+          try withOptionalValidatedCString(optionsJson, name: "options") { cOptions in
+            tendril_endpoint_meeting_open(h, cRelay, cOptions, &out)
+          }
+        }
+        guard rc == TENDRIL_OK.rawValue else {
+          throw meetingError(rc, fallback: "tendril_endpoint_meeting_open failed")
+        }
+        return takeOutCString(out)
+      }
+    }
+    return try decodeMeetingJson(json, as: TendrilMeeting.self)
+  }
+
+  /// Waits up to `timeoutMs` for the next event of a meeting and throws `.wouldBlock` when none
+  /// arrives. A `failed` or `expired` event ends the meeting, and later calls throw
+  /// `.meeting(code: "meeting_not_found")`.
+  public func waitMeeting(_ meeting: TendrilMeeting, timeoutMs: UInt64) throws -> TendrilMeetingEvent {
+    try waitMeeting(id: meeting.meetingId, timeoutMs: timeoutMs)
+  }
+
+  public func waitMeeting(id: String, timeoutMs: UInt64) throws -> TendrilMeetingEvent {
+    let json: String = try withExpiringStateActivityIfNeeded(allowExpireClose: true) {
+      try self.withHandle { h in
+        var out: UnsafeMutablePointer<CChar>?
+        let rc = try withValidatedCString(id, name: "meetingId") { cId in
+          tendril_endpoint_meeting_wait(h, cId, timeoutMs, &out)
+        }
+        guard rc == TENDRIL_OK.rawValue else {
+          throw meetingError(rc, fallback: "tendril_endpoint_meeting_wait failed")
+        }
+        return takeOutCString(out)
+      }
+    }
+    let payload = try decodeMeetingJson(json, as: MeetingEventPayload.self)
+    switch payload.event {
+    case "paired":
+      return .paired(peerId: payload.peerId ?? "", sas: payload.sas ?? "")
+    case "failed":
+      return .failed(reason: payload.reason ?? "")
+    case "expired":
+      return .expired
+    default:
+      throw TendrilError.ffi(code: TENDRIL_ERR_INTERNAL.rawValue, message: "unexpected meeting event")
+    }
+  }
+
+  /// Releases a meeting and burns an unused code. An unknown or ended meeting is a no-op.
+  public func closeMeeting(_ meeting: TendrilMeeting) throws {
+    try closeMeeting(id: meeting.meetingId)
+  }
+
+  public func closeMeeting(id: String) throws {
+    try withExpiringStateActivityIfNeeded {
+      try self.withHandle { h in
+        let rc = try withValidatedCString(id, name: "meetingId") { cId in
+          tendril_endpoint_meeting_close(h, cId)
+        }
+        guard rc == TENDRIL_OK.rawValue else {
+          throw meetingError(rc, fallback: "tendril_endpoint_meeting_close failed")
+        }
+      }
+    }
+  }
+
+  /// Pairs with the host of a typed meeting `code` over the relay at `relayUrl`. It blocks until
+  /// the pairing completes or fails, so call it off the main thread. The host is recorded
+  /// unconfirmed: confirm it with `confirmPeer(peerId:sas:)` and the SAS.
+  public func pairMeeting(
+    relayUrl: String,
+    code: String,
+    options: TendrilMeetingPairOptions? = nil
+  ) throws -> TendrilMeetingPairResult {
+    let optionsJson = try options.map { try encodeMeetingPairOptionsJson($0) }
+    let json: String = try withExpiringStateActivityIfNeeded(allowExpireClose: true) {
+      try self.withHandle { h in
+        var out: UnsafeMutablePointer<CChar>?
+        let rc = try withValidatedCString(relayUrl, name: "relayUrl") { cRelay in
+          try withValidatedCString(code, name: "code") { cCode in
+            try withOptionalValidatedCString(optionsJson, name: "options") { cOptions in
+              tendril_endpoint_pair_meeting(h, cRelay, cCode, cOptions, &out)
+            }
+          }
+        }
+        guard rc == TENDRIL_OK.rawValue else {
+          throw meetingError(rc, fallback: "tendril_endpoint_pair_meeting failed")
+        }
+        return takeOutCString(out)
+      }
+    }
+    return try decodeMeetingJson(json, as: TendrilMeetingPairResult.self)
   }
 
   public func confirmPeer(peerId: String, sas: String? = nil) throws {

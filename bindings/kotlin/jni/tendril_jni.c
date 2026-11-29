@@ -142,9 +142,50 @@ static int refusal_from_code(const char *code, const char **reason, int *close_c
   return 0;
 }
 
+/* Throws dev.tendril.TendrilMeetingException(code, message). Returns 1 when it threw. A missing
+ * class or constructor is cleared and returns 0 so the caller can throw IllegalStateException
+ * instead; out-of-memory and initialisation errors stay pending. */
+static int throw_meeting(JNIEnv *env, const char *code, const char *msg) {
+  if ((*env)->ExceptionCheck(env)) {
+    return 0;
+  }
+  jclass cls = (*env)->FindClass(env, "dev/tendril/TendrilMeetingException");
+  if (cls == NULL) {
+    (*env)->ExceptionClear(env);
+    return 0;
+  }
+  jmethodID ctor =
+      (*env)->GetMethodID(env, cls, "<init>", "(Ljava/lang/String;Ljava/lang/String;)V");
+  if (ctor == NULL) {
+    (*env)->ExceptionClear(env);
+    (*env)->DeleteLocalRef(env, cls);
+    return 0;
+  }
+  int threw = 0;
+  jstring jcode = utf8_to_jstring(env, code);
+  jstring jmsg = jcode != NULL && !(*env)->ExceptionCheck(env) ? utf8_to_jstring(env, msg) : NULL;
+  if (jmsg != NULL && !(*env)->ExceptionCheck(env)) {
+    jthrowable ex = (jthrowable)(*env)->NewObject(env, cls, ctor, jcode, jmsg);
+    if (ex != NULL && !(*env)->ExceptionCheck(env)) {
+      threw = (*env)->Throw(env, ex) == 0;
+    }
+    if (ex != NULL) {
+      (*env)->DeleteLocalRef(env, ex);
+    }
+  }
+  if (jcode != NULL) {
+    (*env)->DeleteLocalRef(env, jcode);
+  }
+  if (jmsg != NULL) {
+    (*env)->DeleteLocalRef(env, jmsg);
+  }
+  (*env)->DeleteLocalRef(env, cls);
+  return threw;
+}
+
 /* Reads tendril_last_error and tendril_last_error_code back to back, first thing after the
  * failing call and on its thread: any other FFI entry point clears both. */
-static void throw_ffi_error(JNIEnv *env, int32_t rc, const char *fallback) {
+static void throw_ffi_error_kind(JNIEnv *env, int32_t rc, const char *fallback, int meeting) {
   if ((*env)->ExceptionCheck(env)) {
     return;
   }
@@ -176,12 +217,28 @@ static void throw_ffi_error(JNIEnv *env, int32_t rc, const char *fallback) {
     }
   }
   const char *text = full != NULL ? full : (err_msg[0] != '\0' ? err_msg : fallback);
-  if (!refused || !throw_refused(env, reason, close_code, text)) {
+  int threw = 0;
+  if (refused) {
+    threw = throw_refused(env, reason, close_code, text);
+  } else if (meeting && err_code[0] != '\0') {
+    threw = throw_meeting(env, err_code, text);
+  }
+  if (!threw) {
     throw_ex(env, class_name, text);
   }
   free(full);
   free(dyn_err);
   free(dyn_code);
+}
+
+static void throw_ffi_error(JNIEnv *env, int32_t rc, const char *fallback) {
+  throw_ffi_error_kind(env, rc, fallback, 0);
+}
+
+/* Like throw_ffi_error, but a failure that carries a stable core code throws
+ * dev.tendril.TendrilMeetingException(code, message). */
+static void throw_meeting_error(JNIEnv *env, int32_t rc, const char *fallback) {
+  throw_ffi_error_kind(env, rc, fallback, 1);
 }
 
 static int dup_opt_utf8(JNIEnv *env, jstring s, char **out_buf) {
@@ -1072,6 +1129,159 @@ JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_endpointPairV2Accept(
     return NULL;
   }
   return take_out_string(env, out);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_endpointMeetingOpen(
+    JNIEnv *env, jclass cls, jlong ptr, jstring relay_url, jstring options_json) {
+  (void)cls;
+  if (ptr == 0 || relay_url == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid meeting open arguments");
+    return NULL;
+  }
+  char *c_url = NULL;
+  char *c_opts = NULL;
+  char *out = NULL;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, relay_url, &c_url) && dup_opt_utf8(env, options_json, &c_opts)) {
+    rc = tendril_endpoint_meeting_open((TendrilEndpoint *)(uintptr_t)ptr, c_url, c_opts, &out);
+  }
+  free(c_url);
+  zeroize_cstr_free(c_opts);
+  if ((*env)->ExceptionCheck(env)) {
+    return NULL;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_meeting_error(env, rc, "tendril_endpoint_meeting_open failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_endpointMeetingWait(
+    JNIEnv *env, jclass cls, jlong ptr, jstring meeting_id, jlong timeout_ms) {
+  (void)cls;
+  if (ptr == 0 || meeting_id == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid meeting wait arguments");
+    return NULL;
+  }
+  if (!require_non_negative_jlong(env, timeout_ms, "timeout_ms")) {
+    return NULL;
+  }
+  char *c_id = NULL;
+  char *out = NULL;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, meeting_id, &c_id)) {
+    rc = tendril_endpoint_meeting_wait(
+        (TendrilEndpoint *)(uintptr_t)ptr, c_id, (uint64_t)timeout_ms, &out);
+  }
+  free(c_id);
+  if ((*env)->ExceptionCheck(env)) {
+    return NULL;
+  }
+  if (rc == TENDRIL_WOULD_BLOCK) {
+    return utf8_to_jstring(env, "{\"status\":\"would_block\"}");
+  }
+  if (rc != TENDRIL_OK) {
+    throw_meeting_error(env, rc, "tendril_endpoint_meeting_wait failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+JNIEXPORT void JNICALL Java_dev_tendril_TendrilNative_endpointMeetingClose(
+    JNIEnv *env, jclass cls, jlong ptr, jstring meeting_id) {
+  (void)cls;
+  if (ptr == 0 || meeting_id == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid meeting close arguments");
+    return;
+  }
+  char *c_id = NULL;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, meeting_id, &c_id)) {
+    rc = tendril_endpoint_meeting_close((TendrilEndpoint *)(uintptr_t)ptr, c_id);
+  }
+  free(c_id);
+  if ((*env)->ExceptionCheck(env)) {
+    return;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_meeting_error(env, rc, "tendril_endpoint_meeting_close failed");
+  }
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_endpointPairMeeting(
+    JNIEnv *env, jclass cls, jlong ptr, jstring relay_url, jstring code, jstring options_json) {
+  (void)cls;
+  if (ptr == 0 || relay_url == NULL || code == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid pair meeting arguments");
+    return NULL;
+  }
+  char *c_url = NULL;
+  char *c_code = NULL;
+  char *c_opts = NULL;
+  char *out = NULL;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, relay_url, &c_url) && dup_opt_utf8(env, code, &c_code) &&
+      dup_opt_utf8(env, options_json, &c_opts)) {
+    rc = tendril_endpoint_pair_meeting(
+        (TendrilEndpoint *)(uintptr_t)ptr, c_url, c_code, c_opts, &out);
+  }
+  free(c_url);
+  zeroize_cstr_free(c_code);
+  free(c_opts);
+  if ((*env)->ExceptionCheck(env)) {
+    return NULL;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_meeting_error(env, rc, "tendril_endpoint_pair_meeting failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+static jbyteArray meeting_mailbox_pub(
+    JNIEnv *env, jstring code, jstring relay, jlong epoch, int for_url) {
+  if (code == NULL || relay == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "code and relay must not be null");
+    return NULL;
+  }
+  if (!require_non_negative_jlong(env, epoch, "epoch")) {
+    return NULL;
+  }
+  char *c_code = NULL;
+  char *c_relay = NULL;
+  uint8_t pub[32];
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, code, &c_code) && dup_opt_utf8(env, relay, &c_relay)) {
+    rc = for_url ? tendril_meeting_mailbox_pub_for_url(c_code, c_relay, (uint64_t)epoch, pub)
+                 : tendril_meeting_mailbox_pub(c_code, c_relay, (uint64_t)epoch, pub);
+  }
+  zeroize_cstr_free(c_code);
+  free(c_relay);
+  if ((*env)->ExceptionCheck(env)) {
+    return NULL;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_meeting_error(env, rc, "tendril_meeting_mailbox_pub failed");
+    return NULL;
+  }
+  jbyteArray res = (*env)->NewByteArray(env, 32);
+  if (res != NULL) {
+    (*env)->SetByteArrayRegion(env, res, 0, 32, (const jbyte *)pub);
+  }
+  return res;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_dev_tendril_TendrilNative_meetingMailboxPub(
+    JNIEnv *env, jclass cls, jstring code, jstring relay_host, jlong epoch) {
+  (void)cls;
+  return meeting_mailbox_pub(env, code, relay_host, epoch, 0);
+}
+
+JNIEXPORT jbyteArray JNICALL Java_dev_tendril_TendrilNative_meetingMailboxPubForUrl(
+    JNIEnv *env, jclass cls, jstring code, jstring relay_url, jlong epoch) {
+  (void)cls;
+  return meeting_mailbox_pub(env, code, relay_url, epoch, 1);
 }
 
 JNIEXPORT void JNICALL Java_dev_tendril_TendrilNative_endpointConfirmPeer(
