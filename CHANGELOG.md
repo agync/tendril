@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.3.0](https://github.com/agync/tendril/compare/v0.2.1...v0.3.0) (2026-11-29)
+
+
+### ⚠ BREAKING CHANGES
+
+* **overlay:** send checked literals to helper
+* **runtime:** add iroh://v2 and P2P defaults
+
+### Features
+
+* **bindings:** add meeting pairing bindings ([ed57765](https://github.com/agync/tendril/commit/ed57765e2fd952ee4a569776106c6aa2dd87b2a1))
+* **bindings:** expose iroh://v2 across bindings ([a8dc2ad](https://github.com/agync/tendril/commit/a8dc2ada04261e6257e67f9aa025b7460133c9c2))
+* **cli,ffi:** add serve_p2p_v2 and D5 defaults ([390f9a6](https://github.com/agync/tendril/commit/390f9a64d5ae4454b835484a352dac364864af50))
+* **core:** add iroh://v2 derivation and vectors ([1c10d1e](https://github.com/agync/tendril/commit/1c10d1ee9dac40bbcfaf5d02ada5d22dc3382690))
+* **core:** add meeting mailbox derivation ([3437ac4](https://github.com/agync/tendril/commit/3437ac4e84510c28e331dad1b826ef2cdd3c9fa1))
+* **core:** add MeetingBook and sas_required ([07387f5](https://github.com/agync/tendril/commit/07387f5de1986e1a5788941abffad3c7aeff9c9f))
+* **core:** add shared net classifier module ([c93fbe0](https://github.com/agync/tendril/commit/c93fbe0f894f28ab74da1f56c6fa250035e9427e))
+* **ffi:** add meeting calls and bindings ([8516e84](https://github.com/agync/tendril/commit/8516e84bc987de70c47cc6bde644a80f750aebe8))
+* **relay:** add delegated meeting tickets ([fdd1719](https://github.com/agync/tendril/commit/fdd171948c64eb782fb48532532b4113d89a337a))
+* **runtime:** add iroh://v2 and P2P defaults ([2835400](https://github.com/agync/tendril/commit/28354007e95b5f5e96071f3fdeaca4fb75e9d168))
+* **runtime:** add meeting host and client ([c1d3a36](https://github.com/agync/tendril/commit/c1d3a3612e379e767fc309f67ba2d7674efd2037))
+
+
+### Bug Fixes
+
+* **ci:** publish npm from a local path ([3c0042b](https://github.com/agync/tendril/commit/3c0042b5c986656a707b9faad378575fd1f592ac))
+* **overlay:** send checked literals to helper ([cb6bc76](https://github.com/agync/tendril/commit/cb6bc767b1888b5f244dd733406ac092d20d8493))
+* **p2p:** filter iroh discovery and cap relays ([1448bef](https://github.com/agync/tendril/commit/1448bef15c02c0be110eeba44a3046ef0b0b5435))
+* **runtime:** check wake egress with shared policy ([8221eab](https://github.com/agync/tendril/commit/8221eab871d3dd92f75f87f0751c81e51a034e28))
+* **runtime:** use core net classifier ([d9a31e2](https://github.com/agync/tendril/commit/d9a31e29a5e41a42b20ec0ce775bd10f8350f52c))
+* **wasm:** align iroh egress with core net ([cffd8b5](https://github.com/agync/tendril/commit/cffd8b53dbe419342cee1bd04aef1248946874f2))
+* **webrtc:** filter blocked ICE candidates ([8ec733b](https://github.com/agync/tendril/commit/8ec733bed2bbbbbda6f55d12d59f9bc5a7f9ca34))
+
 ## [0.2.1](https://github.com/agync/tendril/compare/v0.2.0...v0.2.1) (2026-11-28)
 
 0.2.0 was tagged but not published. 0.2.1 is the first release of the 0.2 line and also ships every change listed under 0.2.0 below. See `docs/reference/upgrading-0.2.md` for what callers need to change.
