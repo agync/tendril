@@ -14,6 +14,10 @@ use tendril_core::grants::{
 };
 use tendril_core::group::{GroupManifest, GroupSeq, V2GroupSecrets, decode_group_rendezvous_frame};
 use tendril_core::identity::{EndpointIdentity, RotationRecord};
+use tendril_core::meeting::{
+    MEETING_PREAMBLE, MeetingAction, MeetingBook, MeetingCode, MeetingId, MeetingMailbox,
+    MeetingRelayHost, MeetingResponder, MeetingStreamOutcome, derive_meeting_mailbox,
+};
 use tendril_core::pairing::{
     PairRouteBinding, PairingManager, PairingPathKind, RouteCheck, RoutePolicy,
     VerifiedRouteStatement,
@@ -25,10 +29,10 @@ use tendril_core::session::{
     MAX_QUEUED_ROUTE_SETS, RekeyDirection, RouteExpectation, SessionCloseCode,
 };
 use tendril_core::v2::{
-    PaddingPolicy, PakeArgon2Params, RekeyStatus, RekeyThresholds, RendezvousReplayCache,
-    ScheduleJitterPolicy, SealedSession, V2InnerFrame, V2PairAction, V2PairOutcome,
-    V2PakePairInitiator, V2PakePairResponder, V2PinnedHost, V2RefusalCaches, V2SessionAction,
-    V2SessionInitiator, V2SessionResponder,
+    MeetingPairAction, MeetingPairOutcome, PaddingPolicy, PakeArgon2Params, RekeyStatus,
+    RekeyThresholds, RendezvousReplayCache, ScheduleJitterPolicy, SealedSession, V2InnerFrame,
+    V2MeetingInitiator, V2PairAction, V2PairOutcome, V2PakePairInitiator, V2PakePairResponder,
+    V2PinnedHost, V2RefusalCaches, V2SessionAction, V2SessionInitiator, V2SessionResponder,
 };
 use tendril_core::wire::{
     FLAG_PAKE_PAIR, InnerFrameType, Intent, PREAMBLE_FLAG_NONE, PathUpgradeMsg, PathUpgradeState,
@@ -280,7 +284,9 @@ pub fn initiator_argon2_available() -> usize {
 
 /// Waits at most `wait` for a process-wide initiator Argon2id permit. The wait is its own budget:
 /// it never counts as derivation time, and dropping the future while queued takes nothing.
-async fn acquire_initiator_argon2(wait: Duration) -> Result<OwnedSemaphorePermit, RuntimeError> {
+pub(crate) async fn acquire_initiator_argon2(
+    wait: Duration,
+) -> Result<OwnedSemaphorePermit, RuntimeError> {
     match timeout(wait, initiator_argon2().acquire_owned()).await {
         Ok(Ok(permit)) => Ok(permit),
         Ok(Err(_)) => Err(RuntimeError::Protocol(
@@ -786,6 +792,380 @@ async fn drive_v2_pake_pair_responder_inner(
             });
         }
     }
+}
+
+/// Runs one Argon2id derivation of a meeting mailbox on the blocking pool under the
+/// process-wide initiator permit, and hands `code` back for the next derivation or the PAKE.
+///
+/// The wait for the permit is bounded by `wait` and never counts as derivation time.
+pub(crate) async fn derive_meeting_mailbox_permitted(
+    code: MeetingCode,
+    host: MeetingRelayHost,
+    epoch: u64,
+    wait: Duration,
+) -> Result<(MeetingCode, Result<MeetingMailbox, CoreError>), RuntimeError> {
+    let permit = acquire_initiator_argon2(wait).await?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _active = ActiveCount::enter(&INITIATOR_ARGON2_ACTIVE, &INITIATOR_ARGON2_PEAK);
+        let mailbox = derive_meeting_mailbox(&code, &host, epoch);
+        (code, mailbox)
+    })
+    .await
+    .map_err(|err| RuntimeError::Protocol(format!("meeting derivation task failed: {err}")))
+}
+
+/// How a meeting pairing as initiator ended on the wire.
+#[derive(Debug)]
+pub enum MeetingInitiatorOutcome {
+    /// The host answered and both sides hold the SAS. Nothing is persisted yet.
+    Paired {
+        outcome: Box<MeetingPairOutcome>,
+        sas: String,
+    },
+    /// The host refused the claim with a bounded wire error code.
+    Rejected { error: String },
+}
+
+/// A failed meeting pairing as initiator, with whether the claim write had begun.
+#[derive(Debug)]
+pub struct MeetingInitiatorFailure {
+    pub error: RuntimeError,
+    /// The SAS was verified and `msg3` was written or attempted, so the host may have spent
+    /// the code.
+    pub committed: bool,
+}
+
+impl MeetingInitiatorFailure {
+    fn before_commit(error: impl Into<RuntimeError>) -> Self {
+        Self {
+            error: error.into(),
+            committed: false,
+        }
+    }
+}
+
+async fn start_meeting_initiator(
+    machine: V2MeetingInitiator,
+    permit: OwnedSemaphorePermit,
+) -> Result<(V2MeetingInitiator, Vec<MeetingPairAction>), RuntimeError> {
+    let res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _active = ActiveCount::enter(&INITIATOR_ARGON2_ACTIVE, &INITIATOR_ARGON2_PEAK);
+        let mut m = machine;
+        let actions = m.start();
+        actions.map(|a| (m, a))
+    })
+    .await
+    .map_err(|err| RuntimeError::Protocol(format!("argon2id start task failed: {err}")))?;
+    Ok(res?)
+}
+
+async fn dispatch_meeting_actions(
+    stream: &mut dyn PathStream,
+    actions: Vec<MeetingPairAction>,
+    sas: &mut Option<String>,
+    committed: &mut bool,
+) -> Result<Option<MeetingInitiatorOutcome>, RuntimeError> {
+    let mut done = None;
+    let mut should_close = false;
+    for action in actions {
+        match action {
+            MeetingPairAction::WriteBytes(bytes) => {
+                write_protocol_bytes(stream, &bytes).await?;
+            }
+            MeetingPairAction::SasReady { pairing_sas, .. } => {
+                *sas = Some(pairing_sas);
+                *committed = true;
+            }
+            MeetingPairAction::Completed(outcome) => {
+                let pairing_sas = outcome.pairing_sas().to_owned();
+                done = Some(MeetingInitiatorOutcome::Paired {
+                    outcome,
+                    sas: sas.clone().unwrap_or(pairing_sas),
+                });
+            }
+            MeetingPairAction::Rejected { error } => {
+                done = Some(MeetingInitiatorOutcome::Rejected { error });
+            }
+            MeetingPairAction::CloseTransport(_) => should_close = true,
+        }
+    }
+    if should_close {
+        let _ = stream.close().await;
+    }
+    Ok(done)
+}
+
+/// Drives the Wire v2 PAKE initiator of a meeting pairing over the single stream a meeting dial
+/// opened (`spec/pairing-v1.md` Section 8.3).
+///
+/// The preamble and `msg1` are written only here, after the relay answered `ready`. The
+/// derivation runs under the process-wide initiator permit, and the wait for it is bounded by
+/// `handshake_timeout` as a separate budget. The stream is closed on return.
+pub async fn drive_v2_meeting_initiator(
+    stream: &mut dyn PathStream,
+    identity: &EndpointIdentity,
+    device_name: String,
+    device_kind: String,
+    code: MeetingCode,
+    handshake_timeout: Duration,
+) -> Result<MeetingInitiatorOutcome, MeetingInitiatorFailure> {
+    let machine = V2PakePairInitiator::for_meeting(
+        identity,
+        device_name,
+        device_kind,
+        code,
+        PakeArgon2Params::production(),
+    )
+    .map_err(MeetingInitiatorFailure::before_commit)?;
+    let permit = acquire_initiator_argon2(handshake_timeout)
+        .await
+        .map_err(MeetingInitiatorFailure::before_commit)?;
+    let deadline = TokioInstant::now() + handshake_timeout;
+    let started = start_meeting_initiator(machine, permit).await;
+    let (mut machine, init_actions) = match started {
+        Ok(started) => started,
+        Err(err) => {
+            let _ = stream.close().await;
+            return Err(MeetingInitiatorFailure::before_commit(err));
+        }
+    };
+
+    let mut sas = None;
+    let mut committed = false;
+    let result = async {
+        if let Some(done) = await_deadline!(
+            deadline,
+            stream,
+            "pre-auth v2 pairing handshake timed out",
+            dispatch_meeting_actions(stream, init_actions, &mut sas, &mut committed)
+        ) {
+            return Ok(done);
+        }
+        let mut buf = vec![0u8; MAX_OUTER_FRAME_LEN];
+        loop {
+            let n = await_deadline!(
+                deadline,
+                stream,
+                "pre-auth v2 pairing handshake timed out",
+                stream.recv_chunk(&mut buf)
+            );
+            if n == 0 {
+                return Err(RuntimeError::Closed);
+            }
+            let actions = machine.feed_bytes(&buf[..n])?;
+            if let Some(done) = await_deadline!(
+                deadline,
+                stream,
+                "pre-auth v2 pairing handshake timed out",
+                dispatch_meeting_actions(stream, actions, &mut sas, &mut committed)
+            ) {
+                return Ok(done);
+            }
+        }
+    }
+    .await;
+    let _ = stream.close().await;
+    result.map_err(|error| MeetingInitiatorFailure { error, committed })
+}
+
+/// What [`drive_v2_meeting_responder`] needs for one meeting stream.
+pub struct MeetingResponderEnv {
+    pub id: MeetingId,
+    pub identity: Arc<EndpointIdentity>,
+    pub book: Arc<AsyncMutex<MeetingBook>>,
+    pub roster: RosterAccess,
+    /// The endpoint's meeting Argon2id budget: one permit shared by every meeting listener.
+    pub state: V2ResponderState,
+    /// Receives the pairing outcome inside the critical section that records the peer, so a
+    /// [`MeetingAction::Paired`] that any book call surfaces finds it.
+    pub paired: Arc<Mutex<Option<V2PairOutcome>>>,
+    /// Takes the book actions of every book call the driver makes itself.
+    pub on_actions: Arc<dyn Fn(Vec<MeetingAction>) + Send + Sync>,
+}
+
+fn lock_std<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Drives the host side of one stream a meeting registration accepted (`spec/pairing-v1.md`
+/// Section 8.5, `docs/adr/0006-meeting-mailboxes.md`).
+///
+/// The first six bytes must be the meeting preamble: anything else closes the stream with no
+/// byte written. Every Argon2id derivation of the exchange runs on the blocking pool under the
+/// meeting permit, with no book lock held. The stream is closed on return.
+///
+/// The result is reported to the book exactly once by the caller:
+/// [`MeetingStreamOutcome::Paired`] whenever this stream recorded the peer, whatever happened to
+/// the transport afterwards.
+pub async fn drive_v2_meeting_responder(
+    stream: &mut dyn PathStream,
+    env: &MeetingResponderEnv,
+) -> MeetingStreamOutcome {
+    let deadline = TokioInstant::now() + env.state.config().pre_auth_timeout;
+    let mut buf = vec![0u8; MAX_OUTER_FRAME_LEN];
+
+    let mut chunk = Vec::with_capacity(PREAMBLE_LEN);
+    while chunk.len() < PREAMBLE_LEN {
+        match timeout_at(deadline, stream.recv_chunk(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => chunk.extend_from_slice(&buf[..n]),
+            _ => {
+                let _ = stream.close().await;
+                return MeetingStreamOutcome::ClosedEarly;
+            }
+        }
+    }
+    if chunk[..PREAMBLE_LEN] != MEETING_PREAMBLE {
+        let _ = stream.close().await;
+        return MeetingStreamOutcome::BadPreamble;
+    }
+
+    let built =
+        env.book
+            .lock()
+            .await
+            .responder(&env.id, &env.identity, PakeArgon2Params::production());
+    let Ok(mut responder) = built else {
+        let _ = stream.close().await;
+        return MeetingStreamOutcome::ClosedEarly;
+    };
+
+    let work = loop {
+        match responder.parse_pake_msg1_header(&chunk) {
+            Ok(Some(work)) => break work,
+            Ok(None) => {}
+            Err(_) => {
+                let _ = stream.close().await;
+                return MeetingStreamOutcome::BadPreamble;
+            }
+        }
+        match timeout_at(deadline, stream.recv_chunk(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => chunk = buf[..n].to_vec(),
+            _ => {
+                let _ = stream.close().await;
+                return MeetingStreamOutcome::ClosedEarly;
+            }
+        }
+    };
+
+    let acquire_wait = env.state.config().argon2_acquire_timeout;
+    let permit = match timeout(acquire_wait, env.state.argon2_semaphore().acquire_owned()).await {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => {
+            let _ = stream.close().await;
+            return MeetingStreamOutcome::ClosedEarly;
+        }
+        Err(_) => {
+            let _ = stream.close().await;
+            return MeetingStreamOutcome::PermitTimedOut;
+        }
+    };
+
+    let now = current_unix_secs();
+    let inputs = responder.msg1_inputs(&mut *env.book.lock().await, &work, now);
+    let Ok(inputs) = inputs else {
+        let _ = stream.close().await;
+        return MeetingStreamOutcome::ClosedEarly;
+    };
+    let evaluated = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let matched = MeetingResponder::evaluate_pake_msg1(&work, &inputs)?;
+        Ok::<_, CoreError>((work, matched))
+    })
+    .await;
+    let Ok(Ok((work, matched))) = evaluated else {
+        let _ = stream.close().await;
+        return MeetingStreamOutcome::Decoy;
+    };
+    let matched_code = matched.is_some();
+    let miss = if matched_code {
+        MeetingStreamOutcome::FailedAfterMatch
+    } else {
+        MeetingStreamOutcome::Decoy
+    };
+
+    let finished = responder.finish_pake_msg1(&mut *env.book.lock().await, work, matched, now);
+    let Ok(msg2) = finished else {
+        let _ = stream.close().await;
+        return miss;
+    };
+    let mut observed_sas = None;
+    let wrote = timeout_at(
+        deadline,
+        dispatch_v2_pair_actions(stream, msg2, &mut observed_sas),
+    )
+    .await;
+    if !matches!(wrote, Ok(Ok(None))) {
+        let _ = stream.close().await;
+        return miss;
+    }
+
+    let mut recorded = false;
+    let mut result = miss;
+    loop {
+        let n = match timeout_at(deadline, stream.recv_chunk(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => break,
+        };
+        let book = Arc::clone(&env.book);
+        let paired = Arc::clone(&env.paired);
+        let roster = env.roster.clone();
+        let bytes = Zeroizing::new(buf[..n].to_vec());
+        let fed = tokio::task::spawn_blocking(move || {
+            let mut responder = responder;
+            let at = current_unix_secs();
+            let mut recorded_here = false;
+            let out = roster.update(|rst| {
+                let mut book = book.blocking_lock();
+                let actions = responder
+                    .feed_bytes(&mut book, &bytes, at, rst)
+                    .map_err(RuntimeError::from)?;
+                if let Some(outcome) = actions.iter().find_map(|a| match a {
+                    V2PairAction::Completed(o @ V2PairOutcome::ResponderPending { .. }) => {
+                        Some(o.clone())
+                    }
+                    _ => None,
+                }) {
+                    *lock_std(&paired) = Some(outcome);
+                    recorded_here = true;
+                }
+                Ok(actions)
+            });
+            if out.is_err() && recorded_here {
+                *lock_std(&paired) = None;
+                recorded_here = false;
+            }
+            (responder, out, recorded_here)
+        })
+        .await;
+        let Ok((back, fed, recorded_here)) = fed else {
+            break;
+        };
+        responder = back;
+        let Ok(actions) = fed else {
+            break;
+        };
+        if recorded_here {
+            recorded = true;
+            let tick = env.book.lock().await.tick(current_unix_secs());
+            (env.on_actions)(tick);
+        }
+        let dispatched = timeout_at(
+            deadline,
+            dispatch_v2_pair_actions(stream, actions, &mut observed_sas),
+        )
+        .await;
+        match dispatched {
+            Ok(Ok(Some(_))) | Err(_) | Ok(Err(_)) => break,
+            Ok(Ok(None)) => {}
+        }
+    }
+    let _ = stream.close().await;
+    if recorded {
+        result = MeetingStreamOutcome::Paired;
+    }
+    result
 }
 
 async fn dispatch_v2_pair_actions(

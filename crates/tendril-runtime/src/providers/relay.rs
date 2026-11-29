@@ -10,6 +10,8 @@ use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt, StreamExt};
 use tendril_core::crypto::{b64url_decode_array, b64url_encode, random_bytes};
+use tendril_core::error::CoreError;
+use tendril_core::meeting::MeetingFailure;
 use tendril_core::policy::ProviderId;
 use tendril_core::relay_auth::{
     RelayAuthProof, RelayAuthSecret, RelayTicket, compute_relay_auth_hmac_b64, origin_allowed,
@@ -37,6 +39,28 @@ use crate::power::PowerProfile;
 use crate::provider::{DEFAULT_WRITE_TIMEOUT, PathDialer, PathListener, PathStream};
 use crate::redact::{redact_hint, redact_url_str};
 
+/// Text before the relay error code in a rejected `register`, which the meeting host parses.
+pub(crate) const REGISTER_REJECTED_PREFIX: &str = "relay register rejected: ";
+
+const RELAY_HOST_MISMATCH: &str = "relay host mismatch";
+const RELAY_MAX_FRAME_LOW: &str = "relay max_frame";
+const RELAY_CHALLENGE_EXPECTED: &str = "expected relay challenge frame";
+const RELAY_CONTROL_JSON_INVALID: &str = "invalid relay control json";
+const RELAY_CONTROL_FRAME_UNEXPECTED: &str = "unexpected relay control frame";
+const RELAY_REGISTER_UNEXPECTED: &str = "unexpected relay register response";
+
+/// Texts of `RuntimeError::Protocol` that a relay can never fix by coming back: the host named
+/// in its challenge, a challenge or control frame that is wrong, a reply that makes no sense.
+/// Every other bind error, such as a reset or a proxy's `502`, is a failure of the network.
+pub(crate) const FINAL_BIND_ERRORS: [&str; 6] = [
+    RELAY_HOST_MISMATCH,
+    RELAY_MAX_FRAME_LOW,
+    RELAY_CHALLENGE_EXPECTED,
+    RELAY_CONTROL_JSON_INVALID,
+    RELAY_CONTROL_FRAME_UNEXPECTED,
+    RELAY_REGISTER_UNEXPECTED,
+];
+
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const CONTROL_PING_MIN_MS: u64 = 22_500;
 pub(crate) const CONTROL_PING_MAX_MS: u64 = 37_500;
@@ -48,6 +72,12 @@ const MAX_CONCURRENT_ACCEPTS: usize = 16;
 pub struct RelayListenerConfig {
     pub write_timeout: Duration,
     pub power_profile: PowerProfile,
+    /// Opens a standby pool when the relay advertises one and the power profile asks for it.
+    pub standby: bool,
+    /// Sends `fast_open` in `register` when the relay advertises it.
+    pub fast_open: bool,
+    /// Refuses a relay whose challenge does not require admission for `register`.
+    pub require_register_auth: bool,
 }
 
 impl Default for RelayListenerConfig {
@@ -55,6 +85,9 @@ impl Default for RelayListenerConfig {
         Self {
             write_timeout: DEFAULT_WRITE_TIMEOUT,
             power_profile: PowerProfile::Standard,
+            standby: true,
+            fast_open: true,
+            require_register_auth: false,
         }
     }
 }
@@ -79,6 +112,28 @@ impl RelayListenerConfig {
         self.power_profile = power_profile;
         self
     }
+
+    /// Never opens a standby pool, whatever the relay advertises.
+    #[must_use]
+    pub const fn without_standby(mut self) -> Self {
+        self.standby = false;
+        self
+    }
+
+    /// Sets whether `register` carries `fast_open` when the relay advertises it.
+    #[must_use]
+    pub const fn with_fast_open(mut self, fast_open: bool) -> Self {
+        self.fast_open = fast_open;
+        self
+    }
+
+    /// Sets whether a relay that needs no admission for `register` is refused before any frame
+    /// is sent.
+    #[must_use]
+    pub const fn with_require_register_auth(mut self, require: bool) -> Self {
+        self.require_register_auth = require;
+        self
+    }
 }
 
 /// Keepalive timing of a [`RelayListener`] control socket.
@@ -87,6 +142,9 @@ struct ControlTimings {
     idle_timeout: Duration,
     power_profile: PowerProfile,
     ping_delay: Option<fn() -> Duration>,
+    standby: bool,
+    fast_open: bool,
+    require_register_auth: bool,
 }
 
 impl Default for ControlTimings {
@@ -95,6 +153,9 @@ impl Default for ControlTimings {
             idle_timeout: CONTROL_IDLE_TIMEOUT,
             power_profile: PowerProfile::Standard,
             ping_delay: None,
+            standby: true,
+            fast_open: true,
+            require_register_auth: false,
         }
     }
 }
@@ -191,7 +252,7 @@ async fn recv_control_msg(ws: &mut ClientWsStream) -> Result<RelayServerMsg, Run
         match item {
             Ok(Message::Text(text)) => {
                 let msg = serde_json::from_str::<RelayServerMsg>(&text).map_err(|err| {
-                    RuntimeError::Protocol(format!("invalid relay control json: {err}"))
+                    RuntimeError::Protocol(format!("{RELAY_CONTROL_JSON_INVALID}: {err}"))
                 })?;
                 return Ok(msg);
             }
@@ -199,7 +260,7 @@ async fn recv_control_msg(ws: &mut ClientWsStream) -> Result<RelayServerMsg, Run
             Ok(Message::Close(_)) => return Err(RuntimeError::Closed),
             Ok(other) => {
                 return Err(RuntimeError::Protocol(format!(
-                    "unexpected relay control frame: {other:?}"
+                    "{RELAY_CONTROL_FRAME_UNEXPECTED}: {other:?}"
                 )));
             }
             Err(err) => return Err(RuntimeError::Protocol(err.to_string())),
@@ -289,18 +350,16 @@ async fn connect_and_verify_challenge(
         standby,
     } = recv_control_msg(&mut ws).await?
     else {
-        return Err(RuntimeError::Protocol(
-            "expected relay challenge frame".to_owned(),
-        ));
+        return Err(RuntimeError::Protocol(RELAY_CHALLENGE_EXPECTED.to_owned()));
     };
     if max_frame < MAX_RELAY_FRAME_LEN {
         return Err(RuntimeError::Protocol(format!(
-            "relay max_frame {max_frame} below required {MAX_RELAY_FRAME_LEN}"
+            "{RELAY_MAX_FRAME_LOW} {max_frame} below required {MAX_RELAY_FRAME_LEN}"
         )));
     }
     if host != required_host {
         return Err(RuntimeError::Protocol(format!(
-            "relay host mismatch: expected '{required_host}', got '{host}'"
+            "{RELAY_HOST_MISMATCH}: expected '{required_host}', got '{host}'"
         )));
     }
     let nonce_bytes = b64url_decode_array::<32>(&nonce)?;
@@ -397,6 +456,7 @@ pub struct RelayListener {
     mailbox_pub_b64: String,
     active_standby_sockets: Arc<AtomicUsize>,
     replaced: Arc<AtomicBool>,
+    register_authenticated: bool,
     standby_pool: Option<StandbyPoolHandle>,
     shutdown_tx: Arc<watch::Sender<bool>>,
     control_task: Option<JoinHandle<()>>,
@@ -457,6 +517,9 @@ impl RelayListener {
                 idle_timeout: CONTROL_IDLE_TIMEOUT,
                 power_profile: config.power_profile,
                 ping_delay: None,
+                standby: config.standby,
+                fast_open: config.fast_open,
+                require_register_auth: config.require_register_auth,
             },
         )
         .await
@@ -481,6 +544,16 @@ impl RelayListener {
             server_standby,
         ) = connect_and_verify_challenge(&relay_url, expected_host.as_deref(), ws_control_config())
             .await?;
+        if timings.require_register_auth
+            && !auth_required
+                .as_deref()
+                .is_some_and(|reqs| reqs.iter().any(|r| r == "register"))
+        {
+            let _ = timeout(write_timeout, control_ws.close(None)).await;
+            return Err(RuntimeError::Core(CoreError::Meeting(
+                MeetingFailure::AdmissionRequired,
+            )));
+        }
         let (pub_b64, sig_b64) = sign_relay_register(&signing_key, &challenge_host, &nonce);
         let pub_bytes = signing_key.verifying_key().to_bytes();
         let reg_auth = build_relay_auth_proof(
@@ -491,13 +564,14 @@ impl RelayListener {
             &nonce,
             &pub_bytes,
         )?;
+        let register_authenticated = reg_auth.is_some();
         send_control_msg(
             &mut control_ws,
             &RelayClientMsg::Register {
                 pub_key: pub_b64.clone(),
                 sig: sig_b64,
                 auth: reg_auth,
-                fast_open: server_fast_open.then_some(true),
+                fast_open: (server_fast_open && timings.fast_open).then_some(true),
             },
             write_timeout,
         )
@@ -507,12 +581,12 @@ impl RelayListener {
             RelayServerMsg::Registered { pub_key } if pub_key == pub_b64 => {}
             RelayServerMsg::Error { code } => {
                 return Err(RuntimeError::Protocol(format!(
-                    "relay register rejected: {code}"
+                    "{REGISTER_REJECTED_PREFIX}{code}"
                 )));
             }
             other => {
                 return Err(RuntimeError::Protocol(format!(
-                    "unexpected relay register response: {other:?}"
+                    "{RELAY_REGISTER_UNEXPECTED}: {other:?}"
                 )));
             }
         }
@@ -646,7 +720,8 @@ impl RelayListener {
         };
 
         let standby_pool_size = timings.power_profile.standby_pool_size();
-        let standby_pool = if server_standby && !*shutdown_tx.borrow() && standby_pool_size > 0 {
+        let standby_wanted = timings.standby && server_standby;
+        let standby_pool = if standby_wanted && !*shutdown_tx.borrow() && standby_pool_size > 0 {
             let (pool_handle, sb_ready_rxs) = spawn_v1_standby_pool(
                 relay_url.clone(),
                 expected_host.clone(),
@@ -674,6 +749,7 @@ impl RelayListener {
             mailbox_pub_b64,
             active_standby_sockets,
             replaced,
+            register_authenticated,
             standby_pool,
             shutdown_tx,
             control_task: bind_guard.control_task.take(),
@@ -700,6 +776,12 @@ impl RelayListener {
     #[must_use]
     pub fn was_replaced(&self) -> bool {
         self.replaced.load(Ordering::Acquire)
+    }
+
+    /// Reports whether `register` carried admission material, which the relay admitted.
+    #[must_use]
+    pub const fn register_authenticated(&self) -> bool {
+        self.register_authenticated
     }
 }
 
@@ -1569,6 +1651,7 @@ mod tests {
             idle_timeout: Duration::from_millis(300),
             power_profile: PowerProfile::Standard,
             ping_delay: Some(|| Duration::from_millis(100)),
+            ..ControlTimings::default()
         };
         let mut listener = RelayListener::bind_with_timings(
             url,

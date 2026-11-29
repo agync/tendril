@@ -90,6 +90,23 @@ tendril --state-dir ./cli-state dial --target my-host --endpoint 127.0.0.1:PORT 
 tendril --state-dir ./host-state revoke <client_device_id>
 ```
 
+## Pairing from a typed meeting code
+
+A meeting needs no URI and no endpoint: the host registers short-lived mailboxes on a relay that accepts delegated meeting tickets (`tendril-relay --delegated-meeting-tickets`, with the host's key in `--allow-mailbox`), and the client dials them with only the typed code and the relay URL.
+
+```bash
+# Host: print a code after every epoch is registered
+tendril --state-dir ./host-state serve --relay wss://relay.example/v1/relay --meeting
+# {"event":"meeting_open","meeting_id":"...","meeting_code":"TND-XXXX-XXXX-XXXX","expires_at":...,"admission":"ticket"}
+
+# Client: --meeting-relay replaces --endpoint and --pairing-uri
+tendril --state-dir ./cli-state pair --meeting-relay wss://relay.example/v1/relay --code-stdin <<< "TND-XXXX-XXXX-XXXX"
+```
+
+`serve --meeting` needs `--relay` and prints one `meeting_open` line. A pairing then prints the usual `paired` event with `"via": "meeting"`. `--meeting-ttl <secs>` (default `900`, at most `900`) sets the code lifetime, `--meeting-issuer-seed-file <path>` signs the tickets with a dedicated 32-byte seed (mode `0600`) instead of the identity key, and `--meeting-require-admission` refuses a relay that admits `register` without a ticket. `admission` is `open` on such a relay, where the lifetime is enforced by the host alone. `pair --relay-host` names the relay host that salts the mailbox.
+
+A meeting pairing always needs the SAS: `confirm --allow-no-sas`, or `confirm` without `--sas`, fails on both sides until the matching SAS is given. The client persists no route to the relay; set an `operator` route yourself if you want Day-2 contact through it.
+
 ## Pairing URIs and stored routes
 
 `serve --issue-code` prints a host-signed `tendril://pair?...` URI in its `listening` line (redacted under `--redact-logs`). The CLI advertises explicitly: concrete `--listen` binds, the `--relay`, `--relay-v2`, `--p2p`, `--overlay` and `--broker` listener endpoints and each `--advertise-endpoint`, never an interface scan.

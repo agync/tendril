@@ -53,3 +53,4 @@ Entries from November 2026.
 - [Overlay helper dials send checked address literals](29-overlay-helper-dials-send-checked-address.md)
 - [Add delegated meeting tickets to the native and Workers relays](29-add-delegated-meeting-tickets-to-the.md)
 - [Add the MeetingBook host state machine with sas_required meeting pairing](29-add-the-meetingbook-host-state-machine.md)
+- [Add meeting host and client to the runtime and CLI](29-add-meeting-host-and-client-to.md)
