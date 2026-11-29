@@ -47,6 +47,10 @@ name = "relay_lifecycle"
 required-features = ["test-hooks"]
 
 [[test]]
+name = "relay_meeting"
+required-features = ["test-hooks"]
+
+[[test]]
 name = "relay_server"
 required-features = ["test-hooks"]
 

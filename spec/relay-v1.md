@@ -211,7 +211,7 @@ Relays MAY enforce admission control without maintaining user accounts or per-se
    - Issuer trust: `trusted_issuers` MUST be non-empty and contain decoded `issuer_pub` (constant-time match), verified with strict Ed25519 (`verify_strict`).
    - Unknown JSON fields inside `auth` or `ticket` MUST be rejected (`deny_unknown_fields`).
 
-   Ticket lifetime binds the state it admits. A registration admitted by a ticket (rather than by the Tier 1 allowlist or a Tier 2 HMAC) ends once the relay clock passes `not_after + 30`, the last second at which the ticket still verifies: the relay closes its control socket, which fails its pending dials with `"offline"` (Section 2.2). A parked standby socket admitted by a ticket closes at the same point for its own ticket, and every standby socket also closes when its registration ends. The deadline holds even before the relay has torn that state down: from that second on, a `dial` MUST NOT be delivered to the expired registration (it fails with `"offline"`), a `standby` for it fails with `"offline"`, an expired standby socket MUST NOT be handed a dial, and an `accept` for a pending dial of the expired registration fails with `"invalid_request"` while the dial fails with `"offline"`. Expired registrations do not count toward `max_mailboxes`. A stream already bridged before that point is not cut: it runs until either side closes it or `idle_timeout` passes. Each `accept` is checked against its own proof when it arrives, so expiry also stops new accepts that present the expired ticket.
+   Ticket lifetime binds the state it admits. A registration admitted by a ticket (rather than by the Tier 1 allowlist or a Tier 2 HMAC) ends once the relay clock passes `not_after + 30`, the last second at which the ticket still verifies: the relay closes its control socket, which fails its pending dials with `"offline"` (Section 2.2). A parked standby socket admitted by a ticket closes at the same point for its own ticket, and every standby socket also closes when its registration ends. The deadline holds even before the relay has torn that state down: from that second on, a `dial` MUST NOT be delivered to the expired registration (it fails with `"offline"`), a `standby` for it fails with `"offline"`, an expired standby socket MUST NOT be handed a dial, and an `accept` for a pending dial of the expired registration fails with `"invalid_request"` while the dial fails with `"offline"`. Expired registrations do not count toward `max_mailboxes`. A stream already bridged before that point is not cut: it runs until either side closes it or `idle_timeout` passes. A delegated meeting stream is the exception (Section 2.5.1). Each `accept` is checked against its own proof when it arrives, so expiry also stops new accepts that present the expired ticket.
 
 **Option 1A Admission Scoping (`auth_scope`):**
 
@@ -220,6 +220,71 @@ Relays MAY enforce admission control without maintaining user accounts or per-se
 - A relay configured with `auth_scope = "all"` and only a Tier 1 allowlist MUST refuse to start, since no proof could then admit a `dial`.
 - When no admission controls are configured (open relay), `auth_required` is omitted from `challenge`.
 - **Zero Mailbox Presence Leak on `dial`:** Whenever `auth_scope` covers `dial` (`"all"`), the relay MUST validate `dial.auth` right after frame decode, BEFORE mailbox lookup (`target_pub` in the active mailbox table) or epoch skew checks. Any missing or invalid proof MUST fail closed immediately with `{ "op": "error", "code": "unauthorized" }` so unauthenticated callers cannot probe whether a mailbox is currently online (`"offline"` vs `"unauthorized"`).
+
+### 2.5.1 Delegated Meeting Tickets
+
+A relay MAY let an allowlisted host admit a short-lived registration for a key that is not on the allowlist. This is off by default and adds no frame, ticket field, or error code.
+
+**Configuration.** The feature needs a non-empty Tier 1 allowlist.
+
+| Setting | Default | Rule |
+|---|---|---|
+| Delegated meeting tickets | off | Requires a non-empty allowlist |
+| `max_meeting_ttl` | `1200 s` | `1140..=86400`. A valid meeting ticket spans up to `900 + 2 * 120 = 1140 s`, so a lower cap would refuse legitimate hosts |
+| `meeting_issuer_live_quota` | `12` | `>= 1` |
+| `meeting_issuer_window_admits` | `16` | `>= 1`, per rolling `900 s`, for both admissions and claimed streams |
+| `MEETING_STREAM_MAX_SECS` | `60 s` | Constant, counted from the claim of the stream |
+| `MEETING_STREAM_MAX_BYTES` | `262144` | Constant |
+
+A relay MUST refuse to start when delegated meeting tickets are on and: the allowlist is empty; a key is both allowlisted and a trusted issuer; `max_meeting_ttl`, the quota or the window is out of range; a meeting setting is given while the feature is off; or the relay host fails `canonical_relay_host`.
+
+**Ticket verification.** A `register` or `accept` that no other admission path admits is checked as a delegated meeting ticket. It passes only when all hold:
+
+1. Every Section 2.5 ticket check except issuer trust: `v == 1`, `not_before < not_after`, `not_after - not_before <= 86400`, the `+-30 s` clock skew, and canonical host equality.
+2. `role == "register"`. `any` and `dial` are refused.
+3. `issuer_pub` is a valid Ed25519 key that is in the allowlist and not in `trusted_issuers` (constant-time match).
+4. `target_pub` is not `"*"`, is a valid Ed25519 key, is neither `issuer_pub` nor an allowlisted key, and equals the `pub` of the request (constant-time match).
+5. `not_after - not_before <= max_meeting_ttl`.
+6. The `verify_strict` signature of `issuer_pub` over the Section 2.5 signed bytes.
+
+The relay binds the verified issuer to the registration. The delegated path is tried last, after the allowlist, Tier 2 and Tier 3, and only for `register` and `accept`, never `standby` or `dial`. A registration it admits ends at `not_after + 31`, the first second after the last second the ticket verifies. The relay stores it with `fast_open = false` whatever the `register` frame says.
+
+**Per-issuer state.** The relay keeps, per issuer, the live count `live(I)` and the admissions of the last `900 s`, and per mailbox key an issuer binding that lasts until the registration deadline, whether or not a control socket is still open:
+
+```text
+binding[K] = (issuer, deadline)   // set on every delegated admission of K; dropped at the deadline
+live(I)    = #{ delegated registrations r of issuer I :
+               now < r.deadline && (r.control_open || r.stream_running) }
+window(I)  = #{ admission times t of I : now - t < 900 }
+streams(I) = #{ stream claim times t of I : now - t < 960 }   // 900 + MEETING_STREAM_MAX_SECS
+```
+
+An expired binding and an expired registration are dropped when `register` or `dial` looks them up, not only when the mailbox table is full. State kept in memory is lost with the process; a relay whose runtime can evict state, such as a Durable Object, MUST keep `live(I)`, `window(I)`, `streams(I)`, the bindings, the spent-stream flag, the byte count and the stream deadline in storage that survives eviction.
+
+**Operation rules.** The first failing step answers.
+
+| Op | Rule | Error |
+|---|---|---|
+| `register` | The key has a live binding and the request is not a delegated ticket of the bound issuer; or a delegated request meets a live non-delegated registration of the key | `"unauthorized"` |
+| | `live(I)`, not counting a same-issuer registration of the key that this request replaces and that has no running stream, is at the quota; or `window(I)` is at `meeting_issuer_window_admits` | `"rate_limited"` |
+| | The mailbox table is full | `"capacity_exceeded"` |
+| | A same-issuer replacement of a live registration sends `"replaced"` to the old control socket (Section 2.4) | |
+| `standby` | The key's registration is delegated, whatever proof is presented | `"unauthorized"` |
+| `dial` | The key's registration is delegated and its stream is spent | `"offline"` |
+| | The key's registration is delegated and the dial carries `init_frame` | `"bad_request"` |
+| `accept` | For a delegated registration the proof MUST be a delegated ticket of the same issuer, and the stream MUST be unspent. A delegated ticket on a non-delegated registration is refused | `"unauthorized"` |
+| | `streams(I)` is at `meeting_issuer_window_admits`. A claim stays in `streams(I)` for `900 + 60 s`, because its stream can still send for `60 s` after the claim; the bytes sent in any `900 s` span are then bounded by `meeting_issuer_window_admits` streams of `256 KiB`. This is checked after the issuer and spent-stream checks and before `max_active_per_mailbox`, so keys held open past the admission window cannot stream in a burst | `"rate_limited"` |
+| | On claim, the registration's stream is spent, `now` joins `streams(I)`, and every other pending dial of it fails at once | `"offline"` |
+
+**Bridged meeting stream.** After `ready`, the relay cuts the stream by closing both sockets, with no error frame, at the earliest of the points below. The native relay drops both sockets; the Workers relay closes both with WebSocket close code `1000`, on every path (alarm, wake and hydrate):
+
+- `60 s` after the `accept` claimed the stream;
+- the registration deadline (`not_after + 31`);
+- a binary frame that would make the payload bytes forwarded in both directions exceed `262144`. That frame is not forwarded.
+
+`idle_timeout` still applies. Every other registration keeps the Section 2.5 rule that bridged streams finish.
+
+A relay without this feature answers a delegated `register` with `"unauthorized"`, since the ticket fails the trusted-issuer path.
 
 ---
 
@@ -244,3 +309,8 @@ Once `ready` has been sent:
 | `accept_timeout` | `15 s` | Fail pending dial with `"timeout"` if unaccepted |
 | `idle_timeout` | `300 s` | Close idle streams without activity |
 | `write_timeout` | `1 s` | Terminate slow-reader sink without unbounded buffering |
+| `max_meeting_ttl` | `1200 s` (`1140..=86400`) | Refuse a longer delegated meeting ticket with `"unauthorized"` (Section 2.5.1) |
+| `meeting_issuer_live_quota` | `12` | Return `"rate_limited"` above cap (Section 2.5.1) |
+| `meeting_issuer_window_admits` | `16` per `900 s` | Return `"rate_limited"` above cap, on both `register` admissions and claimed streams (Section 2.5.1) |
+| `meeting_stream_max_secs` | `60 s` | Close both halves of a delegated meeting stream (Section 2.5.1) |
+| `meeting_stream_max_bytes` | `262144` bytes | Close both halves instead of forwarding the exceeding frame (Section 2.5.1) |

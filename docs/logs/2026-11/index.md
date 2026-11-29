@@ -51,3 +51,4 @@ Entries from November 2026.
 - [Align browser iroh egress with tendril_core::net; hint dials drop private relays](29-align-browser-iroh-egress-with-tendril.md)
 - [Add meeting mailbox derivation, epoch rules and test vectors](29-add-meeting-mailbox-derivation-epoch-rules.md)
 - [Overlay helper dials send checked address literals](29-overlay-helper-dials-send-checked-address.md)
+- [Add delegated meeting tickets to the native and Workers relays](29-add-delegated-meeting-tickets-to-the.md)

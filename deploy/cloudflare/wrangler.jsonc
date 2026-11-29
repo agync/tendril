@@ -26,5 +26,7 @@
   // - TENDRIL_RELAY_ISSUER_PUBS: comma-separated unpadded base64url Ed25519 ticket issuer keys
   // - TENDRIL_RELAY_ALLOW_MAILBOXES: comma-separated unpadded base64url Ed25519 mailbox keys
   // - TENDRIL_RELAY_AUTH_SCOPE: "all" (default) or "register-only"
+  // - TENDRIL_RELAY_DELEGATED_MEETING_TICKETS: "true" or "1" enables delegated meeting tickets (needs ALLOW_MAILBOXES)
+  // - TENDRIL_RELAY_MAX_MEETING_TTL / MEETING_ISSUER_LIVE_QUOTA / MEETING_ISSUER_WINDOW_ADMITS: meeting ticket limits (1140..86400, 12, 16)
   // - TENDRIL_RELAY_MAX_CONNECTIONS / MAX_CONNS_PER_IP / MAX_MAILBOXES / MAX_PENDING_PER_MAILBOX / MAX_ACTIVE_PER_MAILBOX
 }

@@ -8,6 +8,7 @@ import {
   validateEd25519PubB64,
   validateRelayAuthSecretBytes,
   validateRelayTicketSchemaJson,
+  verifyDelegatedMeetingTicketJson,
   verifyRelayAcceptV1,
   verifyRelayAuthHmacB64,
   verifyRelayRegisterV1,
@@ -27,6 +28,21 @@ const DEFAULT_IDLE_TIMEOUT_MS = 300_000;
 const ACTIVITY_PERSIST_INTERVAL_MS = 15_000;
 // Ticket clock skew tolerance from spec/relay-v1.md Section 2.5.
 const RELAY_TICKET_CLOCK_SKEW_SECS = 30;
+// Delegated meeting tickets, spec/relay-v1.md Section 2.5.1.
+const DEFAULT_MAX_MEETING_TTL_SECS = 1_200;
+// A valid meeting ticket spans up to 900 + 2 * 120 seconds, so a lower cap refuses real hosts.
+const MIN_MAX_MEETING_TTL_SECS = 1_140;
+const MAX_MEETING_TTL_SECS = 86_400;
+const DEFAULT_MEETING_ISSUER_LIVE_QUOTA = 12;
+const DEFAULT_MEETING_ISSUER_WINDOW_ADMITS = 16;
+const MEETING_ISSUER_WINDOW_MS = 900_000;
+const MEETING_STREAM_MAX_MS = 60_000;
+// A claimed stream keeps sending for up to MEETING_STREAM_MAX_MS, so its claim stays in the
+// window that long past the admission window.
+const MEETING_STREAM_WINDOW_MS = MEETING_ISSUER_WINDOW_MS + MEETING_STREAM_MAX_MS;
+const MEETING_STREAM_MAX_BYTES = 262_144;
+// Bytes between persisted `meeting.bytes` writes; hydrate charges the whole step again.
+const MEETING_BYTES_PERSIST_STEP = 16_384;
 
 const textEncoder = new TextEncoder();
 
@@ -101,6 +117,76 @@ function parseCsvList(raw) {
     .filter(Boolean);
 }
 
+function parseMeetingFlag(raw) {
+  if (raw === undefined || raw === null) {
+    return false;
+  }
+  const s = String(raw).trim().toLowerCase();
+  if (s === "") {
+    throw new Error(
+      "TENDRIL_RELAY_DELEGATED_MEETING_TICKETS is set but empty; use true, 1, false or 0, or unset it",
+    );
+  }
+  if (s === "false" || s === "0") {
+    return false;
+  }
+  if (s === "true" || s === "1") {
+    return true;
+  }
+  throw new Error(`invalid TENDRIL_RELAY_DELEGATED_MEETING_TICKETS: ${s}`);
+}
+
+/** Validates the delegated meeting ticket settings; returns null when the feature is off. */
+function parseMeetingConfig(env, allowMailboxStrs, allowedKeys, issuerKeys) {
+  const tuning = [
+    "TENDRIL_RELAY_MAX_MEETING_TTL",
+    "TENDRIL_RELAY_MEETING_ISSUER_LIVE_QUOTA",
+    "TENDRIL_RELAY_MEETING_ISSUER_WINDOW_ADMITS",
+  ];
+  if (!parseMeetingFlag(env.TENDRIL_RELAY_DELEGATED_MEETING_TICKETS)) {
+    for (const name of tuning) {
+      const raw = env[name];
+      if (raw !== undefined && raw !== null && String(raw).trim() !== "") {
+        throw new Error(`${name} requires TENDRIL_RELAY_DELEGATED_MEETING_TICKETS`);
+      }
+    }
+    return null;
+  }
+  if (allowMailboxStrs.length === 0) {
+    throw new Error("delegated meeting tickets need a mailbox allowlist");
+  }
+  const issuers = new Set(issuerKeys.map((key) => bytesToHex(key)));
+  allowedKeys.forEach((key, i) => {
+    if (issuers.has(bytesToHex(key))) {
+      throw new Error(`key ${allowMailboxStrs[i]} is both allowlisted and a trusted issuer`);
+    }
+  });
+  const maxTtlSecs = parsePositiveIntEnv(
+    env.TENDRIL_RELAY_MAX_MEETING_TTL,
+    DEFAULT_MAX_MEETING_TTL_SECS,
+  );
+  if (maxTtlSecs < MIN_MAX_MEETING_TTL_SECS || maxTtlSecs > MAX_MEETING_TTL_SECS) {
+    throw new Error(
+      `TENDRIL_RELAY_MAX_MEETING_TTL must be within ${MIN_MAX_MEETING_TTL_SECS}..=${MAX_MEETING_TTL_SECS}`,
+    );
+  }
+  const configured = env.TENDRIL_RELAY_HOST;
+  if (configured !== undefined && configured !== null && String(configured).trim() !== "") {
+    canonicalRelayHost(String(configured).trim());
+  }
+  return {
+    maxTtlSecs,
+    issuerLiveQuota: parsePositiveIntEnv(
+      env.TENDRIL_RELAY_MEETING_ISSUER_LIVE_QUOTA,
+      DEFAULT_MEETING_ISSUER_LIVE_QUOTA,
+    ),
+    issuerWindowAdmits: parsePositiveIntEnv(
+      env.TENDRIL_RELAY_MEETING_ISSUER_WINDOW_ADMITS,
+      DEFAULT_MEETING_ISSUER_WINDOW_ADMITS,
+    ),
+  };
+}
+
 /** Parses and validates Worker/DO environment configuration using `tendril-core` WASM rules. */
 export function parseRelayConfig(env = {}) {
   const secretRaw = env.TENDRIL_RELAY_AUTH_SECRET;
@@ -111,15 +197,14 @@ export function parseRelayConfig(env = {}) {
   }
 
   const issuerStrs = parseCsvList(env.TENDRIL_RELAY_ISSUER_PUBS);
-  for (const key of issuerStrs) {
-    validateEd25519PubB64(key);
-  }
+  const issuerKeys = issuerStrs.map((key) => validateEd25519PubB64(key));
 
   const allowMailboxStrs = parseCsvList(env.TENDRIL_RELAY_ALLOW_MAILBOXES);
   const allowedMailboxes = allowMailboxStrs.map((key) => validateEd25519PubB64(key));
 
   const hasTier2Or3 = authSecretBytes !== null || issuerStrs.length > 0;
   const requiresRegister = allowedMailboxes.length > 0 || hasTier2Or3;
+  const meeting = parseMeetingConfig(env, allowMailboxStrs, allowedMailboxes, issuerKeys);
 
   const scopeRaw = env.TENDRIL_RELAY_AUTH_SCOPE;
   const hasExplicitScope =
@@ -145,6 +230,8 @@ export function parseRelayConfig(env = {}) {
     authSecretBytes,
     trustedIssuersJson: issuerStrs.length > 0 ? JSON.stringify(issuerStrs) : null,
     allowedMailboxes,
+    allowedMailboxesJson: JSON.stringify(allowMailboxStrs),
+    meeting,
     authScope: scopeStr,
     requiresRegister,
     requiresDial,
@@ -409,6 +496,15 @@ export class TendrilRelayCore {
     this.ready = this.ctx.blockConcurrencyWhile(async () => {
       this.sql.exec(
         "CREATE TABLE IF NOT EXISTS pending_init_frames (dial_id INTEGER PRIMARY KEY, frame BLOB NOT NULL)",
+      );
+      this.sql.exec(
+        "CREATE TABLE IF NOT EXISTS meeting_admissions (issuer TEXT NOT NULL, admitted_ms INTEGER NOT NULL)",
+      );
+      this.sql.exec(
+        "CREATE TABLE IF NOT EXISTS meeting_streams (issuer TEXT NOT NULL, claimed_ms INTEGER NOT NULL)",
+      );
+      this.sql.exec(
+        "CREATE TABLE IF NOT EXISTS meeting_bindings (key TEXT PRIMARY KEY, issuer TEXT NOT NULL, deadline_ms INTEGER NOT NULL)",
       );
       await this._hydrate();
     });
@@ -697,10 +793,26 @@ export class TendrilRelayCore {
         }
         continue;
       }
+      const meeting = dialer.att.meeting;
+      if (
+        meeting !== undefined &&
+        (!isPlainObject(meeting) ||
+          !Number.isFinite(meeting.deadlineMs) ||
+          this._now() >= meeting.deadlineMs)
+      ) {
+        // A meeting stream past its cut-off closes before it can count toward `live(I)`.
+        for (const m of members) {
+          this._cleanedMark(m.ws);
+          this._decrementIp(m.att.ip);
+          this._setAttachment(m.ws, null);
+          this._safeClose(m.ws, 1000, "meeting stream deadline");
+        }
+        continue;
+      }
       const maps = this._getMaps(Boolean(dialer.att.isV2));
       this._incCount(maps.activeCounts, dialer.att.keyHex);
       const lastActivityMs = Math.max(dialer.att.lastActivityMs ?? 0, acceptor.att.lastActivityMs ?? 0);
-      this.bridges.set(bridgeId, {
+      const bridge = {
         bridgeId,
         isV2: Boolean(dialer.att.isV2),
         keyHex: dialer.att.keyHex,
@@ -709,7 +821,16 @@ export class TendrilRelayCore {
         dialerAtt: dialer.att,
         acceptorAtt: acceptor.att,
         lastActivityMs,
-      });
+      };
+      if (meeting !== undefined) {
+        // Bytes forwarded since the last persist are unknown; charge a whole step for them.
+        const persisted = Number.isSafeInteger(meeting.bytes) ? meeting.bytes : 0;
+        meeting.bytes = persisted;
+        bridge.meeting = { issuerHex: meeting.issuerHex, regId: meeting.regId };
+        bridge.meetingDeadlineMs = meeting.deadlineMs;
+        bridge.bytes = persisted + MEETING_BYTES_PERSIST_STEP;
+      }
+      this.bridges.set(bridgeId, bridge);
     }
 
     await this._rescheduleAlarm();
@@ -871,6 +992,7 @@ export class TendrilRelayCore {
     }
     for (const bridge of this.bridges.values()) {
       consider(bridge.lastActivityMs + this.config.idleTimeoutMs);
+      consider(bridge.meetingDeadlineMs);
     }
     return earliest;
   }
@@ -945,6 +1067,124 @@ export class TendrilRelayCore {
       }
     }
     return false;
+  }
+
+  /**
+   * Admission for `register`, `standby` and `accept`: the existing tiers first, then (v1
+   * `register` and `accept` only) a delegated meeting ticket. Returns null when refused.
+   */
+  _admitRegisterOrAccept(op, relayHost, nonceBytes, keyBytes, auth, allowDelegated) {
+    if (this._verifyAdmission(op, "register", relayHost, nonceBytes, keyBytes, auth)) {
+      return { kind: "standard" };
+    }
+    const meeting = this.config.meeting;
+    if (!allowDelegated || !meeting || !auth || auth.kind !== "ticket") {
+      return null;
+    }
+    try {
+      const issuer = verifyDelegatedMeetingTicketJson(
+        auth.ticketJson,
+        this.config.allowedMailboxesJson,
+        this.config.trustedIssuersJson ?? "[]",
+        relayHost,
+        keyBytes,
+        Math.floor(this._now() / 1000),
+        meeting.maxTtlSecs,
+      );
+      return { kind: "delegated", issuerHex: bytesToHex(issuer) };
+    } catch {
+      return null;
+    }
+  }
+
+  _pruneMeeting(nowMs) {
+    this.sql.exec(
+      "DELETE FROM meeting_admissions WHERE admitted_ms <= ?",
+      nowMs - MEETING_ISSUER_WINDOW_MS,
+    );
+    this.sql.exec(
+      "DELETE FROM meeting_streams WHERE claimed_ms <= ?",
+      nowMs - MEETING_STREAM_WINDOW_MS,
+    );
+    this.sql.exec("DELETE FROM meeting_bindings WHERE deadline_ms <= ?", nowMs);
+  }
+
+  _meetingStreamWindowCount(issuerHex) {
+    const rows = Array.from(
+      this.sql.exec("SELECT COUNT(*) AS c FROM meeting_streams WHERE issuer = ?", issuerHex),
+    );
+    return rows.length === 0 ? 0 : Number(rows[0].c ?? rows[0][0]);
+  }
+
+  _meetingBindingIssuer(keyHex) {
+    const rows = Array.from(
+      this.sql.exec("SELECT issuer FROM meeting_bindings WHERE key = ?", keyHex),
+    );
+    return rows.length === 0 ? null : String(rows[0].issuer ?? rows[0][0]);
+  }
+
+  _meetingWindowCount(issuerHex) {
+    const rows = Array.from(
+      this.sql.exec("SELECT COUNT(*) AS c FROM meeting_admissions WHERE issuer = ?", issuerHex),
+    );
+    return rows.length === 0 ? 0 : Number(rows[0].c ?? rows[0][0]);
+  }
+
+  _meetingStreamRunning(regId, nowMs) {
+    for (const bridge of this.bridges.values()) {
+      if (bridge.meeting?.regId === regId && nowMs < bridge.meetingDeadlineMs) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Counts the delegated registrations of `issuerHex` that are open and unexpired plus those
+   * with a running stream. Derived from the hydrated maps, so it survives eviction.
+   */
+  _meetingLive(issuerHex, nowMs, excludeRegId) {
+    const live = new Set();
+    for (const entry of this.v1Mailboxes.values()) {
+      const meeting = entry.att.meeting;
+      if (meeting?.issuerHex === issuerHex && !this._isExpired(entry.att)) {
+        live.add(entry.regId);
+      }
+    }
+    for (const bridge of this.bridges.values()) {
+      if (bridge.meeting?.issuerHex === issuerHex && nowMs < bridge.meetingDeadlineMs) {
+        live.add(bridge.meeting.regId);
+      }
+    }
+    if (excludeRegId !== null) {
+      live.delete(excludeRegId);
+    }
+    return live.size;
+  }
+
+  /** Applies the issuer binding, quota and window of Section 2.5.1; returns an error code. */
+  _meetingRegisterRefusal(keyHex, delegated, nowMs) {
+    const prev = this.v1Mailboxes.get(keyHex);
+    const boundIssuer = this._meetingBindingIssuer(keyHex);
+    if (!delegated) {
+      return boundIssuer === null ? null : "unauthorized";
+    }
+    if ((boundIssuer !== null && boundIssuer !== delegated.issuerHex) || (prev && !prev.att.meeting)) {
+      return "unauthorized";
+    }
+    const meeting = this.config.meeting;
+    const replaced =
+      prev?.att.meeting?.issuerHex === delegated.issuerHex &&
+      !this._meetingStreamRunning(prev.regId, nowMs)
+        ? prev.regId
+        : null;
+    if (
+      this._meetingLive(delegated.issuerHex, nowMs, replaced) >= meeting.issuerLiveQuota ||
+      this._meetingWindowCount(delegated.issuerHex) >= meeting.issuerWindowAdmits
+    ) {
+      return "rate_limited";
+    }
+    return null;
   }
 
   _isExpired(att) {
@@ -1109,6 +1349,18 @@ export class TendrilRelayCore {
         await this._rescheduleAlarm();
         return;
       }
+      if (bridge.meeting) {
+        // Checked before anything is forwarded: a wake can run before an overdue alarm.
+        const overdue = this._now() >= bridge.meetingDeadlineMs;
+        const overBudget = bridge.bytes + bin.byteLength > MEETING_STREAM_MAX_BYTES;
+        if (overdue || overBudget) {
+          const reason = overdue ? "meeting stream deadline" : "meeting stream byte cap";
+          this._cleanupSocket(ws, 1000, reason);
+          this._safeClose(ws, 1000, reason);
+          await this._rescheduleAlarm();
+          return;
+        }
+      }
       const peerWs = ws === bridge.dialerWs ? bridge.acceptorWs : bridge.dialerWs;
       try {
         peerWs.send(bin);
@@ -1119,11 +1371,21 @@ export class TendrilRelayCore {
         return;
       }
       const nowMs = this._now();
+      // The bridge holds the single in-memory attachment of each socket, so a lazy activity
+      // persist never writes a stale copy over `meeting.bytes`.
+      const sendAtt = ws === bridge.dialerWs ? bridge.dialerAtt : bridge.acceptorAtt;
       bridge.lastActivityMs = nowMs;
-      att.lastActivityMs = nowMs;
-      if (nowMs - (att.persistedActivityMs ?? 0) >= ACTIVITY_PERSIST_INTERVAL_MS) {
-        att.persistedActivityMs = nowMs;
-        this._setAttachment(ws, att);
+      sendAtt.lastActivityMs = nowMs;
+      if (bridge.meeting) {
+        bridge.bytes += bin.byteLength;
+        if (bridge.bytes - bridge.dialerAtt.meeting.bytes >= MEETING_BYTES_PERSIST_STEP) {
+          bridge.dialerAtt.meeting.bytes = bridge.bytes;
+          this._setAttachment(bridge.dialerWs, bridge.dialerAtt);
+        }
+      }
+      if (nowMs - (sendAtt.persistedActivityMs ?? 0) >= ACTIVITY_PERSIST_INTERVAL_MS) {
+        sendAtt.persistedActivityMs = nowMs;
+        this._setAttachment(ws, sendAtt);
         await this._rescheduleAlarm();
       }
       return;
@@ -1252,13 +1514,35 @@ export class TendrilRelayCore {
       keyB64 = msg.pub;
     }
 
-    if (!this._verifyAdmission("register", "register", att.host, nonceBytes, keyBytes, auth)) {
+    const admission = this._admitRegisterOrAccept(
+      "register",
+      att.host,
+      nonceBytes,
+      keyBytes,
+      auth,
+      !isV2,
+    );
+    if (admission === null) {
       this._closeWithError(ws, "unauthorized");
       return;
     }
+    const delegated = admission.kind === "delegated" ? admission : null;
 
     const keyHex = bytesToHex(keyBytes);
     const maps = this._getMaps(isV2);
+    const nowMs = this._now();
+    if (!isV2 && this.config.meeting) {
+      this._pruneMeeting(nowMs);
+      const stale = maps.mailboxes.get(keyHex);
+      if (stale && this._isExpired(stale.att)) {
+        this._expireSocket(stale.ws);
+      }
+      const refusal = this._meetingRegisterRefusal(keyHex, delegated, nowMs);
+      if (refusal !== null) {
+        this._closeWithError(ws, refusal);
+        return;
+      }
+    }
     const totalMailboxes = () => this.v1Mailboxes.size + this.v2Mailboxes.size;
     if (!maps.mailboxes.has(keyHex) && totalMailboxes() >= this.config.maxMailboxes) {
       this._purgeExpiredMailboxes();
@@ -1299,9 +1583,29 @@ export class TendrilRelayCore {
       keyB64,
       regId,
       epoch,
-      fastOpen,
+      // A delegated registration never takes `init_frame` through `incoming`.
+      fastOpen: fastOpen && delegated === null,
       expiryMs,
     };
+    if (delegated !== null) {
+      nextAtt.meeting = {
+        issuerHex: delegated.issuerHex,
+        regId,
+        deadlineMs: expiryMs,
+        streamUsed: false,
+      };
+      this.sql.exec(
+        "INSERT INTO meeting_admissions (issuer, admitted_ms) VALUES (?, ?)",
+        delegated.issuerHex,
+        nowMs,
+      );
+      this.sql.exec(
+        "INSERT OR REPLACE INTO meeting_bindings (key, issuer, deadline_ms) VALUES (?, ?, ?)",
+        keyHex,
+        delegated.issuerHex,
+        expiryMs,
+      );
+    }
     this._setAttachment(ws, nextAtt);
     maps.mailboxes.set(keyHex, { ws, att: nextAtt, regId });
 
@@ -1367,7 +1671,7 @@ export class TendrilRelayCore {
       keyB64 = msg.pub;
     }
 
-    if (!this._verifyAdmission("register", "register", att.host, nonceBytes, keyBytes, auth)) {
+    if (this._admitRegisterOrAccept("register", att.host, nonceBytes, keyBytes, auth, false) === null) {
       this._closeWithError(ws, "unauthorized");
       return;
     }
@@ -1382,6 +1686,10 @@ export class TendrilRelayCore {
     }
     if (!mailbox || (isV2 && mailbox.att.epoch !== epoch)) {
       this._closeWithError(ws, "offline");
+      return;
+    }
+    if (mailbox.att.meeting) {
+      this._closeWithError(ws, "unauthorized");
       return;
     }
 
@@ -1499,6 +1807,9 @@ export class TendrilRelayCore {
     const connIdHex = bytesToHex(connIdBytes);
     const connIdB64 = msg.conn_id;
     const maps = this._getMaps(isV2);
+    if (!isV2 && this.config.meeting) {
+      this._pruneMeeting(this._now());
+    }
     const mailbox = maps.mailboxes.get(keyHex);
     if (mailbox && this._isExpired(mailbox.att)) {
       this._expireSocket(mailbox.ws);
@@ -1508,6 +1819,16 @@ export class TendrilRelayCore {
     if (!mailbox || (isV2 && mailbox.att.epoch !== epoch)) {
       this._closeWithError(ws, "offline");
       return;
+    }
+    if (mailbox.att.meeting) {
+      if (mailbox.att.meeting.streamUsed) {
+        this._closeWithError(ws, "offline");
+        return;
+      }
+      if (initFrameB64 !== null) {
+        this._closeWithError(ws, "bad_request");
+        return;
+      }
     }
 
     const activeCount = maps.activeCounts.get(keyHex) ?? 0;
@@ -1693,7 +2014,15 @@ export class TendrilRelayCore {
       }
     }
 
-    if (!this._verifyAdmission("accept", "register", att.host, nonceBytes, acceptorBytes, auth)) {
+    const admission = this._admitRegisterOrAccept(
+      "accept",
+      att.host,
+      nonceBytes,
+      acceptorBytes,
+      auth,
+      !isV2,
+    );
+    if (admission === null) {
       this._closeWithError(ws, "unauthorized");
       return;
     }
@@ -1721,6 +2050,28 @@ export class TendrilRelayCore {
       this._closeWithError(ws, "invalid_request");
       return;
     }
+    const ownerMeeting = owner.att.meeting;
+    if (
+      ownerMeeting
+        ? admission.kind !== "delegated" ||
+          admission.issuerHex !== ownerMeeting.issuerHex ||
+          ownerMeeting.streamUsed
+        : admission.kind === "delegated"
+    ) {
+      this._closeWithError(ws, "unauthorized");
+      return;
+    }
+    if (ownerMeeting) {
+      this._pruneMeeting(this._now());
+    }
+    if (
+      ownerMeeting &&
+      this._meetingStreamWindowCount(ownerMeeting.issuerHex) >=
+        this.config.meeting.issuerWindowAdmits
+    ) {
+      this._closeWithError(ws, "rate_limited");
+      return;
+    }
     if ((maps.activeCounts.get(acceptorKeyHex) ?? 0) >= this.config.maxActivePerMailbox) {
       this._closeWithError(ws, "rate_limited");
       return;
@@ -1733,6 +2084,26 @@ export class TendrilRelayCore {
       ? this._takeInitFrame(pending.att.dialId)
       : null;
 
+    let meetingStream = null;
+    if (ownerMeeting) {
+      // The claim spends the registration's one stream before `ready` goes out.
+      const claimedMs = this._now();
+      ownerMeeting.streamUsed = true;
+      this._setAttachment(owner.ws, owner.att);
+      this.sql.exec(
+        "INSERT INTO meeting_streams (issuer, claimed_ms) VALUES (?, ?)",
+        ownerMeeting.issuerHex,
+        claimedMs,
+      );
+      this._failPendingForMailbox(isV2, acceptorKeyHex, owner.regId, "offline");
+      meetingStream = {
+        issuerHex: ownerMeeting.issuerHex,
+        regId: owner.regId,
+        registrationDeadlineMs: ownerMeeting.deadlineMs,
+        claimedMs,
+      };
+    }
+
     this._bridgeSockets(
       isV2,
       acceptorKeyHex,
@@ -1743,6 +2114,7 @@ export class TendrilRelayCore {
       att,
       pending.att.mailboxFastOpen ? null : binaryInject,
       true,
+      meetingStream,
     );
   }
 
@@ -1756,6 +2128,7 @@ export class TendrilRelayCore {
     acceptorAttPrev,
     binaryInject,
     sendAcceptorReady,
+    meetingStream = null,
   ) {
     const readyMsg = { op: "ready", conn_id: connIdB64 };
     if (sendAcceptorReady && !this._sendJson(acceptorWs, readyMsg)) {
@@ -1792,12 +2165,28 @@ export class TendrilRelayCore {
       persistedActivityMs: nowMs,
     };
 
+    let meetingDeadlineMs;
+    if (meetingStream !== null) {
+      // `dialerAtt` carries the canonical byte count and stream deadline of the bridge.
+      meetingDeadlineMs = Math.min(
+        meetingStream.claimedMs + MEETING_STREAM_MAX_MS,
+        meetingStream.registrationDeadlineMs,
+      );
+      dialerAtt.meeting = {
+        issuerHex: meetingStream.issuerHex,
+        regId: meetingStream.regId,
+        deadlineMs: meetingDeadlineMs,
+        bytes: 0,
+      };
+      acceptorAtt.meeting = { issuerHex: meetingStream.issuerHex, regId: meetingStream.regId };
+    }
+
     this._setAttachment(dialerWs, dialerAtt);
     this._setAttachment(acceptorWs, acceptorAtt);
 
     const maps = this._getMaps(isV2);
     this._incCount(maps.activeCounts, keyHex);
-    this.bridges.set(bridgeId, {
+    const bridge = {
       bridgeId,
       isV2,
       keyHex,
@@ -1806,7 +2195,13 @@ export class TendrilRelayCore {
       dialerAtt,
       acceptorAtt,
       lastActivityMs: nowMs,
-    });
+    };
+    if (meetingStream !== null) {
+      bridge.meeting = { issuerHex: meetingStream.issuerHex, regId: meetingStream.regId };
+      bridge.meetingDeadlineMs = meetingDeadlineMs;
+      bridge.bytes = 0;
+    }
+    this.bridges.set(bridgeId, bridge);
 
     if (!this._sendJson(dialerWs, readyMsg)) {
       this._cleanupSocket(dialerWs, 1001, "ready delivery failed");
@@ -1870,12 +2265,18 @@ export class TendrilRelayCore {
     }
 
     for (const bridge of Array.from(this.bridges.values())) {
-      if (nowMs - bridge.lastActivityMs >= this.config.idleTimeoutMs) {
+      if (bridge.meetingDeadlineMs !== undefined && nowMs >= bridge.meetingDeadlineMs) {
+        this._cleanupSocket(bridge.dialerWs, 1000, "meeting stream deadline");
+        this._safeClose(bridge.dialerWs, 1000, "meeting stream deadline");
+      } else if (nowMs - bridge.lastActivityMs >= this.config.idleTimeoutMs) {
         this._cleanupSocket(bridge.dialerWs, 1000, "idle timeout");
         this._safeClose(bridge.dialerWs, 1000, "idle timeout");
       }
     }
 
+    if (this.config.meeting) {
+      this._pruneMeeting(nowMs);
+    }
     await this._rescheduleAlarm();
   }
 }

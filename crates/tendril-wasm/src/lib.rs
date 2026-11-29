@@ -38,6 +38,7 @@ use tendril_core::relay_auth::{
     RelayAuthRole, RelayTicket, compute_relay_auth_hmac_b64 as core_compute_relay_auth_hmac_b64,
     decode_init_frame as core_decode_init_frame, mint_relay_ticket as core_mint_relay_ticket,
     origin_allowed, validate_relay_auth_secret as core_validate_relay_auth_secret,
+    verify_delegated_meeting_ticket as core_verify_delegated_meeting_ticket,
     verify_relay_accept as core_verify_relay_accept,
     verify_relay_auth_hmac as core_verify_relay_auth_hmac,
     verify_relay_register as core_verify_relay_register,
@@ -649,6 +650,42 @@ fn verify_relay_ticket_json_inner(
     Ok(issuer.to_vec())
 }
 
+fn decode_key_list_json(raw: &str, name: &str) -> Result<Vec<[u8; 32]>, WasmError> {
+    let strs: Vec<String> =
+        serde_json::from_str(raw).map_err(|e| WasmError::from(format!("invalid {name}: {e}")))?;
+    strs.iter()
+        .map(|s| b64url_decode_array::<32>(s).map_err(WasmError::from))
+        .collect()
+}
+
+fn verify_delegated_meeting_ticket_json_inner(
+    ticket_json: &str,
+    allowed_mailboxes_json: &str,
+    trusted_issuers_json: &str,
+    expected_relay_host: &str,
+    target_pub: &[u8],
+    now_unix_secs: f64,
+    max_meeting_ttl_secs: f64,
+) -> Result<Vec<u8>, WasmError> {
+    let ticket: RelayTicket = serde_json::from_str(ticket_json)?;
+    let allowed = decode_key_list_json(allowed_mailboxes_json, "allowed_mailboxes_json")?;
+    let trusted = decode_key_list_json(trusted_issuers_json, "trusted_issuers_json")?;
+    let target = as_32(target_pub, "target_pub")?;
+    let now = f64_to_u64(now_unix_secs, "now_unix_secs")?;
+    let max_ttl = f64_to_u64(max_meeting_ttl_secs, "max_meeting_ttl_secs")?;
+    let issuer = core_verify_delegated_meeting_ticket(
+        &ticket,
+        &allowed,
+        &trusted,
+        expected_relay_host,
+        &target,
+        now,
+        max_ttl,
+    )
+    .map_err(WasmError::from)?;
+    Ok(issuer.to_vec())
+}
+
 fn validate_relay_ticket_schema_json_inner(ticket_json: &str) -> Result<(), WasmError> {
     serde_json::from_str::<RelayTicket>(ticket_json)
         .map(|_| ())
@@ -676,6 +713,28 @@ pub fn verify_relay_ticket_json(
         required_op,
         target_pub,
         now_unix_secs,
+    )
+    .map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn verify_delegated_meeting_ticket_json(
+    ticket_json: &str,
+    allowed_mailboxes_json: &str,
+    trusted_issuers_json: &str,
+    expected_relay_host: &str,
+    target_pub: &[u8],
+    now_unix_secs: f64,
+    max_meeting_ttl_secs: f64,
+) -> Result<Vec<u8>, JsValue> {
+    verify_delegated_meeting_ticket_json_inner(
+        ticket_json,
+        allowed_mailboxes_json,
+        trusted_issuers_json,
+        expected_relay_host,
+        target_pub,
+        now_unix_secs,
+        max_meeting_ttl_secs,
     )
     .map_err(to_js_err)
 }
@@ -8327,6 +8386,47 @@ mod route_tests {
         );
         validate_relay_ticket_schema_json_inner(&ticket_json).unwrap();
         assert!(validate_relay_ticket_schema_json_inner(r#"{"bogus":1}"#).is_err());
+    }
+
+    #[test]
+    fn wasm_delegated_meeting_ticket_returns_issuer_and_enforces_the_binding() {
+        let issuer = SigningKeypair::from_seed([0x51; 32]).ed25519_signing_key();
+        let target = SigningKeypair::from_seed([0x52; 32])
+            .ed25519_signing_key()
+            .verifying_key()
+            .to_bytes();
+        let issuer_b64 = b64url_encode(&issuer.verifying_key().to_bytes());
+        let ticket = core_mint_relay_ticket(
+            &issuer,
+            "relay.example",
+            RelayAuthRole::Register,
+            &b64url_encode(&target),
+            1_700_000_000,
+            600,
+        )
+        .unwrap();
+        let ticket_json = serde_json::to_string(&ticket).unwrap();
+        let allowed = serde_json::to_string(&vec![issuer_b64.clone()]).unwrap();
+        let run = |allowed: &str, trusted: &str, target: &[u8], max_ttl: f64| {
+            verify_delegated_meeting_ticket_json_inner(
+                &ticket_json,
+                allowed,
+                trusted,
+                "relay.example",
+                target,
+                1_700_000_100.0,
+                max_ttl,
+            )
+        };
+        assert_eq!(
+            run(&allowed, "[]", &target, 1_200.0).unwrap(),
+            issuer.verifying_key().to_bytes().to_vec()
+        );
+        assert!(run("[]", "[]", &target, 1_200.0).is_err());
+        assert!(run(&allowed, &allowed, &target, 1_200.0).is_err());
+        assert!(run(&allowed, "[]", &[0x07; 32], 1_200.0).is_err());
+        assert!(run(&allowed, "[]", &target, 599.0).is_err());
+        assert!(run("not json", "[]", &target, 1_200.0).is_err());
     }
 
     #[test]

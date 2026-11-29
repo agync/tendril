@@ -10,7 +10,9 @@ use tendril_core::crypto::{b64url_decode_array, is_valid_ed25519_public_key};
 use tendril_core::relay_auth::validate_relay_auth_secret;
 use tendril_core::v2::canonical_relay_host;
 use tendril_relay::server::{MAX_AUTH_SECRET_FILE_BYTES, read_private_file};
-use tendril_relay::{IpCidr, RelayAuthScope, RelayConfig, RelayServer, TrustedProxyHeader};
+use tendril_relay::{
+    IpCidr, MeetingTicketConfig, RelayAuthScope, RelayConfig, RelayServer, TrustedProxyHeader,
+};
 use zeroize::Zeroizing;
 
 const MAX_ALLOW_MAILBOXES_FILE_BYTES: usize = 1024 * 1024;
@@ -92,6 +94,18 @@ struct Args {
     issuer_pubs: Vec<String>,
     #[arg(long = "auth-scope", value_enum)]
     auth_scope: Option<CliAuthScope>,
+    /// Accept delegated meeting tickets (needs an allowlist; see docs/usage/relay-hosting.md).
+    #[arg(long = "delegated-meeting-tickets")]
+    delegated_meeting_tickets: bool,
+    /// Longest delegated ticket lifetime in seconds (1140..=86400, default 1200).
+    #[arg(long = "max-meeting-ttl")]
+    max_meeting_ttl: Option<u64>,
+    /// Live delegated registrations and streams per issuer (default 12).
+    #[arg(long = "meeting-issuer-live-quota")]
+    meeting_issuer_live_quota: Option<usize>,
+    /// Delegated admissions and claimed streams per issuer in any rolling 900 s (default 16).
+    #[arg(long = "meeting-issuer-window-admits")]
+    meeting_issuer_window_admits: Option<usize>,
 }
 
 fn decode_ed25519_key(raw: &str, label: &str) -> Result<[u8; 32], String> {
@@ -276,6 +290,12 @@ fn build_relay_config_with_env<F>(
 where
     F: FnMut(&str) -> Result<Option<String>, String>,
 {
+    let meeting_args = MeetingArgs {
+        enabled: args.delegated_meeting_tickets,
+        max_ttl_secs: args.max_meeting_ttl,
+        live_quota: args.meeting_issuer_live_quota,
+        window_admits: args.meeting_issuer_window_admits,
+    };
     let listen_addr = resolve_listen_addr(args.listen, &mut get_env)?;
     let host = resolve_relay_host(args.host, &mut get_env)?;
 
@@ -308,6 +328,8 @@ where
         );
     }
 
+    let meeting = build_meeting_config(meeting_args, !allowed_mailboxes.is_empty())?;
+
     Ok(RelayConfig {
         listen_addr,
         host,
@@ -326,8 +348,49 @@ where
         auth_scope: args
             .auth_scope
             .map_or_else(|| default_auth_scope(allowlist_only), Into::into),
+        meeting,
         ..RelayConfig::default()
     })
+}
+
+/// The four `--delegated-meeting-tickets` family flags as parsed.
+#[derive(Clone, Copy)]
+struct MeetingArgs {
+    enabled: bool,
+    max_ttl_secs: Option<u64>,
+    live_quota: Option<usize>,
+    window_admits: Option<usize>,
+}
+
+fn build_meeting_config(
+    args: MeetingArgs,
+    has_allowlist: bool,
+) -> Result<Option<MeetingTicketConfig>, String> {
+    let tuned =
+        args.max_ttl_secs.is_some() || args.live_quota.is_some() || args.window_admits.is_some();
+    if !args.enabled {
+        if tuned {
+            return Err(
+                "--max-meeting-ttl, --meeting-issuer-live-quota and --meeting-issuer-window-admits require --delegated-meeting-tickets"
+                    .to_owned(),
+            );
+        }
+        return Ok(None);
+    }
+    if !has_allowlist {
+        return Err(
+            "--delegated-meeting-tickets requires --allow-mailbox or --allow-mailboxes-file"
+                .to_owned(),
+        );
+    }
+    let defaults = MeetingTicketConfig::default();
+    Ok(Some(MeetingTicketConfig {
+        max_ttl: args
+            .max_ttl_secs
+            .map_or(defaults.max_ttl, Duration::from_secs),
+        issuer_live_quota: args.live_quota.unwrap_or(defaults.issuer_live_quota),
+        issuer_window_admits: args.window_admits.unwrap_or(defaults.issuer_window_admits),
+    }))
 }
 
 fn build_relay_config(
@@ -511,6 +574,55 @@ mod tests {
             "--auth-scope all needs a secret or issuer"
         );
         assert!(build(&tier1_all, Some(b"valid-shared-secret")).is_ok());
+    }
+
+    #[test]
+    fn meeting_flags_enable_delegated_tickets_and_refuse_orphan_tuning() {
+        let no_env = |_: &str| -> Result<Option<String>, String> { Ok(None) };
+        let build = |argv: &[&str]| {
+            let args = Args::try_parse_from(argv).expect("parse args");
+            build_relay_config_with_env(args, None, no_env)
+        };
+        let key = b64url_encode(
+            &SigningKey::from_bytes(&[0x44; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        let base = ["tendril-relay", "--allow-mailbox", &key];
+
+        assert!(build(&base).unwrap().meeting.is_none());
+
+        let mut on = base.to_vec();
+        on.push("--delegated-meeting-tickets");
+        let meeting = build(&on).unwrap().meeting.expect("meeting on");
+        assert_eq!(meeting, tendril_relay::MeetingTicketConfig::default());
+
+        let mut tuned = on.clone();
+        tuned.extend([
+            "--max-meeting-ttl",
+            "1500",
+            "--meeting-issuer-live-quota",
+            "5",
+            "--meeting-issuer-window-admits",
+            "7",
+        ]);
+        let tuned = build(&tuned).unwrap().meeting.expect("meeting on");
+        assert_eq!(tuned.max_ttl, Duration::from_secs(1_500));
+        assert_eq!(tuned.issuer_live_quota, 5);
+        assert_eq!(tuned.issuer_window_admits, 7);
+
+        for flag in [
+            ["--max-meeting-ttl", "1500"],
+            ["--meeting-issuer-live-quota", "5"],
+            ["--meeting-issuer-window-admits", "7"],
+        ] {
+            let mut orphan = base.to_vec();
+            orphan.extend(flag);
+            assert!(build(&orphan).is_err(), "orphan {flag:?} must be refused");
+        }
+
+        let no_allowlist = ["tendril-relay", "--delegated-meeting-tickets"];
+        assert!(build(&no_allowlist).is_err());
     }
 
     #[cfg(unix)]

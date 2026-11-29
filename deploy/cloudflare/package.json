@@ -12,7 +12,7 @@
     "build": "bash scripts/build.sh",
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "test": "node --test test/hibernation_and_security.test.mjs test/workerd_e2e.test.mjs"
+    "test": "node --test test/hibernation_and_security.test.mjs test/meeting_tickets.test.mjs test/workerd_e2e.test.mjs"
   },
   "devDependencies": {
     "wrangler": "^4.168.0"
