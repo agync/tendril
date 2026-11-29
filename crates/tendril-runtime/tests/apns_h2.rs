@@ -19,6 +19,9 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use serde_json::Value;
 use tendril_core::crypto::{b64url_decode, b64url_encode};
+use tendril_runtime::providers::egress::{
+    EgressAddrPolicy, HostResolver, SkipReason, with_addr_policy,
+};
 use tendril_runtime::{
     ApnsH2Auth, ApnsH2WakeProvider, ApnsPayload, ApnsPushMode, DEFAULT_APNS_LOC_KEY,
     HttpWakeProvider, MAX_WAKE_ENDPOINT_URL_LEN, MAX_WAKE_PEM_BYTES, RuntimeError, WAKE_EPOCH_SECS,
@@ -1194,4 +1197,68 @@ async fn apns_h2_pooled_conn_drop_aborts_task_and_closes_peer() {
         .expect("server must observe connection EOF promptly when PooledH2Conn drops");
 
     srv_task.abort();
+}
+
+struct FixedResolver(std::net::IpAddr);
+
+#[async_trait::async_trait]
+impl HostResolver for FixedResolver {
+    async fn resolve(&self, _host: &str, port: u16) -> Result<Vec<SocketAddr>, RuntimeError> {
+        Ok(vec![SocketAddr::new(self.0, port)])
+    }
+}
+
+async fn notify_apple_with_answer(
+    provider: &ApnsH2WakeProvider,
+    answer: &str,
+) -> Result<WakeOutcome, RuntimeError> {
+    let stub = FixedResolver(answer.parse().unwrap());
+    let policy = Arc::new(EgressAddrPolicy::new(Arc::new(stub)));
+    let url = format!("https://api.push.apple.com/3/device/{}", "c".repeat(64));
+    let target = WakeTarget::new(WakeAdapterKind::ApnsH2, &url).unwrap();
+    let now = 1_700_006_000;
+    let tag = WakeSecret::from_bytes([0x45; 32]).derive_tag(now);
+    with_addr_policy(policy, provider.notify(&target, &tag, now)).await
+}
+
+fn is_blocked_egress(err: &RuntimeError) -> bool {
+    matches!(
+        err,
+        RuntimeError::Egress {
+            reason: SkipReason::BlockedAddress,
+            ..
+        }
+    )
+}
+
+fn apple_provider() -> ApnsH2WakeProvider {
+    ApnsH2WakeProvider::new(ApnsH2Auth::BearerToken("tok".to_owned().into()))
+        .expect("provider")
+        .with_topic("dev.tendril.ios")
+        .expect("topic")
+        .with_timeout(Duration::from_millis(300))
+        .with_cooldown_secs(0)
+}
+
+#[tokio::test]
+async fn default_apns_refuses_private_answer_for_apple_host() {
+    let err = notify_apple_with_answer(&apple_provider(), "10.0.0.1")
+        .await
+        .expect_err("private answer");
+    assert!(is_blocked_egress(&err), "{err:?}");
+}
+
+#[tokio::test]
+async fn custom_host_apns_refuses_only_blocked_answers() {
+    let provider = apple_provider().with_allow_custom_host(true);
+    let err = notify_apple_with_answer(&provider, "169.254.169.254")
+        .await
+        .expect_err("metadata answer");
+    assert!(is_blocked_egress(&err), "{err:?}");
+
+    let outcome = notify_apple_with_answer(&provider, "10.0.0.1").await;
+    assert!(
+        !matches!(&outcome, Err(RuntimeError::Egress { .. })),
+        "{outcome:?}"
+    );
 }
