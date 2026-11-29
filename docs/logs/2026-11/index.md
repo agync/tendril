@@ -48,3 +48,4 @@ Entries from November 2026.
 - [wake: egress checks use the shared address policy](29-wake-egress-checks-use-the-shared.md)
 - [WebRTC egress filter: bind, candidates, sends](29-webrtc-egress-filter-bind-candidates-sends.md)
 - [Filter iroh discovery results and cap relay URLs per dial](29-filter-iroh-discovery-results-and-cap.md)
+- [Align browser iroh egress with tendril_core::net; hint dials drop private relays](29-align-browser-iroh-egress-with-tendril.md)

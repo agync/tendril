@@ -7,7 +7,7 @@ pub mod p2p;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -23,6 +23,7 @@ use tendril_core::grants::{Grant, RevocationList, authorize_grant};
 use tendril_core::identity::{
     EndpointIdentity, RotationRecord, SigningKeyPin, verify_rotation_chain,
 };
+use tendril_core::net::{DestClass, classify_destination, is_metadata_hostname};
 use tendril_core::pairing::{
     PairAction, PairOutcome, PairingCodeKind, PairingInitiator, PairingUri, PersistOpts,
     PersistPlan, PinnedHost, RouteCheck, RoutePolicy, VerifiedRouteStatement,
@@ -1021,7 +1022,6 @@ impl WasmIdentity {
 // ---------------------------------------------------------------------------
 
 const MAX_OPERATOR_ROUTE_INPUTS: usize = 6;
-const AWS_METADATA_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
 
 fn invalid_route(msg: impl fmt::Display) -> WasmError {
     WasmError::from(tendril_core::error::CoreError::InvalidPairingUri(
@@ -1029,55 +1029,9 @@ fn invalid_route(msg: impl fmt::Display) -> WasmError {
     ))
 }
 
-/// IPv4 address a fixed IPv6 embedding stands for (mapped, translated, compatible, NAT64, 6to4).
-fn embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
-    let seg = v6.segments();
-    let oct = v6.octets();
-    let tail = Ipv4Addr::new(oct[12], oct[13], oct[14], oct[15]);
-    if let Some(mapped) = v6.to_ipv4_mapped() {
-        return Some(mapped);
-    }
-    if seg[..4] == [0; 4] && seg[4] == 0xffff && seg[5] == 0 {
-        return Some(tail);
-    }
-    if seg[..6] == [0; 6] && !v6.is_unspecified() && !v6.is_loopback() {
-        return Some(tail);
-    }
-    if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0; 4] {
-        return Some(tail);
-    }
-    if seg[0] == 0x2002 {
-        return Some(Ipv4Addr::new(oct[2], oct[3], oct[4], oct[5]));
-    }
-    None
-}
-
-/// The always-blocked destination set: unspecified, multicast, broadcast, link-local,
-/// `0.0.0.0/8`, `240.0.0.0/4`, site-local, local-use NAT64 and cloud metadata addresses.
+/// `true` when `ip` is in the always-blocked set of [`tendril_core::net::classify_destination`].
 fn ip_blocked(ip: IpAddr) -> bool {
-    let ip = match ip {
-        IpAddr::V6(v6) => embedded_ipv4(v6).map_or(ip, IpAddr::V4),
-        IpAddr::V4(_) => ip,
-    };
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-                || v4.is_link_local()
-                || v4.octets()[0] == 0
-                || v4.octets()[0] >= 240
-        }
-        IpAddr::V6(v6) => {
-            let seg = v6.segments();
-            v6.is_unspecified()
-                || v6.is_multicast()
-                || (seg[0] & 0xffc0) == 0xfe80
-                || (seg[0] & 0xffc0) == 0xfec0
-                || v6 == AWS_METADATA_V6
-                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
-        }
-    }
+    classify_destination(ip) == DestClass::Blocked
 }
 
 fn url_host_blocked(raw: &str) -> bool {
@@ -1087,9 +1041,7 @@ fn url_host_blocked(raw: &str) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(v4)) => ip_blocked(IpAddr::V4(v4)),
         Some(url::Host::Ipv6(v6)) => ip_blocked(IpAddr::V6(v6)),
-        Some(url::Host::Domain(d)) => d
-            .trim_end_matches('.')
-            .eq_ignore_ascii_case("metadata.google.internal"),
+        Some(url::Host::Domain(d)) => is_metadata_hostname(d),
         None => false,
     }
 }
@@ -7211,6 +7163,45 @@ mod route_tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn teredo_and_local_nat64_literals_are_blocked_in_routes_and_hints() {
+        for raw in [
+            "direct:[2001::1]:7000",
+            "direct:[64:ff9b:1::1]:7000",
+            "direct:[64:ff9b::a9fe:a9fe]:7000",
+            "overlay://[2001::1]:7000",
+        ] {
+            assert!(normalize_peer_routes(&[raw.to_owned()]).is_err(), "{raw}");
+        }
+        for raw in [
+            "wss://[2001::1]/v1/relay",
+            "https://[64:ff9b:1::1]/",
+            "https://[fec0::1]/",
+            "https://METADATA.google.internal./",
+        ] {
+            assert!(url_host_blocked(raw), "{raw}");
+        }
+        assert!(host_port_blocked("[2001::1]:7000"));
+        assert!(!host_port_blocked("[2606:4700::1]:7000"));
+        assert!(!url_host_blocked("https://relay.example/"));
+        assert_eq!(
+            filter_browser_iroh_hint("iroh://abc?addr=[2001::1]:1", "operator"),
+            Err("blocked_address")
+        );
+        assert_eq!(
+            filter_browser_iroh_hint("iroh://abc?addr=[2001::1]:1&addr=8.8.8.8:1", "operator"),
+            Ok("iroh://abc?addr=8.8.8.8:1".to_owned())
+        );
+        assert_eq!(
+            filter_browser_iroh_hint("iroh://abc?addr=[2001::1]:1&addr=8.8.8.8:1", "signed"),
+            Ok("iroh://abc?addr=8.8.8.8:1".to_owned())
+        );
+        assert_eq!(
+            filter_browser_iroh_hint("iroh://abc?relay=https://[2001::1]/", "operator"),
+            Err("blocked_address")
+        );
     }
 
     #[test]

@@ -5,12 +5,21 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use futures_util::lock::Mutex as AsyncMutex;
+use iroh::address_lookup::{
+    AddressLookup, AddressLookupBuilder, AddressLookupBuilderError, EndpointData, EndpointInfo,
+    Error as LookupError, Item,
+};
 use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, TransportAddr,
 };
+use n0_future::StreamExt as _;
+use n0_future::boxed::BoxStream;
 use n0_future::time::{Duration, timeout};
 use tendril_core::MAX_FRAME_LEN;
+use tendril_core::net::{
+    DestClass, classify_destination, is_loopback_host, is_metadata_hostname, is_non_public_ip,
+};
 use url::Url;
 use wasm_bindgen::prelude::*;
 use zeroize::Zeroizing;
@@ -23,83 +32,11 @@ fn to_js_err(err: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&err.to_string())
 }
 
-fn canonical_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => IpAddr::V6(v6),
-        },
-    }
-}
+const PRIVATE_RELAY_MSG: &str = "private or loopback relay host requires allow_private_addrs";
 
-fn strip_host_brackets(host: &str) -> &str {
-    let trimmed = host.trim();
-    trimmed
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(trimmed)
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    let bare = strip_host_brackets(host).trim_end_matches('.');
-    if let Ok(ip) = bare.parse::<IpAddr>() {
-        return match canonical_ip(ip) {
-            IpAddr::V4(v4) => v4.is_loopback(),
-            IpAddr::V6(v6) => v6.is_loopback(),
-        };
-    }
-    let suffix = b".localhost";
-    let bare_bytes = bare.as_bytes();
-    bare.eq_ignore_ascii_case("localhost")
-        || (bare_bytes.len() > suffix.len()
-            && bare_bytes[bare_bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix))
-}
-
-fn is_metadata_or_link_local_ip(ip: IpAddr) -> bool {
-    match canonical_ip(ip) {
-        IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
-        IpAddr::V6(v6) => {
-            v6.is_unspecified()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
-                || v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
-        }
-    }
-}
-
-fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
-    if is_metadata_or_link_local_ip(ip) {
-        return true;
-    }
-    match canonical_ip(ip) {
-        IpAddr::V4(v4) => {
-            let oct = v4.octets();
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || v4.is_documentation()
-                || oct[0] == 0
-                || (oct[0] == 100 && (oct[1] & 0xc0) == 64)
-                || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0)
-                || (oct[0] == 198 && (oct[1] & 0xfe) == 18)
-                || oct[0] >= 240
-        }
-        IpAddr::V6(v6) => {
-            let segs = v6.segments();
-            v6.is_loopback()
-                || v6.is_multicast()
-                || (segs[0] & 0xfe00) == 0xfc00
-                || (segs[0] & 0xffc0) == 0xfe80
-                || (segs[0] & 0xffc0) == 0xfec0
-                || (segs[0] == 0x2001 && segs[1] == 0x0db8)
-                || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
-                || segs == [0, 0, 0, 0, 0, 0, 0, 0]
-        }
-    }
-}
-
-pub(crate) fn validate_iroh_relay_url_wasm(url_str: &str) -> Result<Url, String> {
+/// Syntax rules of a relay URL: no control characters, userinfo, query or fragment, an
+/// `http(s)` scheme and a host. Policy on the host is [`relay_host_policy`].
+fn parse_relay_url_syntax(url_str: &str) -> Result<Url, String> {
     if url_str.chars().any(char::is_control) {
         return Err("iroh relay URL contains control characters".to_owned());
     }
@@ -111,45 +48,105 @@ pub(crate) fn validate_iroh_relay_url_wasm(url_str: &str) -> Result<Url, String>
     if parsed.fragment().is_some() || parsed.query().is_some() {
         return Err("iroh relay URL query and fragment are not permitted".to_owned());
     }
-    let is_http = match parsed.scheme() {
-        "https" => false,
-        "http" => true,
-        _ => return Err("unsupported iroh relay URL scheme".to_owned()),
-    };
-    let host = parsed
-        .host_str()
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| "iroh relay URL is missing a host".to_owned())?;
-    let bare = strip_host_brackets(host);
-    if bare
-        .trim_end_matches('.')
-        .eq_ignore_ascii_case("metadata.google.internal")
-    {
-        return Err("cloud metadata hostname is not permitted".to_owned());
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return Err("unsupported iroh relay URL scheme".to_owned());
     }
-    if let Ok(ip) = bare.trim_end_matches('.').parse::<IpAddr>()
-        && is_metadata_or_link_local_ip(ip)
-    {
-        return Err(format!(
-            "link-local or metadata address '{ip}' is not permitted"
-        ));
-    }
-    if is_http && !is_loopback_host(bare) {
-        return Err(
-            "cleartext http:// iroh relay URL is permitted only for loopback hosts".to_owned(),
-        );
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err("iroh relay URL is missing a host".to_owned());
     }
     Ok(parsed)
 }
 
+/// The IP literal a relay host is, including a dotted-quad name with trailing dots that the URL
+/// parser keeps as a domain.
+fn relay_host_ip(parsed: &Url) -> Option<IpAddr> {
+    match parsed.host()? {
+        url::Host::Ipv4(v4) => Some(IpAddr::V4(v4)),
+        url::Host::Ipv6(v6) => Some(IpAddr::V6(v6)),
+        url::Host::Domain(domain) => domain.trim_end_matches('.').parse().ok(),
+    }
+}
+
+/// Host rules every relay passes: not the metadata host name, no `Blocked` literal, and
+/// cleartext `http://` only toward a loopback host.
+fn relay_host_policy(parsed: &Url) -> Result<(), String> {
+    if let Some(url::Host::Domain(domain)) = parsed.host()
+        && is_metadata_hostname(domain)
+    {
+        return Err("cloud metadata hostname is not permitted".to_owned());
+    }
+    if let Some(ip) = relay_host_ip(parsed)
+        && classify_destination(ip) == DestClass::Blocked
+    {
+        return Err(format!("blocked address '{ip}' is not permitted"));
+    }
+    if parsed.scheme() == "http" && !parsed.host_str().is_some_and(is_loopback_host) {
+        return Err(
+            "cleartext http:// iroh relay URL is permitted only for loopback hosts".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// `true` for a relay host that is a non-public literal or a loopback name.
+fn relay_host_is_private(parsed: &Url) -> bool {
+    match relay_host_ip(parsed) {
+        Some(ip) => is_non_public_ip(ip),
+        None => parsed.host_str().is_some_and(is_loopback_host),
+    }
+}
+
+pub(crate) fn validate_iroh_relay_url_wasm(url_str: &str) -> Result<Url, String> {
+    let parsed = parse_relay_url_syntax(url_str)?;
+    relay_host_policy(&parsed)?;
+    Ok(parsed)
+}
+
+/// What a dial does with the `relay=` URLs of an `iroh://` endpoint.
+#[derive(Clone, Copy)]
+enum RelayRule<'a> {
+    /// Display parsing: host policy applies, no private-host refusal.
+    Display,
+    /// A dial of a single target: host policy failures refuse it, and a private or loopback
+    /// relay refuses it unless it is one of the configured (trusted) relays.
+    Dial(&'a [RelayUrl]),
+    /// A hint dial: a relay refused by host policy is dropped, never a failure. The relays left
+    /// are reduced to the configured or Default map by [`hint_dial`].
+    Hint,
+}
+
+impl<'a> RelayRule<'a> {
+    fn for_dial(hint: bool, trusted: &'a [RelayUrl]) -> Self {
+        if hint {
+            Self::Hint
+        } else {
+            Self::Dial(trusted)
+        }
+    }
+}
+
+/// Appends `url` to `seen` when new, failing once a ninth distinct relay appears.
+fn count_relay(seen: &mut Vec<RelayUrl>, url: &RelayUrl) -> Result<(), String> {
+    if !seen.contains(url) {
+        if seen.len() >= MAX_P2P_RELAY_URLS {
+            return Err(format!(
+                "iroh endpoint URI must contain at most {MAX_P2P_RELAY_URLS} relay URLs"
+            ));
+        }
+        seen.push(url.clone());
+    }
+    Ok(())
+}
+
 /// Parses an `iroh://<endpoint_id>[?addr=...&relay=...]` URI into an [`EndpointAddr`].
 pub fn parse_p2p_endpoint_uri(endpoint: &str) -> Result<EndpointAddr, String> {
-    parse_p2p_endpoint_filtered(endpoint, true)
+    parse_p2p_endpoint_filtered(endpoint, true, RelayRule::Display)
 }
 
 fn parse_p2p_endpoint_filtered(
     endpoint: &str,
     allow_private_addrs: bool,
+    rule: RelayRule<'_>,
 ) -> Result<EndpointAddr, String> {
     if endpoint.chars().any(char::is_control) {
         return Err("iroh endpoint contains control characters".to_owned());
@@ -161,6 +158,7 @@ fn parse_p2p_endpoint_filtered(
     let id = EndpointId::from_str(id_part).map_err(|_| "invalid iroh endpoint id".to_owned())?;
 
     let mut addrs = Vec::new();
+    let mut seen_relays = Vec::new();
     if !query_part.is_empty() {
         for pair in query_part.split('&') {
             if pair.is_empty() {
@@ -174,17 +172,33 @@ fn parse_p2p_endpoint_filtered(
                     let sock: SocketAddr = val
                         .parse()
                         .map_err(|err| format!("invalid iroh socket addr: {err}"))?;
-                    if is_metadata_or_link_local_ip(sock.ip())
-                        || (!allow_private_addrs && is_private_or_reserved_ip(sock.ip()))
+                    if classify_destination(sock.ip()) == DestClass::Blocked
+                        || (!allow_private_addrs && is_non_public_ip(sock.ip()))
                     {
                         continue;
                     }
                     addrs.push(TransportAddr::Ip(sock));
                 }
                 "relay" => {
-                    let validated = validate_iroh_relay_url_wasm(val)?;
-                    let url = RelayUrl::from_str(validated.as_str())
+                    let parsed = parse_relay_url_syntax(val)?;
+                    let url = RelayUrl::from_str(parsed.as_str())
                         .map_err(|err| format!("invalid iroh relay URL: {err}"))?;
+                    count_relay(&mut seen_relays, &url)?;
+                    let verdict = relay_host_policy(&parsed);
+                    match rule {
+                        RelayRule::Hint if verdict.is_err() => continue,
+                        RelayRule::Hint => {}
+                        RelayRule::Display => verdict?,
+                        RelayRule::Dial(trusted) => {
+                            verdict?;
+                            if !allow_private_addrs
+                                && !trusted.contains(&url)
+                                && relay_host_is_private(&parsed)
+                            {
+                                return Err(PRIVATE_RELAY_MSG.to_owned());
+                            }
+                        }
+                    }
                     addrs.push(TransportAddr::Relay(url));
                 }
                 _ => return Err("unknown iroh endpoint query parameter".to_owned()),
@@ -194,7 +208,9 @@ fn parse_p2p_endpoint_filtered(
     Ok(EndpointAddr::from_parts(id, addrs))
 }
 
-fn parse_v2_p2p_relays_wasm(endpoint: &str) -> Result<Vec<RelayUrl>, String> {
+/// Parses the `relay=` hints of an `iroh://v2` endpoint. With `hint`, a relay refused by host
+/// policy is dropped instead of failing the dial.
+fn parse_v2_p2p_relays_wasm(endpoint: &str, hint: bool) -> Result<Vec<RelayUrl>, String> {
     if endpoint.chars().any(char::is_control) {
         return Err("iroh v2 endpoint contains control characters".to_owned());
     }
@@ -208,6 +224,7 @@ fn parse_v2_p2p_relays_wasm(endpoint: &str) -> Result<Vec<RelayUrl>, String> {
         return Err("empty query in iroh://v2 endpoint".to_owned());
     }
     let mut relays = Vec::new();
+    let mut seen_relays = Vec::new();
     for pair in query_part.split('&') {
         if pair.is_empty() {
             return Err("empty query segment in iroh://v2 endpoint".to_owned());
@@ -218,16 +235,15 @@ fn parse_v2_p2p_relays_wasm(endpoint: &str) -> Result<Vec<RelayUrl>, String> {
         if key != "relay" {
             return Err("unsupported query parameter on iroh://v2 endpoint".to_owned());
         }
-        let validated = validate_iroh_relay_url_wasm(val)?;
-        let url = RelayUrl::from_str(validated.as_str())
+        let parsed = parse_relay_url_syntax(val)?;
+        let url = RelayUrl::from_str(parsed.as_str())
             .map_err(|err| format!("invalid iroh relay URL: {err}"))?;
-        if !relays.contains(&url) {
-            if relays.len() >= MAX_P2P_RELAY_URLS {
-                return Err(format!(
-                    "iroh endpoint URI must contain at most {MAX_P2P_RELAY_URLS} relay URLs"
-                ));
-            }
-            relays.push(url);
+        count_relay(&mut seen_relays, &url)?;
+        match relay_host_policy(&parsed) {
+            Ok(()) if !relays.contains(&url) => relays.push(url),
+            Ok(()) => {}
+            Err(_) if hint => {}
+            Err(err) => return Err(err),
         }
     }
     Ok(relays)
@@ -290,6 +306,80 @@ fn build_relay_map_wasm(urls: &[String], auth_token: Option<&str>) -> Result<Rel
     })
 }
 
+/// Wraps an address lookup builder so every resolved item passes the egress rules: direct
+/// addresses and relay hosts a peer or the discovery service chose never reach iroh unless they
+/// are public. Domain relays are kept; the browser's own network rules govern them.
+///
+/// It is a builder, not an [`AddressLookup`], so the iroh blanket impl does not apply to it.
+struct EgressLookup<B>(B);
+
+impl<B> std::fmt::Debug for EgressLookup<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EgressLookup")
+    }
+}
+
+impl<B: AddressLookupBuilder> AddressLookupBuilder for EgressLookup<B> {
+    fn into_address_lookup(
+        self,
+        endpoint: &Endpoint,
+    ) -> Result<impl AddressLookup, AddressLookupBuilderError> {
+        Ok(EgressLookupService(self.0.into_address_lookup(endpoint)?))
+    }
+}
+
+struct EgressLookupService<L>(L);
+
+impl<L> std::fmt::Debug for EgressLookupService<L> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EgressLookup")
+    }
+}
+
+impl<L: AddressLookup> AddressLookup for EgressLookupService<L> {
+    fn publish(&self, data: &EndpointData) {
+        self.0.publish(data);
+    }
+
+    fn resolve(&self, endpoint_id: EndpointId) -> Option<BoxStream<Result<Item, LookupError>>> {
+        let stream = self.0.resolve(endpoint_id)?;
+        Some(Box::pin(stream.filter_map(|res| match res {
+            Ok(item) => filter_discovered(&item).map(Ok),
+            Err(err) => Some(Err(err)),
+        })))
+    }
+}
+
+/// `true` when a discovered relay may be dialed: it passes the relay host rules, a literal host
+/// is public, and `http://` never (no DNS screening can vouch for a cleartext name here).
+fn discovered_relay_allowed(url: &RelayUrl) -> bool {
+    relay_host_policy(url).is_ok() && url.scheme() == "https" && !relay_host_is_private(url)
+}
+
+/// Keeps the public direct addresses and permitted relays of `item`, or `None` when none are
+/// left. Custom transports are never kept.
+fn filter_discovered(item: &Item) -> Option<Item> {
+    let kept: Vec<TransportAddr> = item
+        .addrs()
+        .filter(|addr| match addr {
+            TransportAddr::Ip(sock) => !is_non_public_ip(sock.ip()),
+            TransportAddr::Relay(url) => discovered_relay_allowed(url),
+            _ => false,
+        })
+        .cloned()
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    let mut data = EndpointData::new(kept);
+    data.set_user_data(item.user_data());
+    Some(Item::new(
+        EndpointInfo::from_parts(item.endpoint_id(), data),
+        item.provenance(),
+        item.last_updated(),
+    ))
+}
+
 async fn dial_with_relay_mode(
     addr: EndpointAddr,
     relay_mode: RelayMode,
@@ -299,7 +389,8 @@ async fn dial_with_relay_mode(
     let budget = Duration::from_millis(u64::from(timeout_ms.unwrap_or(15_000).clamp(100, 120_000)));
     let mut builder = Endpoint::builder(presets::Minimal).relay_mode(relay_mode);
     if allow_n0_dns && addr.relay_urls().next().is_none() {
-        builder = builder.address_lookup(iroh::address_lookup::PkarrResolver::n0_dns());
+        builder =
+            builder.address_lookup(EgressLookup(iroh::address_lookup::PkarrResolver::n0_dns()));
     }
     let ep = timeout(budget, builder.bind())
         .await
@@ -458,6 +549,59 @@ fn resolve_dial_with_options(
     Ok(hint_dial(&addr, configured))
 }
 
+/// The relays the caller configured for a dial: the single `relayUrlOverride`, if any.
+fn trusted_override_relays(relay_url_override: Option<&str>) -> Result<Vec<RelayUrl>, String> {
+    if relay_url_override.is_some_and(|raw| raw.chars().any(char::is_control)) {
+        return Err("iroh relay URL contains control characters".to_owned());
+    }
+    let Some(url_str) = relay_url_override.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let validated = validate_iroh_relay_url_wasm(url_str)?;
+    let url =
+        RelayUrl::from_str(validated.as_str()).map_err(|e| format!("invalid relay URL: {e}"))?;
+    Ok(vec![url])
+}
+
+/// The relays the caller configured for a dial: every URL of `relay_urls_json`, if any.
+fn trusted_json_relays(relay_urls_json_opt: Option<&str>) -> Result<Vec<RelayUrl>, String> {
+    let Some(json_str) = relay_urls_json_opt else {
+        return Ok(Vec::new());
+    };
+    let urls: Vec<String> =
+        serde_json::from_str(json_str).map_err(|e| format!("invalid relay_urls_json: {e}"))?;
+    urls.iter()
+        .map(|raw| {
+            let validated = validate_iroh_relay_url_wasm(raw.trim())?;
+            RelayUrl::from_str(validated.as_str()).map_err(|e| format!("invalid relay URL: {e}"))
+        })
+        .collect()
+}
+
+/// Plans a `dial`: the endpoint is parsed against the configured relays, so an untrusted
+/// private relay refuses the dial unless `hint` marks it a hint dial, which drops it instead.
+fn plan_dial(
+    endpoint: &str,
+    relay_url_override: Option<&str>,
+    hint: bool,
+) -> Result<(EndpointAddr, RelayMode, bool), String> {
+    let trusted = trusted_override_relays(relay_url_override)?;
+    let addr = parse_p2p_endpoint_filtered(endpoint, false, RelayRule::for_dial(hint, &trusted))?;
+    resolve_dial(addr, relay_url_override, hint)
+}
+
+/// Plans a `dial_with_options`, with the relays of `relay_urls_json_opt` as the trusted set.
+fn plan_dial_with_options(
+    endpoint: &str,
+    relay_urls_json_opt: Option<&str>,
+    auth_token: Option<&str>,
+    hint: bool,
+) -> Result<(EndpointAddr, RelayMode, bool), String> {
+    let trusted = trusted_json_relays(relay_urls_json_opt)?;
+    let addr = parse_p2p_endpoint_filtered(endpoint, false, RelayRule::for_dial(hint, &trusted))?;
+    resolve_dial_with_options(addr, relay_urls_json_opt, auth_token, hint)
+}
+
 fn plan_v2_dial_relays(
     hint_relays: &[RelayUrl],
     relay_urls_json_opt: Option<&str>,
@@ -477,6 +621,9 @@ fn plan_v2_dial_relays(
     } else if hint || hint_relays.is_empty() {
         (RelayMode::Default, RelayMode::Default.relay_map())
     } else {
+        if hint_relays.iter().any(|url| relay_host_is_private(url)) {
+            return Err(PRIVATE_RELAY_MSG.to_owned());
+        }
         let configs: Vec<RelayConfig> =
             hint_relays.iter().cloned().map(RelayConfig::from).collect();
         let map = RelayMap::from_iter(configs);
@@ -511,10 +658,12 @@ impl WasmIrohStream {
         timeout_ms: Option<u32>,
         hint: Option<bool>,
     ) -> Result<WasmIrohStream, JsValue> {
-        let addr = parse_p2p_endpoint_filtered(&endpoint, false).map_err(to_js_err)?;
-        let (addr, relay_mode, allow_n0_dns) =
-            resolve_dial(addr, relay_url_override.as_deref(), hint.unwrap_or(false))
-                .map_err(to_js_err)?;
+        let (addr, relay_mode, allow_n0_dns) = plan_dial(
+            &endpoint,
+            relay_url_override.as_deref(),
+            hint.unwrap_or(false),
+        )
+        .map_err(to_js_err)?;
         dial_with_relay_mode(addr, relay_mode, allow_n0_dns, timeout_ms).await
     }
 
@@ -528,13 +677,12 @@ impl WasmIrohStream {
         timeout_ms: Option<u32>,
         hint: Option<bool>,
     ) -> Result<WasmIrohStream, JsValue> {
-        let addr = parse_p2p_endpoint_filtered(&endpoint, false).map_err(to_js_err)?;
         let token = auth_token_opt
             .map(validate_p2p_auth_token_wasm)
             .transpose()
             .map_err(to_js_err)?;
-        let (addr, relay_mode, allow_n0_dns) = resolve_dial_with_options(
-            addr,
+        let (addr, relay_mode, allow_n0_dns) = plan_dial_with_options(
+            &endpoint,
             relay_urls_json_opt.as_deref(),
             token.as_deref().map(String::as_str),
             hint.unwrap_or(false),
@@ -570,7 +718,8 @@ impl WasmIrohStream {
                 target_ids.push(id);
             }
         }
-        let hint_relays = parse_v2_p2p_relays_wasm(&endpoint).map_err(to_js_err)?;
+        let hint = hint.unwrap_or(false);
+        let hint_relays = parse_v2_p2p_relays_wasm(&endpoint, hint).map_err(to_js_err)?;
         let token = auth_token_opt
             .map(validate_p2p_auth_token_wasm)
             .transpose()
@@ -579,7 +728,7 @@ impl WasmIrohStream {
             &hint_relays,
             relay_urls_json_opt.as_deref(),
             token.as_deref().map(String::as_str),
-            hint.unwrap_or(false),
+            hint,
         )
         .map_err(to_js_err)?;
 
@@ -807,12 +956,14 @@ mod tests {
         let uri = format!(
             "iroh://{ep_id}?addr=[::1]:4433&addr=192.168.1.5:4433&addr=169.254.169.254:80&addr=93.184.216.34:4433&relay=https://relay.example/"
         );
-        let filtered = parse_p2p_endpoint_filtered(&uri, false).expect("filtered");
+        let filtered =
+            parse_p2p_endpoint_filtered(&uri, false, RelayRule::Dial(&[])).expect("filtered");
         let addrs: Vec<String> = filtered.ip_addrs().map(ToString::to_string).collect();
         assert_eq!(addrs, vec!["93.184.216.34:4433"]);
         assert_eq!(filtered.relay_urls().count(), 1);
 
-        let priv_allowed = parse_p2p_endpoint_filtered(&uri, true).expect("priv allowed");
+        let priv_allowed =
+            parse_p2p_endpoint_filtered(&uri, true, RelayRule::Display).expect("priv allowed");
         let priv_addrs: Vec<String> = priv_allowed.ip_addrs().map(ToString::to_string).collect();
         assert!(!priv_addrs.iter().any(|a| a.starts_with("169.254.")));
         assert!(priv_addrs.contains(&"[::1]:4433".to_owned()));
@@ -825,9 +976,12 @@ mod tests {
         let with_relay = parse_p2p_endpoint_filtered(
             &format!("iroh://{ep_id}?relay=https://custom.relay.example/"),
             false,
+            RelayRule::Dial(&[]),
         )
         .expect("with relay");
-        let bare = parse_p2p_endpoint_filtered(&format!("iroh://{ep_id}"), false).expect("bare");
+        let bare =
+            parse_p2p_endpoint_filtered(&format!("iroh://{ep_id}"), false, RelayRule::Dial(&[]))
+                .expect("bare");
 
         let expected_url = RelayUrl::from_str("https://custom.relay.example/").unwrap();
         // dial() with ?relay= uses RelayMode::Custom and disables n0 DNS
@@ -891,7 +1045,9 @@ mod tests {
     #[test]
     fn hint_dials_skip_lookup_and_use_the_configured_or_default_relay_map() {
         let ep_id = iroh::SecretKey::from_bytes(&[22u8; 32]).public();
-        let parse = |q: &str| parse_p2p_endpoint_filtered(&format!("iroh://{ep_id}{q}"), false);
+        let parse = |q: &str| {
+            parse_p2p_endpoint_filtered(&format!("iroh://{ep_id}{q}"), false, RelayRule::Dial(&[]))
+        };
         let mut default_urls: Vec<RelayUrl> = RelayMode::Default.relay_map().urls();
         default_urls.sort();
         assert!(!default_urls.is_empty());
@@ -946,10 +1102,14 @@ mod tests {
 
     #[test]
     fn v2_p2p_relays_reject_addr_and_order_configured_hint_first() {
-        assert!(parse_v2_p2p_relays_wasm("iroh://v2").unwrap().is_empty());
-        assert!(parse_v2_p2p_relays_wasm("iroh://v2?").is_err());
-        assert!(parse_v2_p2p_relays_wasm("iroh://v2?addr=93.184.216.34:4433").is_err());
-        assert!(parse_v2_p2p_relays_wasm("iroh://v2?relay=https://a.example/&&").is_err());
+        assert!(
+            parse_v2_p2p_relays_wasm("iroh://v2", false)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(parse_v2_p2p_relays_wasm("iroh://v2?", false).is_err());
+        assert!(parse_v2_p2p_relays_wasm("iroh://v2?addr=93.184.216.34:4433", false).is_err());
+        assert!(parse_v2_p2p_relays_wasm("iroh://v2?relay=https://a.example/&&", false).is_err());
 
         let r1 = RelayUrl::from_str("https://r1.example/").unwrap();
         let r2 = RelayUrl::from_str("https://r2.example/").unwrap();
@@ -964,5 +1124,432 @@ mod tests {
         assert!(matches!(mode, RelayMode::Custom(_)));
         assert_eq!(ordered, vec![r2, r1]);
         assert!(plan_v2_dial_relays(&[], None, Some("tok"), true).is_err());
+    }
+
+    const TEREDO: &str = "[2001::1]:1";
+    const NAT64_METADATA: &str = "[64:ff9b::a9fe:a9fe]:1";
+
+    fn ep_id() -> EndpointId {
+        iroh::SecretKey::from_bytes(&[31u8; 32]).public()
+    }
+
+    fn uri(query: &str) -> String {
+        format!("iroh://{}{query}", ep_id())
+    }
+
+    fn relay(raw: &str) -> RelayUrl {
+        RelayUrl::from_str(raw).expect(raw)
+    }
+
+    #[test]
+    fn addr_literals_drop_teredo_nat64_metadata_and_private_space() {
+        let endpoint = uri(&format!(
+            "?addr={TEREDO}&addr={NAT64_METADATA}&addr=[64:ff9b:1::1]:1&addr=10.0.0.1:1&addr=[64:ff9b::a00:1]:1&addr=8.8.8.8:1&addr=[2606:4700::1]:1"
+        ));
+        let dial = parse_p2p_endpoint_filtered(&endpoint, false, RelayRule::Dial(&[])).unwrap();
+        let kept: Vec<String> = dial.ip_addrs().map(ToString::to_string).collect();
+        assert_eq!(kept, vec!["8.8.8.8:1", "[2606:4700::1]:1"]);
+
+        let hint = parse_p2p_endpoint_filtered(&endpoint, false, RelayRule::Hint).unwrap();
+        assert_eq!(hint.ip_addrs().count(), 2);
+
+        let display = parse_p2p_endpoint_uri(&endpoint).unwrap();
+        let shown: Vec<String> = display.ip_addrs().map(ToString::to_string).collect();
+        assert!(shown.contains(&"10.0.0.1:1".to_owned()));
+        assert!(shown.contains(&"[64:ff9b::a00:1]:1".to_owned()));
+        assert!(!shown.iter().any(|a| a == TEREDO || a == NAT64_METADATA));
+        assert!(!shown.contains(&"[64:ff9b:1::1]:1".to_owned()));
+    }
+
+    #[test]
+    fn a_dial_refuses_blocked_and_untrusted_private_relays() {
+        let dial = |q: &str, trusted: &[RelayUrl]| {
+            parse_p2p_endpoint_filtered(&uri(q), false, RelayRule::Dial(trusted))
+        };
+        for blocked in [
+            "?relay=https://[2001::1]/",
+            "?relay=https://[64:ff9b:1::1]/",
+            "?relay=https://[64:ff9b::a9fe:a9fe]/",
+            "?relay=https://169.254.169.254/",
+            "?relay=https://metadata.google.internal/",
+        ] {
+            assert!(dial(blocked, &[]).is_err(), "{blocked}");
+            assert!(dial(blocked, &[relay("https://relay.example/")]).is_err());
+        }
+        for private in [
+            "?relay=https://10.0.0.5/",
+            "?relay=https://[fd00::5]/",
+            "?relay=https://[64:ff9b::a00:5]/",
+            "?relay=https://localhost/",
+            "?relay=https://foo.localhost/",
+            "?relay=http://foo.localhost:1/",
+            "?relay=http://127.0.0.1:3340/",
+            "?relay=https://192.0.2.1/",
+        ] {
+            let err = dial(private, &[]).unwrap_err();
+            assert_eq!(
+                err, "private or loopback relay host requires allow_private_addrs",
+                "{private}"
+            );
+        }
+        assert!(dial("?relay=https://relay.example/", &[]).is_ok());
+
+        let trusted = [relay("https://10.0.0.5/"), relay("http://foo.localhost:1/")];
+        assert!(dial("?relay=https://10.0.0.5/", &trusted).is_ok());
+        assert!(dial("?relay=http://foo.localhost:1/", &trusted).is_ok());
+        assert!(dial("?relay=https://10.0.0.6/", &trusted).is_err());
+    }
+
+    #[test]
+    fn more_than_eight_distinct_relays_refuse_in_every_mode() {
+        let many = |n: usize| {
+            let q: Vec<String> = (0..n)
+                .map(|i| format!("relay=https://r{i}.example/"))
+                .collect();
+            uri(&format!("?{}", q.join("&")))
+        };
+        for rule in [RelayRule::Display, RelayRule::Dial(&[]), RelayRule::Hint] {
+            assert!(parse_p2p_endpoint_filtered(&many(8), false, rule).is_ok());
+            let err = parse_p2p_endpoint_filtered(&many(9), false, rule).unwrap_err();
+            assert!(err.contains("at most 8 relay URLs"), "{err}");
+        }
+        let dup = uri(&format!(
+            "?{}",
+            ["relay=https://same.example/"; 20].join("&")
+        ));
+        assert!(parse_p2p_endpoint_filtered(&dup, false, RelayRule::Dial(&[])).is_ok());
+        let v2 = |n: usize| {
+            let q: Vec<String> = (0..n)
+                .map(|i| format!("relay=https://r{i}.example/"))
+                .collect();
+            format!("iroh://v2?{}", q.join("&"))
+        };
+        for hint in [false, true] {
+            assert_eq!(parse_v2_p2p_relays_wasm(&v2(8), hint).unwrap().len(), 8);
+            assert!(parse_v2_p2p_relays_wasm(&v2(9), hint).is_err());
+        }
+    }
+
+    #[test]
+    fn a_hint_drops_blocked_and_private_relays_and_never_refuses_on_class() {
+        let default_urls = {
+            let mut urls = RelayMode::Default.relay_map().urls::<Vec<RelayUrl>>();
+            urls.sort();
+            urls
+        };
+        for class in [
+            "https://10.0.0.5/",
+            "https://[2001::1]/",
+            "https://169.254.169.254/",
+            "https://metadata.google.internal/",
+            "http://foo.localhost:1/",
+            "http://relay.example/",
+            "https://localhost/",
+        ] {
+            let (addr, mode, lookup) =
+                plan_dial(&uri(&format!("?addr=8.8.8.8:1&relay={class}")), None, true)
+                    .unwrap_or_else(|err| panic!("{class}: {err}"));
+            assert!(!lookup && matches!(mode, RelayMode::Default), "{class}");
+            assert_eq!(sorted_relays(&addr), default_urls, "{class}");
+            assert_eq!(addr.ip_addrs().count(), 1, "{class}");
+            let (addr, ..) =
+                plan_dial_with_options(&uri(&format!("?relay={class}")), None, None, true)
+                    .unwrap_or_else(|err| panic!("{class}: {err}"));
+            assert_eq!(sorted_relays(&addr), default_urls, "{class}");
+        }
+        let (addr, ..) = plan_dial(
+            &uri(&format!(
+                "?relay=https://10.0.0.5/&relay={}",
+                default_urls[0]
+            )),
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(sorted_relays(&addr), vec![default_urls[0].clone()]);
+
+        let (addr, mode, _) = plan_dial(
+            &uri("?relay=https://10.0.0.5/"),
+            Some("https://mine.relay.example/"),
+            true,
+        )
+        .unwrap();
+        assert!(matches!(mode, RelayMode::Custom(_)));
+        assert_eq!(
+            sorted_relays(&addr),
+            vec![relay("https://mine.relay.example/")]
+        );
+
+        for bad in [
+            "?relay=ftp://relay.example/",
+            "?relay=https://user@relay.example/",
+            "?relay=https://relay.example/?q=1",
+            "?relay=not a url",
+            "?bogus=1",
+        ] {
+            assert!(plan_dial(&uri(bad), None, true).is_err(), "{bad}");
+        }
+        assert!(plan_dial(&uri("?addr=[2001::1]:1"), None, true).is_ok());
+    }
+
+    #[test]
+    fn dial_plans_trust_only_the_configured_relays() {
+        let private = uri("?relay=https://10.0.0.5/");
+        assert!(plan_dial(&private, None, false).is_err());
+        assert!(plan_dial(&private, Some("https://other.example/"), false).is_err());
+        let (addr, mode, lookup) = plan_dial(&private, Some("https://10.0.0.5/"), false).unwrap();
+        assert!(!lookup && matches!(mode, RelayMode::Custom(_)));
+        assert_eq!(sorted_relays(&addr), vec![relay("https://10.0.0.5/")]);
+
+        assert!(plan_dial_with_options(&private, None, None, false).is_err());
+        assert!(
+            plan_dial_with_options(&private, Some(r#"["https://other.example/"]"#), None, false)
+                .is_err()
+        );
+        let (addr, ..) =
+            plan_dial_with_options(&private, Some(r#"["https://10.0.0.5/"]"#), None, false)
+                .unwrap();
+        assert_eq!(sorted_relays(&addr), vec![relay("https://10.0.0.5/")]);
+        assert!(
+            plan_dial_with_options(
+                &uri("?relay=https://[2001::1]/"),
+                Some(r#"["https://[2001::1]/"]"#),
+                None,
+                false
+            )
+            .is_err()
+        );
+        let err = plan_dial(&private, None, false).unwrap_err();
+        assert!(!err.contains("10.0.0.5"), "{err}");
+    }
+
+    #[test]
+    fn v2_dial_planning_refuses_untrusted_private_relays_but_never_for_a_hint() {
+        let plan = |endpoint: &str, json: Option<&str>, hint: bool| {
+            let relays = parse_v2_p2p_relays_wasm(endpoint, hint)?;
+            plan_v2_dial_relays(&relays, json, None, hint)
+        };
+        for private in [
+            "iroh://v2?relay=https://10.0.0.5/",
+            "iroh://v2?relay=http://foo.localhost:1/",
+            "iroh://v2?relay=https://localhost/",
+            "iroh://v2?relay=https://[64:ff9b::a00:5]/",
+        ] {
+            let err = plan(private, None, false).unwrap_err();
+            assert_eq!(
+                err, "private or loopback relay host requires allow_private_addrs",
+                "{private}"
+            );
+        }
+        for blocked in [
+            "iroh://v2?relay=https://[2001::1]/",
+            "iroh://v2?relay=https://169.254.169.254/",
+            "iroh://v2?relay=https://[64:ff9b::a9fe:a9fe]/",
+        ] {
+            assert!(plan(blocked, None, false).is_err(), "{blocked}");
+            assert!(
+                plan(blocked, Some(r#"["https://relay.example/"]"#), false).is_err(),
+                "{blocked}"
+            );
+        }
+        let (mode, ordered) = plan(
+            "iroh://v2?relay=http://foo.localhost:1/",
+            Some(r#"["http://foo.localhost:1/"]"#),
+            false,
+        )
+        .unwrap();
+        assert!(matches!(mode, RelayMode::Custom(_)));
+        assert_eq!(ordered, vec![relay("http://foo.localhost:1/")]);
+        let (_, ordered) = plan(
+            "iroh://v2?relay=https://10.0.0.5/",
+            Some(r#"["https://relay.example/"]"#),
+            false,
+        )
+        .unwrap();
+        assert_eq!(ordered, vec![relay("https://relay.example/")]);
+
+        let default_urls = RelayMode::Default.relay_map().urls::<Vec<RelayUrl>>();
+        for class in [
+            "https://10.0.0.5/",
+            "http://foo.localhost:1/",
+            "https://[2001::1]/",
+            "https://169.254.169.254/",
+            "https://metadata.google.internal/",
+            "http://relay.example/",
+        ] {
+            let (mode, ordered) = plan(&format!("iroh://v2?relay={class}"), None, true)
+                .unwrap_or_else(|err| panic!("{class}: {err}"));
+            assert!(matches!(mode, RelayMode::Default), "{class}");
+            assert_eq!(ordered.len(), default_urls.len(), "{class}");
+            assert!(ordered.iter().all(|u| default_urls.contains(u)), "{class}");
+        }
+        assert!(
+            plan(
+                "iroh://v2?relay=https://10.0.0.5/",
+                Some(r#"["https://relay.example/"]"#),
+                true
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn wasm_decisions_equal_the_core_classifier() {
+        let table = [
+            "8.8.8.8",
+            "93.184.216.34",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "192.0.2.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "0.1.2.3",
+            "::1",
+            "fd00::5",
+            "fe80::1",
+            "fec0::1",
+            "2001::1",
+            "2001:db8::1",
+            "2001:4860::1",
+            "2606:4700::1",
+            "64:ff9b::808:808",
+            "64:ff9b::a00:1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::7f00:1",
+            "64:ff9b:1::1",
+            "2002:a9fe:a9fe::1",
+            "2002:0808:0808::1",
+            "::ffff:127.0.0.1",
+            "::ffff:0:a9fe:a9fe",
+            "::a9fe:a9fe",
+            "100::1",
+        ];
+        for raw in table {
+            let ip: IpAddr = raw.parse().unwrap();
+            let host = match ip {
+                IpAddr::V4(_) => raw.to_owned(),
+                IpAddr::V6(_) => format!("[{raw}]"),
+            };
+            let blocked = classify_destination(ip) == DestClass::Blocked;
+            let non_public = is_non_public_ip(ip);
+
+            let relay_url = format!("https://{host}/");
+            let displayed = parse_p2p_endpoint_uri(&uri(&format!("?relay={relay_url}")));
+            assert_eq!(displayed.is_err(), blocked, "display relay {raw}");
+            let policy = validate_iroh_relay_url_wasm(&relay_url);
+            assert_eq!(policy.is_err(), blocked, "relay policy {raw}");
+            if let Ok(parsed) = policy {
+                assert_eq!(relay_host_is_private(&parsed), non_public, "private {raw}");
+                let dial = parse_p2p_endpoint_filtered(
+                    &uri(&format!("?relay={relay_url}")),
+                    false,
+                    RelayRule::Dial(&[]),
+                );
+                assert_eq!(dial.is_err(), non_public, "dial relay {raw}");
+            }
+
+            let addr = uri(&format!("?addr={host}:1"));
+            let kept = parse_p2p_endpoint_filtered(&addr, false, RelayRule::Dial(&[]))
+                .unwrap()
+                .ip_addrs()
+                .count();
+            assert_eq!(kept == 1, !non_public, "addr dial {raw}");
+            let shown = parse_p2p_endpoint_uri(&addr).unwrap().ip_addrs().count();
+            assert_eq!(shown == 1, !blocked, "addr display {raw}");
+        }
+    }
+
+    #[test]
+    fn a_hint_dial_keeps_only_public_addr_literals() {
+        let (addr, ..) = plan_dial(&uri("?addr=10.0.0.1:1&addr=8.8.8.8:1"), None, true).unwrap();
+        let kept: Vec<String> = addr.ip_addrs().map(ToString::to_string).collect();
+        assert_eq!(kept, vec!["8.8.8.8:1"]);
+    }
+
+    #[test]
+    fn display_parsing_keeps_private_relays_and_refuses_blocked_ones() {
+        let shown = parse_p2p_endpoint_uri(&uri("?relay=https://10.0.0.5/")).unwrap();
+        assert_eq!(sorted_relays(&shown), vec![relay("https://10.0.0.5/")]);
+        assert!(parse_p2p_endpoint_uri(&uri("?relay=https://[2001::1]/")).is_err());
+    }
+
+    fn lookup_item(addrs: Vec<TransportAddr>) -> Item {
+        let data = EndpointData::new(addrs).with_user_data("tag".parse().unwrap());
+        Item::new(EndpointInfo::from_parts(ep_id(), data), "test", Some(7))
+    }
+
+    #[test]
+    fn discovered_items_keep_only_public_addresses_and_https_relays() {
+        let ip = |s: &str| TransportAddr::Ip(s.parse().unwrap());
+        let rl = |s: &str| TransportAddr::Relay(relay(s));
+        let item = lookup_item(vec![
+            ip("169.254.169.254:1"),
+            ip("[64:ff9b::a9fe:a9fe]:1"),
+            ip("[2001::1]:1"),
+            ip("10.0.0.1:1"),
+            ip("127.0.0.1:1"),
+            ip("8.8.8.8:1"),
+            rl("https://169.254.169.254/"),
+            rl("https://10.0.0.5/"),
+            rl("https://localhost/"),
+            rl("https://foo.localhost/"),
+            rl("https://metadata.google.internal/"),
+            rl("http://relay.example/"),
+            rl("http://evil.localhost:3340/"),
+            rl("http://127.0.0.1:3340/"),
+            rl("https://relay.example/"),
+        ]);
+        let kept = filter_discovered(&item).expect("some kept");
+        let addrs: Vec<TransportAddr> = kept.addrs().cloned().collect();
+        assert_eq!(addrs.len(), 2, "{addrs:?}");
+        assert!(addrs.contains(&ip("8.8.8.8:1")));
+        assert!(addrs.contains(&rl("https://relay.example/")));
+        assert_eq!(kept.endpoint_id(), ep_id());
+        assert_eq!(kept.provenance(), "test");
+        assert_eq!(kept.last_updated(), Some(7));
+        assert_eq!(kept.user_data(), item.user_data());
+
+        let none = lookup_item(vec![ip("10.0.0.1:1"), rl("https://10.0.0.5/")]);
+        assert!(filter_discovered(&none).is_none());
+    }
+
+    #[test]
+    fn egress_lookup_service_filters_resolved_streams() {
+        use iroh::address_lookup::MemoryLookup;
+        let memory = MemoryLookup::new();
+        let id = ep_id();
+        memory.add_endpoint_info(EndpointInfo::from_parts(
+            id,
+            EndpointData::new(vec![
+                TransportAddr::Ip("10.0.0.1:1".parse().unwrap()),
+                TransportAddr::Ip("8.8.8.8:1".parse().unwrap()),
+            ]),
+        ));
+        let service = EgressLookupService(memory);
+        assert_eq!(format!("{service:?}"), "EgressLookup");
+        let mut stream = service.resolve(id).expect("stream");
+        let item = n0_future::future::block_on(stream.next())
+            .expect("an item")
+            .expect("not an error");
+        let kept: Vec<String> = item.ip_addrs().map(ToString::to_string).collect();
+        assert_eq!(kept, vec!["8.8.8.8:1"]);
+        assert!(n0_future::future::block_on(stream.next()).is_none());
+
+        let other = iroh::SecretKey::from_bytes(&[32u8; 32]).public();
+        let memory = MemoryLookup::new();
+        memory.add_endpoint_info(EndpointInfo::from_parts(
+            other,
+            EndpointData::new(vec![TransportAddr::Ip("127.0.0.1:1".parse().unwrap())]),
+        ));
+        let service = EgressLookupService(memory);
+        let mut stream = service.resolve(other).expect("stream");
+        assert!(n0_future::future::block_on(stream.next()).is_none());
+        assert_eq!(
+            format!("{:?}", EgressLookup(MemoryLookup::new())),
+            "EgressLookup"
+        );
     }
 }
