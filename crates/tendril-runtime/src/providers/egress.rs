@@ -8,7 +8,7 @@
 
 use std::fmt;
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -30,103 +30,7 @@ use crate::redact::{redact_host, redact_text};
 /// Bound on one host lookup; a timeout rejects the hint.
 pub const EGRESS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Destination class of one canonical address (IPv6 forms with a fixed IPv4 embedding are
-/// classified by the embedded address: mapped, translated, compatible, NAT64 `64:ff9b::/96`
-/// and 6to4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DestClass {
-    /// Never dialed: unspecified, multicast, broadcast, link-local, `0.0.0.0/8`,
-    /// `240.0.0.0/4`, cloud metadata, site-local `fec0::/10`, local-use NAT64
-    /// `64:ff9b:1::/48` and Teredo `2001::/32`.
-    Blocked,
-    /// `127.0.0.0/8`, `::1`.
-    Loopback,
-    /// RFC 1918, IPv6 ULA `fc00::/7`.
-    Lan,
-    /// RFC 6598 `100.64.0.0/10`.
-    Overlay,
-    /// Anything else.
-    Public,
-}
-
-/// The IPv4 address an IPv6 form embeds, so a destination is classified by the IPv4 address a
-/// translator or tunnel would reach. Each prefix below has a fixed embedding:
-///
-/// - IPv4-mapped `::ffff:0:0/96` and IPv4-translated `::ffff:0:0:0/96` (RFC 4291, RFC 2765);
-/// - IPv4-compatible `::/96` (deprecated, RFC 4291) except `::` and `::1`;
-/// - NAT64 well-known `64:ff9b::/96` (RFC 6052): DNS64 networks synthesize these for every
-///   IPv4-only name, so the embedded address is classified rather than the prefix blocked;
-/// - 6to4 `2002::/16` (RFC 3056, deprecated by RFC 7526): bits 16..48 name the IPv4 relay
-///   endpoint, so a 6to4 address of a public host stays usable.
-///
-/// The local-use NAT64 prefix `64:ff9b:1::/48` (RFC 8215) has an operator-chosen RFC 6052
-/// prefix length, so its embedded IPv4 address cannot be located; [`classify_destination`]
-/// blocks that prefix outright, as it does Teredo `2001::/32`, whose embedded IPv4 address is
-/// obfuscated and not trustworthy.
-fn canonical(ip: IpAddr) -> IpAddr {
-    let IpAddr::V6(v6) = ip else {
-        return ip;
-    };
-    let s = v6.segments();
-    let tail = || {
-        let [a, b] = s[6].to_be_bytes();
-        let [c, d] = s[7].to_be_bytes();
-        IpAddr::V4(Ipv4Addr::new(a, b, c, d))
-    };
-    match s {
-        [0, 0, 0, 0, 0, 0xffff, _, _]
-        | [0, 0, 0, 0, 0xffff, 0, _, _]
-        | [0x0064, 0xff9b, 0, 0, 0, 0, _, _] => tail(),
-        [0, 0, 0, 0, 0, 0, hi, lo] if hi != 0 || lo > 1 => tail(),
-        [0x2002, hi, lo, ..] => {
-            let [a, b] = hi.to_be_bytes();
-            let [c, d] = lo.to_be_bytes();
-            IpAddr::V4(Ipv4Addr::new(a, b, c, d))
-        }
-        _ => ip,
-    }
-}
-
-/// Classifies `ip` into its [`DestClass`].
-#[must_use]
-pub fn classify_destination(ip: IpAddr) -> DestClass {
-    let ip = canonical(ip);
-    if super::is_metadata_or_link_local_ip(ip) {
-        return DestClass::Blocked;
-    }
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            if v4.is_multicast() || v4.is_broadcast() || o[0] == 0 || o[0] >= 240 {
-                DestClass::Blocked
-            } else if v4.is_loopback() {
-                DestClass::Loopback
-            } else if v4.is_private() {
-                DestClass::Lan
-            } else if o[0] == 100 && (o[1] & 0xc0) == 64 {
-                DestClass::Overlay
-            } else {
-                DestClass::Public
-            }
-        }
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            let nat64_local = s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001;
-            let site_local = (s[0] & 0xffc0) == 0xfec0;
-            let teredo = s[0] == 0x2001 && s[1] == 0;
-            if v6.is_multicast() || nat64_local || site_local || teredo {
-                DestClass::Blocked
-            } else if v6.is_loopback() {
-                DestClass::Loopback
-            } else if (v6.segments()[0] & 0xfe00) == 0xfc00 {
-                DestClass::Lan
-            } else {
-                DestClass::Public
-            }
-        }
-    }
-}
+pub use tendril_core::net::{DestClass, classify_destination};
 
 /// Path class for the `Lan2Group` code guard: `Lan` only when the provider is `Local` or
 /// `Direct` and every checked destination is Loopback or LAN.
