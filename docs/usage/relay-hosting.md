@@ -145,10 +145,19 @@ Always configure at least one admission rule on a public HTTPS endpoint so unaut
 | Personal relay (end users) | Tier 2 shared HMAC secret | Generate a `32`-byte random secret (`openssl rand -hex 32`) into `TENDRIL_RELAY_AUTH_SECRET` or a `0600` secret file. |
 | Shared or multi-tenant app relay | Tier 3 signed `RelayTicket` | Set `--issuer-pub <b64url_pub>` on the relay and mint short-lived tickets (`1..=86400 s`) with `tendril relay-ticket`. |
 | Closed hardware fleet | Tier 1 mailbox allowlist | Pass `--allow-mailbox <b64url_pub>` or `--allow-mailboxes-file <path>` for fixed `/v1/relay` keys. |
+| Typed-code meeting pairing | Tier 1 allowlist plus delegated meeting tickets | Add `--delegated-meeting-tickets` to an allowlist relay (Workers: `TENDRIL_RELAY_DELEGATED_MEETING_TICKETS=true`). |
+
+Delegated meeting ticket flags (Workers env in brackets):
+
+- `--max-meeting-ttl <secs>` [`TENDRIL_RELAY_MAX_MEETING_TTL`]: longest ticket, `1140..=86400`, default `1200`. `1140 s` is the longest valid meeting ticket, so the relay refuses a lower value.
+- `--meeting-issuer-live-quota <n>` [`TENDRIL_RELAY_MEETING_ISSUER_LIVE_QUOTA`]: live registrations and streams per issuer, default `12`.
+- `--meeting-issuer-window-admits <n>` [`TENDRIL_RELAY_MEETING_ISSUER_WINDOW_ADMITS`]: admissions and claimed streams per issuer per `900 s`, default `16`.
+
+The relay also refuses to start when the allowlist is empty, when an allowlisted key is also an `--issuer-pub`, or when a tuning flag is set without the feature.
 
 With a shared secret or ticket issuer configured, the default `--auth-scope all` requires admission on `register`, `accept`, and `dial`. On `dial`, the relay checks `auth` before mailbox lookup so callers without valid credentials cannot probe whether a peer is online. With only a Tier 1 allowlist the default is `register-only`, and the relay refuses to start if `all` is set explicitly. Allowlist keys must be valid Ed25519 public keys; the relay refuses to start otherwise.
 
-A registration admitted by a `RelayTicket` lasts until the ticket's `not_after` plus the `30 s` clock skew. At that point the relay closes the listener's control and standby sockets, so listeners need a fresh ticket to register again; streams already bridged keep running until they close.
+A registration admitted by a `RelayTicket` lasts until the ticket's `not_after` plus the `30 s` clock skew. At that point the relay closes the listener's control and standby sockets, so listeners need a fresh ticket to register again; streams already bridged keep running until they close. The one exception is a delegated meeting ticket: its single stream ends at `60 s`, `256 KiB`, or the registration deadline, whichever comes first.
 
 ## Host and client setup
 

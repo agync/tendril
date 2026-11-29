@@ -9,6 +9,7 @@ import {
   validate_ed25519_pub_b64,
   validate_relay_auth_secret_bytes,
   validate_relay_ticket_schema_json,
+  verify_delegated_meeting_ticket_json,
   verify_relay_accept_v1,
   verify_relay_auth_hmac_b64,
   verify_relay_register_v1,
@@ -94,4 +95,28 @@ export function validateRelayTicketSchemaJson(ticketJson) {
 
 export function verifyRelayTicketJson(ticketJson, issuersJson, expectedHost, requiredOp, targetPub, nowUnixSecs) {
   return verify_relay_ticket_json(ticketJson, issuersJson, expectedHost, requiredOp, targetPub, nowUnixSecs);
+}
+
+/**
+ * Verifies a delegated meeting ticket and returns the 32-byte issuer key it binds.
+ * `allowedMailboxesJson` and `trustedIssuersJson` are JSON arrays of b64url keys.
+ */
+export function verifyDelegatedMeetingTicketJson(
+  ticketJson,
+  allowedMailboxesJson,
+  trustedIssuersJson,
+  expectedHost,
+  targetPub,
+  nowUnixSecs,
+  maxMeetingTtlSecs,
+) {
+  return verify_delegated_meeting_ticket_json(
+    ticketJson,
+    allowedMailboxesJson,
+    trustedIssuersJson,
+    expectedHost,
+    targetPub,
+    nowUnixSecs,
+    maxMeetingTtlSecs,
+  );
 }

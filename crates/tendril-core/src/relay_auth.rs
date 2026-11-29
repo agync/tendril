@@ -486,6 +486,100 @@ pub fn verify_relay_ticket(
     Ok(issuer_bytes)
 }
 
+/// Verifies a delegated meeting ticket for `register` or `accept` of `target_pub`.
+///
+/// The issuer is an allowlisted mailbox key (never a trusted issuer) that vouches for one
+/// derived, non-allowlisted target key. Returns the bound issuer key on success. See
+/// `spec/relay-v1.md` Section 2.5.1.
+pub fn verify_delegated_meeting_ticket(
+    ticket: &RelayTicket,
+    allowed_mailboxes: &[[u8; 32]],
+    trusted_issuers: &[[u8; 32]],
+    expected_relay_host: &str,
+    target_pub: &[u8; 32],
+    now_unix: u64,
+    max_meeting_ttl_secs: u64,
+) -> Result<[u8; 32], CoreError> {
+    if ticket.v != 1 {
+        return Err(CoreError::GrantDenied(format!(
+            "unsupported relay ticket version {}",
+            ticket.v
+        )));
+    }
+    if ticket.not_before >= ticket.not_after {
+        return Err(CoreError::GrantDenied(
+            "relay ticket not_before must be strictly before not_after".to_string(),
+        ));
+    }
+    let ttl = ticket.not_after - ticket.not_before;
+    if ttl > MAX_RELAY_TICKET_TTL_SECS || ttl > max_meeting_ttl_secs {
+        return Err(CoreError::GrantDenied(
+            "meeting ticket lifetime exceeds maximum".to_string(),
+        ));
+    }
+    if now_unix.saturating_add(RELAY_TICKET_CLOCK_SKEW_SECS) < ticket.not_before
+        || now_unix
+            > ticket
+                .not_after
+                .saturating_add(RELAY_TICKET_CLOCK_SKEW_SECS)
+    {
+        return Err(CoreError::GrantDenied(
+            "relay ticket expired or not yet valid".to_string(),
+        ));
+    }
+    if canonical_relay_host(&ticket.relay_host)? != canonical_relay_host(expected_relay_host)? {
+        return Err(CoreError::GrantDenied(
+            "relay ticket host mismatch".to_string(),
+        ));
+    }
+    if ticket.role != RelayAuthRole::Register {
+        return Err(CoreError::GrantDenied(
+            "meeting ticket role must be register".to_string(),
+        ));
+    }
+
+    let issuer_bytes = b64url_decode_array::<32>(&ticket.issuer_pub)?;
+    if !is_valid_ed25519_public_key(&issuer_bytes) {
+        return Err(CoreError::InvalidSignature);
+    }
+    if !contains_key_ct(allowed_mailboxes, &issuer_bytes)
+        || contains_key_ct(trusted_issuers, &issuer_bytes)
+    {
+        return Err(CoreError::GrantDenied(
+            "meeting ticket issuer is not an allowlisted non-issuer key".to_string(),
+        ));
+    }
+
+    if ticket.target_pub == "*" {
+        return Err(CoreError::GrantDenied(
+            "meeting ticket target must be one key".to_string(),
+        ));
+    }
+    let decoded_target = b64url_decode_array::<32>(&ticket.target_pub)?;
+    if !is_valid_ed25519_public_key(&decoded_target)
+        || !bool::from(decoded_target.ct_eq(target_pub))
+        || bool::from(decoded_target.ct_eq(&issuer_bytes))
+        || contains_key_ct(allowed_mailboxes, &decoded_target)
+    {
+        return Err(CoreError::GrantDenied(
+            "meeting ticket target_pub mismatch".to_string(),
+        ));
+    }
+
+    let vk = VerifyingKey::from_bytes(&issuer_bytes).map_err(|_| CoreError::InvalidSignature)?;
+    let sig_bytes = b64url_decode_array::<64>(&ticket.sig)?;
+    let signed_bytes = relay_ticket_signed_bytes(ticket)?;
+    vk.verify_strict(&signed_bytes, &Ed25519Signature::from_bytes(&sig_bytes))
+        .map_err(|_| CoreError::InvalidSignature)?;
+    Ok(issuer_bytes)
+}
+
+fn contains_key_ct(keys: &[[u8; 32]], key: &[u8; 32]) -> bool {
+    keys.iter().fold(false, |found, candidate| {
+        found | bool::from(candidate.ct_eq(key))
+    })
+}
+
 /// A URL origin `(scheme, host, port)` with the scheme's default port made explicit.
 #[derive(Debug, PartialEq, Eq)]
 struct Origin<'a> {
@@ -1209,6 +1303,182 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    mod delegated_meeting {
+        use super::*;
+
+        const HOST: &str = "relay.example.com";
+        const NOW: u64 = 1_800_000_000;
+        const CAP: u64 = 1_200;
+
+        fn issuer() -> SigningKey {
+            SigningKey::from_bytes(&[0x41; 32])
+        }
+
+        fn issuer_pub() -> [u8; 32] {
+            issuer().verifying_key().to_bytes()
+        }
+
+        fn target() -> [u8; 32] {
+            SigningKey::from_bytes(&[0x42; 32])
+                .verifying_key()
+                .to_bytes()
+        }
+
+        fn mint(role: RelayAuthRole, target_pub: &str, ttl: u64) -> RelayTicket {
+            mint_relay_ticket(&issuer(), HOST, role, target_pub, NOW - 10, ttl).unwrap()
+        }
+
+        fn verify(
+            ticket: &RelayTicket,
+            allowed: &[[u8; 32]],
+            trusted: &[[u8; 32]],
+        ) -> Result<[u8; 32], CoreError> {
+            verify_delegated_meeting_ticket(ticket, allowed, trusted, HOST, &target(), NOW, CAP)
+        }
+
+        fn good() -> RelayTicket {
+            mint(RelayAuthRole::Register, &b64url_encode(&target()), 1_140)
+        }
+
+        #[test]
+        fn accepts_a_narrow_register_ticket_and_returns_the_issuer() {
+            assert_eq!(verify(&good(), &[issuer_pub()], &[]).unwrap(), issuer_pub());
+        }
+
+        #[test]
+        fn refuses_any_role_wildcard_self_and_allowlisted_targets() {
+            let allowed = [issuer_pub()];
+            let any = mint(RelayAuthRole::Any, &b64url_encode(&target()), 600);
+            assert!(verify(&any, &allowed, &[]).is_err());
+            let dial = mint(RelayAuthRole::Dial, &b64url_encode(&target()), 600);
+            assert!(verify(&dial, &allowed, &[]).is_err());
+            let wild = mint(RelayAuthRole::Register, "*", 600);
+            assert!(verify(&wild, &allowed, &[]).is_err());
+            let own = b64url_encode(&issuer_pub());
+            let selfie = mint(RelayAuthRole::Register, &own, 600);
+            assert!(
+                verify_delegated_meeting_ticket(
+                    &selfie,
+                    &allowed,
+                    &[],
+                    HOST,
+                    &issuer_pub(),
+                    NOW,
+                    CAP
+                )
+                .is_err()
+            );
+            let allowlisted_target = [issuer_pub(), target()];
+            assert!(verify(&good(), &allowlisted_target, &[]).is_err());
+        }
+
+        #[test]
+        fn refuses_unlisted_and_trusted_issuers() {
+            assert!(verify(&good(), &[], &[]).is_err());
+            assert!(verify(&good(), &[target()], &[]).is_err());
+            assert!(verify(&good(), &[issuer_pub()], &[issuer_pub()]).is_err());
+        }
+
+        #[test]
+        fn binds_target_host_ttl_cap_clock_and_signature() {
+            let allowed = [issuer_pub()];
+            let other = b64url_encode(&other_target_key());
+            let wrong_target = mint(RelayAuthRole::Register, &other, 600);
+            assert!(verify(&wrong_target, &allowed, &[]).is_err());
+
+            let t = good();
+            assert!(
+                verify_delegated_meeting_ticket(
+                    &t,
+                    &allowed,
+                    &[],
+                    "other.example.com",
+                    &target(),
+                    NOW,
+                    CAP
+                )
+                .is_err()
+            );
+
+            let long = mint(RelayAuthRole::Register, &b64url_encode(&target()), CAP + 1);
+            assert!(verify(&long, &allowed, &[]).is_err());
+            let at_cap = mint(RelayAuthRole::Register, &b64url_encode(&target()), CAP);
+            assert!(verify(&at_cap, &allowed, &[]).is_ok());
+            assert!(
+                verify_delegated_meeting_ticket(
+                    &at_cap,
+                    &allowed,
+                    &[],
+                    HOST,
+                    &target(),
+                    NOW,
+                    CAP - 1
+                )
+                .is_err()
+            );
+            assert!(
+                verify_delegated_meeting_ticket(&t, &allowed, &[], HOST, &target(), NOW, 0)
+                    .is_err()
+            );
+
+            assert!(
+                verify_delegated_meeting_ticket(
+                    &t,
+                    &allowed,
+                    &[],
+                    HOST,
+                    &target(),
+                    t.not_before - 31,
+                    CAP
+                )
+                .is_err()
+            );
+            assert!(
+                verify_delegated_meeting_ticket(
+                    &t,
+                    &allowed,
+                    &[],
+                    HOST,
+                    &target(),
+                    t.not_before - 30,
+                    CAP
+                )
+                .is_ok()
+            );
+            assert!(
+                verify_delegated_meeting_ticket(
+                    &t,
+                    &allowed,
+                    &[],
+                    HOST,
+                    &target(),
+                    t.not_after + 30,
+                    CAP
+                )
+                .is_ok()
+            );
+            assert!(
+                verify_delegated_meeting_ticket(
+                    &t,
+                    &allowed,
+                    &[],
+                    HOST,
+                    &target(),
+                    t.not_after + 31,
+                    CAP
+                )
+                .is_err()
+            );
+
+            let mut forged = good();
+            forged.not_after += 1;
+            assert!(verify(&forged, &allowed, &[]).is_err());
+            let mut bad_version = good();
+            bad_version.v = 2;
+            assert!(verify(&bad_version, &allowed, &[]).is_err());
+        }
     }
 
     #[test]

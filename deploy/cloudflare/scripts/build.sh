@@ -12,7 +12,8 @@ fi
 NPM_PKG_DIR="${CF_DIR}/node_modules/@tendril-sdk/web/pkg"
 if [ -f "${NPM_PKG_DIR}/tendril_wasm.js" ] && [ -f "${NPM_PKG_DIR}/tendril_wasm_bg.wasm" ]; then
   if grep -q 'relay_protocol_constants_json' "${NPM_PKG_DIR}/tendril_wasm.js" &&
-     grep -q 'validate_relay_ticket_schema_json' "${NPM_PKG_DIR}/tendril_wasm.js"; then
+     grep -q 'validate_relay_ticket_schema_json' "${NPM_PKG_DIR}/tendril_wasm.js" &&
+     grep -q 'verify_delegated_meeting_ticket_json' "${NPM_PKG_DIR}/tendril_wasm.js"; then
     mkdir -p "${CF_DIR}/pkg"
     cp -f "${NPM_PKG_DIR}"/tendril_wasm* "${CF_DIR}/pkg/"
     exit 0

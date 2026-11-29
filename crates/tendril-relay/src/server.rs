@@ -20,9 +20,15 @@ use subtle::ConstantTimeEq;
 use tendril_core::crypto::{
     b64url_decode_array, b64url_encode, is_valid_ed25519_public_key, random_bytes,
 };
+use tendril_core::meeting::{
+    DEFAULT_MAX_MEETING_TTL_SECS, DEFAULT_MEETING_ISSUER_LIVE_QUOTA,
+    DEFAULT_MEETING_ISSUER_WINDOW_ADMITS, MAX_MEETING_CODE_TTL_SECS, MEETING_ISSUER_WINDOW_SECS,
+    MEETING_SKEW_COVER_SECS, MEETING_STREAM_MAX_BYTES, MEETING_STREAM_MAX_SECS,
+};
 use tendril_core::relay_auth::{
-    RELAY_TICKET_CLOCK_SKEW_SECS, RelayAuthProof, RelayAuthRole, RelayAuthScope,
-    validate_relay_auth_secret, verify_relay_auth_hmac, verify_relay_ticket,
+    MAX_RELAY_TICKET_TTL_SECS, RELAY_TICKET_CLOCK_SKEW_SECS, RelayAuthProof, RelayAuthRole,
+    RelayAuthScope, validate_relay_auth_secret, verify_delegated_meeting_ticket,
+    verify_relay_auth_hmac, verify_relay_ticket,
 };
 use tendril_core::v2::{
     RELAY_V2_EPOCH_SECS, canonical_relay_host, epoch_for_unix, epoch_within_skew,
@@ -294,6 +300,33 @@ macro_rules! test_point {
     ($config:expr, $point:ident) => {};
 }
 
+/// Smallest `max_ttl` a relay accepts for delegated meeting tickets: a valid meeting ticket
+/// spans up to `900 + 2 * 120` seconds, so a lower cap would refuse legitimate hosts.
+pub const MIN_MAX_MEETING_TTL_SECS: u64 = MAX_MEETING_CODE_TTL_SECS + 2 * MEETING_SKEW_COVER_SECS;
+
+/// Limits of the opt-in delegated meeting tickets (`spec/relay-v1.md` Section 2.5.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeetingTicketConfig {
+    /// Longest `not_after - not_before` of an accepted delegated ticket, whole seconds in
+    /// [`MIN_MAX_MEETING_TTL_SECS`]`..=86400`.
+    pub max_ttl: Duration,
+    /// Live delegated registrations and running streams one issuer may hold at once.
+    pub issuer_live_quota: usize,
+    /// Delegated admissions, and separately claimed streams, one issuer may make in any rolling
+    /// 900 s.
+    pub issuer_window_admits: usize,
+}
+
+impl Default for MeetingTicketConfig {
+    fn default() -> Self {
+        Self {
+            max_ttl: Duration::from_secs(DEFAULT_MAX_MEETING_TTL_SECS),
+            issuer_live_quota: DEFAULT_MEETING_ISSUER_LIVE_QUOTA,
+            issuer_window_admits: DEFAULT_MEETING_ISSUER_WINDOW_ADMITS,
+        }
+    }
+}
+
 /// Configuration for [`RelayServer`].
 #[derive(Clone)]
 pub struct RelayConfig {
@@ -321,6 +354,9 @@ pub struct RelayConfig {
     /// Option 1A scope. [`RelayServer::bind`] rejects [`RelayAuthScope::All`] when a mailbox
     /// allowlist is the only admission control, since no proof could then admit a `dial`.
     pub auth_scope: RelayAuthScope,
+    /// Delegated meeting tickets; `None` leaves them off. [`RelayServer::bind`] requires a mailbox
+    /// allowlist and refuses any allowlisted key that is also a trusted issuer.
+    pub meeting: Option<MeetingTicketConfig>,
     /// Test-only clock seam overriding wall-clock Unix seconds for deterministic expiry tests.
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
@@ -381,7 +417,8 @@ impl fmt::Debug for RelayConfig {
                 &self.auth_secret.as_ref().map(|_| "<redacted>"),
             )
             .field("trusted_issuers", &self.trusted_issuers.len())
-            .field("auth_scope", &self.auth_scope);
+            .field("auth_scope", &self.auth_scope)
+            .field("meeting", &self.meeting);
         #[cfg(feature = "test-hooks")]
         let f = f
             .field("clock", &self.clock.as_ref().map(|_| "<clock>"))
@@ -415,6 +452,7 @@ impl Default for RelayConfig {
             auth_secret: None,
             trusted_issuers: Vec::new(),
             auth_scope: RelayAuthScope::All,
+            meeting: None,
             #[cfg(feature = "test-hooks")]
             clock: None,
             #[cfg(feature = "test-hooks")]
@@ -597,6 +635,16 @@ struct MailboxEntry {
     displaced: Arc<AtomicBool>,
     /// Unix second from which this registration has expired, if its admission bounds it.
     deadline_unix: Option<u64>,
+    /// Set when a delegated meeting ticket admitted this registration.
+    meeting: Option<MeetingEntry>,
+}
+
+/// Delegated state on a mailbox entry (`spec/relay-v1.md` Section 2.5.1).
+#[derive(Clone, Copy)]
+struct MeetingEntry {
+    issuer: [u8; 32],
+    /// Set when an `accept` claimed the registration's one stream.
+    stream_used: bool,
 }
 
 #[derive(Clone)]
@@ -645,6 +693,17 @@ struct AcceptorTransfer {
     _global_guard: GlobalConnGuard,
     _ip_guard: IpConnGuard,
     _stream_guard: MailboxStreamGuard,
+    /// Present when the stream belongs to a delegated meeting registration.
+    meeting: Option<MeetingStream>,
+}
+
+/// Holds a delegated registration's stream slot and carries the stream's cut-off.
+struct MeetingStream {
+    _guard: MeetingStreamGuard,
+    /// Unix second at which the registration ends, which also ends its stream.
+    registration_deadline_unix: u64,
+    /// Unix second of the claim, from which the stream's `60 s` run.
+    claimed_unix: u64,
 }
 
 struct StandbyDispatch<N> {
@@ -673,8 +732,33 @@ fn deadline_passed(deadline_unix: Option<u64>, now_unix: u64) -> bool {
     deadline_unix.is_some_and(|deadline| now_unix >= deadline)
 }
 
+/// One delegated registration as the issuer quota sees it.
+struct MeetingReg {
+    issuer: [u8; 32],
+    deadline_unix: u64,
+    control_open: bool,
+    stream_running: bool,
+}
+
+/// The issuer that holds a mailbox key until `deadline_unix`, registered or not.
+#[derive(Clone, Copy)]
+struct MeetingBinding {
+    issuer: [u8; 32],
+    deadline_unix: u64,
+}
+
+#[derive(Default)]
+struct MeetingTables {
+    regs: HashMap<u64, MeetingReg>,
+    windows: HashMap<[u8; 32], Vec<u64>>,
+    /// Claim times of each issuer's streams in the rolling window.
+    stream_windows: HashMap<[u8; 32], Vec<u64>>,
+    bindings: HashMap<[u8; 32], MeetingBinding>,
+}
+
 struct RelayTables {
     next_id: u64,
+    meeting: MeetingTables,
     mailboxes: HashMap<[u8; 32], MailboxEntry>,
     standby: HashMap<[u8; 32], VecDeque<StandbySlot<IncomingV1Notification>>>,
     pending: HashMap<[u8; 16], PendingDial>,
@@ -691,6 +775,7 @@ impl RelayTables {
     fn new() -> Self {
         Self {
             next_id: 1,
+            meeting: MeetingTables::default(),
             mailboxes: HashMap::new(),
             standby: HashMap::new(),
             pending: HashMap::new(),
@@ -701,6 +786,100 @@ impl RelayTables {
             v2_pending: HashMap::new(),
             v2_pending_counts: HashMap::new(),
             v2_active_per_mailbox: HashMap::new(),
+        }
+    }
+
+    /// Drops expired issuer bindings and admissions that left the rolling window.
+    fn prune_meeting(&mut self, now_unix: u64) {
+        self.meeting
+            .bindings
+            .retain(|_, binding| binding.deadline_unix > now_unix);
+        self.meeting
+            .regs
+            .retain(|_, reg| reg.deadline_unix > now_unix);
+        // A claimed stream keeps sending for up to `MEETING_STREAM_MAX_SECS` after its claim, so
+        // its claim stays in the window that long past the admission window.
+        for (windows, span) in [
+            (&mut self.meeting.windows, MEETING_ISSUER_WINDOW_SECS),
+            (
+                &mut self.meeting.stream_windows,
+                MEETING_ISSUER_WINDOW_SECS + MEETING_STREAM_MAX_SECS,
+            ),
+        ] {
+            windows.retain(|_, admitted| {
+                admitted.retain(|at| now_unix.saturating_sub(*at) < span);
+                !admitted.is_empty()
+            });
+        }
+    }
+
+    /// Counts the delegated registrations and streams `issuer` holds, skipping `exclude`.
+    fn meeting_live(&self, issuer: &[u8; 32], now_unix: u64, exclude: Option<u64>) -> usize {
+        self.meeting
+            .regs
+            .iter()
+            .filter(|(reg_id, reg)| {
+                Some(**reg_id) != exclude
+                    && reg.issuer == *issuer
+                    && now_unix < reg.deadline_unix
+                    && (reg.control_open || reg.stream_running)
+            })
+            .count()
+    }
+
+    /// Reports whether `issuer` already claimed `admits` streams in the rolling window.
+    fn meeting_stream_window_full(&self, issuer: &[u8; 32], admits: usize) -> bool {
+        self.meeting
+            .stream_windows
+            .get(issuer)
+            .is_some_and(|claimed| claimed.len() >= admits)
+    }
+
+    /// Marks the delegated registration `reg_id` of `key` spent, charges the issuer's stream
+    /// window, fails its other pending dials at once, and returns `(reg_id, registration
+    /// deadline, claim time)` when the owner is delegated.
+    fn claim_meeting_stream(
+        &mut self,
+        key: &[u8; 32],
+        reg_id: u64,
+        now_unix: u64,
+    ) -> Option<(u64, u64, u64)> {
+        let entry = self.mailboxes.get_mut(key)?;
+        let deadline_unix = entry.deadline_unix?;
+        let meeting = entry.meeting.as_mut()?;
+        meeting.stream_used = true;
+        self.meeting
+            .stream_windows
+            .entry(meeting.issuer)
+            .or_default()
+            .push(now_unix);
+        if let Some(reg) = self.meeting.regs.get_mut(&reg_id) {
+            reg.stream_running = true;
+        }
+        let before = self.pending.len();
+        self.pending
+            .retain(|_, dial| !(dial.target_pub == *key && dial.reg_id == reg_id));
+        for _ in self.pending.len()..before {
+            decrement_count(&mut self.pending_counts, key);
+        }
+        Some((reg_id, deadline_unix, now_unix))
+    }
+
+    fn meeting_control_closed(&mut self, reg_id: u64) {
+        if let Some(reg) = self.meeting.regs.get_mut(&reg_id) {
+            reg.control_open = false;
+            if !reg.stream_running {
+                self.meeting.regs.remove(&reg_id);
+            }
+        }
+    }
+
+    fn meeting_stream_ended(&mut self, reg_id: u64) {
+        if let Some(reg) = self.meeting.regs.get_mut(&reg_id) {
+            reg.stream_running = false;
+            if !reg.control_open {
+                self.meeting.regs.remove(&reg_id);
+            }
         }
     }
 
@@ -737,6 +916,7 @@ impl RelayTables {
     /// Ends every registration whose deadline has passed at `now_unix`, signalling each owner
     /// to close without `replaced`.
     fn purge_expired(&mut self, now_unix: u64) {
+        self.prune_meeting(now_unix);
         let v1: Vec<_> = self
             .mailboxes
             .iter()
@@ -894,6 +1074,23 @@ impl Drop for MailboxRegGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         tables.end_v1_registration(&self.mailbox_pub, self.reg_id);
+        tables.meeting_control_closed(self.reg_id);
+    }
+}
+
+struct MeetingStreamGuard {
+    state: Arc<RelayState>,
+    reg_id: u64,
+}
+
+impl Drop for MeetingStreamGuard {
+    fn drop(&mut self) {
+        let mut tables = self
+            .state
+            .tables
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tables.meeting_stream_ended(self.reg_id);
     }
 }
 
@@ -1078,7 +1275,10 @@ impl RelayServer {
             validate_relay_auth_secret(secret)
                 .map_err(|err| RelayError::InvalidConfig(err.to_string()))?;
         }
-        if config.has_tier2_or_3() {
+        if let Some(meeting) = &config.meeting {
+            validate_meeting_config(&config, meeting)?;
+        }
+        if config.has_tier2_or_3() || config.meeting.is_some() {
             canonical_relay_host(&config.host)
                 .map_err(|err| RelayError::InvalidConfig(err.to_string()))?;
         }
@@ -1300,6 +1500,42 @@ async fn close_after_error(
     .await;
 }
 
+fn validate_meeting_config(
+    config: &RelayConfig,
+    meeting: &MeetingTicketConfig,
+) -> Result<(), RelayError> {
+    if config.allowed_mailboxes.is_empty() {
+        return Err(RelayError::InvalidConfig(
+            "delegated meeting tickets need a mailbox allowlist".to_owned(),
+        ));
+    }
+    if let Some(shared) = config.allowed_mailboxes.iter().find(|allowed| {
+        config
+            .trusted_issuers
+            .iter()
+            .any(|issuer| bool::from(allowed.ct_eq(issuer)))
+    }) {
+        return Err(RelayError::InvalidConfig(format!(
+            "key {} is both allowlisted and a trusted issuer",
+            b64url_encode(shared)
+        )));
+    }
+    let ttl = meeting.max_ttl.as_secs();
+    if meeting.max_ttl.subsec_nanos() != 0
+        || !(MIN_MAX_MEETING_TTL_SECS..=MAX_RELAY_TICKET_TTL_SECS).contains(&ttl)
+    {
+        return Err(RelayError::InvalidConfig(format!(
+            "max meeting ttl must be whole seconds within {MIN_MAX_MEETING_TTL_SECS}..={MAX_RELAY_TICKET_TTL_SECS}"
+        )));
+    }
+    if meeting.issuer_live_quota == 0 || meeting.issuer_window_admits == 0 {
+        return Err(RelayError::InvalidConfig(
+            "meeting issuer quota and window must be at least 1".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn is_mailbox_allowlisted(config: &RelayConfig, key: &[u8; 32]) -> bool {
     config
         .allowed_mailboxes
@@ -1343,6 +1579,17 @@ fn verify_admission_proof(
     }
 }
 
+/// How a `register` or `accept` was admitted on `/v1/relay`.
+enum V1Admission {
+    /// Open relay, allowlist, shared secret or trusted-issuer ticket.
+    Standard,
+    /// A delegated meeting ticket from `issuer`, valid until `deadline_unix`.
+    Delegated {
+        issuer: [u8; 32],
+        deadline_unix: u64,
+    },
+}
+
 fn verify_register_or_accept_admission(
     config: &RelayConfig,
     op: &str,
@@ -1364,6 +1611,41 @@ fn verify_register_or_accept_admission(
         mailbox_key,
         auth,
     )
+}
+
+/// Admission for a `/v1/relay` `register` or `accept`: the existing paths first, then a
+/// delegated meeting ticket when the relay enables them.
+fn admit_v1_register_or_accept(
+    config: &RelayConfig,
+    op: &str,
+    nonce: &[u8; 32],
+    mailbox_key: &[u8; 32],
+    auth: Option<&RelayAuthProof>,
+) -> Option<V1Admission> {
+    if verify_register_or_accept_admission(config, op, nonce, mailbox_key, auth) {
+        return Some(V1Admission::Standard);
+    }
+    let meeting = config.meeting.as_ref()?;
+    let Some(RelayAuthProof::Ticket { ticket }) = auth else {
+        return None;
+    };
+    let issuer = verify_delegated_meeting_ticket(
+        ticket,
+        &config.allowed_mailboxes,
+        &config.trusted_issuers,
+        &config.host,
+        mailbox_key,
+        config.now_unix_secs(),
+        meeting.max_ttl.as_secs(),
+    )
+    .ok()?;
+    Some(V1Admission::Delegated {
+        issuer,
+        deadline_unix: ticket
+            .not_after
+            .saturating_add(RELAY_TICKET_CLOCK_SKEW_SECS)
+            .saturating_add(1),
+    })
 }
 
 fn verify_dial_admission(
@@ -1896,6 +2178,143 @@ async fn handle_connection(
     }
 }
 
+struct RegisterRequest {
+    mailbox_pub: [u8; 32],
+    fast_open: bool,
+    deadline: Option<u64>,
+    /// The issuer and registration deadline of a delegated meeting admission.
+    delegated: Option<([u8; 32], u64)>,
+    incoming_tx: mpsc::Sender<IncomingV1Notification>,
+    ended: Arc<Notify>,
+    displaced: Arc<AtomicBool>,
+}
+
+/// Inserts a `/v1/relay` registration under the tables lock, applying the issuer binding, the
+/// per-issuer quota and window, and the mailbox cap in that order. Returns the new `reg_id` or
+/// the error code to answer.
+fn register_v1_mailbox(
+    config: &RelayConfig,
+    tables: &mut RelayTables,
+    now: u64,
+    req: RegisterRequest,
+) -> Result<u64, &'static str> {
+    let RegisterRequest {
+        mailbox_pub,
+        fast_open,
+        deadline,
+        delegated,
+        incoming_tx,
+        ended,
+        displaced,
+    } = req;
+    tables.prune_meeting(now);
+    if let Some(stale) = tables
+        .mailboxes
+        .get(&mailbox_pub)
+        .filter(|entry| deadline_passed(entry.deadline_unix, now))
+        .map(|entry| (entry.reg_id, Arc::clone(&entry.ended)))
+    {
+        stale.1.notify_one();
+        tables.end_v1_registration(&mailbox_pub, stale.0);
+    }
+
+    let live_entry = tables
+        .mailboxes
+        .get(&mailbox_pub)
+        .map(|entry| (entry.reg_id, entry.meeting));
+    let bound = tables.meeting.bindings.get(&mailbox_pub).map(|b| b.issuer);
+    match delegated {
+        Some((issuer, _)) => {
+            if bound.is_some_and(|holder| holder != issuer)
+                || live_entry.is_some_and(|(_, meeting)| meeting.is_none())
+            {
+                return Err("unauthorized");
+            }
+        }
+        None => {
+            if bound.is_some() {
+                return Err("unauthorized");
+            }
+        }
+    }
+
+    if let (Some((issuer, _)), Some(meeting)) = (delegated, config.meeting.as_ref()) {
+        let replaced = live_entry
+            .filter(|(_, held)| held.is_some_and(|held| held.issuer == issuer))
+            .map(|(reg_id, _)| reg_id)
+            .filter(|reg_id| {
+                !tables
+                    .meeting
+                    .regs
+                    .get(reg_id)
+                    .is_some_and(|reg| reg.stream_running && now < reg.deadline_unix)
+            });
+        let admitted = tables.meeting.windows.get(&issuer).map_or(0, Vec::len);
+        if tables.meeting_live(&issuer, now, replaced) >= meeting.issuer_live_quota
+            || admitted >= meeting.issuer_window_admits
+        {
+            return Err("rate_limited");
+        }
+    }
+
+    let max_mailboxes = config.max_mailboxes.max(1);
+    if !tables.mailboxes.contains_key(&mailbox_pub) && tables.total_mailbox_count() >= max_mailboxes
+    {
+        tables.purge_expired(now);
+    }
+    if !tables.mailboxes.contains_key(&mailbox_pub) && tables.total_mailbox_count() >= max_mailboxes
+    {
+        return Err("capacity_exceeded");
+    }
+
+    let reg_id = tables.alloc_id();
+    tables.standby.remove(&mailbox_pub);
+    let previous = tables.mailboxes.insert(
+        mailbox_pub,
+        MailboxEntry {
+            reg_id,
+            fast_open,
+            incoming_tx,
+            ended,
+            displaced: Arc::clone(&displaced),
+            deadline_unix: deadline,
+            meeting: delegated.map(|(issuer, _)| MeetingEntry {
+                issuer,
+                stream_used: false,
+            }),
+        },
+    );
+    if let Some((issuer, deadline_unix)) = delegated {
+        tables.meeting.windows.entry(issuer).or_default().push(now);
+        tables.meeting.bindings.insert(
+            mailbox_pub,
+            MeetingBinding {
+                issuer,
+                deadline_unix,
+            },
+        );
+        tables.meeting.regs.insert(
+            reg_id,
+            MeetingReg {
+                issuer,
+                deadline_unix,
+                control_open: true,
+                stream_running: false,
+            },
+        );
+    }
+    if let Some(previous) = previous {
+        // An expired registration is ended quietly; only a live one is displaced.
+        if !deadline_passed(previous.deadline_unix, now) {
+            previous.displaced.store(true, Ordering::Release);
+        }
+        previous.ended.notify_one();
+        tables.end_v1_registration(&mailbox_pub, previous.reg_id);
+        tables.meeting_control_closed(previous.reg_id);
+    }
+    Ok(reg_id)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_register(
     mut ws: RelayWsStream,
@@ -1913,17 +2332,29 @@ async fn handle_register(
         send_error_and_close(&mut ws, "unauthorized", state.config.write_timeout).await;
         return;
     };
-    if !verify_register_or_accept_admission(
+    let Some(admission) = admit_v1_register_or_accept(
         &state.config,
         "register",
         nonce,
         &mailbox_pub,
         auth.as_ref(),
-    ) {
+    ) else {
         send_error_and_close(&mut ws, "unauthorized", state.config.write_timeout).await;
         return;
-    }
-    let deadline = admission_deadline_unix(&state.config, &mailbox_pub, auth.as_ref());
+    };
+    let delegated = match admission {
+        V1Admission::Delegated {
+            issuer,
+            deadline_unix,
+        } => Some((issuer, deadline_unix)),
+        V1Admission::Standard => None,
+    };
+    let deadline = delegated.map_or_else(
+        || admission_deadline_unix(&state.config, &mailbox_pub, auth.as_ref()),
+        |(_, deadline_unix)| Some(deadline_unix),
+    );
+    // A delegated registration never takes `init_frame` through `incoming`.
+    let fast_open = fast_open && delegated.is_none();
 
     let chan_cap = state
         .config
@@ -1933,50 +2364,33 @@ async fn handle_register(
     let (incoming_tx, mut incoming_rx) = mpsc::channel::<IncomingV1Notification>(chan_cap);
     let ended = Arc::new(Notify::new());
     let displaced = Arc::new(AtomicBool::new(false));
-    let reg_id_opt = {
+    let registered = {
         let now = state.config.now_unix_secs();
         let mut tables = state
             .tables
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let max_mailboxes = state.config.max_mailboxes.max(1);
-        if !tables.mailboxes.contains_key(&mailbox_pub)
-            && tables.total_mailbox_count() >= max_mailboxes
-        {
-            tables.purge_expired(now);
-        }
-        if !tables.mailboxes.contains_key(&mailbox_pub)
-            && tables.total_mailbox_count() >= max_mailboxes
-        {
-            None
-        } else {
-            let reg_id = tables.alloc_id();
-            tables.standby.remove(&mailbox_pub);
-            let previous = tables.mailboxes.insert(
+        register_v1_mailbox(
+            &state.config,
+            &mut tables,
+            now,
+            RegisterRequest {
                 mailbox_pub,
-                MailboxEntry {
-                    reg_id,
-                    fast_open,
-                    incoming_tx,
-                    ended: Arc::clone(&ended),
-                    displaced: Arc::clone(&displaced),
-                    deadline_unix: deadline,
-                },
-            );
-            if let Some(previous) = previous {
-                // An expired registration is ended quietly; only a live one is displaced.
-                if !deadline_passed(previous.deadline_unix, now) {
-                    previous.displaced.store(true, Ordering::Release);
-                }
-                previous.ended.notify_one();
-                tables.end_v1_registration(&mailbox_pub, previous.reg_id);
-            }
-            Some(reg_id)
-        }
+                fast_open,
+                deadline,
+                delegated,
+                incoming_tx,
+                ended: Arc::clone(&ended),
+                displaced: Arc::clone(&displaced),
+            },
+        )
     };
-    let Some(reg_id) = reg_id_opt else {
-        send_error_and_close(&mut ws, "capacity_exceeded", state.config.write_timeout).await;
-        return;
+    let reg_id = match registered {
+        Ok(reg_id) => reg_id,
+        Err(code) => {
+            send_error_and_close(&mut ws, code, state.config.write_timeout).await;
+            return;
+        }
     };
     let reg_guard = MailboxRegGuard {
         state: Arc::clone(&state),
@@ -2131,6 +2545,7 @@ async fn park_standby_socket<N, AckMsg, IncMsg>(
                         _global_guard: global_guard,
                         _ip_guard: ip_guard,
                         _stream_guard: dispatch.stream_guard,
+                        meeting: None,
                     });
                 } else {
                     let _ = timeout(state.config.write_timeout, ws.close(None)).await;
@@ -2194,6 +2609,7 @@ async fn handle_standby(
                 tables.end_v1_registration(&mailbox_pub, entry.reg_id);
                 Err("offline")
             }
+            Some(entry) if entry.meeting.is_some() => Err("unauthorized"),
             Some(entry) => {
                 let reg_id = entry.reg_id;
                 let standby_id = tables.alloc_id();
@@ -2259,9 +2675,9 @@ async fn deliver_ready_and_bridge<R: Serialize>(
     mut acceptor: AcceptorTransfer,
     ready_msg: &R,
     binary_inject: Option<Vec<u8>>,
-    write_timeout: Duration,
-    idle_timeout: Duration,
+    config: &RelayConfig,
 ) {
+    let (write_timeout, idle_timeout) = (config.write_timeout, config.idle_timeout);
     if !send_json(&mut dialer_ws, ready_msg, write_timeout).await {
         return;
     }
@@ -2275,10 +2691,18 @@ async fn deliver_ready_and_bridge<R: Serialize>(
     {
         return;
     }
-    bridge_streams(dialer_ws, acceptor.ws, write_timeout, idle_timeout).await;
+    let cap = acceptor.meeting.as_ref().map(|stream| MeetingCap {
+        config,
+        deadline_unix: stream
+            .claimed_unix
+            .saturating_add(MEETING_STREAM_MAX_SECS)
+            .min(stream.registration_deadline_unix),
+    });
+    bridge_streams(dialer_ws, acceptor.ws, write_timeout, idle_timeout, cap).await;
     drop(acceptor._global_guard);
     drop(acceptor._ip_guard);
     drop(acceptor._stream_guard);
+    drop(acceptor.meeting);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2334,11 +2758,19 @@ async fn handle_dial(
                 .tables
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tables.prune_meeting(now);
             let mut current = tables.mailboxes.get(&target_pub).cloned();
             if let Some(expired) =
                 current.take_if(|mailbox| deadline_passed(mailbox.deadline_unix, now))
             {
                 tables.end_v1_registration(&target_pub, expired.reg_id);
+            }
+            if let Some(meeting) = current.as_ref().and_then(|mailbox| mailbox.meeting) {
+                if meeting.stream_used {
+                    current = None;
+                } else if init_frame_b64.is_some() {
+                    break Err("bad_request");
+                }
             }
             if let Some(mailbox) = current {
                 let active_count = tables
@@ -2445,8 +2877,7 @@ async fn handle_dial(
                     conn_id: conn_id_b64,
                 },
                 if mailbox_fast_open { None } else { init_bytes },
-                state.config.write_timeout,
-                state.config.idle_timeout,
+                &state.config,
             )
             .await;
             return;
@@ -2536,8 +2967,7 @@ async fn handle_dial(
             conn_id: conn_id_b64,
         },
         binary_inject,
-        state.config.write_timeout,
-        state.config.idle_timeout,
+        &state.config,
     )
     .await;
 }
@@ -2564,21 +2994,23 @@ async fn handle_accept(
         send_error_and_close(&mut ws, "unauthorized", state.config.write_timeout).await;
         return;
     };
-    if !verify_register_or_accept_admission(
-        &state.config,
-        "accept",
-        nonce,
-        &acceptor_pub,
-        auth.as_ref(),
-    ) {
+    let Some(admission) =
+        admit_v1_register_or_accept(&state.config, "accept", nonce, &acceptor_pub, auth.as_ref())
+    else {
         send_error_and_close(&mut ws, "unauthorized", state.config.write_timeout).await;
         return;
-    }
+    };
+    let accepting_issuer = match admission {
+        V1Admission::Delegated { issuer, .. } => Some(issuer),
+        V1Admission::Standard => None,
+    };
 
     enum ClaimResult {
         Claimed {
             target_pub: [u8; 32],
             match_tx: oneshot::Sender<AcceptorTransfer>,
+            /// The claimed delegated registration and its end, when the owner is delegated.
+            meeting: Option<(u64, u64, u64)>,
         },
         NotFound,
         WrongOwner,
@@ -2591,6 +3023,7 @@ async fn handle_accept(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = state.config.now_unix_secs();
+        tables.prune_meeting(now);
         match tables.pending.get(&conn_id) {
             None => ClaimResult::NotFound,
             Some(entry) if entry.target_pub != acceptor_pub => ClaimResult::WrongOwner,
@@ -2610,13 +3043,38 @@ async fn handle_accept(
                 tables.end_v1_registration(&key, reg_id);
                 ClaimResult::NotFound
             }
+            Some(entry)
+                if !tables
+                    .mailboxes
+                    .get(&entry.target_pub)
+                    .is_some_and(|owner| match owner.meeting {
+                        Some(meeting) => {
+                            !meeting.stream_used && accepting_issuer == Some(meeting.issuer)
+                        }
+                        None => accepting_issuer.is_none(),
+                    }) =>
+            {
+                ClaimResult::WrongOwner
+            }
             Some(entry) => {
                 let active_count = tables
                     .active_per_mailbox
                     .get(&entry.target_pub)
                     .copied()
                     .unwrap_or(0);
-                if active_count >= state.config.max_active_per_mailbox {
+                let stream_window_full = state.config.meeting.as_ref().is_some_and(|limits| {
+                    tables
+                        .mailboxes
+                        .get(&entry.target_pub)
+                        .and_then(|owner| owner.meeting)
+                        .is_some_and(|held| {
+                            tables.meeting_stream_window_full(
+                                &held.issuer,
+                                limits.issuer_window_admits,
+                            )
+                        })
+                });
+                if stream_window_full || active_count >= state.config.max_active_per_mailbox {
                     ClaimResult::RateLimited
                 } else {
                     let pending = tables.pending.remove(&conn_id).expect("checked Some above");
@@ -2625,20 +3083,24 @@ async fn handle_accept(
                         .active_per_mailbox
                         .entry(pending.target_pub)
                         .or_insert(0) += 1;
+                    let meeting =
+                        tables.claim_meeting_stream(&pending.target_pub, pending.reg_id, now);
                     ClaimResult::Claimed {
                         target_pub: pending.target_pub,
                         match_tx: pending.match_tx,
+                        meeting,
                     }
                 }
             }
         }
     };
 
-    let (target_pub, match_tx) = match claim {
+    let (target_pub, match_tx, meeting) = match claim {
         ClaimResult::Claimed {
             target_pub,
             match_tx,
-        } => (target_pub, match_tx),
+            meeting,
+        } => (target_pub, match_tx, meeting),
         ClaimResult::NotFound => {
             send_error_and_close(&mut ws, "invalid_request", state.config.write_timeout).await;
             return;
@@ -2658,6 +3120,16 @@ async fn handle_accept(
         key: target_pub,
         is_v2: false,
     };
+    let meeting = meeting.map(
+        |(reg_id, registration_deadline_unix, claimed_unix)| MeetingStream {
+            _guard: MeetingStreamGuard {
+                state: Arc::clone(&state),
+                reg_id,
+            },
+            registration_deadline_unix,
+            claimed_unix,
+        },
+    );
     test_point!(state.config, AcceptClaimed);
 
     if !send_json(
@@ -2677,6 +3149,7 @@ async fn handle_accept(
         _global_guard: global_guard,
         _ip_guard: ip_guard,
         _stream_guard: stream_guard,
+        meeting,
     });
 }
 
@@ -3305,8 +3778,7 @@ async fn handle_v2_dial(
                     conn_id: conn_id_b64,
                 },
                 if mailbox_fast_open { None } else { init_bytes },
-                state.config.write_timeout,
-                state.config.idle_timeout,
+                &state.config,
             )
             .await;
             return;
@@ -3400,8 +3872,7 @@ async fn handle_v2_dial(
             conn_id: conn_id_b64,
         },
         binary_inject,
-        state.config.write_timeout,
-        state.config.idle_timeout,
+        &state.config,
     )
     .await;
 }
@@ -3558,7 +4029,16 @@ async fn handle_v2_accept(
         _global_guard: global_guard,
         _ip_guard: ip_guard,
         _stream_guard: stream_guard,
+        meeting: None,
     });
+}
+
+/// Bounds a delegated meeting stream (`spec/relay-v1.md` Section 2.5.1).
+struct MeetingCap<'a> {
+    config: &'a RelayConfig,
+    /// Unix second at which the stream is cut: the earlier of `ready + 60 s` and the end of the
+    /// delegated registration.
+    deadline_unix: u64,
 }
 
 async fn bridge_streams(
@@ -3566,11 +4046,16 @@ async fn bridge_streams(
     acceptor_ws: RelayWsStream,
     write_timeout: Duration,
     idle_timeout: Duration,
+    cap: Option<MeetingCap<'_>>,
 ) {
     let (mut dialer_tx, mut dialer_rx) = dialer_ws.split();
     let (mut acceptor_tx, mut acceptor_rx) = acceptor_ws.split();
     let start = Instant::now();
     let last_activity_ms = Arc::new(AtomicU64::new(0));
+    let capped = cap.is_some();
+    let forwarded_bytes = Arc::new(AtomicU64::new(0));
+    let bytes_a = Arc::clone(&forwarded_bytes);
+    let bytes_b = Arc::clone(&forwarded_bytes);
 
     let activity_a = Arc::clone(&last_activity_ms);
     let forward_a_to_b = async move {
@@ -3581,6 +4066,9 @@ async fn bridge_streams(
             match msg {
                 Message::Binary(data) => {
                     if data.is_empty() || data.len() > MAX_RELAY_FRAME_LEN {
+                        break;
+                    }
+                    if capped && exceeds_meeting_bytes(&bytes_a, data.len()) {
                         break;
                     }
                     let elapsed = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -3607,6 +4095,9 @@ async fn bridge_streams(
             match msg {
                 Message::Binary(data) => {
                     if data.is_empty() || data.len() > MAX_RELAY_FRAME_LEN {
+                        break;
+                    }
+                    if capped && exceeds_meeting_bytes(&bytes_b, data.len()) {
                         break;
                     }
                     let elapsed = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -3640,12 +4131,101 @@ async fn bridge_streams(
         }
     };
 
+    let stream_cut = async {
+        let Some(cap) = &cap else {
+            return std::future::pending().await;
+        };
+        // The wall-clock deadline follows the registration; the monotonic bound holds even
+        // when the wall clock steps backwards.
+        tokio::select! {
+            () = unix_deadline(cap.config, Some(cap.deadline_unix)) => {}
+            () = tokio::time::sleep(Duration::from_secs(MEETING_STREAM_MAX_SECS)) => {}
+        }
+    };
+
     tokio::select! {
         _ = forward_a_to_b => {}
         _ = forward_b_to_a => {}
         _ = idle_watchdog => {}
+        () = stream_cut => {}
     }
+}
+
+/// Adds `len` to the stream's byte count and reports whether it passes the meeting cap. A
+/// frame that passes the cap is counted but not forwarded, so the count over-charges up to one
+/// frame.
+fn exceeds_meeting_bytes(forwarded: &AtomicU64, len: usize) -> bool {
+    let len = u64::try_from(len).unwrap_or(u64::MAX);
+    let before = forwarded.fetch_add(len, Ordering::Relaxed);
+    before.saturating_add(len) > MEETING_STREAM_MAX_BYTES
 }
 
 /// Helper for client-side WebSocket connectors to distinguish TCP vs TLS streams cleanly.
 pub type ClientWsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+#[cfg(test)]
+mod meeting_tests {
+    use super::*;
+
+    fn quota_one() -> RelayConfig {
+        RelayConfig {
+            meeting: Some(MeetingTicketConfig {
+                issuer_live_quota: 1,
+                ..MeetingTicketConfig::default()
+            }),
+            ..RelayConfig::default()
+        }
+    }
+
+    fn request(key: [u8; 32], issuer: [u8; 32], deadline: u64) -> RegisterRequest {
+        let (incoming_tx, _rx) = mpsc::channel(8);
+        RegisterRequest {
+            mailbox_pub: key,
+            fast_open: false,
+            deadline: Some(deadline),
+            delegated: Some((issuer, deadline)),
+            incoming_tx,
+            ended: Arc::new(Notify::new()),
+            displaced: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn a_stream_past_its_registration_deadline_does_not_count_toward_the_quota() {
+        let (issuer, key, other) = ([1; 32], [2; 32], [3; 32]);
+        let config = quota_one();
+        let mut tables = RelayTables::new();
+        let reg_id = register_v1_mailbox(&config, &mut tables, 1_000, request(key, issuer, 1_500))
+            .expect("first registration");
+        assert_eq!(
+            tables.claim_meeting_stream(&key, reg_id, 1_000),
+            Some((reg_id, 1_500, 1_000))
+        );
+
+        // The stream runs, so a second key is over the quota.
+        assert_eq!(
+            register_v1_mailbox(&config, &mut tables, 1_100, request(other, issuer, 1_600)),
+            Err("rate_limited")
+        );
+        assert_eq!(tables.meeting_live(&issuer, 1_100, None), 1);
+
+        // Past the deadline the not-yet-cut stream is not counted, and replacing it is free.
+        assert_eq!(tables.meeting_live(&issuer, 1_500, None), 0);
+        assert!(
+            register_v1_mailbox(&config, &mut tables, 1_500, request(key, issuer, 2_000)).is_ok()
+        );
+    }
+
+    #[test]
+    fn pruning_drops_registrations_past_their_deadline() {
+        let (issuer, key) = ([1; 32], [2; 32]);
+        let config = quota_one();
+        let mut tables = RelayTables::new();
+        let reg_id = register_v1_mailbox(&config, &mut tables, 1_000, request(key, issuer, 1_500))
+            .expect("registration");
+        tables.prune_meeting(1_499);
+        assert!(tables.meeting.regs.contains_key(&reg_id));
+        tables.prune_meeting(1_500);
+        assert!(tables.meeting.regs.is_empty());
+    }
+}
