@@ -46,3 +46,4 @@ Entries from November 2026.
 - [Document Wire v2 P2P privacy defaults, iroh://v2 listeners and dialers, split port mapping defaults, and Day-2 v1 suppression](28-document-wire-v2-p2p-privacy-defaults.md)
 - [Add tendril_core::net shared destination classifier](29-add-tendril-core-net-shared-destination.md)
 - [wake: egress checks use the shared address policy](29-wake-egress-checks-use-the-shared.md)
+- [WebRTC egress filter: bind, candidates, sends](29-webrtc-egress-filter-bind-candidates-sends.md)

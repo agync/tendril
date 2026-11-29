@@ -17,6 +17,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::{Instant as TokioInstant, sleep_until, timeout};
 
+use super::egress::{DestClass, SkipReason, check_bind_addr, classify_destination};
 use crate::error::RuntimeError;
 use crate::provider::{
     DEFAULT_WRITE_TIMEOUT, MAX_OUTER_FRAME_LEN, PathListener, PathReader, PathStream, PathWriter,
@@ -34,6 +35,110 @@ pub const MAX_WEBRTC_QUEUED_BYTES: usize = 4 * MAX_OUTER_FRAME_LEN;
 const WEBRTC_MAX_CHUNK_BYTES: usize = 16_384;
 const WEBRTC_BUFFERED_LOW_THRESHOLD: usize = 32_768;
 const UDP_RECV_BUF_LEN: usize = 2048;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct FilterStats {
+    kept: usize,
+    dropped_blocked: usize,
+    dropped_other: usize,
+}
+
+impl FilterStats {
+    const fn total(self) -> usize {
+        self.kept + self.dropped_blocked + self.dropped_other
+    }
+}
+
+/// `raddr` is informational and is not checked. mDNS `*.local` names count as `dropped_other`
+/// because str0m requires an IP literal.
+fn filter_remote_sdp(sdp: &str) -> (String, FilterStats) {
+    let mut out = String::with_capacity(sdp.len());
+    let mut stats = FilterStats::default();
+    for line in sdp.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        if !body.starts_with("a=candidate:") {
+            out.push_str(line);
+            continue;
+        }
+        // str0m splits candidate fields on a single space and accepts other bytes inside a token,
+        // so the filter must read the same fields and refuse any line it could read differently.
+        let fields: Vec<&str> = body.split(' ').collect();
+        let (Some(&transport), Some(&address)) = (fields.get(2), fields.get(4)) else {
+            stats.dropped_other += 1;
+            continue;
+        };
+        if body.bytes().any(|b| b.is_ascii_control()) || fields[..5].contains(&"") {
+            stats.dropped_other += 1;
+            continue;
+        }
+        if !transport.eq_ignore_ascii_case("udp") {
+            stats.dropped_other += 1;
+            continue;
+        }
+        let Ok(ip) = address.parse::<IpAddr>() else {
+            stats.dropped_other += 1;
+            continue;
+        };
+        if classify_destination(ip) == DestClass::Blocked {
+            stats.dropped_blocked += 1;
+            continue;
+        }
+        stats.kept += 1;
+        out.push_str(line);
+    }
+    (out, stats)
+}
+
+/// Candidates are counted over the whole SDP, not per media section: a Tendril answer carries a
+/// single application section, so the two sets are the same. An answer without any candidate is
+/// left to str0m; only the active side calls this, because an ICE-lite responder needs none.
+fn require_usable_candidate(stats: FilterStats) -> Result<(), RuntimeError> {
+    if stats.total() == 0 || stats.kept > 0 {
+        return Ok(());
+    }
+    if stats.dropped_blocked > 0 {
+        return Err(RuntimeError::Egress {
+            reason: SkipReason::BlockedAddress,
+            detail: "every WebRTC ICE candidate is blocked".to_string(),
+        });
+    }
+    Err(RuntimeError::Protocol(
+        "no usable WebRTC ICE candidate".to_string(),
+    ))
+}
+
+fn log_filter_stats(role: &'static str, stats: FilterStats) {
+    if stats.dropped_blocked + stats.dropped_other > 0 {
+        tracing::debug!(
+            role,
+            kept = stats.kept,
+            dropped_blocked = stats.dropped_blocked,
+            dropped_other = stats.dropped_other,
+            "dropped remote WebRTC ICE candidates"
+        );
+    }
+}
+
+fn send_allowed(proto: Protocol, dest: SocketAddr) -> bool {
+    proto == Protocol::Udp && classify_destination(dest.ip()) != DestClass::Blocked
+}
+
+/// A Blocked source never reaches `rtc.accepts`, so it cannot create a peer-reflexive candidate.
+fn source_allowed(src: SocketAddr) -> bool {
+    classify_destination(src.ip()) != DestClass::Blocked
+}
+
+async fn send_checked(socket: &UdpSocket, tx: &str0m::net::Transmit, denial_logged: &mut bool) {
+    if !send_allowed(tx.proto, tx.destination) {
+        if !*denial_logged {
+            *denial_logged = true;
+            tracing::debug!("denied WebRTC datagram to a blocked destination");
+        }
+        tracing::trace!(proto = ?tx.proto, "skipped WebRTC datagram");
+        return;
+    }
+    let _ = socket.send_to(&tx.contents, tx.destination).await;
+}
 
 #[derive(Default)]
 struct ReadBufferState {
@@ -160,6 +265,7 @@ struct MuxSession {
     write_closed: bool,
     write_close_sent: bool,
     dead: bool,
+    egress_denial_logged: bool,
 }
 
 impl MuxSession {
@@ -183,12 +289,18 @@ impl MuxSession {
 
 fn discover_concrete_addrs(local_addr: SocketAddr) -> Vec<SocketAddr> {
     if !local_addr.ip().is_unspecified() {
+        if classify_destination(local_addr.ip()) == DestClass::Blocked {
+            return Vec::new();
+        }
         return vec![local_addr];
     }
     let port = local_addr.port();
     let mut ips: Vec<IpAddr> = Vec::new();
     let mut push_unique = |ip: IpAddr| {
-        if !ip.is_unspecified() && !ips.contains(&ip) {
+        if !ip.is_unspecified()
+            && classify_destination(ip) != DestClass::Blocked
+            && !ips.contains(&ip)
+        {
             ips.push(ip);
         }
     };
@@ -219,7 +331,7 @@ fn discover_concrete_addrs(local_addr: SocketAddr) -> Vec<SocketAddr> {
 fn add_host_candidates(rtc: &mut Rtc, addrs: &[SocketAddr]) -> Result<(), RuntimeError> {
     let mut added = 0usize;
     for &addr in addrs {
-        if addr.ip().is_unspecified() {
+        if addr.ip().is_unspecified() || classify_destination(addr.ip()) == DestClass::Blocked {
             continue;
         }
         let cand = Candidate::host(addr, "udp")
@@ -269,7 +381,7 @@ async fn drain_rtc_outputs(
                 break;
             }
             Output::Transmit(tx) => {
-                let _ = socket.send_to(&tx.contents, tx.destination).await;
+                send_checked(socket, &tx, &mut session.egress_denial_logged).await;
             }
             Output::Event(ev) => match ev {
                 Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
@@ -510,6 +622,10 @@ async fn run_endpoint_mux(
                 if n == 0 {
                     continue;
                 }
+                if !source_allowed(src) {
+                    tracing::trace!("discarded WebRTC datagram from a blocked source");
+                    continue;
+                }
                 let recv_now = Instant::now();
                 let cand_dests: &[SocketAddr] = if local_addr.ip().is_unspecified() {
                     &host_candidates
@@ -681,7 +797,9 @@ async fn handle_accept_offer(
     cmd_weak: &mpsc::WeakSender<MuxCmd>,
     accept_tx: Option<&mpsc::Sender<WebRtcStream>>,
 ) -> Result<(MuxSession, String), RuntimeError> {
-    let offer = SdpOffer::from_sdp_string(offer_sdp)
+    let (offer_sdp, stats) = filter_remote_sdp(offer_sdp);
+    log_filter_stats("passive", stats);
+    let offer = SdpOffer::from_sdp_string(&offer_sdp)
         .map_err(|err| RuntimeError::Protocol(format!("invalid SDP offer: {err}")))?;
     let now = Instant::now();
     let mut rtc = Rtc::builder()
@@ -710,6 +828,7 @@ async fn handle_accept_offer(
         write_closed: false,
         write_close_sent: false,
         dead: false,
+        egress_denial_logged: false,
     };
     drain_rtc_outputs(&mut session, socket, local_addr, cmd_weak, accept_tx).await;
     Ok((session, answer_sdp))
@@ -723,6 +842,7 @@ impl WebRtcUpgradeEndpoint {
     pub async fn bind(
         bind_addr: SocketAddr,
     ) -> Result<(WebRtcUpgradeHandle, WebRtcUpgradeListener), RuntimeError> {
+        check_bind_addr(bind_addr)?;
         let socket = Arc::new(UdpSocket::bind(bind_addr).await?);
         let local_addr = socket.local_addr()?;
         let host_candidates = discover_concrete_addrs(local_addr);
@@ -1023,6 +1143,7 @@ impl WebRtcActiveDialer {
         F: FnOnce(String) -> Fut,
         Fut: Future<Output = Result<String, RuntimeError>>,
     {
+        check_bind_addr(bind_addr)?;
         let socket = Arc::new(UdpSocket::bind(bind_addr).await?);
         let local_addr = socket.local_addr()?;
         let host_candidates = discover_concrete_addrs(local_addr);
@@ -1038,16 +1159,20 @@ impl WebRtcActiveDialer {
         let (offer, pending): (SdpOffer, SdpPendingOffer) = changes.apply().ok_or_else(|| {
             RuntimeError::Protocol("failed to create WebRTC SDP offer".to_string())
         })?;
-        let _ = drain_initial_outputs(&mut rtc, &socket).await?;
+        let mut denial_logged = false;
+        let _ = drain_initial_outputs(&mut rtc, &socket, &mut denial_logged).await?;
         let offer_sdp = offer.to_sdp_string();
 
         let answer_sdp = exchange_sdp(offer_sdp).await?;
+        let (answer_sdp, stats) = filter_remote_sdp(&answer_sdp);
+        log_filter_stats("active", stats);
+        require_usable_candidate(stats)?;
         let answer = str0m::change::SdpAnswer::from_sdp_string(&answer_sdp)
             .map_err(|err| RuntimeError::Protocol(format!("invalid SDP answer: {err}")))?;
         rtc.sdp_api()
             .accept_answer(pending, answer)
             .map_err(|err| RuntimeError::Protocol(format!("accept_answer failed: {err}")))?;
-        let next_timeout = drain_initial_outputs(&mut rtc, &socket).await?;
+        let next_timeout = drain_initial_outputs(&mut rtc, &socket, &mut denial_logged).await?;
 
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
         let (open_tx, open_rx) = oneshot::channel();
@@ -1068,6 +1193,7 @@ impl WebRtcActiveDialer {
             write_closed: false,
             write_close_sent: false,
             dead: false,
+            egress_denial_logged: denial_logged,
         };
         let cmd_weak = cmd_tx.downgrade();
         tokio::spawn(async move {
@@ -1092,17 +1218,251 @@ impl WebRtcActiveDialer {
     }
 }
 
-async fn drain_initial_outputs(rtc: &mut Rtc, socket: &UdpSocket) -> Result<Instant, RuntimeError> {
+async fn drain_initial_outputs(
+    rtc: &mut Rtc,
+    socket: &UdpSocket,
+    denial_logged: &mut bool,
+) -> Result<Instant, RuntimeError> {
     loop {
         match rtc.poll_output() {
             Ok(Output::Timeout(next)) => return Ok(next),
             Ok(Output::Transmit(tx)) => {
-                let _ = socket.send_to(&tx.contents, tx.destination).await;
+                send_checked(socket, &tx, denial_logged).await;
             }
             Ok(Output::Event(_)) => {}
             Err(err) => {
                 return Err(RuntimeError::Protocol(format!("webrtc error: {err}")));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cand(addr: &str) -> String {
+        format!("a=candidate:1 1 UDP 2130706431 {addr} 5000 typ host\r\n")
+    }
+
+    fn sdp_with(candidates: &[String]) -> String {
+        let mut sdp = String::from("v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n");
+        for c in candidates {
+            sdp.push_str(c);
+        }
+        sdp.push_str("a=end-of-candidates\r\n");
+        sdp
+    }
+
+    #[test]
+    fn filter_keeps_local_and_private_udp_candidates() {
+        let lines = [
+            cand("192.168.1.5"),
+            cand("127.0.0.1"),
+            cand("fd00::5"),
+            cand("8.8.8.8"),
+        ];
+        let sdp = sdp_with(&lines);
+        let (out, stats) = filter_remote_sdp(&sdp);
+        assert_eq!(out, sdp);
+        assert_eq!(
+            stats,
+            FilterStats {
+                kept: 4,
+                dropped_blocked: 0,
+                dropped_other: 0
+            }
+        );
+    }
+
+    #[test]
+    fn filter_drops_blocked_unbracketed_and_mapped_addresses() {
+        for addr in [
+            "169.254.169.254",
+            "2001::1",
+            "fe80::1",
+            "224.0.0.1",
+            "64:ff9b::a9fe:a9fe",
+            "::ffff:169.254.169.254",
+        ] {
+            let (out, stats) = filter_remote_sdp(&sdp_with(&[cand(addr), cand("192.168.1.5")]));
+            assert_eq!(stats.dropped_blocked, 1, "{addr}");
+            assert_eq!(stats.kept, 1, "{addr}");
+            assert!(!out.contains(addr), "{addr} survived:\n{out}");
+            assert!(out.contains("192.168.1.5"));
+        }
+    }
+
+    #[test]
+    fn filter_drops_candidates_str0m_could_read_differently() {
+        let tab_foundation =
+            "a=candidate:1\t1\tudp\t1\t10.0.0.1 1 udp 2130706431 169.254.169.254 5000 typ host\r\n";
+        let double_space = "a=candidate:1  1 udp 2130706431 169.254.169.254 5000 typ host\r\n";
+        let lan = cand("192.168.1.5");
+        for line in [tab_foundation, double_space] {
+            let (out, stats) = filter_remote_sdp(&sdp_with(&[line.to_string(), lan.clone()]));
+            assert_eq!(stats.dropped_other, 1, "{line:?}");
+            assert_eq!(stats.kept, 1, "{line:?}");
+            assert!(
+                !out.contains("169.254.169.254"),
+                "{line:?} survived:\n{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_drops_mdns_tcp_and_malformed_candidates() {
+        let tcp = "a=candidate:2 1 tcp 1518280447 192.168.1.5 9 typ host tcptype passive\r\n";
+        let short = "a=candidate:3 1 udp 1\r\n";
+        let bracketed = cand("[2001:db8::1]");
+        let (out, stats) = filter_remote_sdp(&sdp_with(&[
+            cand("abcd.local"),
+            tcp.to_string(),
+            short.to_string(),
+            bracketed,
+        ]));
+        assert_eq!(stats.dropped_other, 4);
+        assert_eq!(stats.kept, 0);
+        assert!(!out.contains("a=candidate:"));
+        assert!(out.contains("a=end-of-candidates\r\n"));
+    }
+
+    #[test]
+    fn filter_matches_transport_case_insensitively_and_keeps_line_endings() {
+        let lf = "a=candidate:1 1 udp 1 10.0.0.2 5000 typ host\n";
+        let sdp = format!("v=0\n{lf}a=ice-lite\n");
+        let (out, stats) = filter_remote_sdp(&sdp);
+        assert_eq!(out, sdp);
+        assert_eq!(stats.kept, 1);
+    }
+
+    #[test]
+    fn answer_without_a_usable_candidate_is_refused_by_cause() {
+        let blocked = filter_remote_sdp(&sdp_with(&[cand("169.254.169.254")])).1;
+        match require_usable_candidate(blocked).expect_err("blocked") {
+            RuntimeError::Egress { reason, .. } => assert_eq!(reason, SkipReason::BlockedAddress),
+            other => panic!("expected Egress, got {other:?}"),
+        }
+        let mdns = filter_remote_sdp(&sdp_with(&[cand("abcd.local")])).1;
+        assert!(matches!(
+            require_usable_candidate(mdns),
+            Err(RuntimeError::Protocol(_))
+        ));
+        let mixed = filter_remote_sdp(&sdp_with(&[cand("169.254.169.254"), cand("10.0.0.2")])).1;
+        assert!(require_usable_candidate(mixed).is_ok());
+        let none = filter_remote_sdp(&sdp_with(&[])).1;
+        assert!(require_usable_candidate(none).is_ok());
+    }
+
+    #[test]
+    fn send_is_allowed_only_for_udp_to_unblocked_destinations() {
+        let blocked: SocketAddr = "169.254.169.254:3478".parse().expect("addr");
+        let public: SocketAddr = "8.8.8.8:3478".parse().expect("addr");
+        let lan: SocketAddr = "192.168.1.5:5000".parse().expect("addr");
+        assert!(!send_allowed(Protocol::Udp, blocked));
+        assert!(!send_allowed(Protocol::Tcp, public));
+        assert!(send_allowed(Protocol::Udp, lan));
+        assert!(send_allowed(
+            Protocol::Udp,
+            "[::1]:5000".parse().expect("addr")
+        ));
+    }
+
+    #[test]
+    fn receive_is_allowed_only_from_unblocked_sources() {
+        for blocked in [
+            "169.254.169.254:5000",
+            "[fe80::1]:5000",
+            "224.0.0.1:5000",
+            "[::ffff:169.254.169.254]:5000",
+        ] {
+            assert!(!source_allowed(blocked.parse().expect("addr")), "{blocked}");
+        }
+        for allowed in ["192.168.1.5:5000", "127.0.0.1:5000", "[fd00::5]:5000"] {
+            assert!(source_allowed(allowed.parse().expect("addr")), "{allowed}");
+        }
+    }
+
+    #[test]
+    fn local_candidate_discovery_never_returns_a_blocked_address() {
+        for unspecified in ["0.0.0.0:7000", "[::]:7000"] {
+            for addr in discover_concrete_addrs(unspecified.parse().expect("addr")) {
+                assert_ne!(
+                    classify_destination(addr.ip()),
+                    DestClass::Blocked,
+                    "{addr}"
+                );
+            }
+        }
+        for blocked in ["169.254.1.1:7000", "[fe80::1]:7000", "224.0.0.1:7000"] {
+            assert!(discover_concrete_addrs(blocked.parse().expect("addr")).is_empty());
+        }
+        assert_eq!(
+            discover_concrete_addrs("192.168.1.5:7000".parse().expect("addr")),
+            vec!["192.168.1.5:7000".parse::<SocketAddr>().expect("addr")]
+        );
+    }
+
+    #[test]
+    fn host_candidates_skip_blocked_addresses() {
+        let now = Instant::now();
+        let mut rtc = Rtc::builder()
+            .set_crypto_provider(Arc::new(str0m_rust_crypto::default_provider()))
+            .build(now);
+        let blocked: SocketAddr = "169.254.1.1:7000".parse().expect("addr");
+        let lan: SocketAddr = "192.168.1.5:7000".parse().expect("addr");
+        assert!(add_host_candidates(&mut rtc, &[blocked]).is_err());
+        assert!(add_host_candidates(&mut rtc, &[blocked, lan]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn blocked_transmit_from_unfiltered_answer_is_denied_and_logged() {
+        let now = Instant::now();
+        let local: SocketAddr = "127.0.0.1:9".parse().expect("addr");
+        let build = |lite: bool| {
+            let mut rtc = Rtc::builder()
+                .set_crypto_provider(Arc::new(str0m_rust_crypto::default_provider()))
+                .set_ice_lite(lite)
+                .build(now);
+            add_host_candidates(&mut rtc, &[local]).expect("host candidate");
+            rtc
+        };
+        let mut active = build(false);
+        let mut changes = active.sdp_api();
+        let _cid = changes.add_channel(WEBRTC_DATACHANNEL_LABEL.to_string());
+        let (offer, pending) = changes.apply().expect("offer");
+        let mut passive = build(true);
+        let answer = passive
+            .sdp_api()
+            .accept_offer(SdpOffer::from_sdp_string(&offer.to_sdp_string()).expect("offer parse"))
+            .expect("accept offer");
+        let rewritten: String = answer
+            .to_sdp_string()
+            .split_inclusive('\n')
+            .map(|l| l.replace("127.0.0.1", "169.254.169.254"))
+            .collect();
+        let answer = str0m::change::SdpAnswer::from_sdp_string(&rewritten).expect("answer parse");
+        active
+            .sdp_api()
+            .accept_answer(pending, answer)
+            .expect("accept answer");
+
+        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let mut denial_logged = false;
+        for _ in 0..20 {
+            let next = drain_initial_outputs(&mut active, &socket, &mut denial_logged)
+                .await
+                .expect("drain");
+            if denial_logged {
+                break;
+            }
+            active
+                .handle_input(Input::Timeout(next.max(now)))
+                .expect("timeout input");
+        }
+        assert!(
+            denial_logged,
+            "a datagram to the blocked candidate must be denied"
+        );
     }
 }
