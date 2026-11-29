@@ -41,6 +41,8 @@ use crate::provider::{DEFAULT_WRITE_TIMEOUT, IoPathStream, PathDialer, PathListe
 const HELPER_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(unix)]
+const MAX_HELPER_DIAL_BUDGET: Duration = Duration::from_secs(300);
+#[cfg(unix)]
 const MAX_HELPER_LINE_LEN: usize = 1024;
 #[cfg(unix)]
 const MAX_CONCURRENT_HELPER_ACCEPTS: usize = 64;
@@ -217,6 +219,39 @@ impl PathListener for OverlayListener {
     }
 }
 
+/// Resolves `target` (`host:port`, or a comma-separated list of socket address literals) once
+/// through the egress policy and returns the checked addresses to connect to. Every answer
+/// must pass the policy; a list is refused whole when one entry does not.
+async fn resolve_checked_overlay_target(target: &str) -> Result<Vec<SocketAddr>, RuntimeError> {
+    if target.contains(',') {
+        let literals = target
+            .split(',')
+            .map(str::parse::<SocketAddr>)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| {
+                RuntimeError::Protocol("overlay address list holds a non-literal entry".to_owned())
+            })?;
+        let mut checked = Vec::with_capacity(literals.len());
+        for addr in literals {
+            checked.extend(
+                super::egress::resolve_dial_target(&addr.ip().to_string(), addr.port()).await?,
+            );
+        }
+        return Ok(checked);
+    }
+    let (host, port) = target
+        .rsplit_once(':')
+        .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)))
+        .filter(|(host, _)| !host.is_empty())
+        .ok_or_else(|| {
+            RuntimeError::Protocol(format!(
+                "invalid overlay endpoint {}",
+                crate::redact::redact_hint(target)
+            ))
+        })?;
+    super::egress::resolve_dial_target(host, port).await
+}
+
 /// Dialer connecting to overlay host endpoints (`overlay://host:port` or `host:port`).
 #[derive(Debug, Clone)]
 pub struct OverlayDialer {
@@ -256,41 +291,6 @@ impl OverlayDialer {
 }
 
 impl OverlayDialer {
-    /// Resolves `target` (`host:port`, or a comma-separated list of socket address literals) once
-    /// through the egress policy and returns the checked addresses to connect to. Every answer
-    /// must pass the policy; a list is refused whole when one entry does not.
-    async fn resolve_checked_target(target: &str) -> Result<Vec<SocketAddr>, RuntimeError> {
-        if target.contains(',') {
-            let literals = target
-                .split(',')
-                .map(str::parse::<SocketAddr>)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| {
-                    RuntimeError::Protocol(
-                        "overlay address list holds a non-literal entry".to_owned(),
-                    )
-                })?;
-            let mut checked = Vec::with_capacity(literals.len());
-            for addr in literals {
-                checked.extend(
-                    super::egress::resolve_dial_target(&addr.ip().to_string(), addr.port()).await?,
-                );
-            }
-            return Ok(checked);
-        }
-        let (host, port) = target
-            .rsplit_once(':')
-            .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)))
-            .filter(|(host, _)| !host.is_empty())
-            .ok_or_else(|| {
-                RuntimeError::Protocol(format!(
-                    "invalid overlay endpoint {}",
-                    crate::redact::redact_hint(target)
-                ))
-            })?;
-        super::egress::resolve_dial_target(host, port).await
-    }
-
     /// Connects to the first reachable address of `addrs`, which the egress policy checked. The
     /// connect deadline is shared: each attempt gets an equal share of the time left.
     async fn connect_checked_list(&self, addrs: &[SocketAddr]) -> Result<TcpStream, RuntimeError> {
@@ -317,7 +317,7 @@ impl PathDialer for OverlayDialer {
 
     async fn dial(&self, endpoint: &str) -> Result<Box<dyn PathStream>, RuntimeError> {
         let target = endpoint.strip_prefix("overlay://").unwrap_or(endpoint);
-        let addrs = Self::resolve_checked_target(target).await?;
+        let addrs = resolve_checked_overlay_target(target).await?;
         let stream = self.connect_checked_list(&addrs).await?;
         let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
         let _ = stream.set_nodelay(true);
@@ -478,6 +478,7 @@ impl PathListener for OverlayHelperListener {
 pub struct OverlayHelperDialer {
     socket_path: PathBuf,
     write_timeout: Duration,
+    connect_timeout: Duration,
 }
 
 #[cfg(unix)]
@@ -488,33 +489,38 @@ impl OverlayHelperDialer {
         Self {
             socket_path: socket_path.as_ref().to_path_buf(),
             write_timeout: DEFAULT_WRITE_TIMEOUT,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
         }
     }
-}
 
-#[cfg(unix)]
-#[async_trait]
-impl PathDialer for OverlayHelperDialer {
-    fn provider_id(&self) -> ProviderId {
-        ProviderId::Overlay
+    /// Sets the shared budget (default 10 s), floored at 5 s and clamped to 300 s.
+    #[must_use]
+    pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout.min(MAX_HELPER_DIAL_BUDGET);
+        self
     }
 
-    async fn dial(&self, endpoint: &str) -> Result<Box<dyn PathStream>, RuntimeError> {
-        let target = endpoint
-            .strip_prefix("overlay-helper://")
-            .unwrap_or(endpoint);
+    /// Asks the helper to dial one checked socket address literal.
+    async fn dial_one(
+        &self,
+        addr: SocketAddr,
+        budget: Duration,
+    ) -> Result<Box<dyn PathStream>, RuntimeError> {
         let mut stream = UnixStream::connect(&self.socket_path).await?;
         let req = serde_json::json!({
             "op": "dial",
-            "target": target,
+            "target": addr.to_string(),
         })
         .to_string();
         let line = format!("{req}\n");
-        timeout(self.write_timeout, stream.write_all(line.as_bytes()))
-            .await
-            .map_err(|_| RuntimeError::Timeout("overlay helper dial write timed out"))??;
+        timeout(
+            self.write_timeout.min(budget),
+            stream.write_all(line.as_bytes()),
+        )
+        .await
+        .map_err(|_| RuntimeError::Timeout("overlay helper dial write timed out"))??;
 
-        let reply_bytes = read_line_bounded(&mut stream, HELPER_CONTROL_TIMEOUT).await?;
+        let reply_bytes = read_line_bounded(&mut stream, budget).await?;
         let reply: HelperControlMsg = serde_json::from_slice(&reply_bytes).map_err(|err| {
             RuntimeError::Protocol(format!("invalid overlay helper reply: {err}"))
         })?;
@@ -528,9 +534,37 @@ impl PathDialer for OverlayHelperDialer {
 
         Ok(Box::new(IoPathStream::new(
             ProviderId::Overlay,
-            None,
+            Some(addr.ip()),
             self.write_timeout,
             stream,
         )))
+    }
+}
+
+#[cfg(unix)]
+#[async_trait]
+impl PathDialer for OverlayHelperDialer {
+    fn provider_id(&self) -> ProviderId {
+        ProviderId::Overlay
+    }
+
+    async fn dial(&self, endpoint: &str) -> Result<Box<dyn PathStream>, RuntimeError> {
+        let target = endpoint
+            .strip_prefix("overlay-helper://")
+            .or_else(|| endpoint.strip_prefix("overlay://"))
+            .unwrap_or(endpoint);
+        let addrs = resolve_checked_overlay_target(target).await?;
+        let deadline = Instant::now() + HELPER_CONTROL_TIMEOUT.max(self.connect_timeout);
+        let mut last = RuntimeError::Timeout("overlay helper dial timed out");
+        for (i, addr) in addrs.iter().enumerate() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let share = remaining / u32::try_from(addrs.len() - i).unwrap_or(1);
+            match timeout(share, self.dial_one(*addr, share)).await {
+                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Err(err)) => last = err,
+                Err(_) => last = RuntimeError::Timeout("overlay helper dial timed out"),
+            }
+        }
+        Err(last)
     }
 }
