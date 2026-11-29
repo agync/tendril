@@ -1,5 +1,6 @@
 //! Node.js N-API native addon over `tendril-core` and `tendril-runtime`.
 
+pub mod meeting;
 pub mod route_set;
 
 use std::collections::HashMap;
@@ -9,6 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use meeting::{
+    MeetingEventInfo, MeetingOpenOptions, MeetingPairOptionsInput, MeetingState, OpenedMeeting,
+    PairMeetingResult,
+};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use serde::Deserialize;
@@ -1541,6 +1546,7 @@ pub struct Endpoint {
     access: RosterAccess,
     announce: Arc<AnnouncerSlot>,
     p2p_v2_sync: Arc<P2pV2RosterSync>,
+    meetings: MeetingState,
 }
 
 impl Drop for Endpoint {
@@ -1946,6 +1952,7 @@ impl Endpoint {
                     lookup_v2_mailbox_secret_for_target(&lock_roster(&p2p_v2_roster), pid).ok()
                 },
             ))),
+            meetings: MeetingState::new(),
         })
     }
 
@@ -3488,8 +3495,49 @@ impl Endpoint {
         }
     }
 
+    /// Opens a meeting on `relay_url`. `cancel_id` is the switch `index.js` registered for an
+    /// `AbortSignal`.
+    #[napi(js_name = "openMeeting")]
+    pub async fn open_meeting(
+        &self,
+        relay_url: String,
+        options: Option<MeetingOpenOptions>,
+        cancel_id: Option<f64>,
+    ) -> Result<OpenedMeeting> {
+        self.open_meeting_impl(relay_url, options, cancel_id).await
+    }
+
+    #[napi(js_name = "waitMeeting")]
+    pub async fn wait_meeting(
+        &self,
+        meeting_id: String,
+        timeout_ms: Option<f64>,
+        cancel_id: Option<f64>,
+    ) -> Result<MeetingEventInfo> {
+        self.wait_meeting_impl(meeting_id, timeout_ms, cancel_id)
+            .await
+    }
+
+    #[napi(js_name = "closeMeeting")]
+    pub async fn close_meeting(&self, meeting_id: String) -> Result<()> {
+        self.close_meeting_impl(meeting_id).await
+    }
+
+    #[napi(js_name = "pairMeeting")]
+    pub async fn pair_meeting(
+        &self,
+        relay_url: String,
+        code: String,
+        options: Option<MeetingPairOptionsInput>,
+        cancel_id: Option<f64>,
+    ) -> Result<PairMeetingResult> {
+        self.pair_meeting_impl(relay_url, code, options, cancel_id)
+            .await
+    }
+
     #[napi]
     pub fn close(&self) {
+        self.meetings.close();
         self.p2p_v2_sync.stop_all();
         self.announce.stop();
         self.router.close();

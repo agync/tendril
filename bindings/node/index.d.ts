@@ -71,6 +71,94 @@ export interface ClosedEvent {
   refusal: "revoked" | "pending" | "other" | null;
 }
 
+/**
+ * The error of a meeting call. `code` is the stable machine code: `pairing_code_invalid`,
+ * `invalid_pairing_uri`, `meeting_not_found`, `meeting_relay_unsupported`,
+ * `meeting_quota_exhausted`, `meeting_relay_full`, `meeting_relay_error`,
+ * `meeting_admission_required`, `meeting_displaced`, `meeting_decoy_cap`, `meeting_code_spent`,
+ * `timeout` (a `waitMeeting` that saw no event), `closed` (the endpoint closed) or a transport
+ * code such as `rate_limited`. An aborted call rejects with the signal's reason instead.
+ */
+export interface MeetingError extends Error {
+  code: string;
+}
+
+/** Options of `Endpoint.openMeeting`. */
+export interface MeetingOpenOptions {
+  /** The host the relay proves, when it differs from the URL host. It is the salt host. */
+  expectedHost?: string | null;
+  /** Code lifetime, 1 to 900 seconds. Defaults to 900. */
+  ttlSecs?: number | null;
+  /** A dedicated 32-byte issuer seed. The endpoint identity key signs tickets when absent. */
+  issuerSeed?: Buffer | null;
+  /** Refuse a relay that admits `register` without a ticket. */
+  requireRelayAdmission?: boolean | null;
+  /** Aborting drops the call and releases the meeting it had started. */
+  signal?: AbortSignal;
+}
+
+/** A meeting whose every epoch is registered. Show `code` to the person who joins. */
+export interface OpenedMeeting {
+  meetingId: string;
+  code: string;
+  issuedAt: number;
+  expiresAt: number;
+  epochs: number[];
+  /** `ticket` when every registration presented a ticket, `open` when the relay did not ask. */
+  admission: "ticket" | "open";
+}
+
+export type MeetingFailureReason =
+  | "relay_unsupported"
+  | "quota_exhausted"
+  | "relay_full"
+  | "relay_error"
+  | "admission_required"
+  | "displaced"
+  | "decoy_cap"
+  | "code_spent";
+
+/**
+ * The next event of a meeting. `paired` carries the new device and the SAS to compare: the entry
+ * is recorded `pending` and `confirmPeer` needs the SAS. `failed` and `expired` end the meeting.
+ */
+export type MeetingEvent =
+  | { event: "paired"; peerId: string; sas: string }
+  | { event: "failed"; reason: MeetingFailureReason }
+  | { event: "expired" };
+
+/** Options of `Endpoint.pairMeeting`. Relay admission follows `configureTransportsJson`. */
+export interface PairMeetingOptions {
+  expectedHost?: string | null;
+  name?: string | null;
+  kind?: string | null;
+  allowInsecureWs?: boolean | null;
+  timeoutMs?: number | null;
+  signal?: AbortSignal;
+}
+
+/** A recorded meeting pairing. `state` is `active` for a host already confirmed under the same keys. */
+export interface PairMeetingResult {
+  hostId: string;
+  hostDeviceId: string;
+  sas: string;
+  state: "pending" | "active";
+}
+
+/**
+ * The mailbox public key of `epoch` for a typed meeting `code` and a bare relay host. A
+ * diagnostic and vector helper: it returns the public key only, and runs one 19 MiB Argon2id off
+ * the event loop.
+ */
+export function meetingMailboxPub(code: string, relayHost: string, epoch: number): Promise<Buffer>;
+
+/** `meetingMailboxPub` for a `ws://` or `wss://` relay URL: the salt host is the URL host. */
+export function meetingMailboxPubForUrl(
+  code: string,
+  relayUrl: string,
+  epoch: number
+): Promise<Buffer>;
+
 export class Endpoint {
   constructor(stateDir?: string | null, hostId?: string | null);
   infoJson(): string;
@@ -197,6 +285,32 @@ export class Endpoint {
     pinnedHostJson?: string | null
   ): Promise<string>;
   pairV2Accept(timeoutMs?: number | null): Promise<string>;
+  /**
+   * Issues a typed meeting code and registers its mailbox on the relay at `relayUrl`. Resolves
+   * only after the relay admitted every epoch. Rejects with `meeting_relay_unsupported` when the
+   * relay does not accept delegated tickets for this issuer.
+   */
+  openMeeting(relayUrl: string, options?: MeetingOpenOptions | null): Promise<OpenedMeeting>;
+  /**
+   * Waits for the next event of a meeting. Rejects with code `timeout` when none arrives, and
+   * with `meeting_not_found` for an unknown meeting or one whose terminal event was read.
+   */
+  waitMeeting(
+    meetingId: string,
+    timeoutMs?: number | null,
+    options?: { signal?: AbortSignal }
+  ): Promise<MeetingEvent>;
+  /** Releases a meeting at once. An unknown meeting is a no-op. */
+  closeMeeting(meetingId: string): Promise<void>;
+  /**
+   * Pairs with the host of a meeting `code` over the relay at `relayUrl`. The host is recorded
+   * `pending` and no route is saved.
+   */
+  pairMeeting(
+    relayUrl: string,
+    code: string,
+    options?: PairMeetingOptions | null
+  ): Promise<PairMeetingResult>;
   /** An empty or null `endpoint` dials the target's stored routes. */
   connectV2(
     endpoint: string | null | undefined,

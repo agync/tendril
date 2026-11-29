@@ -62,6 +62,25 @@ A Wire v1 `connect` resolves before the refusal arrives. Its `pollEvent` then re
 
 On the host, `revokePeer(peerId)` records a notice per the refusal policy and `revokePeer(peerId, false)` revokes silently. `setRefusalPolicy(pending, revokedNoticeTtlSecs)` sets the policy (a TTL of `0` records no notice) and `clearRefusalNotice(peerId)` drops a notice while the peer stays revoked.
 
+## Meetings
+
+A meeting pairs two devices from a short typed code (`TND-XXXX-XXXX-XXXX`) over a relay that accepts delegated meeting tickets, with no QR code or URI. The host shows the code, the other device types it, and both compare the SAS before `confirmPeer`.
+
+```js
+const opened = await host.openMeeting("wss://relay.example.com/v1/relay", { ttlSecs: 300 });
+console.log(opened.code); // show it; the host never reveals it before every epoch registered
+
+// On the other device:
+const paired = await client.pairMeeting("wss://relay.example.com/v1/relay", typedCode);
+
+const event = await host.waitMeeting(opened.meetingId, 60000); // { event: "paired", peerId, sas }
+host.confirmPeer(event.peerId, event.sas); // a meeting claim needs the SAS: no bypass
+```
+
+`openMeeting` options are `expectedHost`, `ttlSecs` (1 to 900), `issuerSeed` (a 32-byte `Buffer` when the relay allowlists a dedicated issuer key instead of the endpoint identity) and `requireRelayAdmission`. `pairMeeting` options are `expectedHost`, `name`, `kind`, `allowInsecureWs` and `timeoutMs`; relay admission follows `configureTransportsJson`. A `waitMeeting` that sees no event rejects with `code` `timeout`.
+
+`openMeeting`, `waitMeeting` and `pairMeeting` take a `signal` (`AbortSignal`). Aborting drops the Rust future, so an aborted `openMeeting` releases the meeting it had started. Every failure carries a stable `code` (`pairing_code_invalid`, `invalid_pairing_uri`, `meeting_not_found`, `meeting_relay_unsupported`, `meeting_quota_exhausted`, ...). `meetingMailboxPub(code, relayHost, epoch)` and `meetingMailboxPubForUrl(code, relayUrl, epoch)` are diagnostic helpers that return the mailbox public key and nothing secret.
+
 ## P2P sockets
 
 A P2P endpoint probes the local router for a port mapping and binds its QUIC UDP sockets on every interface. Turn the probe off or pin the bind addresses in the transport configuration:

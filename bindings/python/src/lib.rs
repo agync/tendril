@@ -1,5 +1,6 @@
 //! Python PyO3 bindings over `tendril-core` and `tendril-runtime` with GIL release.
 
+mod meeting;
 mod route_set;
 
 use std::collections::HashMap;
@@ -9,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use meeting::{MeetingError, MeetingState, OpenArgs, PairArgs};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -1414,6 +1416,7 @@ struct Endpoint {
     access: RosterAccess,
     announce: Arc<AnnouncerSlot>,
     p2p_v2_sync: Arc<P2pV2RosterSync>,
+    meetings: MeetingState,
 }
 
 impl Drop for Endpoint {
@@ -1826,6 +1829,7 @@ impl Endpoint {
                         lookup_v2_mailbox_secret_for_target(&lock_roster(&p2p_v2_roster), pid).ok()
                     },
                 ))),
+                meetings: MeetingState::new(),
             })
         })
     }
@@ -3817,7 +3821,83 @@ impl Endpoint {
         self.accepted_session(py, SessionBackend::V2(Arc::new(driver.into_concurrent())))
     }
 
+    /// Issues a typed meeting code and registers its mailbox on the relay at `relay_url`. Returns
+    /// a dict `meeting_id`, `code`, `issued_at`, `expires_at`, `epochs` and `admission`
+    /// (`"ticket"` or `"open"`) only after the relay admitted every epoch. Blocks with the GIL
+    /// released; a signal such as Ctrl-C drops the call and releases the meeting it had started.
+    /// `issuer_seed` is a dedicated 32-byte issuer seed (the endpoint identity signs otherwise).
+    #[pyo3(signature = (relay_url, *, expected_host=None, ttl_secs=None, issuer_seed=None, require_relay_admission=false))]
+    fn open_meeting<'py>(
+        &self,
+        py: Python<'py>,
+        relay_url: &str,
+        expected_host: Option<&str>,
+        ttl_secs: Option<u64>,
+        issuer_seed: Option<&[u8]>,
+        require_relay_admission: bool,
+    ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        self.open_meeting_impl(
+            py,
+            relay_url.to_owned(),
+            OpenArgs {
+                expected_host: expected_host.map(ToOwned::to_owned),
+                ttl_secs,
+                issuer_seed: issuer_seed.map(<[u8]>::to_vec),
+                require_relay_admission,
+            },
+        )
+    }
+
+    /// Waits for the next event of a meeting: `{"event": "paired", "peer_id", "sas"}`,
+    /// `{"event": "failed", "reason"}` or `{"event": "expired"}`. Raises `MeetingError` with code
+    /// `timeout` when none arrives and `meeting_not_found` for an unknown meeting.
+    #[pyo3(signature = (meeting_id, timeout_ms=5000))]
+    fn wait_meeting<'py>(
+        &self,
+        py: Python<'py>,
+        meeting_id: &str,
+        timeout_ms: u64,
+    ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        self.wait_meeting_impl(py, meeting_id, timeout_ms)
+    }
+
+    /// Releases a meeting at once. An unknown meeting is a no-op.
+    fn close_meeting(&self, py: Python<'_>, meeting_id: &str) -> PyResult<()> {
+        self.close_meeting_impl(py, meeting_id)
+    }
+
+    /// Pairs with the host of a meeting `code` over the relay at `relay_url`. Returns a dict
+    /// `host_id`, `host_device_id`, `sas` and `state` (`"pending"`, or `"active"` for a host
+    /// already confirmed under the same keys). No route is saved. Blocks with the GIL released.
+    #[pyo3(signature = (relay_url, code, *, expected_host=None, name=None, kind=None, allow_insecure_ws=false, timeout_ms=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn pair_meeting<'py>(
+        &self,
+        py: Python<'py>,
+        relay_url: &str,
+        code: &str,
+        expected_host: Option<&str>,
+        name: Option<&str>,
+        kind: Option<&str>,
+        allow_insecure_ws: bool,
+        timeout_ms: Option<u64>,
+    ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        self.pair_meeting_impl(
+            py,
+            relay_url.to_owned(),
+            code,
+            PairArgs {
+                expected_host: expected_host.map(ToOwned::to_owned),
+                name: name.map(ToOwned::to_owned),
+                kind: kind.map(ToOwned::to_owned),
+                allow_insecure_ws,
+                timeout_ms,
+            },
+        )
+    }
+
     fn close(&self, py: Python<'_>) {
+        self.meetings.close();
         self.p2p_v2_sync.stop_all();
         let router = Arc::clone(&self.router);
         let rt = Arc::clone(&self.rt);
@@ -4318,10 +4398,16 @@ fn _tendril(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(verify_grant_json, m)?)?;
     m.add_function(wrap_pyfunction!(route_set::verify_route_set, m)?)?;
     m.add_function(wrap_pyfunction!(verify_wake_tag, m)?)?;
+    m.add_function(wrap_pyfunction!(meeting::meeting_mailbox_pub, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        meeting::meeting_mailbox_pub_for_url_py,
+        m
+    )?)?;
     m.add_class::<Endpoint>()?;
     m.add_class::<Session>()?;
     m.add_class::<Group>()?;
     m.add("RefusedError", m.py().get_type::<RefusedError>())?;
+    m.add("MeetingError", m.py().get_type::<MeetingError>())?;
     Ok(())
 }
 

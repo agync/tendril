@@ -741,7 +741,9 @@ async function openRelayHandshake({
       throw new Error("missing relay dial response");
     }
     if (reply.op === "error") {
-      throw new Error(`relay error: ${reply.code}`);
+      const err = new Error(`relay error: ${reply.code}`);
+      err.relayCode = reply.code;
+      throw err;
     }
     if (reply.op !== "ready" || reply.conn_id !== connId) {
       throw new Error(`unexpected relay ready frame: ${JSON.stringify(reply)}`);
@@ -885,6 +887,37 @@ export async function dialRelayStream({
       relayAuthSecret.fill(0);
     }
   }
+}
+
+/**
+ * Dials the meeting mailbox `mailboxPub` (32 bytes) on a `/v1/relay` URL. A meeting dial carries
+ * no `init_frame` (ADR 0006): the first protocol bytes follow `ready`. A relay that holds no such
+ * mailbox rejects with an `Error` whose `relayCode` is `offline`.
+ */
+export async function dialMeetingStream({
+  relayUrl,
+  mailboxPub,
+  expectedHost = null,
+  allowInsecureWs = false,
+  relayAuthTicket = null,
+  relayAuthSecret = null,
+  timeoutMs = 15000,
+  signal = null,
+}) {
+  if (!(mailboxPub instanceof Uint8Array) || mailboxPub.length !== 32) {
+    throw new TypeError("mailboxPub must be a 32-byte Uint8Array");
+  }
+  return dialRelayStream({
+    relayUrl,
+    targetPub: encodeB64url(mailboxPub),
+    expectedHost,
+    allowInsecureWs,
+    relayAuthTicket,
+    relayAuthSecret,
+    initFrame: null,
+    timeoutMs,
+    signal,
+  });
 }
 
 export async function dialRelayV2Stream({
