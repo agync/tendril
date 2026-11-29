@@ -54,3 +54,4 @@ Entries from November 2026.
 - [Add delegated meeting tickets to the native and Workers relays](29-add-delegated-meeting-tickets-to-the.md)
 - [Add the MeetingBook host state machine with sas_required meeting pairing](29-add-the-meetingbook-host-state-machine.md)
 - [Add meeting host and client to the runtime and CLI](29-add-meeting-host-and-client-to.md)
+- [Add meeting bindings for Node, Python and the browser](29-add-meeting-bindings-for-node-python.md)

@@ -1,6 +1,7 @@
 import initWasm, {
   WasmGroupBook,
   WasmIdentity,
+  WasmMeetingPairInitiator,
   WasmPairInitiator,
   WasmPathPlanner,
   WasmRoster,
@@ -16,10 +17,14 @@ import initWasm, {
   device_id,
   fingerprint_device,
   fingerprint_host,
+  meeting_dial_plan_json,
+  meeting_mailbox_pub_for_host_bytes,
+  meeting_mailbox_pub_for_url_bytes,
   pairing_sas,
   parse_pairing_uri_json,
   relay_auth_origin_allowed,
   v2_epoch_within_skew,
+  validate_meeting_relay_url,
   verify_grant_json,
   verify_rotation_chain_json,
 } from "../pkg/tendril_wasm.js";
@@ -29,6 +34,7 @@ import {
   MAX_RELAY_FRAME_LEN,
   RelayStream,
   dialBrokerStream,
+  dialMeetingStream,
   dialRelayStream,
   dialRelayV2Stream,
   isLoopbackHost,
@@ -67,6 +73,7 @@ export {
   WtStream,
   createIndexedDbVault,
   dialBrokerStream,
+  dialMeetingStream,
   dialRelayStream,
   dialRelayV2Stream,
   dialWtStream,
@@ -257,6 +264,15 @@ async function dialWebStream({
     timeoutMs,
     signal,
   });
+}
+
+/** `remainingBudgetMs` for a meeting pairing: a spent budget is a `timeout`. */
+function meetingBudgetMs(deadlineMs, label) {
+  const remaining = Math.ceil(deadlineMs - performance.now());
+  if (remaining <= 0) {
+    throw codedError("timeout", label);
+  }
+  return remaining;
 }
 
 function remainingBudgetMs(deadlineMs, label) {
@@ -732,6 +748,128 @@ export async function computeCodeMacWorker(code, handshakeHash, { timeoutMs = 15
       finish(err);
     }
   });
+}
+
+/**
+ * Derives a meeting mailbox key through the wasm core, in a Web Worker when the page can build
+ * one so the 19 MiB Argon2id leaves the main thread. `kind` is `host` (a bare relay host) or
+ * `url`. `code` is a string or a UTF-8 `Uint8Array`: a `Uint8Array` is copied, never
+ * transferred, and the caller's view is zeroed.
+ *
+ * A Worker that cannot be built, errors out, or answers with a failure that carries no core code
+ * (a broken worker, not a refusal of the input) falls back to the calling thread. A core refusal
+ * (`pairing_code_invalid`, `invalid_pairing_uri`), an aborted `signal` and a spent `timeoutMs`
+ * terminate the Worker and reject.
+ */
+async function deriveMeetingMailbox(
+  kind,
+  code,
+  target,
+  epoch,
+  { signal = null, timeoutMs = 15000 } = {}
+) {
+  await initTendril();
+  const backup = code instanceof Uint8Array ? new Uint8Array(code) : encoder.encode(String(code));
+  if (code instanceof Uint8Array) {
+    code.fill(0);
+  }
+  const inline = () => {
+    const text = new TextDecoder().decode(backup);
+    return kind === "url"
+      ? meeting_mailbox_pub_for_url_bytes(text, String(target), epoch)
+      : meeting_mailbox_pub_for_host_bytes(text, String(target), epoch);
+  };
+  try {
+    if (signal?.aborted) {
+      throw makeAbortError(signal);
+    }
+    let worker = null;
+    if (typeof Worker === "function") {
+      try {
+        worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+      } catch {
+        worker = null;
+      }
+    }
+    if (worker === null) {
+      return inline();
+    }
+    try {
+      return await new Promise((resolve, reject) => {
+        let timer = null;
+        const onAbort = () => finish(makeAbortError(signal));
+        const finish = (err, val) => {
+          if (timer !== null) {
+            clearTimeout(timer);
+          }
+          signal?.removeEventListener("abort", onAbort);
+          worker.terminate();
+          if (err) {
+            reject(err);
+          } else {
+            resolve(val);
+          }
+        };
+        const broken = (message) => {
+          const err = new Error(message);
+          err.workerFailure = true;
+          finish(err);
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+          timer = setTimeout(
+            () => finish(codedError("timeout", "meeting mailbox derivation timed out")),
+            timeoutMs
+          );
+        }
+        worker.addEventListener("message", (ev) => {
+          const data = ev.data ?? {};
+          if (data.ok) {
+            finish(null, new Uint8Array(data.mac));
+          } else if (typeof data.errorCode === "string") {
+            finish(codedError(data.errorCode, data.error ?? "worker failed"));
+          } else {
+            broken(data.error ?? "worker failed");
+          }
+        });
+        worker.addEventListener("error", (ev) => broken(ev?.message || "worker error"));
+        worker.addEventListener("messageerror", () =>
+          broken("worker message deserialization failed")
+        );
+        try {
+          const sent = new Uint8Array(backup);
+          worker.postMessage(
+            { id: 1, op: "meeting_mailbox_pub", kind, target: String(target), epoch, codeBytes: sent },
+            [sent.buffer]
+          );
+        } catch (err) {
+          broken(errorText(err));
+        }
+      });
+    } catch (err) {
+      if (err?.workerFailure !== true) {
+        throw err;
+      }
+      return inline();
+    }
+  } finally {
+    backup.fill(0);
+  }
+}
+
+/**
+ * The public mailbox key of `epoch` for a typed meeting `code` and a bare relay host. A
+ * diagnostic and vector helper: it returns the public key only, never the meeting key, and runs
+ * one 19 MiB Argon2id in a Worker when the page has one. Rejects with a coded error
+ * (`pairing_code_invalid`, `invalid_pairing_uri`).
+ */
+export async function meetingMailboxPub(code, relayHost, epoch) {
+  return deriveMeetingMailbox("host", code, relayHost, epoch);
+}
+
+/** `meetingMailboxPub` for a `ws://` or `wss://` relay URL: the salt host is the URL's host. */
+export async function meetingMailboxPubForUrl(code, relayUrl, epoch) {
+  return deriveMeetingMailbox("url", code, relayUrl, epoch);
 }
 
 export async function benchmarkArgon2(runs = 3, { useWorker = false } = {}) {
@@ -2264,6 +2402,187 @@ export class TendrilWebClient {
         try {
           await stream.close();
         } catch {}
+      }
+    }
+  }
+
+  /**
+   * Pairs with the host of a typed meeting code over the relay at `relayUrl` (ADR 0006). The
+   * relay URL and code are checked before any Argon2id derivation or dial. The client dials the
+   * current epoch's mailbox and the neighbouring one only when the relay answers `offline`, then
+   * runs the Wire v2 PAKE on that stream. The host is recorded as an unconfirmed claim whose
+   * confirmation needs the SAS, and no route is saved. Resolves
+   * `{ host_id, host_device_id, sas, state }`; throws `TendrilAttemptError` with a stable `code`
+   * (`pairing_code_invalid`, `invalid_pairing_uri`, `meeting_not_found`, ...). Aborting `signal`
+   * closes the socket and rejects with the signal's reason.
+   */
+  async pairMeeting(options = {}) {
+    return this.#withHold(() => this.#pairMeeting(options));
+  }
+
+  async #pairMeeting({
+    relayUrl,
+    code,
+    expectedHost = null,
+    name = "web-device",
+    kind = "web",
+    relayAuthTicket = null,
+    relayAuthSecret = null,
+    relayAuthOrigins = null,
+    allowInsecureWs = false,
+    timeoutMs = 15000,
+    signal = null,
+  } = {}) {
+    const secretMaster = copySecret(relayAuthSecret);
+    let codeBytes = null;
+    let initiator = null;
+    let stream = null;
+    let committed = false;
+    let creds = null;
+    const onAbort = () => {
+      if (stream) {
+        void Promise.resolve(stream.close()).catch(() => {});
+      }
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const checkAbort = () => {
+      if (signal?.aborted) {
+        throw makeAbortError(signal);
+      }
+    };
+    try {
+      checkAbort();
+      if (typeof relayUrl !== "string" || relayUrl === "") {
+        throw new TypeError("relayUrl is required");
+      }
+      if (code instanceof Uint8Array) {
+        codeBytes = new Uint8Array(code);
+        code.fill(0);
+      } else if (typeof code === "string" && code !== "") {
+        codeBytes = encoder.encode(code);
+      } else {
+        throw new TypeError("code is required");
+      }
+      const origins = normalizeOrigins(relayAuthOrigins);
+      validate_meeting_relay_url(relayUrl, allowInsecureWs);
+      try {
+        validateRelayWsUrl(relayUrl, allowInsecureWs);
+      } catch (err) {
+        throw codedError("invalid_pairing_uri", errorText(err));
+      }
+      initiator = await this.#withRoster(
+        () =>
+          WasmMeetingPairInitiator.new_bytes(
+            this.#identity,
+            name,
+            kind,
+            new Uint8Array(codeBytes)
+          ),
+        { readOnly: true }
+      );
+      const deadlineMs = performance.now() + timeoutMs;
+      const plan = JSON.parse(meeting_dial_plan_json(nowUnixSecs()));
+      const epochs = plan.second === null ? [plan.first] : [plan.first, plan.second];
+      creds = relayCredsFor(relayUrl, relayUrl, origins, relayAuthTicket, secretMaster);
+      const saltHost = expectedHost ? ["host", expectedHost] : ["url", relayUrl];
+      for (const epoch of epochs) {
+        const mailboxPub = await deriveMeetingMailbox(
+          saltHost[0],
+          new Uint8Array(codeBytes),
+          saltHost[1],
+          epoch,
+          {
+            signal,
+            timeoutMs: meetingBudgetMs(deadlineMs, "meeting pairing timed out deriving the mailbox"),
+          }
+        );
+        checkAbort();
+        this.#ensureOpen();
+        try {
+          stream = await dialMeetingStream({
+            relayUrl,
+            mailboxPub,
+            expectedHost,
+            allowInsecureWs,
+            relayAuthTicket: creds.relayAuthTicket,
+            relayAuthSecret: copySecret(creds.relayAuthSecret ?? null),
+            timeoutMs: meetingBudgetMs(deadlineMs, "meeting pairing timed out connecting to the relay"),
+            signal,
+          });
+          break;
+        } catch (err) {
+          stream = null;
+          if (err?.relayCode !== "offline") {
+            throw err;
+          }
+        }
+      }
+      if (!stream) {
+        throw codedError("meeting_not_found", "no meeting is registered for this code");
+      }
+      this.#ensureOpen();
+      await sendProtocolBytes(stream, initiator.start());
+      committed = true;
+      while (true) {
+        const frame = await stream.recv(
+          meetingBudgetMs(deadlineMs, "meeting pairing timed out waiting for the host")
+        );
+        this.#ensureOpen();
+        checkAbort();
+        if (frame.status === "would_block") {
+          throw codedError("timeout", "meeting pairing timed out waiting for the host");
+        }
+        if (frame.status === "eof") {
+          throw codedError("transport_closed", "meeting pairing stream closed before completion");
+        }
+        const step = await this.#withRoster(async (tx) => {
+          const res = JSON.parse(initiator.feed_bytes(frame.bytes, this.#roster));
+          if (res.outcome && res.outcome.status !== "rejected") {
+            await tx.persist();
+          }
+          return res;
+        });
+        if (step.write_b64) {
+          await sendProtocolBytes(stream, b64urlDecode(step.write_b64));
+        }
+        if (step.outcome) {
+          if (step.outcome.status === "rejected") {
+            throw codedError("pairing_rejected", `meeting pairing rejected: ${step.outcome.error}`);
+          }
+          return {
+            host_id: step.outcome.host_id,
+            host_device_id: step.outcome.host_device_id,
+            sas: step.outcome.sas,
+            state: step.outcome.status,
+          };
+        }
+      }
+    } catch (err) {
+      const failure = signal?.aborted ? makeAbortError(signal) : candidateError(err, creds);
+      if (!failure.code && failure.relayCode) {
+        failure.code = failure.relayCode;
+      }
+      if (!failure.code && /timed out/i.test(failure.message)) {
+        failure.code = "timeout";
+      }
+      throw attemptError(failure, { committed });
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+      if (initiator) {
+        initiator.free();
+      }
+      if (stream) {
+        try {
+          await stream.close();
+        } catch {}
+      }
+      for (const buf of [codeBytes, secretMaster, creds?.relayAuthSecret]) {
+        if (buf instanceof Uint8Array) {
+          buf.fill(0);
+        }
+      }
+      if (relayAuthSecret instanceof Uint8Array) {
+        relayAuthSecret.fill(0);
       }
     }
   }

@@ -48,6 +48,23 @@ A Wire v1 connect returns before the refusal arrives. Its `poll_event` then repo
 
 On the host, `revoke_peer(peer_id)` records a notice per the refusal policy and `revoke_peer(peer_id, notify=False)` revokes silently. `set_refusal_policy(pending=True, revoked_notice_ttl_secs=2592000)` sets the policy (a TTL of `0` records no notice) and `clear_refusal_notice(peer_id)` drops a notice while the peer stays revoked.
 
+## Meetings
+
+A meeting pairs two devices from a short typed code (`TND-XXXX-XXXX-XXXX`) over a relay that accepts delegated meeting tickets, with no QR code or URI. The host shows the code, the other device types it, and both compare the SAS before `confirm_peer`.
+
+```python
+opened = host.open_meeting("wss://relay.example.com/v1/relay", ttl_secs=300)
+print(opened["code"])  # show it; the host never reveals it before every epoch registered
+
+# On the other device:
+paired = client.pair_meeting("wss://relay.example.com/v1/relay", typed_code)
+
+event = host.wait_meeting(opened["meeting_id"], 60000)  # {"event": "paired", "peer_id", "sas"}
+host.confirm_peer(event["peer_id"], event["sas"])  # a meeting claim needs the SAS: no bypass
+```
+
+`open_meeting` takes `expected_host`, `ttl_secs` (1 to 900), `issuer_seed` (32 bytes, when the relay allowlists a dedicated issuer key instead of the endpoint identity) and `require_relay_admission`. `pair_meeting` takes `expected_host`, `name`, `kind`, `allow_insecure_ws` and `timeout_ms`; relay admission follows `configure_transports_json`. Every call releases the GIL and polls for signals, so Ctrl-C drops the Rust future and an interrupted `open_meeting` releases the meeting it had started. A failure raises `tendril.MeetingError` (a `RuntimeError`) with a stable `code` (`pairing_code_invalid`, `invalid_pairing_uri`, `meeting_not_found`, `meeting_relay_unsupported`, `timeout`, ...). `tendril.meeting_mailbox_pub(code, relay_host, epoch)` and `meeting_mailbox_pub_for_url(code, relay_url, epoch)` are diagnostic helpers that return the mailbox public key and nothing secret.
+
 ## P2P sockets
 
 A P2P endpoint probes the local router for a port mapping and binds its QUIC UDP sockets on every interface. Turn the probe off or pin the bind addresses in the transport configuration:

@@ -3805,6 +3805,7 @@ dependencies = [
  "http",
  "iroh",
  "iroh-services",
+ "n0-future",
  "netdev 0.47.0",
  "ring",
  "rustix",

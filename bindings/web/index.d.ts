@@ -413,6 +413,67 @@ export function dialRelayStream(options: {
   signal?: AbortSignal | null;
 }): Promise<TendrilStream>;
 
+/**
+ * Dials the meeting mailbox `mailboxPub` on a `/v1/relay` URL with no `init_frame`. A relay that
+ * holds no such mailbox rejects with an `Error` whose `relayCode` is `offline`.
+ */
+export function dialMeetingStream(options: {
+  relayUrl: string;
+  mailboxPub: Uint8Array;
+  expectedHost?: string | null;
+  allowInsecureWs?: boolean;
+  relayAuthTicket?: string | Record<string, unknown> | null;
+  relayAuthSecret?: string | Uint8Array | null;
+  timeoutMs?: number;
+  signal?: AbortSignal | null;
+}): Promise<TendrilStream>;
+
+/**
+ * The public mailbox key of `epoch` for a typed meeting `code` and a bare relay host. A
+ * diagnostic and vector helper: it returns the public key only, and runs one 19 MiB Argon2id in a
+ * Web Worker when the page has one. Rejects with a coded error (`pairing_code_invalid`,
+ * `invalid_pairing_uri`).
+ */
+export function meetingMailboxPub(
+  code: string | Uint8Array,
+  relayHost: string,
+  epoch: number
+): Promise<Uint8Array>;
+
+/** `meetingMailboxPub` for a `ws://` or `wss://` relay URL: the salt host is the URL's host. */
+export function meetingMailboxPubForUrl(
+  code: string | Uint8Array,
+  relayUrl: string,
+  epoch: number
+): Promise<Uint8Array>;
+
+/** Options of `TendrilWebClient.pairMeeting`. */
+export interface PairMeetingOptions {
+  /** A `ws://` or `wss://` URL on the `/v1/relay` path, without userinfo or fragment. */
+  relayUrl: string;
+  /** The typed meeting code, `TND-XXXX-XXXX-XXXX`. A `Uint8Array` is zeroed after use. */
+  code: string | Uint8Array;
+  /** The host the relay proves, when it differs from the URL host. It is the salt host. */
+  expectedHost?: string | null;
+  name?: string;
+  kind?: string;
+  relayAuthTicket?: string | Record<string, unknown> | null;
+  relayAuthSecret?: string | Uint8Array | null;
+  relayAuthOrigins?: string[] | null;
+  allowInsecureWs?: boolean;
+  timeoutMs?: number;
+  /** Aborting closes the dial and rejects with the signal's reason. */
+  signal?: AbortSignal | null;
+}
+
+/** A recorded meeting pairing. `state` is `active` for a host already confirmed under the same keys. */
+export interface PairMeetingResult {
+  host_id: string;
+  host_device_id: string;
+  sas: string;
+  state: "pending" | "active";
+}
+
 export function dialRelayV2Stream(options: {
   relayUrl: string;
   deriveV2Dial: (ctx: V2RelayDialContext) => V2RelayDialDerived | Promise<V2RelayDialDerived>;
@@ -828,6 +889,15 @@ export class TendrilWebClient {
         deviceKind?: string;
       }
   ): Promise<PairResult>;
+  /**
+   * Pairs with the host of a typed meeting code (ADR 0006). The relay URL and code are checked
+   * before any Argon2id or dial; the current epoch's mailbox is dialed and the neighbouring one
+   * only after `offline`. The host is recorded as an unconfirmed claim whose confirmation needs
+   * the SAS, and no route is saved. Throws `TendrilAttemptError` whose `code` is stable
+   * (`pairing_code_invalid`, `invalid_pairing_uri`, `meeting_not_found`, `timeout`,
+   * `transport_closed`, a relay code such as `rate_limited`). The browser cannot host a meeting.
+   */
+  pairMeeting(options: PairMeetingOptions): Promise<PairMeetingResult>;
   /**
    * Pairs over Wire `0x02` PAKE using an explicit endpoint or sequential candidate dialing of
    * `pairingUri`. Throws `TendrilAttemptError`.

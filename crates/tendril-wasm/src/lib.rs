@@ -23,7 +23,10 @@ use tendril_core::grants::{Grant, RevocationList, authorize_grant};
 use tendril_core::identity::{
     EndpointIdentity, RotationRecord, SigningKeyPin, verify_rotation_chain,
 };
-use tendril_core::net::{DestClass, classify_destination, is_metadata_hostname};
+use tendril_core::meeting::{
+    MeetingCode, meeting_dial_plan, meeting_mailbox_pub_for_host, meeting_mailbox_pub_for_url,
+};
+use tendril_core::net::{DestClass, classify_destination, is_loopback_host, is_metadata_hostname};
 use tendril_core::pairing::{
     PairAction, PairOutcome, PairingCodeKind, PairingInitiator, PairingUri, PersistOpts,
     PersistPlan, PinnedHost, RouteCheck, RoutePolicy, VerifiedRouteStatement,
@@ -53,11 +56,11 @@ use tendril_core::session::{
     RouteExpectation, SessionAction, SessionMachine, check_peer_allows_wire_v1,
 };
 use tendril_core::v2::{
-    PaddingPolicy, PakeArgon2Params, RELAY_V2_EPOCH_SECS, V2PairAction, V2PairOutcome,
-    V2PakePairInitiator, V2PinnedHost, V2SessionAction, V2SessionInitiator, VerifiedRelayHost,
-    canonical_relay_host as core_canonical_relay_host, derive_epoch_mailbox,
-    derive_epoch_p2p_window, epoch_for_unix, epoch_within_skew, sign_v2_relay_dial,
-    verify_v2_relay_accept as core_verify_v2_relay_accept,
+    MeetingPairAction, PaddingPolicy, PakeArgon2Params, RELAY_V2_EPOCH_SECS, V2MeetingInitiator,
+    V2PairAction, V2PairOutcome, V2PakePairInitiator, V2PinnedHost, V2SessionAction,
+    V2SessionInitiator, VerifiedRelayHost, canonical_relay_host as core_canonical_relay_host,
+    derive_epoch_mailbox, derive_epoch_p2p_window, epoch_for_unix, epoch_within_skew,
+    sign_v2_relay_dial, verify_v2_relay_accept as core_verify_v2_relay_accept,
     verify_v2_relay_register as core_verify_v2_relay_register,
 };
 use tendril_core::wire::{PathUpgradeMsg, WIRE_VERSION_V2, validate_upgrade_caps};
@@ -3836,6 +3839,289 @@ impl WasmV2PakePairInitiator {
     #[wasm_bindgen]
     pub fn feed_bytes(&mut self, bytes: &[u8], roster: &mut WasmRoster) -> Result<String, JsValue> {
         self.step_bytes(bytes, roster).map_err(to_js_err)
+    }
+
+    #[wasm_bindgen]
+    pub fn drain_events_json(&mut self) -> String {
+        serde_json::Value::Array(std::mem::take(&mut self.pending_events)).to_string()
+    }
+}
+
+/// Checks that `url` can carry a meeting before any Argon2id derivation or dial. It mirrors the
+/// runtime guard (`validate_meeting_relay_url` over `validate_ws_url`): no control character in
+/// the input, a `ws://` or `wss://` URL on the `/v1/relay` path with no userinfo and no fragment,
+/// not `/v2/relay`, no metadata hostname, no blocked IP literal (`tendril_core::net`), and
+/// cleartext `ws://` only on loopback unless `allow_insecure_ws`. A refusal has code
+/// `invalid_pairing_uri`.
+fn validate_meeting_relay_url_inner(url: &str, allow_insecure_ws: bool) -> Result<(), WasmError> {
+    let invalid = |why: &str| {
+        WasmError::from(tendril_core::error::CoreError::InvalidPairingUri(format!(
+            "meeting relay url: {why}"
+        )))
+    };
+    if url.chars().any(char::is_control) {
+        return Err(invalid("control characters are not permitted"));
+    }
+    let trimmed = url.trim();
+    let parsed =
+        url::Url::parse(trimmed).map_err(|_| invalid("not a usable ws:// or wss:// url"))?;
+    let cleartext = match parsed.scheme() {
+        "wss" => false,
+        "ws" => true,
+        _ => return Err(invalid("not a usable ws:// or wss:// url")),
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(invalid("userinfo is not permitted"));
+    }
+    if parsed.fragment().is_some() {
+        return Err(invalid("a fragment names a relay key"));
+    }
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| invalid("the url has no host"))?;
+    if is_metadata_hostname(host) {
+        return Err(invalid("a metadata hostname is not permitted"));
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+        .trim_end_matches('.');
+    if let Ok(ip) = bare.parse::<IpAddr>()
+        && classify_destination(ip) == DestClass::Blocked
+    {
+        return Err(invalid("a blocked address is not permitted"));
+    }
+    if cleartext && !allow_insecure_ws && !is_loopback_host(host) {
+        return Err(invalid(
+            "cleartext ws:// needs allowInsecureWs outside loopback",
+        ));
+    }
+    if is_v2_relay_hint(trimmed) {
+        return Err(invalid("/v2/relay carries no meetings"));
+    }
+    if parsed.path() != RELAY_PATH {
+        return Err(invalid("path must be /v1/relay"));
+    }
+    Ok(())
+}
+
+#[wasm_bindgen]
+pub fn validate_meeting_relay_url(url: &str, allow_insecure_ws: bool) -> Result<(), JsValue> {
+    validate_meeting_relay_url_inner(url, allow_insecure_ws).map_err(to_js_err)
+}
+
+/// The public mailbox key of `epoch` for a typed meeting `code` and a bare relay host. Runs one
+/// 19 MiB Argon2id. Diagnostic and vector helper: it returns the public key only.
+#[wasm_bindgen]
+pub fn meeting_mailbox_pub_for_host_bytes(
+    code: &str,
+    relay_host: &str,
+    epoch: f64,
+) -> Result<Vec<u8>, JsValue> {
+    let epoch = f64_to_u64(epoch, "epoch").map_err(to_js_err)?;
+    meeting_mailbox_pub_for_host(code, relay_host, epoch)
+        .map(|key| key.to_vec())
+        .map_err(to_js_err)
+}
+
+/// [`meeting_mailbox_pub_for_host_bytes`] for a `ws://` or `wss://` relay URL: the salt host is
+/// the URL's host.
+#[wasm_bindgen]
+pub fn meeting_mailbox_pub_for_url_bytes(
+    code: &str,
+    relay_url: &str,
+    epoch: f64,
+) -> Result<Vec<u8>, JsValue> {
+    let epoch = f64_to_u64(epoch, "epoch").map_err(to_js_err)?;
+    meeting_mailbox_pub_for_url(code, relay_url, epoch)
+        .map(|key| key.to_vec())
+        .map_err(to_js_err)
+}
+
+/// The epochs a meeting client dials at `unix_secs`, as `{"first": u64, "second": u64 | null}`.
+/// `second` is dialed only after the relay answers `offline` on `first`.
+#[wasm_bindgen]
+pub fn meeting_dial_plan_json(unix_secs: f64) -> Result<String, JsValue> {
+    let now = f64_to_u64(unix_secs, "unix_secs").map_err(to_js_err)?;
+    let plan = meeting_dial_plan(now);
+    u64_to_f64(plan.first).map_err(to_js_err)?;
+    if let Some(second) = plan.second {
+        u64_to_f64(second).map_err(to_js_err)?;
+    }
+    Ok(json!({ "first": plan.first, "second": plan.second }).to_string())
+}
+
+/// Sans-I/O Wire v2 PAKE initiator of a meeting pairing (`spec/pairing-v1.md` Section 8).
+///
+/// The code is typed, so the host is unpinned and no route is bound. The completed outcome is
+/// recorded through `Roster::apply_meeting_pair_outcome`, so the host claim always carries
+/// `sas_required`.
+#[wasm_bindgen]
+pub struct WasmMeetingPairInitiator {
+    inner: Option<V2MeetingInitiator>,
+    pending_events: Vec<serde_json::Value>,
+}
+
+impl WasmMeetingPairInitiator {
+    fn new_inner(
+        identity: &WasmIdentity,
+        device_name: &str,
+        device_kind: &str,
+        code: &str,
+    ) -> Result<Self, WasmError> {
+        let code = MeetingCode::parse_typed(code).map_err(WasmError::from)?;
+        let inner = V2PakePairInitiator::for_meeting(
+            &identity.inner,
+            device_name,
+            device_kind,
+            code,
+            PakeArgon2Params::default(),
+        )
+        .map_err(WasmError::from)?;
+        Ok(Self {
+            inner: Some(inner),
+            pending_events: Vec::new(),
+        })
+    }
+
+    fn machine(&mut self) -> Result<&mut V2MeetingInitiator, WasmError> {
+        self.inner
+            .as_mut()
+            .ok_or_else(|| WasmError::from("meeting initiator unavailable"))
+    }
+
+    fn start_inner(&mut self) -> Result<Vec<u8>, WasmError> {
+        let actions = self.machine()?.start().map_err(WasmError::from)?;
+        let mut out = Vec::new();
+        for action in actions {
+            if let MeetingPairAction::WriteBytes(chunk) = action {
+                out.extend_from_slice(&chunk);
+            }
+        }
+        Ok(out)
+    }
+
+    fn step_actions(
+        &mut self,
+        actions: Vec<MeetingPairAction>,
+        roster: &mut WasmRoster,
+    ) -> Result<String, WasmError> {
+        let mut writes = Vec::new();
+        let mut sas: Option<String> = None;
+        let mut outcome_json: Option<serde_json::Value> = None;
+        for action in actions {
+            match action {
+                MeetingPairAction::WriteBytes(chunk) => writes.extend_from_slice(&chunk),
+                MeetingPairAction::SasReady {
+                    pairing_sas,
+                    host_id,
+                    ..
+                } => {
+                    sas = Some(pairing_sas.clone());
+                    self.pending_events.push(json!({
+                        "event": "sas_ready",
+                        "sas": pairing_sas,
+                        "host_id": host_id,
+                    }));
+                }
+                MeetingPairAction::Completed(outcome) => {
+                    let host_id = roster
+                        .inner
+                        .apply_meeting_pair_outcome(&outcome, outcome.host_id(), Vec::new())
+                        .map_err(WasmError::from)?;
+                    let state = match roster.inner.get(&host_id).map(|e| e.state) {
+                        Some(PeerState::Active) => "active",
+                        _ => "pending",
+                    };
+                    sas = Some(outcome.pairing_sas().to_owned());
+                    let obj = json!({
+                        "status": state,
+                        "device_id": outcome.device_id(),
+                        "host_id": host_id,
+                        "host_device_id": core_device_id(outcome.host_static_pub()),
+                        "sas": outcome.pairing_sas(),
+                    });
+                    self.pending_events.push(json!({
+                        "event": "completed",
+                        "outcome": obj,
+                    }));
+                    outcome_json = Some(obj);
+                }
+                MeetingPairAction::Rejected { error } => {
+                    let obj = json!({ "status": "rejected", "error": error });
+                    self.pending_events.push(json!({
+                        "event": "completed",
+                        "outcome": obj,
+                    }));
+                    outcome_json = Some(obj);
+                }
+                MeetingPairAction::CloseTransport(reason) => {
+                    self.pending_events.push(json!({
+                        "event": "close_transport",
+                        "reason": reason,
+                    }));
+                }
+            }
+        }
+        Ok(json!({
+            "write_b64": b64url_encode(&writes),
+            "sas": sas,
+            "outcome": outcome_json,
+        })
+        .to_string())
+    }
+}
+
+#[wasm_bindgen]
+impl WasmMeetingPairInitiator {
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        identity: &WasmIdentity,
+        device_name: &str,
+        device_kind: &str,
+        code: &str,
+    ) -> Result<WasmMeetingPairInitiator, JsValue> {
+        Self::new_inner(identity, device_name, device_kind, code).map_err(to_js_err)
+    }
+
+    /// As [`Self::new`], taking the code as UTF-8 bytes that are zeroized after use.
+    #[wasm_bindgen]
+    pub fn new_bytes(
+        identity: &WasmIdentity,
+        device_name: &str,
+        device_kind: &str,
+        code: &mut [u8],
+    ) -> Result<WasmMeetingPairInitiator, JsValue> {
+        let res = match core::str::from_utf8(code) {
+            Ok(code_str) => {
+                Self::new_inner(identity, device_name, device_kind, code_str).map_err(to_js_err)
+            }
+            Err(err) => Err(to_js_err(format!("invalid UTF-8 pairing code: {err}"))),
+        };
+        code.zeroize();
+        res
+    }
+
+    /// The preamble and `msg1`. Send them as the first bytes on the dialed stream, after `ready`.
+    #[wasm_bindgen]
+    pub fn start(&mut self) -> Result<Vec<u8>, JsValue> {
+        self.start_inner().map_err(to_js_err)
+    }
+
+    /// Feeds bytes from the host. Returns JSON `{"write_b64", "sas", "outcome"}`: `outcome` is
+    /// `null` until the pairing completes, then `{"status": "pending" | "active" | "rejected",
+    /// "device_id", "host_id", "host_device_id", "sas"}` (or `{"status": "rejected", "error"}`).
+    /// A completed outcome is already recorded in `roster`.
+    #[wasm_bindgen]
+    pub fn feed_bytes(&mut self, bytes: &[u8], roster: &mut WasmRoster) -> Result<String, JsValue> {
+        let actions = self
+            .machine()
+            .map_err(to_js_err)?
+            .feed_bytes(bytes)
+            .map_err(to_js_err)?;
+        self.step_actions(actions, roster).map_err(to_js_err)
     }
 
     #[wasm_bindgen]
@@ -8478,5 +8764,227 @@ mod route_tests {
         let on_skipped = skipped_of(&wt_on);
         assert!(on_skipped.contains(&(blocked_wt_meta.to_owned(), "blocked_address".to_owned())));
         assert!(on_skipped.contains(&(blocked_wt_res.to_owned(), "blocked_address".to_owned())));
+    }
+}
+
+#[cfg(test)]
+mod meeting_tests {
+    use tendril_core::crypto::{SigningKeypair, StaticKeypair};
+    use tendril_core::meeting::{
+        MeetingAction, MeetingAdmission, MeetingBook, MeetingHostConfig, MeetingRelayHost,
+    };
+
+    use super::*;
+
+    const VECTORS: &str = include_str!("../../../spec/vectors/meeting.json");
+
+    fn identity(tag: u8) -> EndpointIdentity {
+        EndpointIdentity::from_keys(
+            StaticKeypair::from_scalar([tag; 32]),
+            SigningKeypair::from_seed([tag.wrapping_add(1); 32]),
+        )
+    }
+
+    fn vectors() -> serde_json::Value {
+        serde_json::from_str(VECTORS).expect("meeting.json")
+    }
+
+    #[test]
+    fn mailbox_helpers_replay_the_derivation_vectors_by_input_kind() {
+        let doc = vectors();
+        let cases = doc["derivations"].as_array().unwrap();
+        assert!(cases.len() >= 10);
+        for case in cases {
+            let code = case["code"].as_str().unwrap();
+            let input = case["relay_host_input"].as_str().unwrap();
+            #[allow(clippy::cast_precision_loss)]
+            let epoch = case["epoch"].as_u64().unwrap() as f64;
+            let key = if case["relay_host_input_kind"] == "url" {
+                meeting_mailbox_pub_for_url_bytes(code, input, epoch)
+            } else {
+                meeting_mailbox_pub_for_host_bytes(code, input, epoch)
+            }
+            .unwrap_or_else(|_| panic!("{}", case["name"]));
+            assert_eq!(
+                hex_of(&key),
+                case["mailbox_pub_hex"].as_str().unwrap(),
+                "{}",
+                case["name"]
+            );
+        }
+    }
+
+    fn hex_of(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+        bytes.iter().fold(String::new(), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
+    }
+
+    #[test]
+    fn rejection_vectors_carry_their_stable_codes() {
+        let doc = vectors();
+        for case in doc["rejections"].as_array().unwrap() {
+            let err = MeetingCode::parse_typed(case["code"].as_str().unwrap()).unwrap_err();
+            assert_eq!(err.code(), case["expected_error"].as_str().unwrap());
+        }
+        for case in doc["host_rejections"].as_array().unwrap() {
+            let input = case["relay_host_input"].as_str().unwrap();
+            let err = if case["input_kind"] == "url" {
+                meeting_mailbox_pub_for_url("TND-4F9K-22XQ-8N3P", input, 2_000_000)
+            } else {
+                meeting_mailbox_pub_for_host("TND-4F9K-22XQ-8N3P", input, 2_000_000)
+            }
+            .unwrap_err();
+            assert_eq!(err.code(), case["expected_error"].as_str().unwrap());
+        }
+    }
+
+    #[test]
+    fn the_relay_url_guard_refuses_what_cannot_carry_a_meeting() {
+        for ok in [
+            "wss://relay.example.com/v1/relay",
+            "ws://127.0.0.1:8443/v1/relay",
+            "ws://localhost/v1/relay",
+            "ws://[::1]:9/v1/relay",
+            "wss://relay.example.com:8443/v1/relay?x=1",
+            "  wss://relay.example.com/v1/relay  ",
+        ] {
+            assert!(validate_meeting_relay_url_inner(ok, false).is_ok(), "{ok}");
+        }
+        for bad in [
+            "wss://relay.example.com/v2/relay",
+            "wss://relay.example.com/other",
+            "wss://relay.example.com/",
+            "wss://relay.example.com/v1/relay#key",
+            "wss://user:pw@relay.example.com/v1/relay",
+            "relay:wss://relay.example.com/v1/relay",
+            "broker+wss://relay.example.com/v1/relay",
+            "https://relay.example.com/v1/relay",
+            "iroh://abc",
+            "",
+            "wss://relay.example.com/v1/relay?a=\u{85}",
+            "wss://relay.example.com/v1/relay\n",
+            "wss://metadata.google.internal/v1/relay",
+            "wss://METADATA.GOOGLE.INTERNAL./v1/relay",
+            "wss://169.254.169.254/v1/relay",
+            "wss://224.0.0.1/v1/relay",
+            "wss://255.255.255.255/v1/relay",
+            "wss://0.1.2.3/v1/relay",
+            "wss://240.1.2.3/v1/relay",
+            "wss://[ff02::1]/v1/relay",
+            "wss://[fec0::1]/v1/relay",
+            "wss://[64:ff9b::a9fe:a9fe]/v1/relay",
+            "wss://[2002:a9fe:a9fe::1]/v1/relay",
+            "wss://[::a9fe:a9fe]/v1/relay",
+            "wss://[::ffff:0:a9fe:a9fe]/v1/relay",
+        ] {
+            let err = validate_meeting_relay_url_inner(bad, true).unwrap_err();
+            assert_eq!(err.code, "invalid_pairing_uri", "{bad}");
+        }
+    }
+
+    #[test]
+    fn cleartext_off_loopback_needs_the_opt_in() {
+        let url = "ws://relay.example.com/v1/relay";
+        assert!(validate_meeting_relay_url_inner(url, false).is_err());
+        assert!(validate_meeting_relay_url_inner(url, true).is_ok());
+    }
+
+    #[test]
+    fn the_dial_plan_is_the_core_plan() {
+        let early: serde_json::Value =
+            serde_json::from_str(&meeting_dial_plan_json(900.0 * 2_000_000.0 + 10.0).unwrap())
+                .unwrap();
+        assert_eq!(early["first"], 2_000_000);
+        assert_eq!(early["second"], 1_999_999);
+        let late: serde_json::Value =
+            serde_json::from_str(&meeting_dial_plan_json(900.0 * 2_000_000.0 + 600.0).unwrap())
+                .unwrap();
+        assert_eq!(late["second"], 2_000_001);
+        let zero: serde_json::Value =
+            serde_json::from_str(&meeting_dial_plan_json(5.0).unwrap()).unwrap();
+        assert_eq!(zero["first"], 0);
+        assert!(zero["second"].is_null());
+    }
+
+    #[test]
+    fn a_bad_code_is_refused_before_any_work() {
+        let cli = WasmIdentity {
+            inner: identity(0x31),
+        };
+        for bad in ["TND-4F9K-22XQ", "tnd-4f9k-22xq-8n3p", "ABCD-EFGH-JKMN", ""] {
+            let err = WasmMeetingPairInitiator::new_inner(&cli, "web", "browser", bad)
+                .err()
+                .expect("refused");
+            assert_eq!(err.code, "pairing_code_invalid", "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_meeting_pairing_records_a_claim_that_needs_the_sas() {
+        let host = identity(0x41).with_host_id("wasm-meeting-host");
+        let cli = WasmIdentity {
+            inner: identity(0x51),
+        };
+        let mut cli_roster = WasmRoster::new();
+        let mut host_roster = Roster::new();
+        let now = 1_795_564_800u64;
+        let issuer = host.signing_key().ed25519_signing_key();
+        let mut book = MeetingBook::new(MeetingHostConfig::default());
+        let (id, actions) = book
+            .open(
+                MeetingRelayHost::new("relay.example.com").unwrap(),
+                &issuer,
+                now,
+            )
+            .unwrap();
+        for action in &actions {
+            if let MeetingAction::Register { epoch, attempt, .. } = action {
+                book.on_registered(&id, *epoch, *attempt, MeetingAdmission::Ticket, now);
+            }
+        }
+        let code = book.reveal_code(&id).unwrap().to_owned();
+
+        let mut init = WasmMeetingPairInitiator::new_inner(&cli, "web", "browser", &code).unwrap();
+        let params = PakeArgon2Params::default();
+        let mut resp = book.responder(&id, &host, params).unwrap();
+        let mut to_host = init.start_inner().unwrap();
+        let mut outcome = serde_json::Value::Null;
+        for _ in 0..6 {
+            let acts = resp
+                .feed_bytes(&mut book, &to_host, now, &mut host_roster)
+                .unwrap();
+            let back: Vec<u8> = acts
+                .into_iter()
+                .filter_map(|a| match a {
+                    V2PairAction::WriteBytes(b) => Some(b),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            let step: serde_json::Value = {
+                let actions = init.machine().unwrap().feed_bytes(&back).unwrap();
+                serde_json::from_str(&init.step_actions(actions, &mut cli_roster).unwrap()).unwrap()
+            };
+            to_host = b64url_decode(step["write_b64"].as_str().unwrap()).unwrap();
+            if !step["outcome"].is_null() {
+                outcome = step["outcome"].clone();
+                break;
+            }
+        }
+        assert_eq!(outcome["status"], "pending", "{outcome}");
+        assert_eq!(outcome["host_id"], "wasm-meeting-host");
+        assert!(
+            cli_roster.inner.get("wasm-meeting-host").is_none(),
+            "an unconfirmed claim is no roster entry"
+        );
+        let claims = cli_roster.inner.pending_hosts_json();
+        let claim = &claims[0];
+        assert_eq!(claim["host_id"], "wasm-meeting-host");
+        assert_eq!(claim["sas_required"], true);
+        assert_eq!(claim["pairing_sas"], outcome["sas"]);
+        assert_eq!(claim["device_id"], outcome["host_device_id"]);
     }
 }
