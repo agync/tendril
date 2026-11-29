@@ -117,14 +117,26 @@ jobs:
             label: linux-x86_64
             target: x86_64-unknown-linux-gnu
             libname: libtendril_ffi.so
+            exe: ""
+            implib: ""
           - runner: ubuntu-24.04-arm
             label: linux-arm64
             target: aarch64-unknown-linux-gnu
             libname: libtendril_ffi.so
+            exe: ""
+            implib: ""
           - runner: macos-15
             label: darwin-arm64
             target: aarch64-apple-darwin
             libname: libtendril_ffi.dylib
+            exe: ""
+            implib: ""
+          - runner: windows-2022
+            label: windows-x86_64
+            target: x86_64-pc-windows-msvc
+            libname: tendril_ffi.dll
+            exe: .exe
+            implib: tendril_ffi.dll.lib
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     permissions:
@@ -142,6 +154,8 @@ jobs:
           TARGET: ${{ matrix.target }}
           LABEL: ${{ matrix.label }}
           LIBNAME: ${{ matrix.libname }}
+          EXE: ${{ matrix.exe }}
+          IMPLIB: ${{ matrix.implib }}
           VERSION: ${{ needs.plan.outputs.version }}
         shell: bash
         run: |
@@ -151,9 +165,12 @@ jobs:
           cargo build --locked --release --target "$TARGET" -p tendril-ffi --lib
 
           mkdir -p dist-bin stage-bin stage-ffi
-          cp "target/${TARGET}/release/tendril" stage-bin/
-          cp "target/${TARGET}/release/tendril-relay" stage-bin/
+          cp "target/${TARGET}/release/tendril${EXE}" stage-bin/
+          cp "target/${TARGET}/release/tendril-relay${EXE}" stage-bin/
           cp "target/${TARGET}/release/${LIBNAME}" stage-ffi/
+          if [ -n "$IMPLIB" ]; then
+            cp "target/${TARGET}/release/${IMPLIB}" stage-ffi/
+          fi
           cp crates/tendril-ffi/include/tendril.h stage-ffi/
           tar -czf "dist-bin/tendril-${VERSION}-${LABEL}.tar.gz" -C stage-bin .
           tar -czf "dist-bin/tendril-ffi-${VERSION}-${LABEL}.tar.gz" -C stage-ffi .
@@ -182,6 +199,10 @@ jobs:
             label: darwin-arm64
             target: aarch64-apple-darwin
             libname: libtendril_node.dylib
+          - runner: windows-2022
+            label: windows-x86_64
+            target: x86_64-pc-windows-msvc
+            libname: tendril_node.dll
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     permissions:
@@ -232,6 +253,10 @@ jobs:
           - runner: macos-15
             label: darwin-arm64
             target: aarch64-apple-darwin
+            manylinux: ""
+          - runner: windows-2022
+            label: windows-x86_64
+            target: x86_64-pc-windows-msvc
             manylinux: ""
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
