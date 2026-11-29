@@ -381,15 +381,17 @@ Applies at dial time to URI hints and to `committed` and `signed` routes (includ
 | `iroh://` | Hint dialer **without address lookup**: no Pkarr, no DNS address lookup, no other lookup service. The dial address holds the node id (or the hourly epoch `EndpointId` derived from `mailbox_secret` when dialing `iroh://v2`), the `relay=` URLs that are members of the dialer's configured relay map (all of the map when no hint relay is a member, and falling back across remaining map relays on `iroh://v2`), and on v1 `iroh://` only the `addr=` literals that pass the `direct:` rules (`iroh://v2` MUST reject `?addr=`). A hint relay outside the map is dropped (`iroh_relay_not_configured`); an empty map with no surviving `addr=` skips the hint. Client `port_mapping` defaults to `false` and `iroh://v2` / ephemeral Day-1 listeners keep `Pkarr` off. Lookup must be off because a lookup result is inserted into the remote's candidate paths and a relay connection is opened to any URL given. |
 | `local:`, `unix://` | From a URI: dropped (`ipc_from_uri`). Operator endpoints only. |
 
-**Destination classes** (canonical addresses, IPv4-mapped IPv6 unwrapped):
+**Destination classes** (canonical addresses; the five IPv6 forms with a fixed IPv4 embedding, IPv4-mapped `::ffff:0:0/96`, IPv4-translated `::ffff:0:0:0/96`, IPv4-compatible `::/96`, NAT64 `64:ff9b::/96` and 6to4 `2002::/16`, are classified by the embedded IPv4 address):
 
 | Class | Addresses |
 |---|---|
-| Blocked | unspecified, multicast, broadcast, link-local, `0.0.0.0/8`, `240.0.0.0/4`, cloud metadata |
+| Blocked | unspecified, multicast, broadcast, link-local, `0.0.0.0/8`, `240.0.0.0/4`, cloud metadata, site-local `fec0::/10`, local-use NAT64 `64:ff9b:1::/48`, Teredo `2001::/32` |
 | Loopback | `127.0.0.0/8`, `::1`, `localhost` |
 | LAN | RFC 1918, IPv6 ULA `fc00::/7` |
 | Overlay | RFC 6598 `100.64.0.0/10` |
 | Public | anything else |
+
+Host-local decisions (cleartext `ws://` and `http://`) accept only `127.0.0.0/8`, `::1` and `::ffff:127.0.0.0/104`, never the other embedded forms of a loopback address.
 
 **Rules:**
 

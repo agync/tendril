@@ -831,16 +831,6 @@ where
     }
 }
 
-fn canonical_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => IpAddr::V6(v6),
-        },
-    }
-}
-
 fn strip_host_brackets(host: &str) -> &str {
     let trimmed = host.trim();
     trimmed
@@ -849,70 +839,9 @@ fn strip_host_brackets(host: &str) -> &str {
         .unwrap_or(trimmed)
 }
 
-/// Returns `true` if `host` refers to loopback (`localhost`, `*.localhost`, `127.0.0.0/8`, or `::1`).
-#[must_use]
-pub fn is_loopback_host(host: &str) -> bool {
-    let bare = strip_host_brackets(host).trim_end_matches('.');
-    if let Ok(ip) = bare.parse::<IpAddr>() {
-        return match canonical_ip(ip) {
-            IpAddr::V4(v4) => v4.is_loopback(),
-            IpAddr::V6(v6) => v6.is_loopback(),
-        };
-    }
-    let suffix = b".localhost";
-    let bare_bytes = bare.as_bytes();
-    bare.eq_ignore_ascii_case("localhost")
-        || (bare_bytes.len() > suffix.len()
-            && bare_bytes[bare_bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix))
-}
-
-/// Returns `true` if `ip` is a cloud metadata, link-local, or unspecified address.
-#[must_use]
-pub fn is_metadata_or_link_local_ip(ip: IpAddr) -> bool {
-    match canonical_ip(ip) {
-        IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
-        IpAddr::V6(v6) => {
-            v6.is_unspecified()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
-                || v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
-        }
-    }
-}
-
-/// Returns `true` if `ip` is private, loopback, link-local, CGNAT, documentation, multicast, or reserved.
 #[cfg(feature = "p2p-iroh")]
-#[must_use]
-pub(crate) fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
-    if is_metadata_or_link_local_ip(ip) {
-        return true;
-    }
-    match canonical_ip(ip) {
-        IpAddr::V4(v4) => {
-            let oct = v4.octets();
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || v4.is_documentation()
-                || oct[0] == 0
-                || (oct[0] == 100 && (oct[1] & 0xc0) == 64)
-                || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0)
-                || (oct[0] == 198 && (oct[1] & 0xfe) == 18)
-                || oct[0] >= 240
-        }
-        IpAddr::V6(v6) => {
-            let segs = v6.segments();
-            v6.is_loopback()
-                || v6.is_multicast()
-                || (segs[0] & 0xfe00) == 0xfc00
-                || (segs[0] & 0xffc0) == 0xfe80
-                || (segs[0] & 0xffc0) == 0xfec0
-                || (segs[0] == 0x2001 && segs[1] == 0x0db8)
-                || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
-                || segs == [0, 0, 0, 0, 0, 0, 0, 0]
-        }
-    }
-}
+pub(crate) use tendril_core::net::is_private_or_reserved_ip;
+pub use tendril_core::net::{is_loopback_host, is_metadata_or_link_local_ip};
 
 fn validate_url_host_safety(parsed: &url::Url) -> Result<&str, RuntimeError> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
