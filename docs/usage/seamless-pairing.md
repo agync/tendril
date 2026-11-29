@@ -175,6 +175,32 @@ If the roster holds no dialable route, the error names the skipped routes and bo
 
 A connect with an explicit endpoint, Wire v2 and a configured wake target can also wake a sleeping peer first. That connect runs these same rules (route sequence, route sets, recovery URI); see [Opaque wake providers](../design/wake-providers.md#wake-around-a-connect).
 
+## Pairing with a typed code
+
+When the client cannot scan a QR, the host can open a meeting on a relay and show a typed code (`TND-XXXX-XXXX-XXXX`, valid for up to 15 minutes). The client needs only the code and the relay URL.
+
+```bash
+# Host
+tendril --state-dir ./host-state serve --relay "wss://<relay_host>/v1/relay" --meeting
+
+# Client
+tendril --state-dir ./cli-state pair \
+  --meeting-relay "wss://<relay_host>/v1/relay" --code-stdin
+```
+
+| Property | Typed code | QR |
+|---|---|---|
+| Host key pinned before dialing | No | Yes |
+| Relay and routes in the input | Relay URL only | Signed routes |
+| SAS at confirm | Required on both sides for a new entry | Per pairing policy |
+| Routes stored after pairing | None | Signed routes per route policy (default all) |
+
+Apps open a meeting with `MeetingHost` and pair with `pair_meeting` in Rust. The per-language calls are in [FFI ABI and cross-language bindings](../reference/ffi-and-bindings.md) and [Web and mobile bindings](../reference/web-and-mobile.md).
+
+A new host lands as an unconfirmed entry. Compare the SAS on both devices. On the host run `tendril confirm <client_device_id> --sas <sas>` with the id from the `paired` event; on the client run `tendril confirm <paired_host_id> --sas <sas>`. Both sides refuse `--allow-no-sas`. A confirmed host re-paired under the same keys stays active and needs no confirmation. No route is stored by the pairing itself.
+
+The relay must admit the host's meeting registration. Setup, limits and the open-relay caveats are in [Typed-code meeting pairing](relay-hosting.md#typed-code-meeting-pairing).
+
 ## Recovery by a fresh QR
 
 Stored routes can all go dead, for example when the host moves networks while the client is offline. The client cannot learn new routes from a host it cannot reach.
