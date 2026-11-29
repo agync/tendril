@@ -18,7 +18,7 @@ A core library, language binding, or independent protocol implementation conform
 
 ## 2. Canonical Vector Files (`spec/vectors/`)
 
-Every vector file is generated deterministically from real cryptographic primitives (`cargo run -p tendril-core --example gen_vectors`; `groups.json` uses `--example gen_group_vectors`) and verified independently by both Rust (`crates/tendril-core/tests/vectors.rs`) and Go (`spec/vectors/verify_go/vectors_test.go`).
+Every vector file is generated deterministically from real cryptographic primitives (`cargo run -p tendril-core --example gen_vectors`; `groups.json` uses `--example gen_group_vectors`, `meeting.json` uses `--example gen_meeting_vectors`) and verified independently by both Rust (`crates/tendril-core/tests/vectors.rs`) and Go (the suite in `spec/vectors/verify_go/*_test.go`).
 
 | File | Contents & Negative Cases |
 |---|---|
@@ -30,6 +30,7 @@ Every vector file is generated deterministically from real cryptographic primiti
 | `groups.json` | `group_id` derivation, six-manifest chain (root-signed and co-admin-signed with `admin_grant`) with exact JCS signed bytes and hybrid signatures, rejections (scope escape, cross-group capability, rollback, revoked re-add, co-admin removing the root, wire downgrade, 33 members, oversize, `group_id` mismatch, expiry, tampering), forged co-admin with a swapped key, bare admin grant, `seq = 2^53`, sequence jump, removal without revocation, co-admin rewriting the root entry, `%` and `\` in capability resources, and explicit `null` optionals, `pair_bootstrap` and `group_mailbox` HKDF outputs, the 60-byte `0x0B` frame, and `SessionHello.groups` |
 | `wire_v2.json` | Wire v2 preambles, blinded `/v2/relay` epoch tokens, relay admission, pseudonymous reconnect, and PAKE pairing; `v2_refusal` (Section 4.1) |
 | `m2m_enrollment.json` | Signed single-use `pair.enroll` token, hybrid Ed25519 + ML-DSA-65 channel-binding `enroll_proof` (3373 B), post-`msg2` M2M `PairClaim`, verified `"active"` `PairResponse`, and negative replay / wrong-purpose rejection cases |
+| `meeting.json` | Meeting mailbox derivation (`spec/pairing-v1.md` Section 8): `meeting_salt`, Argon2id `meeting_key`, HKDF `mailbox_seed` and Ed25519 `mailbox_pub` for ten cases (base, next epoch, another host, URL input, epoch 0, IPv4, IPv6 and uncompressed IPv6 hosts, an internationalized host as a URL and as its A-label); host registration spans with per-epoch ticket windows and `close_at`, including the top of the `u64` range; client dial plans, including `u64::MAX`; typed-code `rejections` (`pairing_code_invalid`); `host_rejections` (`invalid_pairing_uri`); and a signed `register` meeting ticket (`meeting_ticket`: `jcs`, `signed_bytes_hex`, `sig_hex`). A `ttl` of 0 or above 900 s, or an expiry that overflows the epoch range, MUST be refused |
 
 Canonical hybrid PQ verification in `spec/vectors/verify_go` uses Go stdlib `crypto/mlkem` (`crypto/mlkem/mlkemtest`), `github.com/cloudflare/circl/sign/mldsa/mldsa65`, and an independent Go `Noise_XXhfs` implementation sharing zero code with `tendril-core`.
 

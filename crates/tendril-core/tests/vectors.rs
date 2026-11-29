@@ -21,6 +21,13 @@ use tendril_core::identity::{
     RotationRecord, detect_rotation_fork, rotation_signed_bytes, sign_rotation,
     verify_rotation_chain, verify_rotation_record,
 };
+use tendril_core::meeting::{
+    MAX_MEETING_CODE_TTL_SECS, MEETING_ED25519_INFO, MEETING_EPOCH_SECS, MEETING_PREAMBLE,
+    MEETING_SALT_DOMAIN, MEETING_SKEW_COVER_SECS, MeetingCode, MeetingRelayHost,
+    derive_meeting_mailbox, meeting_close_at, meeting_dial_plan, meeting_key_for_vectors,
+    meeting_mailbox_pub_for_host, meeting_mailbox_pub_for_url, meeting_registration_epochs,
+    meeting_salt, meeting_ticket_window, mint_meeting_ticket,
+};
 use tendril_core::noise::{NoiseHfsHandshakeBuilder, NoiseHfsSeeds};
 use tendril_core::pairing::{
     ENROLL_PROOF_DOMAIN, EnrollmentPolicy, EnrollmentRouteReject, PAIR_KEY_PROOF_DOMAIN,
@@ -2690,4 +2697,249 @@ mod refusal {
             assert_eq!(code, s(n, "expected_error"), "{}", s(n, "name"));
         }
     }
+}
+
+fn meeting_vectors() -> serde_json::Value {
+    let raw = fs::read_to_string(vectors_dir().join("meeting.json")).unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+fn vstr<'a>(v: &'a serde_json::Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or_else(|| panic!("missing {key}"))
+}
+
+fn vu64(v: &serde_json::Value, key: &str) -> u64 {
+    v[key].as_u64().unwrap_or_else(|| panic!("missing {key}"))
+}
+
+#[test]
+fn meeting_constants_match_vectors() {
+    let c = &meeting_vectors()["constants"];
+    assert_eq!(vu64(c, "epoch_secs"), MEETING_EPOCH_SECS);
+    assert_eq!(vu64(c, "skew_cover_secs"), MEETING_SKEW_COVER_SECS);
+    assert_eq!(vu64(c, "max_code_ttl_secs"), MAX_MEETING_CODE_TTL_SECS);
+    assert_eq!(vstr(c, "salt_domain_hex"), hex::encode(MEETING_SALT_DOMAIN));
+    assert_eq!(vstr(c, "ed25519_info").as_bytes(), MEETING_ED25519_INFO);
+    assert_eq!(vstr(c, "preamble_hex"), hex::encode(MEETING_PREAMBLE));
+    let a = &c["argon2id"];
+    assert_eq!(vu64(a, "t"), u64::from(PAKE_ARGON2_TIME));
+    assert_eq!(vu64(a, "m_kib"), u64::from(PAKE_ARGON2_MEMORY_KIB));
+    assert_eq!(vu64(a, "p"), u64::from(PAKE_ARGON2_PARALLELISM));
+    assert_eq!(vu64(a, "len"), 32);
+    assert_eq!(vu64(a, "version"), 19);
+}
+
+#[test]
+fn meeting_derivations_match_vectors() {
+    let v = meeting_vectors();
+    let cases = v["derivations"].as_array().unwrap();
+    assert_eq!(cases.len(), 10);
+    let mut pubs = std::collections::HashMap::new();
+    for d in cases {
+        let name = vstr(d, "name");
+        let epoch = vu64(d, "epoch");
+        let input = vstr(d, "relay_host_input");
+        let kind = vstr(d, "relay_host_input_kind");
+        let host = match kind {
+            "url" => MeetingRelayHost::from_relay_url(input, None).unwrap(),
+            "host" => MeetingRelayHost::new(input).unwrap(),
+            other => panic!("{name}: input kind {other}"),
+        };
+        assert_eq!(host.as_str(), vstr(d, "relay_host_canonical"), "{name}");
+        assert_eq!(
+            normalize_code(vstr(d, "code")),
+            vstr(d, "code_normalized"),
+            "{name}"
+        );
+        assert_eq!(
+            hex::encode(meeting_salt(&host, epoch)),
+            vstr(d, "salt_hex"),
+            "{name}"
+        );
+        let code = MeetingCode::parse_typed(vstr(d, "code")).unwrap();
+        let key = meeting_key_for_vectors(&code, &host, epoch).unwrap();
+        assert_eq!(hex::encode(*key), vstr(d, "meeting_key_hex"), "{name}");
+        let mailbox = derive_meeting_mailbox(&code, &host, epoch).unwrap();
+        assert_eq!(mailbox.epoch, epoch, "{name}");
+        assert_eq!(
+            hex::encode(mailbox.signing_key().to_bytes()),
+            vstr(d, "mailbox_seed_hex"),
+            "{name}"
+        );
+        assert_eq!(
+            hex::encode(mailbox.mailbox_pub),
+            vstr(d, "mailbox_pub_hex"),
+            "{name}"
+        );
+        let helper = match kind {
+            "url" => meeting_mailbox_pub_for_url(vstr(d, "code"), input, epoch),
+            _ => meeting_mailbox_pub_for_host(vstr(d, "code"), input, epoch),
+        };
+        assert_eq!(
+            hex::encode(helper.unwrap()),
+            vstr(d, "mailbox_pub_hex"),
+            "{name}"
+        );
+        pubs.insert(name, vstr(d, "mailbox_pub_hex"));
+    }
+    assert_eq!(pubs["base"], pubs["url_input"]);
+    assert_eq!(pubs["ipv6_uncompressed"], pubs["ipv6_host"]);
+    assert_eq!(pubs["idn_url_input"], pubs["idn_a_label"]);
+    assert_ne!(pubs["base"], pubs["idn_a_label"]);
+}
+
+#[test]
+fn meeting_host_rejections_match_vectors() {
+    let v = meeting_vectors();
+    let cases = v["host_rejections"].as_array().unwrap();
+    assert!(cases.len() >= 10);
+    for c in cases {
+        let name = vstr(c, "name");
+        let input = vstr(c, "relay_host_input");
+        let want = vstr(c, "expected_error");
+        let (host, helper) = match vstr(c, "input_kind") {
+            "url" => (
+                MeetingRelayHost::from_relay_url(input, None),
+                meeting_mailbox_pub_for_url("TND-4F9K-22XQ-8N3P", input, 1),
+            ),
+            _ => (
+                MeetingRelayHost::new(input),
+                meeting_mailbox_pub_for_host("TND-4F9K-22XQ-8N3P", input, 1),
+            ),
+        };
+        assert_eq!(host.unwrap_err().code(), want, "{name}");
+        assert_eq!(helper.unwrap_err().code(), want, "{name}");
+    }
+}
+
+#[test]
+fn meeting_registration_spans_match_vectors() {
+    let v = meeting_vectors();
+    let cases = v["registration_spans"].as_array().unwrap();
+    assert!(cases.len() >= 12);
+    for c in cases {
+        let name = vstr(c, "name");
+        let (issued, expires) = (vu64(c, "issued_at"), vu64(c, "expires_at"));
+        assert_eq!(expires, issued + vu64(c, "ttl_secs"), "{name}");
+        let got = meeting_registration_epochs(issued, expires);
+        if let Some(code) = c.get("expected_error") {
+            assert_eq!(got.unwrap_err().code(), code.as_str().unwrap(), "{name}");
+            continue;
+        }
+        let epochs: Vec<u64> = got.unwrap().collect();
+        let want = c["epochs"].as_array().unwrap();
+        assert_eq!(epochs.len(), want.len(), "{name}");
+        for (epoch, w) in epochs.iter().zip(want) {
+            assert_eq!(*epoch, vu64(w, "epoch"), "{name}");
+            let (nb, na) = meeting_ticket_window(issued, expires, *epoch);
+            assert_eq!(nb, vu64(w, "not_before"), "{name}");
+            assert_eq!(na, vu64(w, "not_after"), "{name}");
+            assert_eq!(
+                meeting_close_at(expires, *epoch),
+                vu64(w, "close_at"),
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn meeting_dial_plans_match_vectors() {
+    let v = meeting_vectors();
+    let cases = v["dial_plans"].as_array().unwrap();
+    assert_eq!(cases.len(), 9);
+    for c in cases {
+        let plan = meeting_dial_plan(vu64(c, "now_unix"));
+        let name = vstr(c, "name");
+        assert_eq!(plan.first, vu64(c, "first"), "{name}");
+        assert_eq!(plan.second, c["second"].as_u64(), "{name}");
+    }
+}
+
+#[test]
+fn meeting_rejections_match_vectors() {
+    let v = meeting_vectors();
+    let cases = v["rejections"].as_array().unwrap();
+    assert!(cases.len() >= 10);
+    for c in cases {
+        let name = vstr(c, "name");
+        let code = vstr(c, "code");
+        let want = vstr(c, "expected_error");
+        assert_eq!(want, "pairing_code_invalid", "{name}");
+        assert_eq!(
+            MeetingCode::parse_typed(code).unwrap_err().code(),
+            want,
+            "{name}"
+        );
+        assert_eq!(
+            meeting_mailbox_pub_for_host(code, "relay.example.com", 1)
+                .unwrap_err()
+                .code(),
+            want,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn meeting_ticket_matches_vectors() {
+    let v = meeting_vectors();
+    let t = &v["meeting_ticket"];
+    let issuer =
+        ed25519_dalek::SigningKey::from_bytes(&decode_hex_array::<32>(vstr(t, "issuer_seed_hex")));
+    assert_eq!(
+        hex::encode(issuer.verifying_key().to_bytes()),
+        vstr(t, "issuer_pub_hex")
+    );
+    let host = MeetingRelayHost::new(vstr(t, "relay_host")).unwrap();
+    let mailbox_pub = decode_hex_array::<32>(vstr(t, "mailbox_pub_hex"));
+    let epoch = vu64(t, "epoch");
+    let (issued, expires) = (vu64(t, "issued_at"), vu64(t, "expires_at"));
+    let span: Vec<u64> = meeting_registration_epochs(issued, expires)
+        .unwrap()
+        .collect();
+    assert_eq!(span, [epoch]);
+    let (not_before, not_after) = meeting_ticket_window(issued, expires, epoch);
+    assert_eq!(not_before, vu64(t, "not_before"));
+    assert_eq!(not_after, vu64(t, "not_after"));
+
+    let ticket = mint_meeting_ticket(&issuer, &host, &mailbox_pub, not_before, not_after).unwrap();
+    assert_eq!(
+        serde_json::to_value(&ticket).unwrap(),
+        t["ticket"],
+        "ticket JSON"
+    );
+    assert_eq!(relay_ticket_jcs(&ticket).unwrap(), vstr(t, "jcs"));
+    assert_eq!(
+        hex::encode(relay_ticket_signed_bytes(&ticket).unwrap()),
+        vstr(t, "signed_bytes_hex")
+    );
+    assert_eq!(
+        hex::encode(b64url_decode(&ticket.sig).unwrap()),
+        vstr(t, "sig_hex")
+    );
+    let trusted = [issuer.verifying_key().to_bytes()];
+    verify_relay_ticket(
+        &ticket,
+        &trusted,
+        host.as_str(),
+        RelayAuthRole::Register,
+        &mailbox_pub,
+        not_before,
+    )
+    .unwrap();
+
+    let mut forged = ticket.clone();
+    forged.not_after += 1;
+    assert!(
+        verify_relay_ticket(
+            &forged,
+            &trusted,
+            host.as_str(),
+            RelayAuthRole::Register,
+            &mailbox_pub,
+            not_before,
+        )
+        .is_err()
+    );
 }

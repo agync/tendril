@@ -10,6 +10,7 @@ pub mod error;
 pub mod grants;
 pub mod group;
 pub mod identity;
+pub mod meeting;
 pub mod net;
 pub mod noise;
 pub mod pairing;

@@ -49,3 +49,4 @@ Entries from November 2026.
 - [WebRTC egress filter: bind, candidates, sends](29-webrtc-egress-filter-bind-candidates-sends.md)
 - [Filter iroh discovery results and cap relay URLs per dial](29-filter-iroh-discovery-results-and-cap.md)
 - [Align browser iroh egress with tendril_core::net; hint dials drop private relays](29-align-browser-iroh-egress-with-tendril.md)
+- [Add meeting mailbox derivation, epoch rules and test vectors](29-add-meeting-mailbox-derivation-epoch-rules.md)

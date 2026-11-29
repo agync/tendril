@@ -160,6 +160,7 @@ enroll_proof    = Ed25519(peer_ed25519_priv, key_proof_bytes)
   - **`host_id` form:** a `host_id` is 1 to `MAX_HOST_ID_LEN = 256` bytes, with no ASCII control characters and no `#`. Initiators MUST reject any other `HostHello.host_id` (Wire v1 and Wire v2) as `protocol_error`, pairing URIs carrying such an `id` are invalid, and rosters refuse to store one. A local identity MUST NOT carry one either: configuring, persisting or loading an identity with such a `host_id` fails, so a responder never starts with it.
   - **Pending host store:** until `pair.confirm`, an unpinned `HostHello.host_id` is unauthenticated, so the newly learned host pin is an unconfirmed claim kept in a pending host store, separate from the roster entries, and holds no label: lookups, session gates, route state and enrolment pins by that `host_id` never see it (a session to it fails `PeerPending`). Claims are unique per `(device_id(host_static_pub), host_id)`; a later claim for the same pair replaces the earlier one, and the store holds at most `MAX_PENDING_HOSTS = 64` claims, evicting the oldest. A pairing whose `host_id` already names an `active` entry with the same keys updates that entry instead; one with distinct keys fails (`host_id` collision), as does a revoked label or key.
   - **Confirmation:** `pair.confirm` with a `host_id` selects, among a `pending` entry under that label and the claims naming it, the one that recorded the given SAS; without a SAS (`--allow-no-sas`) exactly one candidate must exist. A selected claim moves to the label as `active`, failing closed with nothing changed when the label is revoked, holds an `active` entry, or holds a pending entry with another static key.
+  - **Meeting pairings require the SAS.** A `pending` entry or claim created or updated by a meeting pairing (Section 8) carries `sas_required`. `pair.confirm` for it MUST match a recorded SAS; fingerprint-only confirmation (`--allow-no-sas`), a missing SAS argument, or a missing recorded SAS fails closed, on both host and client. The flag is never set on an entry that stays `active` (re-pairing the same keys, this section) and clears when the entry becomes `active`.
   - **Drop on promote:** whenever a label becomes `active` (confirmation, a verified pin, an M2M enrolment), every claim naming it is dropped. A verified pin replaces an unconfirmed `pending` entry under its label without enforcing that entry's keys or rotation.
   - **Rejection:** removing a pending host drops every claim naming the `host_id` and revokes nothing. `revoke` revokes an `active` or `revoked` entry under the given id directly. Otherwise it first takes the claims whose handshake-authenticated `device_id(host_static_pub)` equals the id, and only when there are none resolves the id like `pair.confirm` against claimed `host_id` values, so no claimed label can redirect or block revoking a claim by its `device_id`. A dedicated claim revocation matches only `device_id(host_static_pub)` and never touches an entry. Revoking a claim drops it and revokes its static and signing keys, never the `host_id` it named: the entry under `device_id(host_static_pub)` records the revocation only when it holds the same static key and no other signing key (a missing signing key is filled from the claim); otherwise a revoked record is kept under a key no `host_id` can take, and no entry holding other keys is revoked. Revoking a key also drops every claim holding it.
   - **Trusted lookups:** enrolment pin checks, Wire v2 secret release, and Day-2 pin snapshots use only `active` entries that no stored CRL revokes. A claim's signing key counts for the responder-side signing key rule of Section 4.1.
@@ -265,6 +266,7 @@ Exactly one classification decides the kind of every pairing code, whether it ar
 - After `HostHello` verifies against the pin, the initiator MUST check that each relay key supplied equals the Ed25519 component (the first `32` bytes) of the authenticated `HostHello.signing_pub`. For pairing, the key is the one that verifies against the URI pin. For a session connect (a recovery URI, Section 6.11.4, or an operator `URL#key`), the key is the rotation-authenticated `signing_pub`, and the check runs after the rotation chain verifies and before the rotation is applied. On mismatch it MUST abort before `msg3` (`HostKeyUnverified`).
 - An operator `URL#key` MUST also equal a URI `rp` given in the same call; the connect is rejected before any dial otherwise.
 - A relay key is never persisted. Day-2 relay dials derive the key from the pinned `signing_pub`.
+- A meeting selector (Section 8) is not a relay key. This section does not apply to it: it is never compared with `HostHello.signing_pub`, never supplied as `rp` or `URL#key`, and never persisted.
 
 ### 6.5 Route Statement `rs`
 
@@ -324,7 +326,7 @@ Any failure leaves the roster unchanged and writes no `msg3`.
 
 - **Wire v1.** The initiator MAY dial candidates in parallel up to `msg2` verification: `msg1` carries no code material. The first candidate whose `HostHello`, `rp` and `rs` checks pass wins and every other candidate is aborted. Wire v1 charges no code before `msg3`.
 - **Wire v2 PAKE.** Every rung that receives `msg1` receives `init_mac`, from which a code guess can be tested offline (`spec/wire-v2.md` Section 3.2.1 note). The initiator MUST therefore try rungs one at a time, in provider order, so the oracle reaches only rungs reached after earlier ones failed. Before commit, any failure (dial, timeout, decoy `msg2`, pin, `rp`) advances to the next rung, except an `Invalid` route check, which ends the attempt.
-- **Relays.** `/v1/relay` hints are dialed with `rp`. Wire v2 PAKE pairing runs over the identity mailbox. `/v2/relay` and `iroh://v2` hints require pairwise Wire v2 secrets and are never dialed during Day-1 pairing; ephemeral Day-1 `serve_p2p` advertises a single-use `iroh://<node_id>?relay=...` hint with `Pkarr` disabled instead.
+- **Relays.** `/v1/relay` hints are dialed with `rp`. Wire v2 PAKE pairing runs over the identity mailbox, or over a meeting mailbox (Section 8) when the client holds a typed code and a configured relay origin. `/v2/relay` and `iroh://v2` hints require pairwise Wire v2 secrets and are never dialed during Day-1 pairing; ephemeral Day-1 `serve_p2p` advertises a single-use `iroh://<node_id>?relay=...` hint with `Pkarr` disabled instead.
 
 ### 6.7 Route Provenance, Policy and Persistence
 
@@ -363,6 +365,8 @@ A route is persisted as a record `(hint, source)`. The source records who author
 After every equal-sequence merge the provider and total caps (`2` per provider, `6` total, Section 6.2) apply to the merged `signed` set, dropping the lowest-ranked non-approved routes first, so an `Approved` set never loses a record to a statement. An approved older QR can hold up to six hints disjoint from the current announced set at the same high-water `seq`, which is why the union is capped after the merge and is not assumed to stay within one announced set. `operator` records are never touched by a pairing write; the `committed` record is replaced only by a new `committed` entry or an operator route write (independent provenance above). `route_meta.seq` is never lowered or cleared by any writer. Pairing succeeds in every row: the code was consumed and the keys verified; only route freshness differs.
 
 **Why unsigned URIs persist nothing by default.** There is no authenticated way to tell that a URI should have carried `rs` (`HostHello` cannot grow a field), so stripping `rs` is undetectable. A default that saved unsigned routes would let a stripped URI with a swapped relay persist the attacker's relay as a durable metadata tap.
+
+**Meeting mailboxes persist nothing.** A meeting mailbox and its relay origin (Section 8) are never persisted as a route under any source, including the `committed` opt-in. An application that wants Day-2 contact through that relay sets an `operator` route itself after `pair.confirm`.
 
 **Day-2 contact.** Day-2 auto-dial contacts only persisted routes. Legacy `relay_hints` saved by earlier versions are display data and are never auto-dialed.
 
@@ -417,7 +421,7 @@ Relay admission credentials are configured once by the developer or operator, ne
 | Command-line `serve` | Explicit only | Concrete listener binds and explicitly advertised endpoints. Unspecified binds never enumerate interfaces. |
 | SDK and FFI hosts | `auto` (default) or `explicit` | Explicit: as above. Auto: explicit sources **plus** the enumeration below. |
 
-Only `/v1/relay` URLs where the pairing listener holds the identity mailbox are advertised as relays. Explicit `serve_p2p_v2` / `--p2p-v2` listeners advertise `iroh://v2?relay=<home>` without persistent `EndpointId` or `?addr=`, and ephemeral Day-1 `serve_p2p` listeners omit `Pkarr` publication. Explicit non-v2 `iroh://` hints carry `addr=` only with explicit direct-address advertising.
+Only `/v1/relay` URLs where the pairing listener holds the identity mailbox are advertised as relays. A meeting mailbox (Section 8) is never advertised, in a URI, an announcement or a route set. Explicit `serve_p2p_v2` / `--p2p-v2` listeners advertise `iroh://v2?relay=<home>` without persistent `EndpointId` or `?addr=`, and ephemeral Day-1 `serve_p2p` listeners omit `Pkarr` publication. Explicit non-v2 `iroh://` hints carry `addr=` only with explicit direct-address advertising.
 
 **Auto enumeration** applies to every pairing-capable TCP listener bound to an unspecified address. An address is advertised only if the listener accepts on it **and** it sits on an eligible network:
 
@@ -570,3 +574,117 @@ A route that is not stored (an ignored or refused set, an unstorable operator en
 - A responder built before this section rejects a claim that carries `route_seq` as `protocol_error`. It parses the claim before any token check, so the nonce is not burned and the token stays usable. Enrollment against such a host fails until it is upgraded. An initiator MAY retry on a new connection without `route_seq` and learn no route; this is accepted before 1.0, as in Section 4.1.
 - An initiator built after this section accepts a reply without `route_set` (an older responder, or one without route state) and still stores the operator endpoint.
 - Requesting is opt-in per call. In `tendril-runtime`, only `drive_m2m_enroll_initiator_with_routes` (with explicit options) sends `route_seq` and stores routes; `drive_m2m_enroll_initiator_with_store` sends no `route_seq`, stores no route and enrolls against older hosts as before, while still pinning the host. The command line (`tendril enroll`, `--route-policy`), the C ABI (`tendril_endpoint_enroll_initiate`) and the Python and Node bindings (`enroll_initiate`, `enrollInitiate`) call it with their route policy and the endpoint dialed; an endpoint without a state directory has no store to hold routes, so it uses neither the request nor the storage and pins the host in memory only.
+
+---
+
+## 8. Meeting Mailboxes
+
+A meeting mailbox lets a client that holds only a typed `Remote3Group` code and a configured relay origin pair with a host over Wire v2 PAKE. There is no pairing URI, no relay key `rp` and no route statement `rs`. Host and client derive the same `/v1/relay` mailbox key pair from the code and the relay host, so the code both selects the mailbox and keys the PAKE. The mailbox is a rendezvous point and authenticates nothing: the host key is authenticated only through the PAKE `HostHello` and the SAS.
+
+### 8.1 Derivation
+
+```text
+MEETING_EPOCH_SECS      = 900
+MEETING_SKEW_COVER_SECS = 120
+MAX_MEETING_CODE_TTL    = 900
+
+meeting_epoch(t)   = floor(t / 900)                                   // t: Unix seconds, u64
+relay_host_c       = canonical_relay_host(relay_host)                 // spec/relay-v1.md Section 2.5
+meeting_salt(E)    = SHA-256( "tendril-meeting-salt-v1\0"             // 24 B, ASCII, NUL-terminated
+                              || UTF-8(relay_host_c)
+                              || uint64_be(E) )[0..16]
+meeting_key(E)     = Argon2id( v = 0x13, t = 2, m = 19456 KiB, p = 1, len = 32,
+                               password = UTF-8(normalize_code(code)), // 15 B: "TND" + 12 chars
+                               salt     = meeting_salt(E) )
+mailbox_seed(E)    = HKDF-SHA256( ikm  = meeting_key(E),
+                                  salt = meeting_salt(E),
+                                  info = "tendril-meeting-v1-ed25519" )  // 26 B, no NUL; 32 B out
+(mailbox_sk, mailbox_pub)(E) = Ed25519 keypair from seed mailbox_seed(E) (RFC 8032 secret key)
+```
+
+1. **Labels are final.** No other Tendril SHA-256 input starts with `tendril-meeting-salt-v1\0`, and `tendril-meeting-v1-ed25519` collides with no other HKDF `info`, such as `tendril-relay-v2-ed25519`, `tendril-relay-v2-dial-auth`, `tendril-v2-pake-*`, `tendril-mailbox-v2`, `tendril-reconnect-v2`, `tendril-v2-refusal-seal`, `tendril-v2-hello-seal`. The salt encoding is injective: the domain has a fixed length and the epoch is a fixed 8-byte suffix.
+2. **Argon2id parameters are fixed.** They are the production PAKE parameters of `spec/wire-v2.md` Section 3.2.1 and are not caller-tunable in production builds. The vectors use them.
+3. **`relay_host` input.** It is the host the relay provider verifies `challenge.host` against: the explicit `expected_host` when the caller gives one, otherwise the host component of the configured relay URL. A relay-supplied value is never used. The canonical form is lowercase ASCII with the trailing dot stripped, and an IPv6 literal is bracketed in its compressed lowercase form (`[2001:db8::1]` for `[2001:DB8:0:0::1]`).
+   - A bare host (including `expected_host`) is ASCII only, and an IPv6 literal MUST be bracketed: an unbracketed literal is rejected, so one host never has two spellings. An internationalized name is accepted only as its A-labels (`xn--...`): a U-label (any non-ASCII character) is rejected, not converted.
+   - A relay URL must use `ws://` or `wss://` with an explicit authority, and must carry no userinfo. Its host is read with the WHATWG URL host parser (UTS #46, non-transitional processing), which yields the A-label form, so a U-label host in a URL derives the same mailbox as the matching A-label host. The port, scheme, path and query never enter the salt.
+   - An implementation takes the input kind from the call, never by guessing from the string. A host that `canonical_relay_host` rejects, an unbracketed IPv6 literal, or a URL that breaks these rules, is a usage error (`InvalidPairingUri`) before any derivation.
+4. **Typed code.** Derivation takes a validated code, never a raw string. A code is valid when it classifies `Remote3Group` under Section 6.3 **and** its 12 group characters are all in the 31-character issuance alphabet of Section 3.1. This is stricter than the Section 6.3 classifier for meeting entry only: a code with `0`, `1`, `I`, `L` or `O` can never match an issued code, and rejecting it saves three Argon2id runs and two dials. Anything else is `PairingCodeInvalid` before any Argon2id or dial.
+5. **Independence from PAKE.** The PAKE key schedule is unchanged (`spec/wire-v2.md` Section 3.2.1): it uses a fresh random `channel_salt` and different HKDF labels. Separation rests on the distinct HKDF `info` labels: if a PAKE `channel_salt` happened to equal `meeting_salt(E)`, the Argon2id outputs would coincide, and the derived PAKE keys and `mailbox_seed(E)` would still differ.
+6. **Key validity.** An implementation MUST reject a derived `mailbox_pub` that is not a valid Ed25519 verifying key (a zero or weak point). The host then fails the issue with `ProtocolViolation` and burns the code.
+
+`mailbox_sk` never leaves the host side of an implementation. A binding that needs to prove its wiring exposes at most the derived `mailbox_pub`, through one helper for a canonical host and one for a relay URL. The Argon2id output `meeting_key(E)` is a secret of the same strength: the reference implementation exposes it only as a hidden function that exists in test builds and with the `test-utils` feature, for conformance vectors. Production builds do not contain it, and no FFI or language binding may bind it.
+
+### 8.2 Host Registration Span and Tickets
+
+For a code issued at host time `I` that expires at `X = I + ttl`, with `1 <= ttl <= 900`:
+
+```text
+first_epoch = meeting_epoch(saturating_sub(I, 120))          // no underflow when I < 120
+last_epoch  = meeting_epoch(X + 120)
+span        = first_epoch ..= last_epoch                     // 1 to 3 epochs
+for E in span:
+  ticket.not_before = saturating_sub(I, 120)
+  ticket.not_after  = max(min(X, (E + 1) * 900), I) + 120
+  close_at(E)       = min(X, (E + 1) * 900 + 120)            // host closes registration E here
+```
+
+- A `ttl` of `0` or above `900` is refused at issue (`ProtocolViolation`). The span is therefore at most 3 epochs and a ticket lives at most `ttl + 240 <= 1140` seconds.
+- `not_after > not_before` always holds, because `not_after >= I + 120` and `not_before <= I`.
+- The `max` with `I` matters for the first epoch of a span when `r = I mod 900 < 120`. That epoch ends at `I - r`. Without the `max`, its ticket would end at `I + (120 - r)`, which is `I + 1` when `r = 119`, too soon for a relay clock that runs ahead of the host's. With the `max`, it ends at `I + 120`.
+- The `- 120` in `not_before` and the `+ 120` in `not_after` tolerate the host's and the relay's clocks disagreeing by up to 120 s, on top of the relay's own 30 s ticket skew: every ticket of the span is admitted at any host time in `I ..= max(I, min(X, epoch_end))`, where `epoch_end = (E + 1) * 900`, for any relay clock within 120 s of the host's. The registration grace of `close_at` after the epoch end does not carry that guarantee for a relay clock far ahead of the host's. Neither is meeting lifetime: the host still stops at `X` (`close_at`). The early `not_before` is safe because the mailbox key derives from the code, which did not exist before `I`.
+- Each ticket is a `RelayTicket` (`spec/relay-v1.md` Section 2.5) with `role = register`, `target_pub = b64url(mailbox_pub(E))` and `relay_host = relay_host_c`, signed by the issuer key. Relay-side admission of these tickets is specified in `spec/relay-v1.md`.
+- A host registers every epoch of the span before it reveals the code, and never part of a span.
+
+With `k = 2,000,000` and `900k = 1,800,000,000`:
+
+| `I` | `ttl` | Span | Note |
+|---|---|---|---|
+| `900k + 0` | 900 | `k-1, k, k+1` | `not_before` is `900k-120`; `not_after` is `900k+120`, `900k+1020`, `900k+1020` |
+| `900k + 119` | 900 | `k-1, k, k+1` | first `not_after` is `900k+239` (`I + 120`), not `900k+120` |
+| `900k + 120` | 900 | `k, k+1` | boundary |
+| `900k + 779` | 900 | `k, k+1` | |
+| `900k + 780` | 900 | `k, k+1, k+2` | boundary |
+| `900k + 200` | 300 | `k` | one epoch |
+| `60` | 900 | `0, 1` | saturating start, epoch 0 |
+| any | 901 | refused | |
+
+With `ttl = 900` the span is 3 epochs when `I mod 900 < 120` or `I mod 900 >= 780`, else 2. The vectors in `spec/vectors/meeting.json` (`registration_spans`) pin these values.
+
+### 8.3 Client Dial Order
+
+At client time `c`, with `E = meeting_epoch(c)`:
+
+```text
+first  = E
+second = if (c mod 900) < 450 { E.checked_sub(1) } else { E.checked_add(1) }   // None at E = 0: skip
+```
+
+| `c` | first | second |
+|---|---|---|
+| `900k + 0` | `k` | `k-1` |
+| `900k + 449` | `k` | `k-1` |
+| `900k + 450` | `k` | `k+1` |
+| `900k + 899` | `k` | `k+1` |
+| `0` | `0` | none |
+| `449` | `0` | none |
+| `450` | `0` | `1` |
+
+1. Derive `first` and dial it. Only on relay error `offline` derive and dial `second`, when it exists. At most 2 Argon2id derivations run for the mailbox.
+2. Any other dial error ends the attempt. `rate_limited`, `capacity_exceeded` and `timeout` map to their transport errors, and `unauthorized` on `dial` means the relay needs admission the client does not hold.
+3. `offline` on every dial made is `meeting_not_found`.
+4. **No `init_frame`.** A meeting dial MUST NOT carry `init_frame`. The preamble and `msg1` are written only after `ready`.
+5. **One stream per attempt.** After `ready` on any dial the attempt is bound to that stream. Any later failure (decoy `msg2`, timeout, close) ends the attempt and no second dial follows (`spec/wire-v2.md` Section 3.2.3).
+
+Coverage: with host clock `h` in `[I, X]` and `|c - h| <= 120`, `meeting_epoch(c)` is in the span, so the first dial hits a registered mailbox. With `|c - h| < 450`, the epoch of `h` is `first` or `second`. Registration `E` is open at host time `h` whenever `h <= close_at(E)`, which holds for the epoch of any `h` in `[I, X]`.
+
+### 8.4 Selector Rules
+
+The meeting selector is `mailbox_pub(E)`. It selects a relay mailbox before any peer key is authenticated and authenticates nothing.
+
+- An initiator MUST NOT compare it with `HostHello.signing_pub`, supply it as `rp` or `URL#key`, or run the `rs` check for it (Section 6.4). It uses no `PinnedHost`: the host stays unauthenticated until the SAS is confirmed (Section 5).
+- A meeting selector and its relay origin are never persisted (Section 6.7) and never advertised (Section 6.10).
+- The relay learns the mailbox key and the connection timing. It does not learn the code, which is why a hostile relay can only decoy: it cannot complete a PAKE without the code.
+
+### 8.5 Listener Rules
+
+A meeting listener reads the 6-byte preamble first and accepts only `54 4E 44 02 02 01` (`TND`, version 2, `intent = pair`, `FLAG_PAKE_PAIR`). Anything else is closed before any shared router or responder, with no byte written. A meeting listener never carries sessions, never parks standby sockets, and matches only its own code.
