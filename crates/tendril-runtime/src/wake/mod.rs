@@ -10,7 +10,7 @@ pub mod apns_h2;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{Read as _, Write as _};
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,16 +25,17 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tendril_core::crypto::{b64url_decode_array, b64url_encode, hkdf_sha256_32, random_bytes};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, lookup_host};
+use tokio::net::TcpStream;
 use tokio::time::timeout;
 use url::Url;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::RuntimeError;
-use crate::providers::egress::{DestClass, classify_destination};
-use crate::providers::{
-    ensure_rustls_ring_provider, is_loopback_host, is_metadata_or_link_local_ip,
+use crate::providers::egress::{
+    AddrPolicy, DestClass, HostResolver, SkipReason, SystemResolver, classify_destination,
+    resolve_checked, scoped_addr_policy,
 };
+use crate::providers::{ensure_rustls_ring_provider, is_loopback_host};
 use crate::redact::redact_url_str;
 use crate::v2_driver::WakeDialOptions;
 
@@ -304,7 +305,8 @@ pub(crate) fn strip_host_brackets(host: &str) -> &str {
 ///
 /// Requires `https://` everywhere except `http://` on loopback hosts
 /// (`127.0.0.0/8`, `::1`, `localhost`). Rejects userinfo, fragments, control
-/// characters, URLs longer than 512 bytes, and metadata/link-local addresses.
+/// characters, URLs longer than 512 bytes, and addresses the egress classifier marks
+/// Blocked.
 pub fn validate_wake_endpoint_url(url_str: &str) -> Result<Url, RuntimeError> {
     if url_str.chars().any(char::is_control) {
         return Err(RuntimeError::Protocol(
@@ -354,13 +356,16 @@ pub fn validate_wake_endpoint_url(url_str: &str) -> Result<Url, RuntimeError> {
         ));
     }
     if let Ok(ip) = bare.parse::<IpAddr>()
-        && is_metadata_or_link_local_ip(ip)
+        && classify_destination(ip) == DestClass::Blocked
     {
         return Err(RuntimeError::Protocol(format!(
-            "link-local or metadata address '{ip}' is not permitted"
+            "blocked address '{ip}' is not permitted"
         )));
     }
-    if is_http && !is_loopback_host(bare) {
+    let host_local = bare
+        .parse::<IpAddr>()
+        .map_or_else(|_| is_loopback_host(bare), is_host_local_ip);
+    if is_http && !host_local {
         return Err(RuntimeError::Protocol(
             "cleartext http:// wake endpoint is permitted only for loopback hosts".into(),
         ));
@@ -1508,66 +1513,98 @@ fn build_http_post_request(
     Ok(req)
 }
 
-pub(crate) fn check_resolved_wake_ip(
-    ip: IpAddr,
-    is_http: bool,
-    bare_host: &str,
-    require_public_non_loopback: bool,
-) -> Result<(), RuntimeError> {
-    if is_metadata_or_link_local_ip(ip) {
-        return Err(RuntimeError::Protocol(format!(
-            "resolved metadata or link-local address '{ip}' is not permitted"
-        )));
-    }
-    if is_http && !ip.is_loopback() {
-        return Err(RuntimeError::Protocol(format!(
-            "cleartext http:// wake endpoint resolved to non-loopback address '{ip}'"
-        )));
-    }
-    if require_public_non_loopback {
-        let class = classify_destination(ip);
-        if is_loopback_host(bare_host) {
-            if class != DestClass::Loopback {
-                return Err(RuntimeError::Protocol(format!(
-                    "loopback wake endpoint resolved to non-loopback address '{ip}'"
-                )));
-            }
-        } else if class != DestClass::Public {
-            return Err(RuntimeError::Protocol(format!(
-                "apns_h2 endpoint resolved to non-public address '{ip}'"
-            )));
+/// Address rule of one wake connect, applied to every answer of its single lookup.
+pub(crate) struct WakeAddrPolicy {
+    pub(crate) is_http: bool,
+    pub(crate) loopback_host: bool,
+    pub(crate) require_public: bool,
+    pub(crate) scoped: Option<Arc<dyn AddrPolicy>>,
+}
+
+impl WakeAddrPolicy {
+    pub(crate) fn for_url(parsed: &Url, require_public: bool) -> Self {
+        let bare = parsed
+            .host_str()
+            .map_or("", |h| strip_host_brackets(h).trim_end_matches('.'));
+        Self {
+            is_http: parsed.scheme() == "http",
+            loopback_host: is_loopback_host(bare),
+            require_public,
+            scoped: scoped_addr_policy(),
         }
     }
-    Ok(())
+}
+
+impl fmt::Debug for WakeAddrPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WakeAddrPolicy")
+            .field("is_http", &self.is_http)
+            .field("loopback_host", &self.loopback_host)
+            .field("require_public", &self.require_public)
+            .field("scoped", &self.scoped)
+            .finish()
+    }
+}
+
+impl AddrPolicy for WakeAddrPolicy {
+    fn check(&self, ip: IpAddr) -> Result<(), SkipReason> {
+        let class = classify_destination(ip);
+        let refused = class == DestClass::Blocked
+            || (self.is_http && !is_host_local_ip(ip))
+            || (self.require_public
+                && if self.loopback_host {
+                    !is_host_local_ip(ip)
+                } else {
+                    class != DestClass::Public
+                });
+        if refused {
+            return Err(SkipReason::BlockedAddress);
+        }
+        self.scoped
+            .as_ref()
+            .map_or(Ok(()), |scoped| scoped.check(ip))
+    }
+
+    fn resolver(&self) -> &dyn HostResolver {
+        self.scoped
+            .as_ref()
+            .map_or(&SystemResolver as &dyn HostResolver, |scoped| {
+                scoped.resolver()
+            })
+    }
+
+    fn allows_reachability(&self, ip: IpAddr) -> bool {
+        self.scoped
+            .as_ref()
+            .is_none_or(|scoped| scoped.allows_reachability(ip))
+    }
+}
+
+/// Loopback per the host-local rule: `127.0.0.0/8`, `::1` and `::ffff:127.0.0.0/104` only.
+fn is_host_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
 }
 
 pub(crate) async fn resolve_and_connect(parsed: &Url) -> Result<TcpStream, RuntimeError> {
-    resolve_and_connect_with_policy(parsed, false).await
+    resolve_and_connect_with(parsed, &WakeAddrPolicy::for_url(parsed, false)).await
 }
 
-pub(crate) async fn resolve_and_connect_with_policy(
+pub(crate) async fn resolve_and_connect_with(
     parsed: &Url,
-    require_public_non_loopback: bool,
+    policy: &dyn AddrPolicy,
 ) -> Result<TcpStream, RuntimeError> {
     let host = parsed
         .host_str()
         .ok_or_else(|| RuntimeError::Protocol("wake URL missing host".into()))?;
-    let bare = strip_host_brackets(host).trim_end_matches('.');
     let port = parsed
         .port_or_known_default()
         .ok_or_else(|| RuntimeError::Protocol("wake URL missing port".into()))?;
-    let is_http = parsed.scheme() == "http";
-
-    let addrs: Vec<SocketAddr> = lookup_host((bare, port)).await?.collect();
-    if addrs.is_empty() {
-        return Err(RuntimeError::Protocol(format!(
-            "wake endpoint host '{bare}' resolved to zero addresses"
-        )));
-    }
-
-    for addr in &addrs {
-        check_resolved_wake_ip(addr.ip(), is_http, bare, require_public_non_loopback)?;
-    }
+    let addrs = resolve_checked(host, port, policy).await?;
 
     let mut last_err = None;
     for addr in addrs {
@@ -1733,4 +1770,174 @@ fn parse_http_status(resp: &[u8]) -> Result<u16, RuntimeError> {
     code_str
         .parse::<u16>()
         .map_err(|_| RuntimeError::Protocol(format!("invalid wake HTTP status '{code_str}'")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, SocketAddr};
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+
+    use super::{WakeAddrPolicy, is_host_local_ip};
+    use crate::error::RuntimeError;
+    use crate::providers::egress::{
+        AddrPolicy, EgressAddrPolicy, HostResolver, SkipReason, resolve_checked,
+    };
+
+    struct StubResolver(Vec<IpAddr>);
+
+    #[async_trait]
+    impl HostResolver for StubResolver {
+        async fn resolve(&self, _host: &str, port: u16) -> Result<Vec<SocketAddr>, RuntimeError> {
+            Ok(self.0.iter().map(|ip| SocketAddr::new(*ip, port)).collect())
+        }
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().expect("ip literal")
+    }
+
+    fn policy(is_http: bool, loopback_host: bool, require_public: bool) -> WakeAddrPolicy {
+        WakeAddrPolicy {
+            is_http,
+            loopback_host,
+            require_public,
+            scoped: None,
+        }
+    }
+
+    #[test]
+    fn host_local_is_strict() {
+        for s in ["127.0.0.1", "127.9.9.9", "::1", "::ffff:127.0.0.1"] {
+            assert!(is_host_local_ip(ip(s)), "{s}");
+        }
+        for s in [
+            "64:ff9b::7f00:1",
+            "2002:7f00:1::1",
+            "::ffff:0:7f00:1",
+            "::7f00:1",
+            "10.0.0.1",
+        ] {
+            assert!(!is_host_local_ip(ip(s)), "{s}");
+        }
+    }
+
+    #[test]
+    fn apns_default_refuses_translated_private_space() {
+        let p = policy(false, false, true);
+        for s in ["64:ff9b::a00:1", "::ffff:0:a00:1", "10.0.0.1", "127.0.0.1"] {
+            assert_eq!(p.check(ip(s)), Err(SkipReason::BlockedAddress), "{s}");
+        }
+        assert_eq!(p.check(ip("64:ff9b::808:808")), Ok(()));
+        assert_eq!(p.check(ip("17.188.128.1")), Ok(()));
+    }
+
+    #[test]
+    fn apns_loopback_host_requires_host_local_answers() {
+        let p = policy(false, true, true);
+        assert_eq!(p.check(ip("127.0.0.1")), Ok(()));
+        assert_eq!(p.check(ip("::1")), Ok(()));
+        for s in ["10.0.0.1", "64:ff9b::7f00:1", "8.8.8.8"] {
+            assert_eq!(p.check(ip(s)), Err(SkipReason::BlockedAddress), "{s}");
+        }
+    }
+
+    #[test]
+    fn custom_host_refuses_only_blocked() {
+        let p = policy(false, false, false);
+        for s in ["10.0.0.1", "127.0.0.1", "8.8.8.8", "100.64.0.1"] {
+            assert_eq!(p.check(ip(s)), Ok(()), "{s}");
+        }
+        for s in ["169.254.169.254", "64:ff9b::a9fe:a9fe", "224.0.0.1"] {
+            assert_eq!(p.check(ip(s)), Err(SkipReason::BlockedAddress), "{s}");
+        }
+    }
+
+    #[test]
+    fn https_webhook_accepts_lan_and_refuses_blocked() {
+        let p = policy(false, false, false);
+        assert_eq!(p.check(ip("192.168.1.9")), Ok(()));
+        assert_eq!(p.check(ip("fd00::1")), Ok(()));
+        assert_eq!(p.check(ip("fe80::1")), Err(SkipReason::BlockedAddress));
+    }
+
+    #[test]
+    fn http_webhook_refuses_non_host_local() {
+        let p = policy(true, true, false);
+        assert_eq!(p.check(ip("127.0.0.1")), Ok(()));
+        for s in ["10.0.0.1", "8.8.8.8", "64:ff9b::7f00:1"] {
+            assert_eq!(p.check(ip(s)), Err(SkipReason::BlockedAddress), "{s}");
+        }
+    }
+
+    #[test]
+    fn scoped_policy_must_also_pass() {
+        #[derive(Debug)]
+        struct DenyLan;
+        impl AddrPolicy for DenyLan {
+            fn check(&self, ip: IpAddr) -> Result<(), SkipReason> {
+                if matches!(ip, IpAddr::V4(v4) if v4.octets()[..2] == [192, 168]) {
+                    Err(SkipReason::BlockedAddress)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let p = WakeAddrPolicy {
+            scoped: Some(Arc::new(DenyLan)),
+            ..policy(false, false, false)
+        };
+        assert_eq!(p.check(ip("192.168.1.1")), Err(SkipReason::BlockedAddress));
+        assert_eq!(p.check(ip("10.0.0.1")), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn resolver_answers_are_all_checked() {
+        let stub = Arc::new(StubResolver(vec![ip("8.8.8.8"), ip("169.254.169.254")]));
+        let p = WakeAddrPolicy {
+            scoped: Some(Arc::new(EgressAddrPolicy::new(stub))),
+            ..policy(false, false, false)
+        };
+        let err = resolve_checked("wake.example", 443, &p)
+            .await
+            .expect_err("blocked answer");
+        assert!(matches!(
+            err,
+            RuntimeError::Egress {
+                reason: SkipReason::BlockedAddress,
+                ..
+            }
+        ));
+
+        let empty = WakeAddrPolicy {
+            scoped: Some(Arc::new(EgressAddrPolicy::new(Arc::new(StubResolver(
+                vec![],
+            ))))),
+            ..policy(false, false, false)
+        };
+        let err = resolve_checked("wake.example", 443, &empty)
+            .await
+            .expect_err("empty answer");
+        assert!(matches!(
+            err,
+            RuntimeError::Egress {
+                reason: SkipReason::Unresolved,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn resolver_uses_scoped_stub() {
+        let stub = Arc::new(StubResolver(vec![ip("8.8.8.8")]));
+        let p = WakeAddrPolicy {
+            scoped: Some(Arc::new(EgressAddrPolicy::new(stub))),
+            ..policy(false, false, true)
+        };
+        let addrs = resolve_checked("wake.example", 443, &p)
+            .await
+            .expect("public answer");
+        assert_eq!(addrs, vec![SocketAddr::new(ip("8.8.8.8"), 443)]);
+    }
 }

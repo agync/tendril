@@ -25,10 +25,10 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::{
     ApnsPushMode, DEFAULT_WAKE_COALESCE_INTERVAL_SECS, DEFAULT_WAKE_TIMEOUT, MAX_WAKE_PEM_BYTES,
-    MAX_WAKE_RESPONSE_BYTES, WAKE_EPOCH_SECS, WakeAdapterKind, WakeCoalescer, WakeOutcome,
-    WakeProvider, WakeTag, WakeTarget, build_wake_payload_for_target, default_wake_root_certs,
-    resolve_and_connect_with_policy, strip_host_brackets, validate_wake_endpoint_url,
-    wake_epoch_start_secs,
+    MAX_WAKE_RESPONSE_BYTES, WAKE_EPOCH_SECS, WakeAdapterKind, WakeAddrPolicy, WakeCoalescer,
+    WakeOutcome, WakeProvider, WakeTag, WakeTarget, build_wake_payload_for_target,
+    default_wake_root_certs, resolve_and_connect_with, strip_host_brackets,
+    validate_wake_endpoint_url, wake_epoch_start_secs,
 };
 use crate::error::RuntimeError;
 use crate::providers::{ensure_rustls_ring_provider, is_loopback_host};
@@ -567,7 +567,8 @@ impl ApnsH2WakeProvider {
     }
 
     async fn dial_h2(&self, parsed: &Url) -> Result<PooledH2Conn, RuntimeError> {
-        let tcp = resolve_and_connect_with_policy(parsed, !self.allow_custom_host).await?;
+        let policy = WakeAddrPolicy::for_url(parsed, !self.allow_custom_host);
+        let tcp = resolve_and_connect_with(parsed, &policy).await?;
         let host = parsed
             .host_str()
             .ok_or_else(|| RuntimeError::Protocol("wake URL missing host".into()))?;
@@ -891,7 +892,17 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::PooledH2Conn;
-    use crate::wake::check_resolved_wake_ip;
+    use crate::providers::egress::AddrPolicy;
+    use crate::wake::WakeAddrPolicy;
+
+    fn apns_policy(loopback_host: bool) -> WakeAddrPolicy {
+        WakeAddrPolicy {
+            is_http: false,
+            loopback_host,
+            require_public: true,
+            scoped: None,
+        }
+    }
 
     #[test]
     fn apns_h2_resolved_ip_rejects_private_rfc1918_ula_and_rebound_loopback() {
@@ -909,40 +920,28 @@ mod tests {
             IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()),
         ] {
             assert!(
-                check_resolved_wake_ip(bad_ip, false, "api.push.apple.com", true).is_err(),
+                apns_policy(false).check(bad_ip).is_err(),
                 "expected non-public resolved IP rejection for {bad_ip}"
             );
         }
 
         // Public IP for Apple host is accepted.
         assert!(
-            check_resolved_wake_ip(
-                IpAddr::V4(Ipv4Addr::new(17, 188, 128, 1)),
-                false,
-                "api.push.apple.com",
-                true,
-            )
-            .is_ok()
+            apns_policy(false)
+                .check(IpAddr::V4(Ipv4Addr::new(17, 188, 128, 1)))
+                .is_ok()
         );
 
         // Loopback host allows only loopback IPs and rejects RFC1918.
         assert!(
-            check_resolved_wake_ip(
-                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
-                false,
-                "localhost",
-                true,
-            )
-            .is_ok()
+            apns_policy(true)
+                .check(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)))
+                .is_ok()
         );
         assert!(
-            check_resolved_wake_ip(
-                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-                false,
-                "localhost",
-                true,
-            )
-            .is_err()
+            apns_policy(true)
+                .check(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))
+                .is_err()
         );
     }
 

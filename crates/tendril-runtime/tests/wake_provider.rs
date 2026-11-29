@@ -1,10 +1,17 @@
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
+
 use serde_json::Value;
+use tendril_runtime::providers::egress::{
+    EgressAddrPolicy, HostResolver, SkipReason, with_addr_policy,
+};
 use tendril_runtime::{
     ApnsPayload, ApnsPushMode, HttpWakeProvider, MAX_WAKE_ENDPOINT_URL_LEN, MemoryWakeProvider,
-    NoopWakeProvider, WAKE_EPOCH_SECS, WakeAdapterKind, WakeConfigSpec, WakeOutcome, WakeProvider,
-    WakeSecret, WakeTag, WakeTarget, build_wake_provider, derive_epoch_wake_tag,
+    NoopWakeProvider, RuntimeError, WAKE_EPOCH_SECS, WakeAdapterKind, WakeConfigSpec, WakeOutcome,
+    WakeProvider, WakeSecret, WakeTag, WakeTarget, build_wake_provider, derive_epoch_wake_tag,
     validate_wake_endpoint_url, verify_epoch_wake_tag_window, wake_epoch, wake_epoch_start_secs,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -423,4 +430,85 @@ fn wake_config_spec_validation_and_defaults() {
     assert_eq!(dial.max_attempts, 4);
     assert_eq!(dial.wake_timeout, Duration::from_millis(1_500));
     assert_eq!(settings.coalesce_secs, 9);
+}
+
+#[test]
+fn wake_url_literals_refuse_every_blocked_class() {
+    for url in [
+        "https://[2001::1]/",
+        "https://[64:ff9b::a9fe:a9fe]/",
+        "https://[fec0::1]/",
+        "https://224.0.0.1/",
+        "https://0.1.2.3/",
+        "https://240.0.0.1/",
+        "https://[::ffff:0:a9fe:a9fe]/",
+    ] {
+        let err = validate_wake_endpoint_url(url).expect_err(url);
+        assert!(
+            matches!(&err, RuntimeError::Protocol(m) if m.contains("blocked address")),
+            "{url}: {err:?}"
+        );
+    }
+    for url in ["http://[64:ff9b::7f00:1]/", "http://[::ffff:0:7f00:1]/"] {
+        let err = validate_wake_endpoint_url(url).expect_err(url);
+        assert!(
+            matches!(&err, RuntimeError::Protocol(m) if m.contains("cleartext")),
+            "{url}: {err:?}"
+        );
+    }
+    for url in [
+        "https://10.0.0.1/",
+        "https://[fd00::1]/",
+        "http://127.0.0.1:8080/",
+    ] {
+        validate_wake_endpoint_url(url).expect(url);
+    }
+}
+
+#[test]
+fn blocked_literal_wake_url_fails_at_target_and_config() {
+    let url = "https://[2001::1]:9/hook";
+    assert!(WakeTarget::new(WakeAdapterKind::Webhook, url).is_err());
+
+    let mut spec = WakeConfigSpec::default();
+    spec.wake_url = Some(url.to_owned());
+    spec.wake_adapter = Some(WakeAdapterKind::Webhook);
+    spec.wake_secret_b64 = Some(tendril_core::crypto::b64url_encode(&[0x12; 32]));
+    assert!(build_wake_provider(spec).is_err());
+}
+
+struct FixedResolver(IpAddr);
+
+#[async_trait]
+impl HostResolver for FixedResolver {
+    async fn resolve(&self, _host: &str, port: u16) -> Result<Vec<SocketAddr>, RuntimeError> {
+        Ok(vec![SocketAddr::new(self.0, port)])
+    }
+}
+
+#[tokio::test]
+async fn http_wake_applies_scoped_resolver_and_http_rule() {
+    let stub = FixedResolver("8.8.8.8".parse().unwrap());
+    let policy = Arc::new(EgressAddrPolicy::new(Arc::new(stub)));
+    let provider = HttpWakeProvider::new().with_cooldown_secs(0);
+    let target = WakeTarget::new(WakeAdapterKind::Webhook, "http://wake.localhost:9/hook")
+        .unwrap()
+        .with_auth_token("tok")
+        .unwrap();
+    let secret = WakeSecret::from_bytes([0x21; 32]);
+    let tag = secret.derive_tag(1_700_000_000);
+
+    let err = with_addr_policy(policy, provider.notify(&target, &tag, 1_700_000_000))
+        .await
+        .expect_err("public answer for an http target");
+    assert!(
+        matches!(
+            err,
+            RuntimeError::Egress {
+                reason: SkipReason::BlockedAddress,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
 }
