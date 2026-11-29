@@ -147,17 +147,121 @@ Always configure at least one admission rule on a public HTTPS endpoint so unaut
 | Closed hardware fleet | Tier 1 mailbox allowlist | Pass `--allow-mailbox <b64url_pub>` or `--allow-mailboxes-file <path>` for fixed `/v1/relay` keys. |
 | Typed-code meeting pairing | Tier 1 allowlist plus delegated meeting tickets | Add `--delegated-meeting-tickets` to an allowlist relay (Workers: `TENDRIL_RELAY_DELEGATED_MEETING_TICKETS=true`). |
 
-Delegated meeting ticket flags (Workers env in brackets):
-
-- `--max-meeting-ttl <secs>` [`TENDRIL_RELAY_MAX_MEETING_TTL`]: longest ticket, `1140..=86400`, default `1200`. `1140 s` is the longest valid meeting ticket, so the relay refuses a lower value.
-- `--meeting-issuer-live-quota <n>` [`TENDRIL_RELAY_MEETING_ISSUER_LIVE_QUOTA`]: live registrations and streams per issuer, default `12`.
-- `--meeting-issuer-window-admits <n>` [`TENDRIL_RELAY_MEETING_ISSUER_WINDOW_ADMITS`]: admissions and claimed streams per issuer per `900 s`, default `16`.
-
-The relay also refuses to start when the allowlist is empty, when an allowlisted key is also an `--issuer-pub`, or when a tuning flag is set without the feature.
+Typed-code pairing needs extra relay settings, described in [Typed-code meeting pairing](#typed-code-meeting-pairing).
 
 With a shared secret or ticket issuer configured, the default `--auth-scope all` requires admission on `register`, `accept`, and `dial`. On `dial`, the relay checks `auth` before mailbox lookup so callers without valid credentials cannot probe whether a peer is online. With only a Tier 1 allowlist the default is `register-only`, and the relay refuses to start if `all` is set explicitly. Allowlist keys must be valid Ed25519 public keys; the relay refuses to start otherwise.
 
 A registration admitted by a `RelayTicket` lasts until the ticket's `not_after` plus the `30 s` clock skew. At that point the relay closes the listener's control and standby sockets, so listeners need a fresh ticket to register again; streams already bridged keep running until they close. The one exception is a delegated meeting ticket: its single stream ends at `60 s`, `256 KiB`, or the registration deadline, whichever comes first.
+
+## Typed-code meeting pairing
+
+A meeting lets a client that holds only a typed code (`TND-XXXX-XXXX-XXXX`) and the relay URL pair with a host, with no QR code and no address. Both sides derive a short-lived mailbox key from the code and the relay host, the host registers it, and the client dials it. Prefer a QR when the client can scan one: a QR pins the host key, which a typed code cannot, and a code holder can displace a registered meeting (see [open relays](#open-relay-stopgap)). A new host lands as an unconfirmed entry on both sides. Compare the SAS on both devices, then on the host run `tendril confirm <client_device_id> --sas <sas>` with the id from the `paired` event, and on the client run `tendril confirm <paired_host_id> --sas <sas>`. Both sides refuse `--allow-no-sas`. An already confirmed host re-paired under the same keys stays active, and nothing needs confirming.
+
+### Relay settings
+
+Delegated meeting tickets let a host sign a short ticket for the derived key with an allowlisted issuer key. The relay admits the registration, caps its lifetime, and cuts the stream.
+
+| Native flag | Workers env | Default | Rule |
+|---|---|---|---|
+| `--delegated-meeting-tickets` | `TENDRIL_RELAY_DELEGATED_MEETING_TICKETS` (`true` or `1`) | off | Needs a non-empty Tier 1 allowlist |
+| `--max-meeting-ttl <secs>` | `TENDRIL_RELAY_MAX_MEETING_TTL` | `1200` | `1140..=86400` |
+| `--meeting-issuer-live-quota <n>` | `TENDRIL_RELAY_MEETING_ISSUER_LIVE_QUOTA` | `12` | at least `1` |
+| `--meeting-issuer-window-admits <n>` | `TENDRIL_RELAY_MEETING_ISSUER_WINDOW_ADMITS` | `16` | at least `1` |
+
+The three tuning settings are refused unless the feature is on. The relay also refuses to start when the allowlist is empty, when a key is both allowlisted and a `--issuer-pub`, or when the relay host does not canonicalize (set `--host` or `TENDRIL_RELAY_HOST`).
+
+`--max-meeting-ttl` has a floor of `1140 s`. A meeting code lives up to `900 s`, and its ticket starts `120 s` before issue and ends at most `120 s` after the code expires, so the longest valid ticket spans `900 + 2 * 120 = 1140 s`. A lower cap would reject a default `tendril serve --meeting` ticket.
+
+The issuer key must be on the allowlist. With the default issuer (the host identity key), use the `relay_pub` that `tendril init` prints. With a dedicated seed file, the operator derives the Ed25519 public key from the 32-byte seed and encodes it as base64url without padding; the repository ships no helper for that. Once the feature is on, every allowlisted key can sign meeting tickets.
+
+Native example with a dedicated issuer key that never registers a mailbox itself:
+
+```bash
+tendril-relay \
+  --listen 127.0.0.1:8443 \
+  --host relay.example.org \
+  --trusted-proxy 127.0.0.1/32 \
+  --allow-mailbox "<issuer_pub_b64url>" \
+  --delegated-meeting-tickets
+```
+
+Workers equivalent in `wrangler.jsonc` variables or secrets:
+
+```text
+TENDRIL_RELAY_ALLOW_MAILBOXES=<issuer_pub_b64url>
+TENDRIL_RELAY_DELEGATED_MEETING_TICKETS=true
+```
+
+The host signs with its identity key by default. To sign with the dedicated key, put its raw 32-byte seed in a `0600` file and pass `--meeting-issuer-seed-file`:
+
+```bash
+tendril --state-dir ./host-state serve \
+  --relay "wss://relay.example.org/v1/relay" \
+  --meeting \
+  --meeting-issuer-seed-file ./meeting-issuer.seed \
+  --meeting-require-admission
+```
+
+Behind a custom domain, pass `--relay-host <canonical>` to both `serve` and `pair` so the mailbox salt and the ticket host match the relay's canonical host.
+
+`--meeting-ttl <secs>` (default and maximum `900`) sets the code lifetime. `--meeting-require-admission` makes the host refuse a relay that admits `register` without a ticket, instead of falling back to an open registration. `serve` prints a `meeting_open` line with the code, and a `meeting_failed` line with a `reason` (`relay_unsupported`, `quota_exhausted`, `relay_full`, `relay_error`, `admission_required`, `displaced`, `decoy_cap`, `code_spent`) or a `meeting_expired` line when the code runs out.
+
+The client needs no credential:
+
+```bash
+tendril --state-dir ./cli-state pair \
+  --meeting-relay "wss://relay.example.org/v1/relay" \
+  --code-stdin
+```
+
+The meeting relay URL must use the `/v1/relay` path. The CLI accepts cleartext `ws://` only on loopback. The client embedding API takes `allow_insecure_ws` for other hosts; the host side stays loopback-only for `ws://`.
+
+### Mixed tiers: allowlist plus secret or issuer
+
+With a Tier 1 allowlist and a Tier 2 secret or Tier 3 issuer on the same relay, the default `--auth-scope` is `all`, so `dial` needs a credential. A typed-code client holds none. Set `--auth-scope register-only` (Workers: `TENDRIL_RELAY_AUTH_SCOPE=register-only`) explicitly. This applies to the whole relay: anyone can then dial any registered key they know, identity mailboxes included, and learn whether it is online. Registration stays gated. The alternative is to give clients a dial credential, which the CLI passes as `relay_auth` to the meeting client.
+
+### What the relay bounds
+
+| Limit | Value | Bounds |
+|---|---|---|
+| Ticket TTL | at most `--max-meeting-ttl` | The ticket's lifetime; the registration can live up to about `30 s` longer |
+| Live registrations and streams per issuer | `12` (`--meeting-issuer-live-quota`) | Mailbox table use by one issuer key |
+| Admissions per issuer per `900 s` | `16` (`--meeting-issuer-window-admits`) | Registration churn by one issuer key |
+| Claimed streams per issuer per `900 s` | Own count, capped by the same `--meeting-issuer-window-admits` (default `16`; Workers `TENDRIL_RELAY_MEETING_ISSUER_WINDOW_ADMITS`) | Total relayed bytes: `16` streams of `256 KiB` is `4 MiB` per window |
+| Streams per registration | `1` | A claimed registration serves no second dial |
+| Stream length | `60 s` or `256 KiB`, whichever comes first, and never past the registration deadline | One stream's bandwidth and time |
+
+A stream that reaches either limit is closed on both sockets with no error frame. Admissions roll over `900 s`. A claimed stream stays counted for `960 s`, which keeps the `4 MiB` bound in any sliding `900 s` window. The native relay keeps these counts in memory, so a restart clears them along with every registration.
+
+A quota or window refusal reaches the host as `rate_limited`. The host retries a `rate_limited` re-registration after `0.5`, `1`, `2` and `4 s` while its own mirror of the window has room, and otherwise reports `quota_exhausted`.
+
+| `meeting_failed` reason | Likely cause |
+|---|---|
+| `relay_unsupported` | The relay has no delegated meeting tickets, or does not allowlist the issuer key |
+| `quota_exhausted` | The relay answered `rate_limited` and the host's window mirror has no room |
+| `relay_full` | The relay's mailbox table is full |
+| `admission_required` | `--meeting-require-admission` is set and the relay admits `register` without a ticket |
+| `displaced` | Another registration took the derived mailbox before the meeting paired |
+
+### Open relay stopgap
+
+A relay with no admission configured (no allowlist, secret or trusted issuer) admits any key whose registration is signed. A host can then register a derived key with no ticket, and `tendril serve --meeting` reports `admission: "open"` in its `meeting_open` line. This works without relay changes but has caveats:
+
+- The relay does not end the registration at code expiry. The host closes it, and a dropped control socket or the idle timeout also ends it.
+- A code holder can displace the host. Registering the same derived key replaces the live registration, and a meeting that is not yet paired fails as `displaced`. A displacer can answer the client and pose as the host, so the SAS is the only check: never confirm on a mismatch. On any relay, a code holder can also burn the code by dialing first; a new code recovers.
+- Nothing bounds streams per issuer, so one noisy key can use the relay's capacity.
+
+Use `--meeting-require-admission` to refuse this mode.
+
+### Stopgap: host key as `--issuer-pub`
+
+A relay that trusts the host key through `--issuer-pub` already works for meetings. A meeting ticket is a valid relay ticket, so the relay admits it as a Tier 3 ticket and the host reports `admission: ticket`. `--meeting-require-admission` does not refuse this. The caveats: the host key has unbounded issuer authority, only the general `86400 s` ticket cap applies (no meeting-scale TTL cap), streams are not cut, and no issuer quota applies. Clients need `register-only` to dial, as above.
+
+Migration: remove the `--issuer-pub` before enabling delegated meeting tickets. The relay refuses a key that is both allowlisted and a trusted issuer.
+
+### Linkability
+
+The relay sees which issuer key signs each meeting ticket, so it links every meeting signed by one issuer key to each other, and to the host when the issuer is its identity key. When the host does not otherwise use that relay under its identity key, allowlist a separate issuer key that never registers a mailbox itself and pass its seed with `--meeting-issuer-seed-file`.
 
 ## Host and client setup
 

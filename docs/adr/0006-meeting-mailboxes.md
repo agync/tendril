@@ -8,7 +8,7 @@ tags: [adr, relay, pairing, privacy, security]
 
 # 0006 Meeting mailboxes from a shared secret
 
-> **Status: Accepted (2026-11-27).** No spec or code changes yet. The follow-up work at the end lists the issues acceptance starts and the existing relay and roster behaviour the design relies on.
+> **Status: Accepted (2026-11-27). Implemented in the native and Workers relays, the core, the runtime, the CLI, and the FFI, Go, Swift, Kotlin, Node, Python and web bindings.** Usage: [Typed-code meeting pairing](../usage/relay-hosting.md#typed-code-meeting-pairing). The URI meeting hint (#61) is deferred. The follow-up work at the end lists the issues acceptance starts and the existing relay and roster behaviour the design relies on.
 
 ## Context
 
@@ -195,7 +195,7 @@ A meeting hint inside a pairing URI, which would keep `rp` out of a photographed
 **Code holder in the middle: defence and limits.** A code holder can burn the host's code by dialing first, or, where it can register the meeting key, displace the host and answer the unpinned client while claiming the genuine host's `host_id`. The design relies on three properties:
 
 1. **Unconfirmed host claims hold no label.** Until `pair.confirm` by SAS, an unpinned host is an unconfirmed claim in a pending host store, unique per `(device_id(host_static_pub), host_id)`, that lookups, sessions and routes by that `host_id` never see. Rejecting or revoking a claim never touches the `host_id` label, and a `host_id` is at most `256` bytes with no control characters and no `#` (`spec/pairing-v1.md` Section 5). A false claim therefore cannot block or revoke the genuine host.
-2. **No SAS bypass on meeting pairings.** A meeting pairing is always unpinned, so the meeting helper refuses fingerprint-only confirmation (`--allow-no-sas`, `spec/pairing-v1.md` Section 5) on both sides. This is still to be built.
+2. **No SAS bypass on meeting pairings.** A meeting pairing is always unpinned, so the meeting helper refuses fingerprint-only confirmation (`--allow-no-sas`, `spec/pairing-v1.md` Section 5) on both sides.
 3. **Displacement is visible.** When a later `register` replaces a registration, the relay fails its pending dials with `offline` at once and closes its control socket with the `replaced` error code (`spec/relay-v1.md` Sections 2.2, 2.4), distinct from a transport drop, and a listener that receives it stops and does not re-register. A meeting host that receives `replaced` while the code is live also burns the code, releases its other registrations and reports it; on a plain transport drop it reconnects and re-registers under the same issuer. On delegated-ticket relays, issuer binding (Section 3) stops other hosts from displacing it at all.
 
 Limits: an attacker who knows the code can always burn it by dialing first, and on an open relay can still win a race to answer the client. With the defences above the outcome is a failed pairing that the SAS reveals and a new code repairs, never a confirmed peer or a poisoned roster. The SAS is the only defence an unpinned client has, which is why Section 4 prefers a pinned QR. A "PAKE-confirmed host pin" is rejected: PAKE proves knowledge of the code, not host identity, so it adds nothing against a code holder.

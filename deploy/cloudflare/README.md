@@ -23,6 +23,10 @@ npx wrangler deploy
 
 Set `TENDRIL_RELAY_HOST` only if requests reach the Worker through a custom domain whose internal `request.url` hostname differs from the canonical hostname clients verify. Leave `TENDRIL_RELAY_AUTH_SECRET`, `TENDRIL_RELAY_ISSUER_PUBS`, and `TENDRIL_RELAY_ALLOW_MAILBOXES` unset for an open personal relay, or configure Tiers 1 to 3 per [the private relay hosting guide](../../docs/usage/relay-hosting.md).
 
+## Typed-code meeting tickets
+
+To admit typed-code meeting pairing, add the issuer key to `TENDRIL_RELAY_ALLOW_MAILBOXES` and `TENDRIL_RELAY_DELEGATED_MEETING_TICKETS` to `true` or `1`. Optional tuning: `TENDRIL_RELAY_MAX_MEETING_TTL` (`1140..=86400`, default `1200`), `TENDRIL_RELAY_MEETING_ISSUER_LIVE_QUOTA` (default `12`) and `TENDRIL_RELAY_MEETING_ISSUER_WINDOW_ADMITS` (default `16`). The Worker answers every upgrade with `500` when a tuning variable is set without the feature, when a meeting value is out of range or unparseable, when the feature is on with an empty allowlist, or when a key is both allowlisted and in `TENDRIL_RELAY_ISSUER_PUBS`. With Tier 2 or Tier 3 also configured, set `TENDRIL_RELAY_AUTH_SCOPE=register-only` so typed-code clients can dial. Each meeting stream ends at `60 s` or `256 KiB`, and an issuer gets by default `16` streams per `900 s`. See [the hosting guide](../../docs/usage/relay-hosting.md#typed-code-meeting-pairing).
+
 ## Cloudflare Workers Free plan limits
 
 - Uses `new_sqlite_classes` so SQLite-backed Durable Objects work on Cloudflare Free plans.
