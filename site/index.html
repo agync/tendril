@@ -47,7 +47,7 @@
       <a href="/docs/">Docs</a>
       <a class="nav-mid" href="https://github.com/agync/tendril">GitHub</a>
     </nav>
-    <span class="tag">v0.1</span>
+    <span class="tag">v0.3</span>
     <button class="theme-toggle" type="button" aria-label="Switch colour theme" data-theme-toggle>
       <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M8 1.75a6.25 6.25 0 0 1 0 12.5z" fill="currentColor"/></svg>
     </button>
@@ -175,8 +175,8 @@
   <ol class="six">
     <li><span class="n">01</span><h3>Finding each other</h3><p>Six ways to connect, from a local socket to a relay. Every path is untrusted. It counts only once the peer proves who it is.</p></li>
     <li><span class="n">02</span><h3>Knowing it is the right device</h3><p>The code is bound to this one handshake. Then a person compares a 16-character check string on both screens. Machines with no screen enroll with a signed, <span class="nowrap">single-use</span> token instead.</p></li>
-    <li><span class="n">03</span><h3>Where keys live</h3><p>Files only your user account can read on desktops and servers, wiped from memory after use. Keychain and Android Keystore adapters for mobile.</p></li>
-    <li><span class="n">04</span><h3>Revoking a lost device</h3><p>Each device is pending, active or revoked. Signed revocation lists also reach sessions that are already open.</p></li>
+    <li><span class="n">03</span><h3>Where keys live</h3><p>Files only your user account can read on desktops and servers, wiped from memory after use. On phones, sealed by a Secure Enclave or Android Keystore key.</p></li>
+    <li><span class="n">04</span><h3>Revoking a lost device</h3><p>Each device is pending, active or revoked. Signed revocation lists reach sessions that are already open and survive a restart. A revoked device that tries again is told why.</p></li>
     <li><span class="n">05</span><h3>What the link may do</h3><p>Nothing, until a signed grant (a permission) says so. Grants expire. They can be passed on, but only narrower, and at most four times.</p></li>
     <li><span class="n">06</span><h3>When the network changes</h3><p>The pairing belongs to the devices, not the path. The host signs every route it can be reached on and sends a new list when they change. A new path needs a new handshake, never a new pairing.</p></li>
   </ol>
@@ -247,12 +247,12 @@
           <p class="vh">A phone on home Wi-Fi uses the direct path to the laptop. The phone moves to mobile data and the direct path drops. The devices handshake again, and the peer-to-peer path is now in use. The pairing is the same, with no new pairing needed.</p>
         </div>
         <div class="net-cap" id="np-web">
-          <p><span class="net-cap-k">In a browser. </span>A browser tab joins only as a client. It races the routes a browser can dial, a relay, a broker or p2p through an iroh relay, and here the relay wins.</p>
+          <p><span class="net-cap-k">In a browser. </span>A browser tab joins only as a client. It races the routes a browser can dial, a relay, a broker, p2p through an iroh relay or, if the host turns it on, WebTransport straight to the host. Here the relay wins.</p>
           <dl class="net-sees">
             <div><dt>The relay sees</dt><dd>IP addresses, timing, sizes, a mailbox key</dd></div>
             <div><dt>It cannot see</dt><dd>Your data, grants, device names, the pairing code</dd></div>
           </dl>
-          <p class="vh">A browser tab reaches the laptop through the relay path, which is in use. Local, direct and overlay are not available in a browser. The broker path is available, through a secure WebSocket, but not needed here. With the opt-in p2p build, a tab can also take the p2p path, but only through an iroh relay, as a browser cannot open UDP sockets.</p>
+          <p class="vh">A browser tab reaches the laptop through the relay path, which is in use. Local and overlay are not available in a browser. Direct works only over WebTransport, which this host has not turned on. The broker path is available, through a secure WebSocket, but not needed here. With the opt-in p2p build, a tab can also take the p2p path, but only through an iroh relay, as a browser cannot open UDP sockets.</p>
         </div>
       </div>
       <button class="play net-play" type="button" data-net-play hidden>Pause</button>
@@ -294,6 +294,10 @@
         <div>
           <p class="rl-after-h">No stored route answers</p>
           <p>A relay in the list stays put while home and VPN addresses change. Without one, scan a fresh QR code. The routes update and the pairing stays.</p>
+        </div>
+        <div>
+          <p class="rl-after-h">No camera to scan</p>
+          <p>The laptop can show a longer code and wait for it on the app's relay. The phone types the code and finds the laptop there. A typed code carries no key and no routes, so both screens must confirm the check string.</p>
         </div>
       </div>
     </div>
@@ -469,7 +473,7 @@
   <ol class="stack-diagram" aria-label="Where Tendril sits">
     <li class="layer"><span class="layer-k">Your app</span><span class="layer-v">Screens, and the names of its grants</span></li>
     <li class="layer layer-us"><span class="layer-k">Tendril</span><span class="layer-v">Pairing · check string · grants · revocation · choosing a path</span></li>
-    <li class="layer"><span class="layer-k">Built on</span><span class="layer-v mono">iroh · Noise · ML-KEM · ML-DSA · Argon2id · Ed25519 · Keychain · Android Keystore</span></li>
+    <li class="layer"><span class="layer-k">Built on</span><span class="layer-v mono">iroh · Noise · ML-KEM · ML-DSA · Argon2id · Ed25519 · Keychain · Secure Enclave · Android Keystore</span></li>
   </ol>
   <p class="small muted stack-foot">Need only a connection, with your own pairing and permissions? Use <a href="https://www.iroh.computer/">iroh</a> directly.</p>
 </section>
@@ -505,7 +509,7 @@ session = host.accept_session(5000)
 session.authorize(&quot;notes.sync&quot;)                   # True</code></pre>
 </div>
 <div class="code-panel" role="tabpanel" id="panel-typescript" aria-labelledby="tab-typescript" data-lang="typescript">
-<div class="install"><code><span class="c-p" aria-hidden="true">$ </span>npm install ./tendril-node-0.1.0-&lt;platform&gt;.tar.gz</code><button type="button" class="copy" data-copy="npm install ./tendril-node-0.1.0-&lt;platform&gt;.tar.gz">Copy</button></div>
+<div class="install"><code><span class="c-p" aria-hidden="true">$ </span>npm install ./tendril-node-0.3.0-&lt;platform&gt;.tar.gz</code><button type="button" class="copy" data-copy="npm install ./tendril-node-0.3.0-&lt;platform&gt;.tar.gz">Copy</button></div>
 <pre tabindex="0" aria-label="TypeScript example"><code>import tendril from &quot;@tendril-sdk/node&quot;;
 
 const host = new tendril.Endpoint(&quot;./laptop-state&quot;, &quot;laptop&quot;);
@@ -542,7 +546,7 @@ if err != nil { return err }
 ok, err := sess.Authorize(&quot;notes.sync&quot;) // true</code></pre>
 </div>
 <div class="code-panel" role="tabpanel" id="panel-swift" aria-labelledby="tab-swift" data-lang="swift">
-<div class="install"><code><span class="c-p" aria-hidden="true"></span>.package(path: &quot;bindings/swift&quot;)</code><button type="button" class="copy" data-copy=".package(path: &quot;bindings/swift&quot;)">Copy</button></div>
+<div class="install"><code><span class="c-p" aria-hidden="true"></span>.package(url: &quot;https://github.com/agync/tendril&quot;, from: &quot;0.3.0&quot;)</code><button type="button" class="copy" data-copy=".package(url: &quot;https://github.com/agync/tendril&quot;, from: &quot;0.3.0&quot;)">Copy</button></div>
 <pre tabindex="0" aria-label="Swift example"><code>import Foundation
 import Tendril
 
@@ -560,7 +564,7 @@ let session = try host.acceptSession(timeoutMs: 5000)
 let ok = try session.authorize(&quot;notes.sync&quot;) // true</code></pre>
 </div>
 <div class="code-panel" role="tabpanel" id="panel-kotlin" aria-labelledby="tab-kotlin" data-lang="kotlin">
-<div class="install"><code><span class="c-p" aria-hidden="true"></span>implementation(&quot;dev.agync:tendril-android:0.1.0&quot;)</code><button type="button" class="copy" data-copy="implementation(&quot;dev.agync:tendril-android:0.1.0&quot;)">Copy</button></div>
+<div class="install"><code><span class="c-p" aria-hidden="true"></span>implementation(&quot;dev.agync:tendril-android:0.3.0&quot;)</code><button type="button" class="copy" data-copy="implementation(&quot;dev.agync:tendril-android:0.3.0&quot;)">Copy</button></div>
 <pre tabindex="0" aria-label="Kotlin example"><code>import dev.tendril.TendrilEndpoint
 import org.json.JSONObject
 
@@ -623,7 +627,7 @@ tendril --state-dir ./nas-state enroll --endpoint 192.168.1.20:7000 --host-id ma
 tendril --state-dir ./mac-mini-state mint &lt;device_id&gt; --cap backup.write</code></pre>
 </div>
   </div>
-  <p class="small muted code-foot">Events are polled, not called back, so nothing re-enters your event loop. In the browser, install <code>@tendril-sdk/web</code> from npm to join as a client through a relay or a broker. Prebuilt <code>tendril-node</code> tarballs, <code>tendril-ffi</code> archives for Go, and <code>TendrilFFI.xcframework</code> for Apple ship on <a href="https://github.com/agync/tendril/releases">GitHub Releases</a>; <code>dev.agync:tendril-android</code> is published on GitHub Packages Maven.</p>
+  <p class="small muted code-foot">Events are polled, not called back, so nothing re-enters your event loop. In the browser, install <code>@tendril-sdk/web</code> from npm to join as a client through a relay or a broker. Prebuilt <code>tendril-node</code> tarballs, <code>tendril-ffi</code> archives for Go, and the <code>TendrilFFI.xcframework</code> that the Swift package fetches ship on <a href="https://github.com/agync/tendril/releases">GitHub Releases</a>; <code>dev.agync:tendril-android</code> is published on GitHub Packages Maven.</p>
 </section>
 
 <section id="trust" class="band wrap" aria-labelledby="h-trust">
@@ -645,11 +649,13 @@ tendril --state-dir ./mac-mini-state mint &lt;device_id&gt; --cap backup.write</
       <dl class="rows">
         <div><dt>Hybrid handshake</dt><dd><code class="mono small">Noise_XXhfs_25519+<wbr>MLKEM768_ChaChaPoly_SHA256</code>, in our own Noise code. Checked against a separate Go version</dd></div>
         <div><dt>Code proof</dt><dd>Works only on the connection it was made for</dd></div>
+        <div><dt>Typed-code meetings</dt><dd>A relay mailbox derived from the code with Argon2id, for at most 15 minutes, so a device can pair with no QR code. The code never reaches the relay. The check string is required on both sides</dd></div>
         <div><dt>Signed routes</dt><dd>The host signs the addresses in its QR code and every later update. A route only says where to dial. The handshake still has to prove the host</dd></div>
         <div><dt>Confirm, then grant</dt><dd>Approving a device and granting it anything are separate steps</dd></div>
         <div><dt>Grants</dt><dd>Default deny. Exact names or a prefix, no patterns</dd></div>
-        <div><dt>Revocation</dt><dd>Signed lists that only move forward, pushed into live sessions</dd></div>
-        <div><dt>Wire v2</dt><dd>An opt-in privacy mode: hourly mailbox keys, padded sizes, and a decoy reply for strangers who probe a host</dd></div>
+        <div><dt>Revocation</dt><dd>Signed lists that only move forward and only grow, pushed into live sessions</dd></div>
+        <div><dt>Refusals</dt><dd>A host tells a revoked or pending device why it was turned away, in a message only that device can read. A stranger sees no change</dd></div>
+        <div><dt>Wire v2</dt><dd>An opt-in privacy mode: hourly mailbox keys and peer-to-peer identities, padded sizes, and a decoy reply for strangers who probe a host</dd></div>
       </dl>
     </div>
   </div>
@@ -657,7 +663,7 @@ tendril --state-dir ./mac-mini-state mint &lt;device_id&gt; --cap backup.write</
     <div class="relay-col"><p class="col-head">A relay cannot see</p><ul><li>Your data</li><li>Which grants exist</li><li>Device names</li><li>The pairing code</li></ul></div>
     <div class="relay-col"><p class="col-head">A relay can see</p><ul><li>IP addresses</li><li>When devices connect, and how much they send</li><li>The key a waiting device uses as its mailbox. By default it never changes, so a relay can link that device's sessions</li></ul></div>
   </div>
-  <p class="small muted relay-foot">Wire v2, an opt-in mode, changes the mailbox key every hour, rounds sizes up to fixed steps and varies the timing of keepalives. Addresses, and when devices send, stay visible. <a href="/how-it-works#limits">What it hides</a></p>
+  <p class="small muted relay-foot">Wire v2, an opt-in mode, changes the mailbox key every hour, rounds sizes up to fixed steps and varies the timing of keepalives. A host can also give the peer-to-peer path a new identity every hour. Addresses, and when devices send, stay visible. <a href="/how-it-works#limits">What it hides</a></p>
   <p class="more-row"><a class="more" href="/docs/design/wire-and-pairing.html">Read the pairing design</a><a class="more" href="/docs/adr/0004-hybrid-post-quantum-v1.html">Why the handshake is hybrid</a></p>
 </section>
 
@@ -665,7 +671,7 @@ tendril --state-dir ./mac-mini-state mint &lt;device_id&gt; --cap backup.write</
   <div class="split-text">
     <h2 id="h-plat">One core, thin bindings.</h2>
     <p class="sub">Every security decision is made in one Rust core that forbids unsafe code. Bindings translate types and nothing else.</p>
-    <p class="small muted">All bindings check the same shared test vectors.</p>
+    <p class="small muted">All bindings check the same shared test vectors. On iOS and Android a low-power profile is the default: fewer open sockets and keepalives about once a minute.</p>
   </div>
   <dl class="plat">
     <div><dt>Rust</dt><dd class="mono">tendril-core, tendril-runtime</dd></div>

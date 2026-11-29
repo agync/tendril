@@ -45,7 +45,7 @@
       <a href="/docs/">Docs</a>
       <a class="nav-mid" href="https://github.com/agync/tendril">GitHub</a>
     </nav>
-    <span class="tag">v0.1</span>
+    <span class="tag">v0.3</span>
     <button class="theme-toggle" type="button" aria-label="Switch colour theme" data-theme-toggle>
       <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M8 1.75a6.25 6.25 0 0 1 0 12.5z" fill="currentColor"/></svg>
     </button>
@@ -116,7 +116,8 @@
     <summary><svg class="chev" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M4 2.5 7.5 6 4 9.5"/></svg>The details</summary>
     <div class="more-body">
       <p>Every path is an untrusted byte pipe below the session. TLS, WireGuard, QUIC or a secure WebSocket around it count as plumbing. Only the inner Noise session, <code>Noise_XXhfs_25519+<wbr>MLKEM768_ChaChaPoly_SHA256</code>, proves who the other device is and carries its grants.</p>
-      <p>A pairing link can carry up to six route hints (<code>ep</code>). They say where to dial and never grant anything. A host signs them by default, so the device keeps every route the host signed. The key the peer-to-peer path uses for routing is derived from the device's own key and is routing metadata only.</p>
+      <p>A pairing link can carry up to six route hints (<code>ep</code>). They say where to dial and never grant anything. A host signs them by default, so the device keeps every route the host signed. The key the peer-to-peer path uses for routing is derived from the device's own key and is routing metadata only. With Wire v2, a host can serve that path under a key that changes every hour, a different one for each paired device, and the dialing device makes a fresh key for every attempt. By default a dialing device does not ask its router to open a port.</p>
+      <p>Every address a peer supplies, in a route, an iroh address lookup, a WebRTC candidate or a wake target, passes one shared check in the core before anything dials it, in native code and in the browser. Cloud metadata, link-local, multicast and other reserved addresses are never dialed.</p>
       <p>After a network change the app connects again with no address. Tendril dials the stored routes nearest first, and the pairing and grants carry over unchanged. When the host's addresses change, it signs a new route list and sends it to every paired device that asked for updates. <a href="#routes">One QR code, every route</a> shows how.</p>
       <p class="more-link">Why every path is treated as hostile: <a href="/docs/adr/0001-one-core-hostile-paths.html">One core, hostile paths</a></p>
     </div>
@@ -146,7 +147,7 @@
       <caption>Where the private keys are kept</caption>
       <tbody>
         <tr><th scope="row">Desktop and server</th><td>Files only your user account can read</td></tr>
-        <tr><th scope="row">iPhone and Mac</th><td>Keychain</td></tr>
+        <tr><th scope="row">iPhone and Mac</th><td>Keychain, sealed by a Secure Enclave key where there is one</td></tr>
         <tr><th scope="row">Android</th><td>Android Keystore</td></tr>
         <tr><th scope="row">Browser</th><td>Wherever your app chooses</td></tr>
       </tbody>
@@ -162,7 +163,7 @@
     <div class="more-body">
       <p>Each device has two long-lived key pairs. An X25519 static key identifies it in every Noise handshake. A signing key, an Ed25519 key and an ML-DSA-65 key used together, signs grants, revocation lists and key rotation records. A signature counts only if both halves verify. Relay mailboxes use Ed25519 alone: the Ed25519 half of this key by default, or a key made fresh each hour with Wire v2.</p>
       <p>Keys are made in <code>tendril-core</code> and wiped from memory when they are dropped. The device id is <code>dev_</code> and the first 8 bytes of the SHA-256 of the static public key, as 16 lowercase hex characters. A host rejects a session whose claimed id does not match the key that proved itself.</p>
-      <p>On desktops and servers, the state directory is created with mode <code>0700</code> and the identity and roster files with <code>0600</code>. The Apple and Android secure chips do not support these curves or ML-DSA-65, so there the keys are made in the core and stored wrapped by a Keychain or Android Keystore AES key. The Keychain item opens only after first unlock and only on that device, and the Android binding turns off app backups. The Swift and Android test suites do not yet run in CI.</p>
+      <p>On desktops and servers, the state directory is created with mode <code>0700</code> and the identity and roster files with <code>0600</code>. The Secure Enclave and Android Keystore cannot hold X25519 or Ed25519 keys, so the core makes them and the binding stores them sealed. On Apple devices the Swift binding seals them under a Secure Enclave key by default, or a Keychain key where there is no Secure Enclave. On iOS and macOS 26 and later, an app can choose to keep the ML-DSA-65 half of the signing key inside the Secure Enclave, where it never leaves the chip. On Android the keys are sealed with an Android Keystore AES key. The Keychain items open only after first unlock and only on that device, and the Android binding turns off app backups.</p>
       <p>In the browser, your app keeps the identity and roster wherever it chooses. The SDK exports them and takes them back on start. The browser demo seals them under a WebCrypto key that cannot be exported.</p>
       <p class="more-link">Read more: <a href="/docs/design/wire-and-pairing.html">Wire and pairing design</a></p>
     </div>
@@ -280,6 +281,7 @@
       <p>In version 1, the default, the whole handshake is about 12 KiB, most of it the two signing keys and the joining device's signature. A pairing link or QR code (<code>tendril://pair?...</code>) carries the host's X25519 key, a 32 byte hash of its signing key, up to six route hints and an Ed25519 signature over them, which keeps the QR code near 700 bytes. The joining device checks both on message 2 and stops before message 3 if they differ, so its own key is never shown to the wrong host.</p>
       <p><strong>The code proof.</strong> <code>K = Argon2id(code, salt = first 16 bytes of h)</code> with 64 MiB of memory, 3 passes and 1 lane, where <code>h</code> is the handshake hash after message 2. The proof is <code>HMAC-SHA256(K, "tendril-pair-v1" || h)</code>, compared in constant time. Argon2id makes each guess slow and memory hungry. Binding to <code>h</code> ties the proof to this one handshake.</p>
       <p><strong>Wire v2 pairing.</strong> When both devices turn on Wire v2, the joining device proves it has the code in message 1 instead, with Argon2id at 19 MiB and 2 passes. The host then shows its identity only to a device that has the code. Anyone else gets a decoy reply of the same size, and no code is used up. The check string and the pending step stay the same.</p>
+      <p><strong>A typed code, with no QR code.</strong> A host can also open a meeting on a relay its app configured. Both devices turn the long code, the relay's host name and the current 15-minute window into a relay mailbox key with Argon2id, and the host registers the mailbox for every window the code spans before it shows the code. The joining device needs only the code and the relay's address. A meeting always pairs the Wire v2 way, so the host shows its identity only to a device that proves it has the code. The code works once, for at most 15 minutes, and still never crosses the network. It carries no host key and no routes, so the check string must be confirmed on both devices. On a relay open to anyone, someone else who has the code can take the mailbox and answer in the host's place, and only the check string catches that. On any relay, they can use up the code by dialing first, and the host issues a new one. The CLI and every binding can host a meeting and pair from one, except the browser, which only pairs. <a href="/docs/usage/relay-hosting.html#typed-code-meeting-pairing">Typed-code meeting pairing</a> covers the relay setup.</p>
       <p><strong>The check string.</strong> The first 16 characters of the lowercase base32 SHA-256 of <code>"tendril-sas-v1" || h</code>, in groups of four.</p>
       <p><strong>After the reply.</strong> The host sends one encrypted reply and closes. The new device stays pending and cannot open a session. Confirming it (<code>pair.confirm</code>) makes it active with no grants. Without a QR code, the joining device also keeps the host pending until a person confirms there. A revoked device cannot pair again with the same key.</p>
       <p class="more-link">Read more: <a href="/docs/design/wire-and-pairing.html">Wire and pairing design</a> and <a href="/docs/adr/0004-hybrid-post-quantum-v1.html">why the handshake is hybrid</a></p>
@@ -343,7 +345,7 @@
         <p><strong>Pinning.</strong> The joining machine must be given the host's id, X25519 key and signing key in advance, as the full 1984 bytes or a 32 byte hash. There is no trust on first use.</p>
         <p><strong>The proof.</strong> In message 3 the machine sends the token, its signing key and <code>enroll_proof</code>, a hybrid signature over <code>"tendril-enroll-v1\0" || h || its static key || the token nonce</code>. That ties the token to this one handshake and this one device.</p>
         <p><strong>The burn log.</strong> The host records the nonce and saves its roster before it writes the reply. The log holds up to 16,384 unexpired tokens. When it is full, the host refuses new enrollments rather than forget old ones. A revoked machine still burns the token it presents.</p>
-        <p><strong>The result.</strong> The machine joins active, with zero grants. Grants come from <code>pair.mint</code>, as for any device. Session checks reject any grant marked for one use or for machines, so a token can never open a session.</p>
+        <p><strong>The result.</strong> The machine joins active, with zero grants. Grants come from <code>pair.mint</code>, as for any device. Session checks reject any grant marked for one use or for machines, so a token can never open a session. The reply also carries the host's signed routes, so a machine with a state directory reconnects after a restart with no address to set.</p>
         <p><strong>Taking it back.</strong> <code>tendril revoke-token</code> revokes an unused token by its nonce, and <code>tendril anchor revoke</code> stops every token an anchor signed.</p>
         <p class="more-link">Read more: <a href="/docs/design/m2m-enrollment.html">Machine enrollment design</a></p>
       </div>
@@ -434,18 +436,19 @@
   </figure>
   <ul class="gains" aria-label="What this means">
     <li>Revoking a device also ends what it can do in sessions that are already open.</li>
-    <li>An older list cannot undo a newer one.</li>
+    <li>No list, older or newer, can undo a revocation.</li>
     <li>A revoked device cannot pair again with the same key.</li>
   </ul>
   <details class="more">
     <summary><svg class="chev" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M4 2.5 7.5 6 4 9.5"/></svg>The details</summary>
     <div class="more-body">
       <p><strong>States.</strong> Devices paired by a person start pending. A machine enrolled with a token starts active, with no grants. Pending devices cannot open sessions. Active devices can, and hold whatever grants they were given. Revoked devices are refused, and trying to pair again with the same key fails while still burning the code.</p>
-      <p><strong>Revocation lists.</strong> A list names revoked devices and revoked grants, carries a sequence number, and is signed with the host's signing key, Ed25519 and ML-DSA-65 together, over RFC 8785 JSON. A device rejects any list whose number is lower than the highest it has already seen. Lists travel inside a live session as their own frame type.</p>
+      <p><strong>Being told.</strong> A host tells a known device that it is revoked or still pending, in a message only that device can read, at most once every 10 seconds per device. A revoked device is told for 30 days by default, and the app can revoke silently instead. A stranger sees the same silence as before, or on Wire v2 the same decoy.</p>
+      <p><strong>Revocation lists.</strong> A list names revoked devices and revoked grants, carries a sequence number, and is signed with the host's signing key, Ed25519 and ML-DSA-65 together, over RFC 8785 JSON. A device rejects any list whose number is lower than the highest it has already seen, and any newer list from the same signer that leaves out a device or grant an older one revoked, so lists only grow. Lists travel inside a live session as their own frame type.</p>
       <p><strong>Rekeying.</strong> Every 15 minutes or 2<sup>20</sup> frames, whichever comes first, a session switches to fresh keys. With Wire v2, each switch comes at a random point between 75 and 100 percent of those limits. The receiving side then checks its active grants again against the latest list.</p>
       <p><strong>Key rotation.</strong> A host can replace its keys by signing a numbered rotation record with the old key. Peers follow the chain of records one number at a time. Two valid records with the same number mean someone else may hold the key. The peer is then marked revoked, its grants are cleared, and the check returns an error.</p>
       <p><strong>Offline devices.</strong> Revocation is not instant for a device that is offline. It learns of it only when it reconnects or rekeys.</p>
-      <p><strong>Evidence is kept.</strong> A revocation list a session receives is written along with any route update or other roster change, so no write drops it, and a connect refused because of it saves the list before it fails. If a write fails, the list stays queued for the next one.</p>
+      <p><strong>Evidence is kept.</strong> A revocation list a session receives is written along with any route update or other roster change, so no write drops it, and a connect refused because of it saves the list before it fails. If a write fails, the list stays queued for the next one. Revocations survive a restart, so a revoked key stays revoked.</p>
       <p class="more-link">Read more: <a href="/docs/design/grants.html">Grants design</a></p>
     </div>
   </details>
@@ -522,8 +525,8 @@
       <table class="spec">
         <thead><tr><th scope="col">Rank</th><th scope="col">Path</th><th scope="col">What it is</th></tr></thead>
         <tbody>
-          <tr><td>0</td><td><code>local</code></td><td>A Unix socket only your user can open, for two apps on one machine</td></tr>
-          <tr><td>1</td><td><code>direct</code></td><td>TCP on a local network or to a reachable address</td></tr>
+          <tr><td>0</td><td><code>local</code></td><td>A Unix socket, or a named pipe on Windows, that only your user can open, for two apps on one machine</td></tr>
+          <tr><td>1</td><td><code>direct</code></td><td>TCP on a local network or to a reachable address, or opt-in WebTransport, which a browser can dial</td></tr>
           <tr><td>2</td><td><code>overlay</code></td><td>An existing tailnet</td></tr>
           <tr><td>3</td><td><code>p2p</code></td><td>QUIC with hole punching, through iroh</td></tr>
           <tr><td>4</td><td><code>relay</code></td><td>A WebSocket relay, described below</td></tr>
@@ -531,7 +534,8 @@
         </tbody>
       </table>
       <p><strong>Staggered dialling.</strong> Dials start nearest first, 250 ms apart, like Happy Eyeballs, the method browsers use to try two kinds of address side by side. Peer-to-peer starts no sooner than 500 ms after the first other dial, because finding a peer takes longer and should not hold up a nearer path. The first path to finish the handshake wins and the rest are cancelled.</p>
-      <p><strong>Where this runs.</strong> Ranking and racing run in the Rust runtime (<code>dial_with_policy</code>). The CLI and every binding use it when you connect without an address, over the routes stored at pairing or sent later by the host. An address you give explicitly is dialed alone.</p>
+      <p><strong>Where this runs.</strong> Ranking and racing run in the Rust runtime (<code>dial_with_policy</code>). The CLI and every binding use it when you connect without an address, over the routes stored at pairing or sent later by the host. An address you give explicitly is dialed alone. Routes the app set itself go first. In the SDKs, the route that worked last time goes next, then the rest nearest first.</p>
+      <p><strong>Browsers.</strong> A browser tab cannot open raw sockets. It reaches a host through a Tendril relay or a broker, through an iroh relay with the opt-in p2p build, or straight over WebTransport when the host turns it on. A session that runs through a relay can move to a direct WebRTC link, with a fresh handshake. By default it uses no STUN server, so this works when the tab can reach the host's own address, such as on one network. Today the CLI and the Rust runtime serve WebTransport and WebRTC. The other bindings do not.</p>
       <p><strong>Peer-to-peer.</strong> The p2p path uses iroh. By default it uses the free public relay and discovery servers run by n0, which are rate limited and carry no uptime guarantee. You can point it at any iroh relay instead: one you run, or a <a href="https://www.iroh.computer/pricing">hosted one from n0</a>. Tendril takes up to eight relay URLs and can pass them a token, for relays that admit only your devices. You can also turn discovery off. For an iroh endpoint you give explicitly, relay host names are looked up once, screened and pinned for the dial, so a changed DNS answer cannot steer it. These relays carry only the p2p path. The <code>relay</code> path below is Tendril's own.</p>
       <p class="more-link">Read more: <a href="/docs/design/providers-and-relay-ladder.html">Paths and the relay ladder</a></p>
     </div>
@@ -656,9 +660,11 @@
         </tbody>
       </table>
       <p>With a secret or tickets, the relay checks a device that dials before it says whether the mailbox is online, so a stranger cannot even learn that. Treat a ticket like a password while it is valid. Tendril sends one only to relays your app configured or dials by name, never to a relay it learned from a QR code.</p>
+      <p><strong>Meetings for typed codes.</strong> A relay that admits a list of keys can also accept meeting tickets. The host signs a short ticket, with a key on the list, for the one mailbox a typed code names. The relay caps the ticket's life, ends each connection to that mailbox after 60 seconds or 256 KiB, and by default limits each signing key to 12 mailboxes and connections open at once and 16 new mailboxes in 15 minutes. It sees both devices' addresses and when they meet, but not the code. It can link the meetings one key signs, so a host can sign with a separate key.</p>
       <p><strong>What it may keep.</strong> A relay must not log application data, device names or pairing codes. It does see IP addresses, when devices connect, how many frames they send and how large they are, and the mailbox key.</p>
+      <p><strong>Running one.</strong> <code>tendril-relay</code> ships as a binary and a container image. The repository has deploy templates for Cloudflare Workers, Fly.io, Render, Railway and Oracle Cloud. The Cloudflare one deploys from a button to a free account and runs the relay checks from the core, compiled to WebAssembly, with the same admission options.</p>
       <p><strong>Moving relays.</strong> Moving from a public relay to your own, or to one embedded in your app, changes only the routes. The host signs a new route list that names the new relay and sends it to its devices. Keys, pairing and grants stay as they are.</p>
-      <p class="more-link">Read more: <a href="/docs/design/relay-and-runtime.html">Relay and runtime design</a></p>
+      <p class="more-link">Read more: <a href="/docs/design/relay-and-runtime.html">Relay and runtime design</a> and <a href="/docs/usage/relay-hosting.html">Private relay hosting</a></p>
     </div>
   </details>
 </section>
@@ -697,8 +703,8 @@
   <details class="more">
     <summary><svg class="chev" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M4 2.5 7.5 6 4 9.5"/></svg>The details</summary>
     <div class="more-body">
-      <p>A revoked device that is offline learns of it only when it reconnects or rekeys. Browser tabs run over WebSockets, through a Tendril relay or, with the opt-in p2p build, an iroh relay. They cannot open UDP sockets or hold a connection while the browser suspends them. Phones suspend background sockets while asleep, so a phone reaches its peer again when it wakes.</p>
-      <p><strong>Waking a peer.</strong> With Wire v2, a device that dials a sleeping peer can first send it a wake hint through a push service the app sets up, such as UnifiedPush, FCM or an APNs gateway. The hint carries only a tag that changes every hour: no data, no names, no keys and no permission. The app can send it first, or only after a connect misses in a way a wake can fix: the peer is unreachable or its relay reports it offline. A wrong key or a refused permission never sends a hint. The woken connect needs an explicit endpoint, which replaces the stored routes. It still negotiates route updates, applies route lists and accepts a recovery link. If a hint is lost, nothing breaks: the peer comes back when it next wakes on its own.</p>
+      <p>A revoked device that is offline learns of it only when it reconnects or rekeys. Browser tabs cannot open raw sockets or hold a connection while the browser suspends them. Phones suspend background sockets while asleep, so a phone reaches its peer again when it wakes. On iOS and Android a low-power profile is the default: fewer relay sockets, keepalives every 55 to 75 seconds instead of about every 30, at most two dials at once and no router port mapping. A browser app can opt in to dialing fewer routes at once.</p>
+      <p><strong>Waking a peer.</strong> With Wire v2, a device that dials a sleeping peer can first send it a wake hint through a push service the app sets up, such as UnifiedPush, FCM, an APNs gateway or APNs directly. The hint carries only a tag that changes every hour: no data, no names, no keys and no permission. The app can send it first, or only after a connect misses in a way a wake can fix: the peer is unreachable or its relay reports it offline. A wrong key or a refused permission never sends a hint. The woken connect can use an explicit endpoint or the stored routes, and runs the same route checks as any other connect. If a hint is lost, nothing breaks: the peer comes back when it next wakes on its own.</p>
       <p><strong>What is post-quantum.</strong> The session key exchange (X25519 with ML-KEM-768), and the signatures on grants, key rotation, revocation lists and enrollment (Ed25519 with ML-DSA-65). <strong>What is not.</strong> Relay mailbox proofs, which use Ed25519 alone, and the iroh transport below the peer-to-peer path. Data inside the session is still covered on every path. The Noise code is Tendril's own and is checked against a separate Go implementation. A peer without the hybrid handshake is rejected, so every device must run a current version.</p>
       <p><strong>Metadata.</strong> Tendril hides your data, not who talks to whom. Wire v2 is an opt-in mode that narrows what the default, version 1 of the wire format, gives away.</p>
       <table class="spec spec-v2">
@@ -708,6 +714,7 @@
           <tr><td>Message sizes</td><td>Exact</td><td>Rounded up to fixed steps, 256 bytes to 64 KiB</td></tr>
           <tr><td>Keepalives and rekeys</td><td>On a fixed schedule</td><td>At random points within a range</td></tr>
           <tr><td>A stranger who probes a host</td><td>Learns its id and keys</td><td>Gets a decoy reply of the same size</td></tr>
+          <tr><td>Peer-to-peer identity</td><td>The same every time</td><td>New every hour for each paired device, if the host serves it, and new for every dial</td></tr>
         </tbody>
       </table>
       <p>Wire v2 still leaves IP addresses, when devices send and roughly how much in view. Both devices must turn it on. A host with it on still answers version 1 for older peers, so a stranger can still learn its id that way. Two devices that have used Wire v2 refuse to fall back. Padding frames that hide idle time exist, but your app has to send them. <code>tendril serve --redact-logs</code> keeps pairing codes, payloads and token nonces out of the CLI's own logs, and error text never echoes codes, tokens or full route addresses.</p>
@@ -746,7 +753,7 @@
       <p><strong>The core.</strong> <code>tendril-core</code> holds identity, pairing, the roster, grants, the session state machine and path ranking. It does no network or file I/O. The caller feeds it bytes and the time, and it returns actions. <code>tendril-runtime</code> adds sockets, the six paths and state on disk.</p>
       <p><strong>Unsafe code.</strong> The workspace forbids unsafe Rust. The one exception is the C ABI crate, <code>tendril-ffi</code>, because a C boundary cannot be written without it.</p>
       <p><strong>Bindings.</strong> Go and Swift link the C ABI, and Kotlin reaches it through a small JNI layer. Python uses PyO3 and Node.js uses N-API. The browser runs the core as WebAssembly. Events are polled, not called back, so nothing re-enters your event loop.</p>
-      <p><strong>Test vectors.</strong> Every binding checks four shared vector files: fingerprints, code proof, key rotation and grants. Rust and Go also check the handshake, machine enrollment and Wire v2 vectors. The Go checker is a separate implementation, with its own Noise code, and shares no code with the Rust core. The Swift and Android suites do not yet run in CI.</p>
+      <p><strong>Test vectors.</strong> Every binding checks five shared vector files: fingerprints, code proof, key rotation, grants and signed routes. Rust and Go also check the handshake, refusal, machine enrollment and Wire v2 vectors. The Go checker is a separate implementation, with its own Noise code, and shares no code with the Rust core. The Swift suite runs in CI on macOS and the Kotlin JNI suite on a desktop JVM. Tests on an Android device do not run in CI.</p>
       <p class="more-link">Read more: <a href="/docs/design/sans-io-core.html">The sans-I/O core</a> and <a href="/docs/reference/ffi-and-bindings.html">FFI and bindings</a></p>
     </div>
   </details>

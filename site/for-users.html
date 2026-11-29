@@ -46,7 +46,7 @@
       <a href="/docs/">Docs</a>
       <a class="nav-mid" href="https://github.com/agync/tendril">GitHub</a>
     </nav>
-    <span class="tag">v0.1</span>
+    <span class="tag">v0.3</span>
     <button class="theme-toggle" type="button" aria-label="Switch colour theme" data-theme-toggle>
       <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M8 1.75a6.25 6.25 0 0 1 0 12.5z" fill="currentColor"/></svg>
     </button>
@@ -104,7 +104,8 @@
     <div class="more-body">
       <p><strong>The seal.</strong> Each connection starts with a handshake, <code>Noise_XXhfs_25519+MLKEM768_ChaChaPoly_SHA256</code>, that proves each device holds the keys it paired with, then encrypts everything after it. A path counts only once that proof succeeds.</p>
       <p><strong>Paths.</strong> On the same network the devices connect directly. Away from home they can try hole punching through iroh, and if nothing direct gets through, a relay forwards sealed frames. A relay can be the maker's, a public one, or one you run.</p>
-      <p><strong>Keys.</strong> Each device makes its own keys. On desktops they sit in files only your user account can read. On phones they are sealed with a key from the Keychain or the Android Keystore, stay on that phone, and are not restored to another device from a backup. The Swift and Android test suites do not yet run in CI.</p>
+      <p><strong>Keys.</strong> Each device makes its own keys. On desktops they sit in files only your user account can read. On iPhones they are sealed by default with a key held in the Secure Enclave, the phone's security chip, and on Android with a key from the Android Keystore. They stay on that phone and are not restored to another device from a backup.</p>
+      <p><strong>Battery.</strong> On phones, Tendril keeps fewer connections open and sends its keep-alive messages about once a minute instead of about every 30 seconds.</p>
       <p class="more-link">Read more: <a href="/how-it-works#identity">Keys</a>, <a href="/how-it-works#paths">Paths</a> and <a href="/how-it-works#relays">What a relay can see</a> on How it works</p>
     </div>
   </details>
@@ -120,7 +121,7 @@
         <div class="see-text">
           <p class="see-n">01</p>
           <h3>Type or scan a code</h3>
-          <p>The laptop shows a code. Scan it with your phone, or type it. It works once, for 15 minutes. A scanned code also tells your phone every way to reach the laptop.</p>
+          <p>The laptop shows a code. Scan it with your phone, or type it. It works once, for 15 minutes. A scanned code also tells your phone every way to reach the laptop. Some apps let you type a longer code instead, and your phone then finds the laptop through the app's relay.</p>
         </div>
         <div class="see-pair">
           <div class="device">
@@ -192,7 +193,7 @@
     </ol>
     <figcaption>Example screens. Each app draws its own.</figcaption>
   </figure>
-  <p class="callout"><strong>Why compare?</strong> If the strings differ, someone is between your devices. Cancel, and that device gets no access.</p>
+  <p class="callout"><strong>Why compare?</strong> If the strings differ, someone is between your devices. Cancel, and that device gets no access. When you type a code, this check is the only way your phone knows it reached your laptop, so the app asks you to confirm on both devices.</p>
   <p class="part-lead">After that, there is nothing more to do. Your phone finds the laptop on its own, and you are not asked which way to connect.</p>
   <ul class="gains" aria-label="After pairing">
     <li>At home, directly over your Wi-Fi.</li>
@@ -204,7 +205,8 @@
     <summary><svg class="chev" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M4 2.5 7.5 6 4 9.5"/></svg>The details</summary>
     <div class="more-body">
       <p><strong>The code.</strong> It is bound to this one handshake and never crosses the network itself. The QR code also carries the laptop's key, so the phone turns away an impostor before it says anything. Pairing across the internet uses a longer code, <code>TND-XXXX-XXXX-XXXX</code>.</p>
-      <p><strong>The addresses.</strong> A QR code also carries the laptop's addresses, signed by the laptop, and your phone keeps them. Anyone who photographs the code sees those addresses until it expires. If your phone ever cannot reach the laptop at all, the app may ask you to scan a fresh code. That updates the addresses and keeps the pairing.</p>
+      <p><strong>Typing the longer code.</strong> The laptop and your phone each work out a meeting place on the app's relay from the code, and the laptop waits there for up to 15 minutes. The relay never sees the code, but it does see both devices' addresses and when they pair. A typed code does not carry the laptop's key, so someone else who sees the code could try to pose as the laptop. The check strings would then differ, or the laptop would show none.</p>
+      <p><strong>The addresses.</strong> A QR code also carries the laptop's addresses, signed by the laptop, and your phone keeps them. Anyone who photographs the code sees those addresses until it expires. A typed code carries no addresses, so the app supplies them. If your phone ever cannot reach the laptop at all, the app may ask you to scan a fresh code. That updates the addresses and keeps the pairing.</p>
       <p><strong>The string.</strong> Both devices work it out from the handshake they just ran. A device in the middle would have run a different handshake with each side, so the two screens would not match.</p>
       <p><strong>After pairing.</strong> The new device can open a sealed connection and nothing else, until the app grants it something.</p>
       <p class="more-link">Read more: <a href="/how-it-works#pairing">Pairing</a> on How it works</p>
@@ -248,7 +250,7 @@
     <div class="more-body">
       <p><strong>The list.</strong> The device that runs the app keeps a roster: every device it has paired, whether each is pending, active or removed, and its grants. A grant is a signed permission with an end time.</p>
       <p><strong>Checks.</strong> The app asks Tendril before it acts on a request. The answer is no unless an active device holds a grant that covers it.</p>
-      <p><strong>Removing.</strong> A removed device is marked revoked and its grants are cleared, so its next request is denied, even in a connection that is already open. It cannot open a new one, or pair again with the same key. A phone that is offline learns of it when it next connects.</p>
+      <p><strong>Removing.</strong> A removed device is marked revoked and its grants are cleared, so its next request is denied, even in a connection that is already open. It cannot open a new one, or pair again with the same key. A phone that is offline learns of it when it next connects. If the removed phone tries again, the laptop can tell it that it was removed, so its app can show you why. The removal is kept when the laptop restarts.</p>
       <p class="more-link">Read more: <a href="/how-it-works#grants">Grants</a> and <a href="/how-it-works#revocation">Revocation</a> on How it works</p>
     </div>
   </details>
@@ -279,7 +281,7 @@
   <details class="more">
     <summary><svg class="chev" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M4 2.5 7.5 6 4 9.5"/></svg>The details</summary>
     <div class="more-body">
-      <p><strong>Metadata.</strong> By default, a relay sees the same mailbox key each time a device waits for connections, so it can link that device's sessions, and exact message sizes and regular keepalives show patterns. An app can turn on Wire v2, which changes that key every hour, rounds message sizes up to fixed steps and varies the timing of keepalives. Even then, networks see when your devices talk and roughly how much.</p>
+      <p><strong>Metadata.</strong> By default, a relay sees the same mailbox key each time a device waits for connections, so it can link that device's sessions, and exact message sizes and regular keepalives show patterns. An app can turn on Wire v2, which changes that key every hour, rounds message sizes up to fixed steps and varies the timing of keepalives. It can also give the peer-to-peer link between your devices a new identity every hour. Even then, networks see when your devices talk and roughly how much.</p>
       <p><strong>Hybrid post-quantum.</strong> The handshake pairs X25519 with ML-KEM-768, and signatures pair Ed25519 with ML-DSA-65. Two parts are not covered: relay mailbox proofs use Ed25519 only, and the iroh transport under the peer-to-peer path is classic. Your data inside the session is covered on every path.</p>
       <p><strong>Waking a phone.</strong> An app can wake a sleeping phone through a push service such as Apple's or Google's. The push carries only a tag that changes every hour, never your data, device names or keys. The push service still sees that your phone was woken, and when.</p>
       <p><strong>Review.</strong> The algorithms are standard. The Noise code that runs the handshake is Tendril's own, checked against a separate Go version, and not yet audited.</p>
