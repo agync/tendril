@@ -5,6 +5,7 @@ pub mod announce;
 pub mod driver;
 pub mod error;
 pub mod group;
+pub mod meeting;
 pub mod power;
 pub mod provider;
 pub mod providers;
@@ -52,6 +53,10 @@ pub use group::{
     check_group_capacity, default_group_caps, group_add_member, group_create, group_forget,
     group_ingest_manifest, group_remove_member, handle_session_group_frame, ingest_pushed_manifest,
     ingest_pushed_rendezvous, normalize_endpoint_hint,
+};
+pub use meeting::{
+    MeetingAdmission, MeetingBudget, MeetingEvent, MeetingHost, MeetingHostOptions, MeetingIssuer,
+    MeetingPairOptions, MeetingPairResult, OpenedMeeting, pair_meeting, validate_meeting_relay_url,
 };
 pub use power::{
     HOST_BOOK_WATCH_FALLBACK, LOW_POWER_EPOCH_OVERLAP_SECS, LOW_POWER_P2P_IDLE_TIMEOUT,
@@ -102,14 +107,16 @@ pub use store::{
 };
 pub use v2_driver::{
     ConcurrentV2Session, DEFAULT_ARGON2_ACQUIRE_TIMEOUT, DEFAULT_ARGON2_CONCURRENCY,
-    DEFAULT_INITIATOR_ARGON2_PERMITS, V2_RUNG_BUDGET_FAR, V2_RUNG_BUDGET_NEAR, V2PairDriveResult,
+    DEFAULT_INITIATOR_ARGON2_PERMITS, MeetingInitiatorFailure, MeetingInitiatorOutcome,
+    MeetingResponderEnv, V2_RUNG_BUDGET_FAR, V2_RUNG_BUDGET_NEAR, V2PairDriveResult,
     V2ResponderConfig, V2ResponderState, V2SessionDriver, WakeDialOptions,
-    drive_v2_pair_initiator_with_policy, drive_v2_pake_pair_initiator,
-    drive_v2_pake_pair_initiator_with_store, drive_v2_pake_pair_initiator_with_timeout,
-    drive_v2_pake_pair_responder, drive_v2_pake_pair_responder_with_options,
-    drive_v2_pake_pair_responder_with_store, drive_v2_session_initiator,
-    drive_v2_session_responder, initiator_argon2_available, initiator_argon2_peak,
-    set_initiator_argon2_permits, wake_and_connect_v2_session, wake_and_dial_v2,
+    drive_v2_meeting_initiator, drive_v2_meeting_responder, drive_v2_pair_initiator_with_policy,
+    drive_v2_pake_pair_initiator, drive_v2_pake_pair_initiator_with_store,
+    drive_v2_pake_pair_initiator_with_timeout, drive_v2_pake_pair_responder,
+    drive_v2_pake_pair_responder_with_options, drive_v2_pake_pair_responder_with_store,
+    drive_v2_session_initiator, drive_v2_session_responder, initiator_argon2_available,
+    initiator_argon2_peak, set_initiator_argon2_permits, wake_and_connect_v2_session,
+    wake_and_dial_v2,
 };
 pub use wake::{
     APNS_JWT_REFRESH_SECS, ApnsAlert, ApnsAps, ApnsH2Auth, ApnsH2WakeProvider, ApnsOptions,

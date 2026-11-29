@@ -18,6 +18,7 @@ use tendril_core::crypto::{
 };
 use tendril_core::grants::{Grant, canonical_json};
 use tendril_core::identity::SigningKeyPin;
+use tendril_core::meeting::MeetingCode;
 use tendril_core::pairing::{
     DEFAULT_ENROLLMENT_TTL_SECS, EnrollmentPolicy, IssueOptions, PairOutcome, PairingCodeKind,
     PairingConfig, PairingManager, PairingPathKind, PairingUri, PersistOpts, PinnedHost,
@@ -38,19 +39,20 @@ use tendril_runtime::{
     BrokerServerConfig, CandidateFailure, ConnectOpts, ConnectResult, DEFAULT_PRE_AUTH_TIMEOUT,
     DEFAULT_WRITE_TIMEOUT, DirectListener, EmbeddedRelay, EnrollRouteWarning, HalfOpenGuard,
     InboundQueue, InboundRouter, InboundSession, LastRouteSet, ListAddrSource, M2mEnrollOptions,
-    OverlayListener, P2pDialer, P2pListener, P2pOptions, P2pRelayAuth, P2pRelayMode, P2pV2Listener,
-    PairPolicyOptions, PathDialer, PathListener, PathStream, PowerProfile, PreAuthRateLimiter,
-    RecoveryRoutes, RefusalState, RelayClientAuth, RelayListener, RelayListenerConfig,
-    RelayV2Dialer, RelayV2Listener, RelayV2ListenerConfig, RosterAccess, RouteAnnouncer,
-    RouteSetSink, RuntimeError, SessionDriver, SessionEvent, StateStore, V2ResponderState,
-    V2SessionDriver, WakeAdapterKind, WakeConfigSpec, WakeDialOptions, WakeOutcome, WakeSecret,
-    WebRtcUpgradeEndpoint, WebRtcUpgradeHandle, WtListener, build_wake_provider,
-    connect_with_wake_policy, default_p2p_dialer_port_mapping, default_p2p_listener_port_mapping,
-    dial_endpoint_with_auth as runtime_dial_endpoint_with_auth,
+    MeetingAdmission, MeetingEvent, MeetingHost, MeetingHostOptions, MeetingIssuer,
+    MeetingPairOptions, OverlayListener, P2pDialer, P2pListener, P2pOptions, P2pRelayAuth,
+    P2pRelayMode, P2pV2Listener, PairPolicyOptions, PathDialer, PathListener, PathStream,
+    PowerProfile, PreAuthRateLimiter, RecoveryRoutes, RefusalState, RelayClientAuth, RelayListener,
+    RelayListenerConfig, RelayV2Dialer, RelayV2Listener, RelayV2ListenerConfig, RosterAccess,
+    RouteAnnouncer, RouteSetSink, RuntimeError, SessionDriver, SessionEvent, StateStore,
+    V2ResponderState, V2SessionDriver, WakeAdapterKind, WakeConfigSpec, WakeDialOptions,
+    WakeOutcome, WakeSecret, WebRtcUpgradeEndpoint, WebRtcUpgradeHandle, WtListener,
+    build_wake_provider, connect_with_wake_policy, default_p2p_dialer_port_mapping,
+    default_p2p_listener_port_mapping, dial_endpoint_with_auth as runtime_dial_endpoint_with_auth,
     drive_m2m_enroll_initiator_with_routes, drive_pair_initiator_with_policy,
     drive_pair_responder_with_store, drive_v2_pair_initiator_with_policy,
-    drive_v2_pake_pair_responder_with_store, parse_p2p_bind_addrs, parse_p2p_relay_mode,
-    parse_p2p_relay_modes, probe_p2p_v2_endpoint, recv_routed,
+    drive_v2_pake_pair_responder_with_store, pair_meeting, parse_p2p_bind_addrs,
+    parse_p2p_relay_mode, parse_p2p_relay_modes, probe_p2p_v2_endpoint, recv_routed,
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use zeroize::{Zeroize, Zeroizing};
@@ -357,6 +359,25 @@ enum Command {
         redact_logs: bool,
         #[arg(long, value_enum, default_value_t)]
         power_profile: PowerProfileArg,
+        /// Open a meeting on `--relay`: print a typed code that pairs a client holding only the
+        /// relay URL.
+        #[arg(long, requires = "relay")]
+        meeting: bool,
+        /// Lifetime of the meeting code in seconds.
+        #[arg(
+            long,
+            default_value_t = 900,
+            value_parser = clap::value_parser!(u64).range(1..=900),
+            requires = "meeting"
+        )]
+        meeting_ttl: u64,
+        /// File holding a raw 32-byte issuer seed (mode 0600) for the meeting tickets. The
+        /// default issuer is the identity key.
+        #[arg(long, value_name = "PATH", requires = "meeting")]
+        meeting_issuer_seed_file: Option<PathBuf>,
+        /// Refuse a relay that admits `register` without a ticket.
+        #[arg(long, requires = "meeting")]
+        meeting_require_admission: bool,
     },
     /// Mint a signed stateless Ed25519 relay admission ticket (`RelayTicket`).
     RelayTicket {
@@ -371,7 +392,11 @@ enum Command {
     },
     /// Pair with a remote host using a one-time pairing code or `tendril://pair?...` URI.
     Pair {
-        #[arg(long, required_unless_present = "pairing_uri")]
+        #[arg(
+            long,
+            required_unless_present_any = ["pairing_uri", "meeting_relay"],
+            conflicts_with = "meeting_relay"
+        )]
         endpoint: Option<String>,
         #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["code_stdin", "code_file"])]
         code: Option<String>,
@@ -379,8 +404,12 @@ enum Command {
         code_stdin: bool,
         #[arg(long, value_name = "PATH", conflicts_with_all = ["code", "code_stdin"])]
         code_file: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "meeting_relay")]
         pairing_uri: Option<String>,
+        /// Pair through a meeting mailbox on this `/v1/relay` URL, with only the typed code.
+        /// `--relay-host` names the relay host that salts the mailbox.
+        #[arg(long, value_name = "URL")]
+        meeting_relay: Option<String>,
         #[arg(long, default_value = "device")]
         name: String,
         #[arg(long, default_value = "cli")]
@@ -2671,6 +2700,133 @@ async fn sync_v2_p2p_listeners(
     Ok(advertised)
 }
 
+/// `tendril confirm`: the core refuses a missing, wrong or bypassed SAS for a `sas_required`
+/// entry, so a meeting pairing never confirms on a fingerprint alone.
+fn confirm_peer_in_store(
+    store: &StateStore,
+    peer_id: &str,
+    sas: Option<&str>,
+    allow_no_sas: bool,
+) -> Result<(), RuntimeError> {
+    store.update_roster(|roster| {
+        if allow_no_sas {
+            roster.confirm_peer_without_sas(peer_id)
+        } else {
+            roster.confirm_peer(peer_id, sas)
+        }
+        .map(|_| ())
+        .map_err(Into::into)
+    })
+}
+
+fn read_meeting_issuer_seed(
+    path: &Path,
+) -> Result<Zeroizing<[u8; 32]>, Box<dyn std::error::Error>> {
+    let raw = read_private_secret_bytes(path, "meeting issuer seed")?;
+    let seed: [u8; 32] = raw.as_slice().try_into().map_err(|_| {
+        format!(
+            "meeting issuer seed file '{}' must hold exactly 32 bytes",
+            path.display()
+        )
+    })?;
+    Ok(Zeroizing::new(seed))
+}
+
+/// Opens a meeting, prints its code, and reports its events on stdout until it ends.
+async fn start_meeting(
+    identity: Arc<tendril_core::identity::EndpointIdentity>,
+    access: RosterAccess,
+    options: MeetingHostOptions,
+    redact_logs: bool,
+) -> Result<(Arc<MeetingHost>, Zeroizing<String>), Box<dyn std::error::Error>> {
+    let host = Arc::new(MeetingHost::new(identity, access, options));
+    let opened = host
+        .open()
+        .await
+        .map_err(|err| format!("meeting failed: {} ({})", redact_error(&err), err.code()))?;
+    let code = Zeroizing::new(if redact_logs {
+        "<redacted>".to_owned()
+    } else {
+        opened.code.clone()
+    });
+    let open_line = Zeroizing::new(serde_json::to_string(&serde_json::json!({
+        "event": "meeting_open",
+        "meeting_id": opened.id.to_string(),
+        "meeting_code": code.as_str(),
+        "issued_at": opened.issued_at,
+        "expires_at": opened.expires_at,
+        "epochs": opened.epochs,
+        "admission": match opened.admission {
+            MeetingAdmission::Ticket => "ticket",
+            MeetingAdmission::Open => "open",
+        },
+    }))?);
+    println!("{}", *open_line);
+    let watcher = Arc::clone(&host);
+    let id = opened.id;
+    tokio::spawn(async move {
+        loop {
+            match watcher.next_event(&id, Duration::from_secs(30)).await {
+                Ok(MeetingEvent::Paired(outcome)) => {
+                    if let V2PairOutcome::ResponderPending {
+                        device_id,
+                        pairing_sas,
+                        ..
+                    } = *outcome
+                    {
+                        print_json_line(&serde_json::json!({
+                            "event": "paired",
+                            "device_id": device_id,
+                            "sas": pairing_sas,
+                            "wire_version": 2,
+                            "via": "meeting",
+                        }));
+                    }
+                }
+                Ok(MeetingEvent::Failed(reason)) => {
+                    print_json_line(&serde_json::json!({
+                        "event": "meeting_failed",
+                        "reason": reason.reason(),
+                    }));
+                    return;
+                }
+                Ok(MeetingEvent::Expired) => {
+                    print_json_line(&serde_json::json!({ "event": "meeting_expired" }));
+                    return;
+                }
+                Err(RuntimeError::Timeout(_)) => {}
+                Err(_) => return,
+            }
+        }
+    });
+    Ok((host, open_line))
+}
+
+async fn run_meeting_pair(
+    identity: &tendril_core::identity::EndpointIdentity,
+    access: RosterAccess,
+    code: &str,
+    options: MeetingPairOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let code = MeetingCode::parse_typed(code)?;
+    let paired = pair_meeting(identity, access, code, options)
+        .await
+        .map_err(attempt_failed)?;
+    print_json_line(&serde_json::json!({
+        "paired_host_id": paired.host_id,
+        "host_device_id": paired.host_device_id,
+        "sas": paired.sas,
+        "status": match paired.state {
+            PeerState::Active => "active",
+            _ => "pending",
+        },
+        "host_confirmed": paired.state == PeerState::Active,
+        "wire_version": 2,
+        "via": "meeting",
+    }));
+    Ok(())
+}
+
 fn load_grant_arg(arg: &str) -> Result<Grant, Box<dyn std::error::Error>> {
     if let Some(path) = arg.strip_prefix('@') {
         let raw_bytes = read_private_secret_bytes(Path::new(path), "grant")?;
@@ -2752,7 +2908,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             allow_enroll,
             redact_logs,
             power_profile,
+            meeting,
+            meeting_ttl,
+            meeting_issuer_seed_file,
+            meeting_require_admission,
         } => {
+            if meeting && embedded_relay {
+                return Err("--meeting needs --relay, not --embedded-relay".into());
+            }
             let serve_power_profile: PowerProfile = power_profile.into();
             let identity = Arc::new(store.load_or_generate_identity(None)?);
             let store_lock = Arc::new(AsyncMutex::new(()));
@@ -3072,6 +3235,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 i.uri.zeroize();
             }
 
+            let meeting_host = if meeting {
+                let relay_url = served_v1_relay
+                    .clone()
+                    .ok_or("--meeting needs a /v1/relay URL in --relay")?;
+                let access = RosterAccess::from_store(Arc::clone(&store))?.with_local_signer(
+                    identity.host_id(),
+                    identity.signing_key().public_key().clone(),
+                );
+                let mut options = MeetingHostOptions::new(relay_url);
+                options.expected_host.clone_from(&effective_host);
+                options.config.code_ttl_secs = meeting_ttl;
+                options.require_relay_admission = meeting_require_admission;
+                if let Some(path) = &meeting_issuer_seed_file {
+                    options.issuer = MeetingIssuer::Seed(read_meeting_issuer_seed(path)?);
+                }
+                Some(
+                    start_meeting(Arc::clone(&identity), access, options, redact_logs)
+                        .await?
+                        .0,
+                )
+            } else {
+                None
+            };
+
             let group_dialers = group::build_dialers(
                 resolved_relay_auth.clone(),
                 (want_p2p || p2p_v2).then_some(&p2p_args),
@@ -3378,6 +3565,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             for (_, stop_tx) in active_v2_relays.into_values() {
                 let _ = stop_tx.send(true);
             }
+            drop(meeting_host);
             router.close();
             group_hub.shutdown();
             announcer_timer.abort();
@@ -3394,6 +3582,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             code_stdin,
             code_file,
             pairing_uri,
+            meeting_relay,
             name,
             kind,
             relay_host,
@@ -3436,6 +3625,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             let identity = Arc::new(store.load_or_generate_identity(None)?);
             let resolved_relay_auth = resolve_relay_auth(&relay_auth)?;
+            if let Some(relay_url) = meeting_relay {
+                if save_route {
+                    return Err("a meeting pairing persists no route; drop --save-route".into());
+                }
+                let access = RosterAccess::from_store(Arc::clone(&store))?.with_local_signer(
+                    identity.host_id(),
+                    identity.signing_key().public_key().clone(),
+                );
+                let options = MeetingPairOptions {
+                    expected_host: relay_host,
+                    device_name: name,
+                    device_kind: kind,
+                    relay_auth: resolved_relay_auth,
+                    relay_auth_origins: origins.relay_auth_origins,
+                    ..MeetingPairOptions::new(relay_url)
+                };
+                return run_meeting_pair(&identity, access, &effective_code, options).await;
+            }
             validate_explicit_p2p_args(&p2p_args)?;
             let dialers = build_hint_dialers(
                 resolved_relay_auth,
@@ -3718,15 +3925,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             sas,
             allow_no_sas,
         } => {
-            store.update_roster(|roster| {
-                if allow_no_sas {
-                    roster.confirm_peer_without_sas(&peer_id)
-                } else {
-                    roster.confirm_peer(&peer_id, sas.as_deref())
-                }
-                .map(|_| ())
-                .map_err(Into::into)
-            })?;
+            confirm_peer_in_store(&store, &peer_id, sas.as_deref(), allow_no_sas)?;
             print_json_line(&serde_json::json!({ "confirmed": peer_id }));
         }
         Command::Mint {
@@ -5073,5 +5272,304 @@ mod tests {
             "iroh://v2?relay=https://127.0.0.1/"
         ));
         assert!(tendril_core::pairing::is_v2_p2p_hint("p2p:iroh://v2"));
+    }
+
+    #[test]
+    fn serve_meeting_flags_parse_and_need_a_relay() {
+        let cli = Cli::try_parse_from([
+            "tendril",
+            "serve",
+            "--relay",
+            "wss://relay.example/v1/relay",
+            "--meeting",
+            "--meeting-ttl",
+            "300",
+            "--meeting-issuer-seed-file",
+            "/path/to/seed",
+            "--meeting-require-admission",
+        ])
+        .expect("serve --meeting");
+        let Command::Serve {
+            meeting,
+            meeting_ttl,
+            meeting_issuer_seed_file,
+            meeting_require_admission,
+            ..
+        } = cli.cmd
+        else {
+            panic!("expected Serve");
+        };
+        assert!(meeting && meeting_require_admission);
+        assert_eq!(meeting_ttl, 300);
+        assert_eq!(
+            meeting_issuer_seed_file.as_deref(),
+            Some(Path::new("/path/to/seed"))
+        );
+
+        for args in [
+            vec!["tendril", "serve", "--meeting"],
+            vec![
+                "tendril",
+                "serve",
+                "--relay",
+                "wss://relay.example/v1/relay",
+                "--meeting-ttl",
+                "300",
+            ],
+            vec![
+                "tendril",
+                "serve",
+                "--relay",
+                "wss://relay.example/v1/relay",
+                "--meeting",
+                "--meeting-ttl",
+                "901",
+            ],
+            vec![
+                "tendril",
+                "serve",
+                "--relay",
+                "wss://relay.example/v1/relay",
+                "--meeting",
+                "--meeting-ttl",
+                "0",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn pair_meeting_relay_replaces_the_endpoint_and_conflicts_with_uri_and_endpoint() {
+        let cli = Cli::try_parse_from([
+            "tendril",
+            "pair",
+            "--meeting-relay",
+            "wss://relay.example/v1/relay",
+            "--relay-host",
+            "relay.example",
+            "--code",
+            "TND-4F9K-22XQ-8N3P",
+        ])
+        .expect("pair --meeting-relay");
+        let Command::Pair {
+            meeting_relay,
+            endpoint,
+            relay_host,
+            ..
+        } = cli.cmd
+        else {
+            panic!("expected Pair");
+        };
+        assert_eq!(
+            meeting_relay.as_deref(),
+            Some("wss://relay.example/v1/relay")
+        );
+        assert!(endpoint.is_none());
+        assert_eq!(relay_host.as_deref(), Some("relay.example"));
+
+        for extra in [
+            ["--endpoint", "direct:127.0.0.1:1"],
+            ["--pairing-uri", "tendril://pair?x=1"],
+        ] {
+            assert!(
+                Cli::try_parse_from([
+                    "tendril",
+                    "pair",
+                    "--meeting-relay",
+                    "wss://relay.example/v1/relay",
+                    extra[0],
+                    extra[1],
+                ])
+                .is_err(),
+                "{extra:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn confirm_keeps_allow_no_sas_for_the_core_to_refuse() {
+        let cli = Cli::try_parse_from(["tendril", "confirm", "peer", "--allow-no-sas"])
+            .expect("confirm --allow-no-sas");
+        let Command::Confirm { allow_no_sas, .. } = cli.cmd else {
+            panic!("expected Confirm");
+        };
+        assert!(allow_no_sas);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn meeting_issuer_seed_must_be_32_private_bytes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("seed");
+        std::fs::write(&path, [7u8; 32]).expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        assert!(read_meeting_issuer_seed(&path).is_err(), "group-readable");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        assert_eq!(*read_meeting_issuer_seed(&path).expect("seed"), [7u8; 32]);
+        std::fs::write(&path, [7u8; 31]).expect("write");
+        assert!(read_meeting_issuer_seed(&path).is_err(), "short seed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn start_meeting_prints_a_meeting_open_line_a_client_can_pair_with() {
+        use tendril_relay::server::MeetingTicketConfig;
+        use tendril_relay::{RelayConfig, RelayServer};
+
+        let host_dir = tempfile::tempdir().expect("host dir");
+        let client_dir = tempfile::tempdir().expect("client dir");
+        let host_store = Arc::new(StateStore::open_or_create(host_dir.path()).expect("store"));
+        let client_store = Arc::new(StateStore::open_or_create(client_dir.path()).expect("store"));
+        let host_identity = Arc::new(host_store.load_or_generate_identity(None).expect("id"));
+        let client_identity = client_store.load_or_generate_identity(None).expect("id");
+        let relay = RelayServer::bind(RelayConfig {
+            host: "localhost".to_owned(),
+            allowed_mailboxes: vec![*host_identity.signing_key().ed25519_public_bytes()],
+            auth_scope: tendril_core::relay_auth::RelayAuthScope::RegisterOnly,
+            meeting: Some(MeetingTicketConfig::default()),
+            ..RelayConfig::default()
+        })
+        .await
+        .expect("relay")
+        .spawn();
+
+        let access = RosterAccess::from_store(Arc::clone(&host_store)).expect("access");
+        let mut options = MeetingHostOptions::new(relay.ws_url());
+        options.expected_host = Some("localhost".to_owned());
+        options.config.code_ttl_secs = 300;
+        let (host, line) = start_meeting(Arc::clone(&host_identity), access, options, false)
+            .await
+            .expect("start meeting");
+        let line: serde_json::Value = serde_json::from_str(&line).expect("one JSON line");
+        assert_eq!(line["event"], "meeting_open");
+        assert_eq!(line["admission"], "ticket");
+        assert_eq!(line["meeting_id"].as_str().map(str::len), Some(32));
+        assert!(line["expires_at"].as_u64() > line["issued_at"].as_u64());
+        assert!(line["epochs"].as_array().is_some_and(|e| !e.is_empty()));
+        let code = line["meeting_code"].as_str().expect("code").to_owned();
+
+        let client_access = RosterAccess::from_store(Arc::clone(&client_store)).expect("access");
+        run_meeting_pair(
+            &client_identity,
+            client_access,
+            &code,
+            MeetingPairOptions {
+                expected_host: Some("localhost".to_owned()),
+                ..MeetingPairOptions::new(relay.ws_url())
+            },
+        )
+        .await
+        .expect("the printed code pairs a client");
+        assert!(
+            host_store
+                .load_roster()
+                .expect("roster")
+                .get(&client_identity.device_id())
+                .is_some_and(|peer| peer.sas_required)
+        );
+
+        let redacted = {
+            let access = RosterAccess::from_store(Arc::clone(&host_store)).expect("access");
+            let mut options = MeetingHostOptions::new(relay.ws_url());
+            options.expected_host = Some("localhost".to_owned());
+            let (second, line) = start_meeting(Arc::clone(&host_identity), access, options, true)
+                .await
+                .expect("second meeting");
+            drop(second);
+            line
+        };
+        assert!(redacted.contains("<redacted>") && !redacted.contains("TND-"));
+        drop(host);
+        relay.stop().await.expect("stop relay");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn meeting_host_and_pair_helpers_run_end_to_end_and_confirm_needs_the_sas() {
+        use tendril_relay::server::MeetingTicketConfig;
+        use tendril_relay::{RelayConfig, RelayServer};
+
+        let host_dir = tempfile::tempdir().expect("host dir");
+        let client_dir = tempfile::tempdir().expect("client dir");
+        let host_store = Arc::new(StateStore::open_or_create(host_dir.path()).expect("store"));
+        let client_store = Arc::new(StateStore::open_or_create(client_dir.path()).expect("store"));
+        let host_identity = Arc::new(host_store.load_or_generate_identity(None).expect("id"));
+        let client_identity = client_store.load_or_generate_identity(None).expect("id");
+
+        let relay = RelayServer::bind(RelayConfig {
+            host: "localhost".to_owned(),
+            allowed_mailboxes: vec![*host_identity.signing_key().ed25519_public_bytes()],
+            auth_scope: tendril_core::relay_auth::RelayAuthScope::RegisterOnly,
+            meeting: Some(MeetingTicketConfig::default()),
+            ..RelayConfig::default()
+        })
+        .await
+        .expect("relay")
+        .spawn();
+
+        let host_access = RosterAccess::from_store(Arc::clone(&host_store))
+            .expect("access")
+            .with_local_signer(
+                host_identity.host_id(),
+                host_identity.signing_key().public_key().clone(),
+            );
+        let mut options = MeetingHostOptions::new(relay.ws_url());
+        options.expected_host = Some("localhost".to_owned());
+        options.config.code_ttl_secs = 300;
+        let meeting = MeetingHost::new(Arc::clone(&host_identity), host_access, options);
+        let opened = meeting.open().await.expect("open");
+
+        let client_access = RosterAccess::from_store(Arc::clone(&client_store))
+            .expect("access")
+            .with_local_signer(
+                client_identity.host_id(),
+                client_identity.signing_key().public_key().clone(),
+            );
+        run_meeting_pair(
+            &client_identity,
+            client_access,
+            &opened.code,
+            MeetingPairOptions {
+                expected_host: Some("localhost".to_owned()),
+                ..MeetingPairOptions::new(relay.ws_url())
+            },
+        )
+        .await
+        .expect("meeting pair");
+
+        let host_roster = host_store.load_roster().expect("roster");
+        let client_peer = host_roster
+            .get(&client_identity.device_id())
+            .expect("the host recorded the client");
+        assert!(client_peer.sas_required);
+        let client_roster = client_store.load_roster().expect("roster");
+        let claims = client_roster.pending_hosts_json();
+        assert_eq!(claims[0]["sas_required"], true);
+        let json = serde_json::to_string(&client_roster).expect("serialize");
+        assert!(!json.contains(&relay.local_addr().port().to_string()));
+
+        let host_peer = client_identity.device_id();
+        let host_sas = host_roster
+            .get(&host_peer)
+            .and_then(|e| e.last_pairing_sas.clone())
+            .expect("the host recorded the SAS");
+        let paired_host = host_identity.host_id().to_owned();
+        for (what, sas, bypass) in [
+            ("--allow-no-sas", None, true),
+            ("no --sas", None, false),
+            ("a wrong --sas", Some("000000"), false),
+        ] {
+            let host = confirm_peer_in_store(&host_store, &host_peer, sas, bypass);
+            assert!(host.is_err(), "host confirm with {what} must fail");
+            let client = confirm_peer_in_store(&client_store, &paired_host, sas, bypass);
+            assert!(client.is_err(), "client confirm with {what} must fail");
+        }
+        confirm_peer_in_store(&host_store, &host_peer, Some(&host_sas), false)
+            .expect("the host confirms with the SAS");
+        confirm_peer_in_store(&client_store, &paired_host, Some(&host_sas), false)
+            .expect("the client confirms with the same SAS");
+        meeting.close(&opened.id).await.expect("close");
+        relay.stop().await.expect("stop relay");
     }
 }
