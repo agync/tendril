@@ -46,7 +46,7 @@
       <a href="/docs/">Docs</a>
       <a class="nav-mid" href="https://github.com/agync/tendril">GitHub</a>
     </nav>
-    <span class="tag">v0.1</span>
+    <span class="tag">v0.3</span>
     <button class="theme-toggle" type="button" aria-label="Switch colour theme" data-theme-toggle>
       <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M8 1.75a6.25 6.25 0 0 1 0 12.5z" fill="currentColor"/></svg>
     </button>
@@ -130,11 +130,12 @@
   <details class="more">
     <summary><svg class="chev" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M4 2.5 7.5 6 4 9.5"/></svg>The details</summary>
     <div class="more-body">
+      <p><strong>No camera.</strong> If the phone cannot scan, the app on the Mac mini can show the long code, <code>TND-XXXX-XXXX-XXXX</code>, and wait for it on the app's relay. You type the code on the phone, which finds the Mac mini there with no address. The code works once, for at most 15 minutes. It carries no key, so both screens must confirm the check string, and no routes, so the app sets where the phone connects next, such as the same relay.</p>
       <p><strong>Paths.</strong> On the same network the phone can use the direct path. Away from home it can use the p2p path, hole punching through iroh, or a relay that forwards sealed frames it cannot read. <code>dial_with_policy</code> in the Rust runtime tries the paths nearest first and keeps the first one that proves the Mac mini. Connect without an address and every binding and the CLI do the same over the routes stored at pairing.</p>
       <p><strong>Changing networks.</strong> When the phone leaves Wi-Fi, the app connects again and Tendril tries the stored routes in order. The devices run a new handshake on another path, and the pairing and grants carry over. If the Mac mini's addresses change, it signs a new route list and sends it to the phone. Phones suspend background sockets while asleep, so the phone reaches the Mac mini again when it wakes.</p>
       <p><strong>A phone asleep.</strong> With Wire v2, the Mac mini can send a sleeping phone a wake hint through a push service, such as FCM or an APNs gateway, then dial it once it is back. The hint carries a tag that changes every hour, and no data.</p>
       <p><strong>Checks.</strong> The Mac mini checks the grant when a session opens, on every rekey and on every <code>authorize</code> call. Plain checks treat a resource as an opaque string. For file paths, the Rust core's <code>authorize_path</code> cleans the path first and matches only at <code>/</code> boundaries.</p>
-      <p><strong>Revoking.</strong> Once the Mac mini marks the phone revoked, its next request is denied, even in a session that is already open, and it cannot open a new one.</p>
+      <p><strong>Revoking.</strong> Once the Mac mini marks the phone revoked, its next request is denied, even in a session that is already open, and it cannot open a new one. By default, if it tries, the Mac mini tells it that it was revoked, so the app on the phone can say so.</p>
       <p class="more-link">Read more: <a href="/how-it-works#grants">Grants</a>, <a href="/how-it-works#revocation">Revocation</a> and <a href="/how-it-works#paths">Paths</a> on How it works</p>
     </div>
   </details>
@@ -182,7 +183,7 @@
       <ul>
         <li>No accounts, password resets or user database.</li>
         <li>No copy of anyone's notes to secure or hand over.</li>
-        <li>The browser needs a relay, and the relay cannot read what it carries.</li>
+        <li>A browser usually joins through a relay, which cannot read what it carries.</li>
       </ul>
     </div>
   </div>
@@ -190,7 +191,7 @@
     <summary><svg class="chev" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M4 2.5 7.5 6 4 9.5"/></svg>The details</summary>
     <div class="more-body">
       <p><strong>No internet needed.</strong> A pairing QR code carries the laptop's key and its signed addresses, such as its local network address, so the phone can pair and connect over the direct path with no outside server. The laptop signs a new list when its addresses change.</p>
-      <p><strong>The browser.</strong> A browser joins only as a client, over WebSockets, through a Tendril relay or, with the opt-in p2p build, an iroh relay. It cannot open UDP sockets, so it cannot hole punch, or hold a connection while the browser suspends the tab. Pairing across the internet uses the long code, <code>TND-XXXX-XXXX-XXXX</code>, with 12 random characters. By default, hosts reject the short form on remote paths.</p>
+      <p><strong>The browser.</strong> A browser joins only as a client, through a Tendril relay or, with the opt-in p2p build, an iroh relay. It cannot open raw sockets, so it cannot hole punch, or hold a connection while the browser suspends the tab. A host run with the CLI or the Rust runtime can also serve WebTransport, which a tab dials directly, and can move a relay session to a direct WebRTC link. Pairing across the internet uses the long code, <code>TND-XXXX-XXXX-XXXX</code>, with 12 random characters. By default, hosts reject the short form on remote paths. A tab can also pair by typing the long code: the laptop waits for it on the app's relay, the tab finds the laptop there with no address, and both sides confirm the check string.</p>
       <p><strong>Grants that end.</strong> The host sets a lifetime each time it grants something. In Python, for example, <code>host.mint_grant(tab, ["notes.read"], ttl_secs=28800)</code> grants reading for 8 hours.</p>
       <p><strong>Merging edits.</strong> Tendril carries the bytes and checks the grant. Merging notes edited on two devices is a job for a sync library such as Automerge or Yjs, run over the session in chunks of at most 65,499 bytes, with no second network stack.</p>
       <p><strong>What a relay sees.</strong> IP addresses, when devices connect and how much they send, and the waiting device's mailbox key. By default that key never changes, so a relay can link that device's sessions. With Wire v2 it changes every hour. A relay cannot see the notes, the grants or the pairing code.</p>
@@ -249,10 +250,10 @@
     <div class="more-body">
       <p><strong>Pairing needs a screen.</strong> The host shows the code and the check string, so pairing by eye fits a box with a small display. A machine with no screen enrolls with a token instead, as in case 04.</p>
       <p><strong>Moving relays.</strong> Moving from one relay to another changes only the routes. The box signs a new route list that names the new relay and sends it to each phone when it next connects. A phone that cannot reach the box on any stored route gets the new list by scanning a fresh code from the box, without pairing again. Keys, pairing and grants stay as they are. A relay can be public, one you run, or one embedded in your app, all on the same protocol.</p>
-      <p><strong>Who may use the relay.</strong> The maker can run <code>tendril-relay</code> so that it admits only its own devices, with a shared secret or with short-lived tickets it signs. With admission on, the relay checks a device before it says whether a mailbox is online. An owner who moves to their own relay sets their own rule.</p>
+      <p><strong>Who may use the relay.</strong> The maker can run <code>tendril-relay</code> so that it admits only its own devices, with a shared secret or with short-lived tickets it signs. With admission on, the relay checks a device before it says whether a mailbox is online. An owner who moves to their own relay sets their own rule. A relay can run from the container image, or deploy from a button to a free Cloudflare account.</p>
       <p><strong>Peer-to-peer.</strong> The p2p path uses iroh, which by default finds peers through the free public relay and discovery servers run by n0. You can point it at an iroh relay you run or a hosted one, pass it a token, or turn discovery off.</p>
       <p><strong>Guests.</strong> The box grants a friend's phone one album with an end time, after the friend's phone has paired with it. Revoking the friend's phone ends it sooner.</p>
-      <p class="more-link">Read more: <a href="/how-it-works#relays">What a relay can see</a> and <a href="/docs/design/providers-and-relay-ladder.html">Paths and the relay ladder</a></p>
+      <p class="more-link">Read more: <a href="/how-it-works#relays">What a relay can see</a>, <a href="/docs/design/providers-and-relay-ladder.html">Paths and the relay ladder</a> and <a href="/docs/usage/relay-hosting.html">Private relay hosting</a></p>
     </div>
   </details>
 </section>

@@ -23,8 +23,9 @@
       dev: "phone", net: "home Wi-Fi", steps: ["other machine", "win"],
       then: { net: "mobile data", steps: ["other machine", "drop", "no tailnet", "win"] },
     },
-    // A browser races the relay, the broker (broker+wss://) and opt-in p2p; the relay wins here.
-    { dev: "browser", net: "any network", steps: [NO, NO, NO, "via iroh relay", "win"] },
+    // A browser races the relay, the broker (broker+wss://), opt-in p2p and, when the host serves
+    // it, WebTransport on the direct path; this host does not, and the relay wins.
+    { dev: "browser", net: "any network", steps: [NO, "no WebTransport", NO, "via iroh relay", "win"] },
   ];
   var P2P = 3;
   var WAIT = 1400;
