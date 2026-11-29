@@ -785,16 +785,190 @@ fn assemble_iroh_builder(
         inner: iroh::dns::DnsResolver::new(),
     }));
     if options.publish_pkarr && !options.hint_dialer {
-        builder = builder.address_lookup(iroh::address_lookup::PkarrPublisher::n0_dns());
+        builder = builder.address_lookup(EgressLookup::new(
+            iroh::address_lookup::PkarrPublisher::n0_dns(),
+            pins.clone(),
+        ));
     }
     if options.resolve_pkarr && !options.hint_dialer {
-        builder = builder.address_lookup(iroh::address_lookup::PkarrResolver::n0_dns());
-        builder = builder.address_lookup(iroh::address_lookup::DnsAddressLookup::n0_dns());
+        builder = builder.address_lookup(EgressLookup::new(
+            iroh::address_lookup::PkarrResolver::n0_dns(),
+            pins.clone(),
+        ));
+        builder = builder.address_lookup(EgressLookup::new(
+            iroh::address_lookup::DnsAddressLookup::n0_dns(),
+            pins.clone(),
+        ));
     }
     if !alpns.is_empty() {
         builder = builder.alpns(alpns);
     }
     Ok(builder)
+}
+
+/// Pin tables of the lookups installed on each endpoint, so a test can check which table the
+/// installed service reads.
+#[cfg(test)]
+static INSTALLED_LOOKUP_PINS: StdMutex<Vec<(EndpointId, DnsPinTable)>> = StdMutex::new(Vec::new());
+
+/// Wraps an address lookup builder so every resolved item passes the egress policy before iroh
+/// inserts it into the remote's candidate paths.
+///
+/// Deliberately not an `AddressLookup` itself: the iroh blanket builder impl would overlap.
+pub(crate) struct EgressLookup<B> {
+    inner: B,
+    pins: DnsPinTable,
+}
+
+impl<B> EgressLookup<B> {
+    pub(crate) fn new(inner: B, pins: DnsPinTable) -> Self {
+        Self { inner, pins }
+    }
+}
+
+impl<B> fmt::Debug for EgressLookup<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("EgressLookup")
+    }
+}
+
+impl<B: iroh::address_lookup::AddressLookupBuilder> iroh::address_lookup::AddressLookupBuilder
+    for EgressLookup<B>
+{
+    fn into_address_lookup(
+        self,
+        endpoint: &Endpoint,
+    ) -> Result<
+        impl iroh::address_lookup::AddressLookup,
+        iroh::address_lookup::AddressLookupBuilderError,
+    > {
+        #[cfg(test)]
+        INSTALLED_LOOKUP_PINS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((endpoint.id(), self.pins.clone()));
+        Ok(EgressLookupService {
+            inner: self.inner.into_address_lookup(endpoint)?,
+            pins: self.pins,
+        })
+    }
+}
+
+struct EgressLookupService<L> {
+    inner: L,
+    pins: DnsPinTable,
+}
+
+impl<L> fmt::Debug for EgressLookupService<L> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("EgressLookup")
+    }
+}
+
+impl<L: iroh::address_lookup::AddressLookup> iroh::address_lookup::AddressLookup
+    for EgressLookupService<L>
+{
+    fn publish(&self, data: &iroh::address_lookup::EndpointData) {
+        self.inner.publish(data);
+    }
+
+    fn resolve(
+        &self,
+        endpoint_id: EndpointId,
+    ) -> Option<
+        n0_future::boxed::BoxStream<
+            Result<iroh::address_lookup::Item, iroh::address_lookup::Error>,
+        >,
+    > {
+        use n0_future::StreamExt as _;
+        let stream = self.inner.resolve(endpoint_id)?;
+        let pins = self.pins.clone();
+        Some(Box::pin(stream.filter_map(move |res| match res {
+            Ok(item) => filter_discovered(item, pins.default_private()).map(Ok),
+            Err(err) => Some(Err(err)),
+        })))
+    }
+}
+
+/// Loopback only: `127.0.0.0/8`, `::1` and `::ffff:127.0.0.0/104`. Unlike the classifier, this
+/// does not unwrap NAT64, 6to4 or other embeddings.
+fn is_host_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// Whether a relay URL taken from a discovery result may reach iroh. Host names are screened
+/// later by [`PinnedDnsResolver`], which has no scheme context, so a cleartext `http://` relay is
+/// kept only as a loopback IP literal on an endpoint that allows private addresses.
+fn discovered_relay_allowed(relay: &RelayUrl, allow_private: bool) -> bool {
+    let Ok(url) = super::validate_iroh_relay_url(relay.as_str()) else {
+        return false;
+    };
+    let cleartext = url.scheme() == "http";
+    let ip_allowed = |ip: IpAddr| {
+        relay_answer_allowed(ip, Some(allow_private), allow_private)
+            && (!cleartext || (allow_private && is_host_local_ip(ip)))
+    };
+    match url.host() {
+        Some(url::Host::Ipv4(v4)) => ip_allowed(IpAddr::V4(v4)),
+        Some(url::Host::Ipv6(v6)) => ip_allowed(IpAddr::V6(v6)),
+        Some(url::Host::Domain(name)) => {
+            !cleartext && (allow_private || !super::is_loopback_host(name))
+        }
+        None => false,
+    }
+}
+
+/// Applies the egress policy to one discovery result. Returns `None` when every address of an
+/// item that had some was dropped.
+fn filter_discovered(
+    item: iroh::address_lookup::Item,
+    allow_private: bool,
+) -> Option<iroh::address_lookup::Item> {
+    let mut kept = Vec::new();
+    let (mut dropped_ip, mut dropped_relay, mut dropped_other) = (0usize, 0usize, 0usize);
+    for addr in item.addrs() {
+        match addr {
+            TransportAddr::Ip(sock)
+                if relay_answer_allowed(sock.ip(), Some(allow_private), allow_private) =>
+            {
+                kept.push(addr.clone());
+            }
+            TransportAddr::Ip(_) => dropped_ip += 1,
+            TransportAddr::Relay(url) if discovered_relay_allowed(url, allow_private) => {
+                kept.push(addr.clone());
+            }
+            TransportAddr::Relay(_) => dropped_relay += 1,
+            _ => dropped_other += 1,
+        }
+    }
+    let dropped = dropped_ip + dropped_relay + dropped_other;
+    if dropped == 0 {
+        return Some(item);
+    }
+    tracing::debug!(
+        provenance = item.provenance(),
+        dropped_ip,
+        dropped_relay,
+        dropped_other,
+        "dropped discovered addresses that failed the egress policy"
+    );
+    if kept.is_empty() {
+        return None;
+    }
+    let mut data = iroh::address_lookup::EndpointData::new(kept);
+    if let Some(user_data) = item.user_data() {
+        data = data.with_user_data(user_data);
+    }
+    Some(iroh::address_lookup::Item::new(
+        iroh::address_lookup::EndpointInfo::from_parts(item.endpoint_id(), data),
+        item.provenance(),
+        item.last_updated(),
+    ))
 }
 
 /// Which side of a connection an endpoint serves, for the startup summary.
@@ -1012,6 +1186,7 @@ fn parse_p2p_endpoint_trusting(
         .map_err(|err| RuntimeError::Protocol(format!("invalid iroh endpoint id: {err}")))?;
 
     let mut addrs = Vec::new();
+    let mut relay_seen = std::collections::HashSet::new();
     if !query_part.is_empty() {
         for pair in query_part.split('&') {
             if pair.is_empty() {
@@ -1035,6 +1210,14 @@ fn parse_p2p_endpoint_trusting(
                 }
                 "relay" => {
                     let validated = super::validate_iroh_relay_url(val)?;
+                    if !relay_seen.contains(validated.as_str()) {
+                        if relay_seen.len() >= MAX_P2P_CUSTOM_RELAYS {
+                            return Err(RuntimeError::Protocol(format!(
+                                "iroh endpoint carries more than {MAX_P2P_CUSTOM_RELAYS} relay URLs"
+                            )));
+                        }
+                        relay_seen.insert(validated.as_str().to_owned());
+                    }
                     if !allow_private_addrs
                         && !trusted_relays.iter().any(|t| t == validated.as_str())
                     {
@@ -1181,6 +1364,9 @@ pub(crate) fn parse_v2_p2p_relays(hint: &str) -> Result<Vec<RelayUrl>, SkipReaso
                 "relay" => {
                     let url = RelayUrl::from_str(val).map_err(|_| SkipReason::Invalid)?;
                     if !relays.contains(&url) {
+                        if relays.len() >= MAX_P2P_CUSTOM_RELAYS {
+                            return Err(SkipReason::Invalid);
+                        }
                         relays.push(url);
                     }
                 }
@@ -1744,6 +1930,11 @@ pub(crate) async fn check_relay_hosts_pinned(
                 )));
             }
         }
+        if parsed.scheme() == "http" && resolved.iter().any(|sock| !is_host_local_ip(sock.ip())) {
+            return Err(RuntimeError::Protocol(format!(
+                "iroh relay host '{shown}' uses cleartext http:// but resolved to a non-loopback address"
+            )));
+        }
         if bare.parse::<IpAddr>().is_err() {
             checked.push(CheckedRelayHost {
                 host: bare.to_owned(),
@@ -1961,7 +2152,8 @@ const PINNED_DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Iroh DNS of every endpoint: pinned relay host names answer from the addresses the egress layer
 /// checked, other names resolve through the default resolver with the answers
-/// [`relay_answer_allowed`] refuses removed.
+/// [`relay_answer_allowed`] refuses removed. A loopback name (`localhost`, `*.localhost`) keeps
+/// only loopback answers (RFC 6761), so an expired pin cannot be re-resolved off-host.
 #[derive(Debug)]
 struct PinnedDnsResolver {
     pins: DnsPinTable,
@@ -1981,6 +2173,7 @@ impl PinnedDnsResolver {
         }
         let private_ok = self.pins.private_ok(&host);
         let default_private = self.pins.default_private();
+        let loopback_name = super::is_loopback_host(&host);
         let inner = self.inner.clone();
         Box::pin(async move {
             let ips: Vec<IpAddr> = if v6 {
@@ -1997,6 +2190,7 @@ impl PinnedDnsResolver {
             let out: Vec<T> = ips
                 .into_iter()
                 .filter(|ip| relay_answer_allowed(*ip, private_ok, default_private))
+                .filter(|ip| !loopback_name || is_host_local_ip(*ip))
                 .filter_map(pick)
                 .collect();
             Ok(Box::new(out.into_iter()) as iroh::dns::BoxIter<T>)
@@ -3458,5 +3652,525 @@ pub(crate) mod tests {
         assert!(!P2pOptions::for_listener(P2pRelayMode::N0Public).ephemeral);
         assert!(!P2pOptions::for_dialer(P2pRelayMode::N0Public).ephemeral);
         assert!(P2pOptions::for_hint_dialer(P2pRelayMode::N0Public).ephemeral);
+    }
+
+    mod discovery_filter {
+        use super::*;
+        use futures_util::StreamExt as _;
+        use iroh::address_lookup::{AddressLookup, EndpointData, EndpointInfo, Item, MemoryLookup};
+
+        fn peer() -> EndpointId {
+            SecretKey::from_bytes(&[7u8; 32]).public()
+        }
+
+        fn ips(raw: &[&str]) -> Vec<TransportAddr> {
+            raw.iter()
+                .map(|s| TransportAddr::Ip(s.parse().expect("socket addr")))
+                .collect()
+        }
+
+        fn relays(raw: &[&str]) -> Vec<TransportAddr> {
+            raw.iter()
+                .map(|s| TransportAddr::Relay(RelayUrl::from_str(s).expect("relay url")))
+                .collect()
+        }
+
+        #[derive(Debug)]
+        struct StubLookup(Vec<Result<Item, iroh::address_lookup::Error>>);
+
+        impl AddressLookup for StubLookup {
+            fn resolve(
+                &self,
+                _endpoint_id: EndpointId,
+            ) -> Option<n0_future::boxed::BoxStream<Result<Item, iroh::address_lookup::Error>>>
+            {
+                Some(Box::pin(futures_util::stream::iter(self.0.clone())))
+            }
+        }
+
+        fn service(
+            addrs: Vec<TransportAddr>,
+            pins: &DnsPinTable,
+        ) -> EgressLookupService<MemoryLookup> {
+            let memory = MemoryLookup::new();
+            memory.add_endpoint_info(EndpointInfo::from_parts(peer(), EndpointData::new(addrs)));
+            EgressLookupService {
+                inner: memory,
+                pins: pins.clone(),
+            }
+        }
+
+        async fn resolved(svc: &EgressLookupService<MemoryLookup>) -> Vec<TransportAddr> {
+            let mut stream = svc.resolve(peer()).expect("stream");
+            let mut out = Vec::new();
+            while let Some(item) = stream.next().await {
+                out.extend(item.expect("item").addrs().cloned());
+            }
+            out
+        }
+
+        fn names(addrs: &[TransportAddr]) -> Vec<String> {
+            let mut out: Vec<String> = addrs
+                .iter()
+                .map(|a| match a {
+                    TransportAddr::Ip(s) => s.to_string(),
+                    TransportAddr::Relay(u) => u.to_string(),
+                    other => format!("{other:?}"),
+                })
+                .collect();
+            out.sort();
+            out
+        }
+
+        fn all_addrs() -> Vec<TransportAddr> {
+            let mut addrs = ips(&[
+                "169.254.169.254:1",
+                "[64:ff9b::a9fe:a9fe]:1",
+                "[2001::1]:1",
+                "10.0.0.1:1",
+                "127.0.0.1:1",
+                "8.8.8.8:1",
+            ]);
+            addrs.extend(relays(&[
+                "https://169.254.169.254/",
+                "https://10.0.0.5/",
+                "https://localhost/",
+                "https://metadata.google.internal/",
+                "https://relay.example/",
+                "http://evil.localhost/",
+                "http://10.0.0.5/",
+                "http://127.0.0.1:3340/",
+            ]));
+            addrs
+        }
+
+        #[tokio::test]
+        async fn discovered_items_follow_the_private_policy_live() {
+            let pins = DnsPinTable::new(&[], false);
+            let svc = service(all_addrs(), &pins);
+            assert_eq!(
+                names(&resolved(&svc).await),
+                names(&[ips(&["8.8.8.8:1"]), relays(&["https://relay.example/"]),].concat()),
+                "private off keeps only public addresses and relay domains"
+            );
+
+            pins.set_default_private(true);
+            assert_eq!(
+                names(&resolved(&svc).await),
+                names(
+                    &[
+                        ips(&["10.0.0.1:1", "127.0.0.1:1", "8.8.8.8:1"]),
+                        relays(&[
+                            "https://10.0.0.5/",
+                            "https://localhost/",
+                            "https://relay.example/",
+                            "http://127.0.0.1:3340/",
+                        ]),
+                    ]
+                    .concat()
+                ),
+                "private on adds LAN and loopback, never Blocked, metadata or cleartext domains"
+            );
+
+            pins.set_default_private(false);
+            assert_eq!(resolved(&svc).await.len(), 2, "the policy is read per item");
+        }
+
+        #[tokio::test]
+        async fn an_item_with_nothing_left_is_dropped_and_errors_pass() {
+            let pins = DnsPinTable::new(&[], false);
+            let svc = service(ips(&["169.254.169.254:1", "[2001::1]:1"]), &pins);
+            let mut stream = svc.resolve(peer()).expect("stream");
+            assert!(stream.next().await.is_none());
+
+            let stub = StubLookup(vec![
+                Err(iroh::address_lookup::Error::from_err(
+                    "stub",
+                    std::io::Error::other("lookup failed"),
+                )),
+                Ok(Item::new(
+                    EndpointInfo::from_parts(peer(), EndpointData::new(ips(&["8.8.8.8:1"]))),
+                    "stub",
+                    None,
+                )),
+            ]);
+            let svc = EgressLookupService { inner: stub, pins };
+            let mut stream = svc.resolve(peer()).expect("stream");
+            assert!(stream.next().await.expect("first").is_err());
+            assert!(stream.next().await.expect("second").is_ok());
+            assert!(stream.next().await.is_none());
+
+            let unknown = EgressLookupService {
+                inner: MemoryLookup::new(),
+                pins: DnsPinTable::new(&[], false),
+            };
+            assert!(unknown.resolve(peer()).is_none());
+        }
+
+        #[test]
+        fn filtering_keeps_user_data_provenance_and_untouched_items() {
+            let user: iroh::address_lookup::UserData = "ud".parse().expect("user data");
+            let mut data = EndpointData::new(ips(&["8.8.8.8:1", "10.0.0.1:1"]));
+            data.set_user_data(Some(user.clone()));
+            let item = Item::new(EndpointInfo::from_parts(peer(), data), "unit_test", Some(5));
+            let kept = filter_discovered(item, false).expect("public address remains");
+            assert_eq!(kept.provenance(), "unit_test");
+            assert_eq!(kept.last_updated(), Some(5));
+            assert_eq!(kept.user_data(), Some(user));
+            assert_eq!(
+                names(&kept.addrs().cloned().collect::<Vec<_>>()),
+                ["8.8.8.8:1"]
+            );
+
+            let empty = Item::new(
+                EndpointInfo::from_parts(peer(), EndpointData::new(Vec::new())),
+                "unit_test",
+                None,
+            );
+            assert!(filter_discovered(empty, false).is_some());
+        }
+
+        #[tokio::test]
+        async fn bound_endpoints_install_only_the_wrapped_lookups() {
+            let mut options =
+                P2pOptions::for_listener(P2pRelayMode::Disabled).with_port_mapping(false);
+            options.publish_pkarr = true;
+            options.resolve_pkarr = true;
+            let listener = P2pListener::bind_with_options(options, None)
+                .await
+                .expect("bind listener");
+            let services = listener
+                .guard()
+                .endpoint
+                .address_lookup()
+                .expect("services");
+            let text = format!("{services:?}");
+            assert_eq!(services.len(), 3, "{text}");
+            assert_eq!(text.matches("EgressLookup").count(), 3, "{text}");
+            for bare in ["PkarrPublisher", "PkarrResolver", "DnsAddressLookup"] {
+                assert!(!text.contains(bare), "{bare} escaped the wrapper: {text}");
+            }
+            drop(listener);
+
+            let mut options =
+                P2pOptions::for_dialer(P2pRelayMode::Disabled).with_port_mapping(false);
+            options.resolve_pkarr = true;
+            let dialer = P2pDialer::bind_with_options(options)
+                .await
+                .expect("bind dialer");
+            let services = dialer.guard.endpoint.address_lookup().expect("services");
+            let text = format!("{services:?}");
+            assert_eq!(services.len(), 2, "{text}");
+            assert_eq!(text.matches("EgressLookup").count(), 2, "{text}");
+            dialer.close().await;
+
+            let hint =
+                P2pDialer::bind_with_options(P2pOptions::for_hint_dialer(P2pRelayMode::Disabled))
+                    .await
+                    .expect("bind hint dialer");
+            assert!(!hint.uses_address_lookup());
+            hint.close().await;
+        }
+
+        async fn quic_long_header_datagrams(pins: DnsPinTable) -> usize {
+            let sink = tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("sink");
+            let sink_addr = sink.local_addr().expect("sink addr");
+            let target = SecretKey::from_bytes(&[9u8; 32]).public();
+            let memory = MemoryLookup::new();
+            memory.add_endpoint_info(EndpointInfo::from_parts(
+                target,
+                EndpointData::new(vec![TransportAddr::Ip(sink_addr)]),
+            ));
+            let endpoint = Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .secret_key(SecretKey::from_bytes(&[8u8; 32]))
+                .portmapper_config(iroh_portmapper_config(false))
+                .address_lookup(EgressLookup::new(memory, pins))
+                .bind()
+                .await
+                .expect("bind");
+            let seen = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&seen);
+            let reader = tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                while let Ok((n, _)) = sink.recv_from(&mut buf).await {
+                    if n > 0 && buf[0] & 0x80 == 0x80 {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            });
+            let _ = timeout(
+                Duration::from_secs(2),
+                endpoint.connect(EndpointAddr::new(target), TENDRIL_P2P_ALPN),
+            )
+            .await;
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+            while seen.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            reader.abort();
+            endpoint.close().await;
+            seen.load(Ordering::SeqCst)
+        }
+
+        #[tokio::test]
+        async fn iroh_sends_nothing_to_a_discovered_private_address_unless_allowed() {
+            let denied = quic_long_header_datagrams(DnsPinTable::new(&[], false)).await;
+            assert_eq!(denied, 0, "a filtered address must never see a QUIC packet");
+
+            let pins = DnsPinTable::new(&[], false);
+            pins.set_default_private(true);
+            let allowed = quic_long_header_datagrams(pins).await;
+            assert!(
+                allowed >= 1,
+                "the sink must see the dial once private is allowed"
+            );
+        }
+
+        #[test]
+        fn a_ninth_relay_url_is_refused_before_any_lookup() {
+            let ep = peer();
+            let eight: Vec<String> = (0..8)
+                .map(|i| format!("relay=https://r{i}.invalid/"))
+                .collect();
+            let uri = format!("iroh://{ep}?{}", eight.join("&"));
+            let parsed = parse_p2p_endpoint_filtered(&uri, false).expect("eight relays parse");
+            assert_eq!(parsed.relay_urls().count(), 8);
+
+            let nine = format!("{uri}&relay=https://r8.invalid/");
+            let err = parse_p2p_endpoint_filtered(&nine, false).expect_err("nine relays");
+            assert!(err.to_string().contains("more than 8 relay URLs"), "{err}");
+
+            let repeated = format!("{uri}&relay=https://r0.invalid/");
+            assert!(
+                parse_p2p_endpoint_filtered(&repeated, false).is_ok(),
+                "a repeated URL does not count twice"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_nine_relay_dial_leaves_the_pin_table_untouched() {
+            let dialer = P2pDialer::bind_with_options(
+                P2pOptions::for_dialer(P2pRelayMode::Disabled).with_port_mapping(false),
+            )
+            .await
+            .expect("bind");
+            let before = dialer.pins.snapshot();
+            let list: Vec<String> = (0..9)
+                .map(|i| format!("relay=https://r{i}.invalid/"))
+                .collect();
+            let uri = format!("iroh://{}?{}", peer(), list.join("&"));
+            let started = std::time::Instant::now();
+            let err = dialer.dial(&uri).await.err().expect("refused");
+            assert!(err.to_string().contains("more than 8 relay URLs"), "{err}");
+            assert!(started.elapsed() < RELAY_DNS_TIMEOUT);
+            assert_eq!(dialer.pins.snapshot(), before);
+            dialer.close().await;
+        }
+
+        #[derive(Debug, Default)]
+        struct RecordingLookup(Arc<StdMutex<Vec<EndpointData>>>);
+
+        impl AddressLookup for RecordingLookup {
+            fn publish(&self, data: &EndpointData) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(data.clone());
+            }
+        }
+
+        #[test]
+        fn publish_passes_through_the_wrapper_unchanged() {
+            let published = Arc::new(StdMutex::new(Vec::new()));
+            let svc = EgressLookupService {
+                inner: RecordingLookup(Arc::clone(&published)),
+                pins: DnsPinTable::new(&[], false),
+            };
+            let mut data = EndpointData::new(ips(&["10.0.0.1:1", "169.254.169.254:2"]));
+            data.add_relay_url(RelayUrl::from_str("https://relay.example/").expect("relay"));
+            svc.publish(&data);
+            let seen = published.lock().expect("recorded");
+            assert_eq!(*seen, vec![data], "publish is not filtered");
+        }
+
+        #[tokio::test]
+        async fn the_installed_lookups_read_the_dialers_pin_table() {
+            let mut options =
+                P2pOptions::for_dialer(P2pRelayMode::Disabled).with_port_mapping(false);
+            options.allow_private_addrs = false;
+            options.resolve_pkarr = true;
+            let dialer = P2pDialer::bind_with_options(options).await.expect("bind");
+            let id = dialer.guard.endpoint.id();
+            let installed = || -> Vec<DnsPinTable> {
+                INSTALLED_LOOKUP_PINS
+                    .lock()
+                    .expect("registry")
+                    .iter()
+                    .filter(|(ep, _)| *ep == id)
+                    .map(|(_, pins)| pins.clone())
+                    .collect()
+            };
+            assert_eq!(installed().len(), 2, "PkarrResolver and DnsAddressLookup");
+            assert!(installed().iter().all(|pins| !pins.default_private()));
+
+            let dialer = dialer.with_allow_private_addrs(true);
+            assert!(
+                installed().iter().all(|pins| pins.default_private()),
+                "with_allow_private_addrs reaches every installed lookup"
+            );
+            let dialer = dialer.with_allow_private_addrs(false);
+            assert!(installed().iter().all(|pins| !pins.default_private()));
+            dialer.close().await;
+        }
+
+        #[test]
+        fn a_ninth_v2_relay_is_invalid() {
+            let eight: Vec<String> = (0..8)
+                .map(|i| format!("relay=https://r{i}.invalid/"))
+                .collect();
+            let hint = format!("iroh://v2?{}", eight.join("&"));
+            assert_eq!(parse_v2_p2p_relays(&hint).expect("eight").len(), 8);
+            assert_eq!(
+                parse_v2_p2p_relays(&format!("{hint}&relay=https://r0.invalid/"))
+                    .expect("repeat")
+                    .len(),
+                8
+            );
+            assert_eq!(
+                parse_v2_p2p_relays(&format!("{hint}&relay=https://r8.invalid/")).err(),
+                Some(SkipReason::Invalid)
+            );
+        }
+
+        #[derive(Debug, Clone)]
+        struct StubDns(Vec<IpAddr>);
+
+        impl iroh::dns::Resolver for StubDns {
+            fn lookup_ipv4(&self, _host: String) -> DnsAnswer<std::net::Ipv4Addr> {
+                let ips: Vec<_> = self
+                    .0
+                    .iter()
+                    .filter_map(|ip| match ip {
+                        IpAddr::V4(v4) => Some(*v4),
+                        IpAddr::V6(_) => None,
+                    })
+                    .collect();
+                Box::pin(async move { Ok(Box::new(ips.into_iter()) as iroh::dns::BoxIter<_>) })
+            }
+
+            fn lookup_ipv6(&self, _host: String) -> DnsAnswer<std::net::Ipv6Addr> {
+                let ips: Vec<_> = self
+                    .0
+                    .iter()
+                    .filter_map(|ip| match ip {
+                        IpAddr::V6(v6) => Some(*v6),
+                        IpAddr::V4(_) => None,
+                    })
+                    .collect();
+                Box::pin(async move { Ok(Box::new(ips.into_iter()) as iroh::dns::BoxIter<_>) })
+            }
+
+            fn lookup_txt(&self, _host: String) -> DnsAnswer<iroh::dns::TxtRecordData> {
+                Box::pin(async { Ok(Box::new(std::iter::empty()) as iroh::dns::BoxIter<_>) })
+            }
+
+            fn clear_cache(&self) {}
+
+            fn reset(&self) -> Box<dyn iroh::dns::Resolver> {
+                Box::new(self.clone())
+            }
+        }
+
+        #[tokio::test]
+        async fn an_expired_loopback_name_re_resolves_to_loopback_only() {
+            let answers: Vec<IpAddr> = ["8.8.8.8", "10.0.0.5", "127.0.0.1"]
+                .iter()
+                .map(|s| s.parse().expect("ip"))
+                .collect();
+            let pins = DnsPinTable::new(&[], true);
+            let checked_names = vec![
+                CheckedRelayHost {
+                    host: "relay.localhost".to_owned(),
+                    ips: vec!["127.0.0.1".parse().expect("ip")],
+                    private_ok: true,
+                },
+                CheckedRelayHost {
+                    host: "relay.example".to_owned(),
+                    ips: vec!["8.8.8.8".parse().expect("ip")],
+                    private_ok: true,
+                },
+            ];
+            pins.record(checked_names, false).expect("record");
+            pins.expire_now("relay.localhost");
+            pins.expire_now("relay.example");
+            let resolver = iroh::dns::DnsResolver::custom(PinnedDnsResolver {
+                pins,
+                inner: iroh::dns::DnsResolver::custom(StubDns(answers)),
+            });
+            let lookup = |host: &'static str| {
+                let resolver = resolver.clone();
+                async move {
+                    resolver
+                        .lookup_ipv4(host, Duration::from_secs(1))
+                        .await
+                        .expect("answer")
+                        .collect::<Vec<_>>()
+                }
+            };
+            assert_eq!(
+                lookup("relay.localhost").await,
+                vec!["127.0.0.1".parse::<IpAddr>().expect("ip")],
+                "a loopback name never leaves the host"
+            );
+            assert_eq!(
+                lookup("relay.example").await.len(),
+                3,
+                "other names keep the recorded private policy"
+            );
+        }
+
+        #[tokio::test]
+        async fn cleartext_relays_must_resolve_to_loopback() {
+            let url = vec!["http://evil.localhost:3340/".to_owned()];
+            for (answer, ok) in [
+                ("10.0.0.5", false),
+                ("8.8.8.8", false),
+                ("127.0.0.1", true),
+                ("::1", true),
+            ] {
+                let pins = [(
+                    "evil.localhost".to_owned(),
+                    vec![answer.parse().expect("ip")],
+                )];
+                for allow_private in [false, true] {
+                    let got = check_relay_hosts_pinned(&url, allow_private, &[], &pins).await;
+                    if ok && !allow_private {
+                        continue;
+                    }
+                    assert_eq!(
+                        got.is_ok(),
+                        ok,
+                        "answer {answer} allow_private {allow_private}: {got:?}"
+                    );
+                }
+                let trusted = check_relay_hosts_pinned(&url, true, &url, &pins).await;
+                assert_eq!(trusted.is_ok(), ok, "trusted, answer {answer}");
+            }
+
+            let https = vec!["https://evil.localhost/".to_owned()];
+            let pins = [(
+                "evil.localhost".to_owned(),
+                vec!["8.8.8.8".parse().expect("ip")],
+            )];
+            assert!(
+                check_relay_hosts_pinned(&https, false, &[], &pins)
+                    .await
+                    .is_ok(),
+                "https keeps today's rule"
+            );
+        }
     }
 }

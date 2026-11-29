@@ -47,3 +47,4 @@ Entries from November 2026.
 - [Add tendril_core::net shared destination classifier](29-add-tendril-core-net-shared-destination.md)
 - [wake: egress checks use the shared address policy](29-wake-egress-checks-use-the-shared.md)
 - [WebRTC egress filter: bind, candidates, sends](29-webrtc-egress-filter-bind-candidates-sends.md)
+- [Filter iroh discovery results and cap relay URLs per dial](29-filter-iroh-discovery-results-and-cap.md)
