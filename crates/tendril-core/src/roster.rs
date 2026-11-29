@@ -295,6 +295,12 @@ pub struct RosterEntry {
     pub state: PeerState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_pairing_sas: Option<String>,
+    /// A meeting pairing recorded this `Pending` entry (`spec/pairing-v1.md` Section 5): the
+    /// confirmation MUST present a SAS that matches the recorded one, so neither a missing SAS
+    /// argument nor [`Roster::confirm_peer_without_sas`] can promote it. Cleared when the entry
+    /// becomes `Active`, and never set on an entry that stays `Active`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sas_required: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grants: Vec<Grant>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -319,6 +325,10 @@ pub struct RosterEntry {
     /// Refusal notice of a `Revoked` entry (`spec/pairing-v1.md` Section 5.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refusal: Option<RefusalNotice>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl RosterEntry {
@@ -1113,6 +1123,7 @@ impl Roster {
                         existing.signing_pub = signing_pub;
                     }
                     existing.state = PeerState::Active;
+                    existing.sas_required = false;
                     existing.min_wire_version = existing.min_wire_version.max(claim_floor);
                     if !relay_hints.is_empty() {
                         existing.relay_hints = relay_hints;
@@ -1132,6 +1143,7 @@ impl Roster {
             rotation_seq,
             state: PeerState::Active,
             last_pairing_sas: None,
+            sas_required: false,
             grants: Vec::new(),
             relay_hints,
             min_wire_version: claim_floor,
@@ -1192,6 +1204,33 @@ impl Roster {
         pairing_sas: String,
         relay_hints: Vec<String>,
     ) -> Result<HostSlot, CoreError> {
+        self.record_pending_host_slot_with(
+            host_id,
+            name,
+            static_pub,
+            signing_pub,
+            rotation_seq,
+            pairing_sas,
+            relay_hints,
+            false,
+        )
+    }
+
+    /// [`Self::record_pending_host_slot`] with `requiring_sas`: a meeting pairing, whose new
+    /// claim carries `sas_required`. A host that is already `Active` with the same keys stays
+    /// `Active` and is never flagged.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_pending_host_slot_with(
+        &mut self,
+        host_id: String,
+        name: String,
+        static_pub: [u8; 32],
+        signing_pub: HybridSigningPublicKey,
+        rotation_seq: u64,
+        pairing_sas: String,
+        relay_hints: Vec<String>,
+        requiring_sas: bool,
+    ) -> Result<HostSlot, CoreError> {
         if host_id.is_empty() || !is_valid_x25519_public_key(&static_pub) {
             return Err(CoreError::IncompletePin(host_id));
         }
@@ -1238,6 +1277,7 @@ impl Roster {
             rotation_seq,
             state: PeerState::Pending,
             last_pairing_sas: Some(pairing_sas),
+            sas_required: requiring_sas,
             grants: Vec::new(),
             relay_hints,
             min_wire_version: WIRE_VERSION,
@@ -1252,9 +1292,17 @@ impl Roster {
 
     /// Appends `claim`, replacing any claim for the same `(static_pub, host_id)` and evicting the
     /// oldest claims past [`MAX_PENDING_HOSTS`].
-    fn push_pending_host(&mut self, claim: RosterEntry) {
-        self.pending_hosts
-            .retain(|e| e.device_id != claim.device_id || e.static_pub != claim.static_pub);
+    ///
+    /// A replaced claim that required a SAS passes the requirement on, so recording the same host
+    /// again never clears it.
+    fn push_pending_host(&mut self, mut claim: RosterEntry) {
+        let replaced =
+            |e: &RosterEntry| e.device_id == claim.device_id && e.static_pub == claim.static_pub;
+        claim.sas_required |= self
+            .pending_hosts
+            .iter()
+            .any(|e| replaced(e) && e.sas_required);
+        self.pending_hosts.retain(|e| !replaced(e));
         self.pending_hosts.push(claim);
         let excess = self.pending_hosts.len().saturating_sub(MAX_PENDING_HOSTS);
         self.pending_hosts.drain(..excess);
@@ -1376,6 +1424,7 @@ impl Roster {
                         "rotation_seq": claim.rotation_seq,
                         "min_wire_version": claim.min_wire_version,
                         "pairing_sas": claim.last_pairing_sas,
+                        "sas_required": claim.sas_required,
                     })
                 })
                 .collect(),
@@ -1416,6 +1465,21 @@ impl Roster {
         name: String,
         kind: String,
         pairing_sas: String,
+    ) -> Result<&RosterEntry, CoreError> {
+        self.record_pending_pair_with(static_pub, signing_pub, name, kind, pairing_sas, false)
+    }
+
+    /// [`Self::record_pending_pair`] with `requiring_sas`: a meeting pairing. An entry that is
+    /// `Pending` when the call returns carries `sas_required`; one that stays `Active` is never
+    /// flagged.
+    pub(crate) fn record_pending_pair_with(
+        &mut self,
+        static_pub: [u8; 32],
+        signing_pub: Option<HybridSigningPublicKey>,
+        name: String,
+        kind: String,
+        pairing_sas: String,
+        requiring_sas: bool,
     ) -> Result<&RosterEntry, CoreError> {
         if !is_valid_x25519_public_key(&static_pub) {
             return Err(CoreError::IncompletePin(
@@ -1467,6 +1531,9 @@ impl Roster {
                 existing.signing_pub = signing_pub;
                 existing.state = PeerState::Pending;
             }
+            if existing.state == PeerState::Pending {
+                existing.sas_required |= requiring_sas;
+            }
             return Ok(&self.entries[&id]);
         }
 
@@ -1479,6 +1546,7 @@ impl Roster {
             rotation_seq: 0,
             state: PeerState::Pending,
             last_pairing_sas: Some(pairing_sas),
+            sas_required: requiring_sas,
             grants: Vec::new(),
             relay_hints: Vec::new(),
             min_wire_version: WIRE_VERSION,
@@ -1508,6 +1576,11 @@ impl Roster {
             return Err(CoreError::PeerRevoked(label));
         }
         entry.require_static_pin()?;
+        if entry.sas_required
+            && (allow_skip_sas || expected_sas.is_none() || entry.last_pairing_sas.is_none())
+        {
+            return Err(CoreError::ProtocolViolation("pairing SAS required"));
+        }
         if !allow_skip_sas && entry.last_pairing_sas.is_some() && expected_sas.is_none() {
             return Err(CoreError::ProtocolViolation(
                 "pairing SAS confirmation required",
@@ -1536,6 +1609,7 @@ impl Roster {
             HostSlot::Entry(_) => {
                 if let Some(entry) = self.entries.get_mut(&label) {
                     entry.state = PeerState::Active;
+                    entry.sas_required = false;
                 }
             }
             HostSlot::Pending(i) => {
@@ -1553,6 +1627,7 @@ impl Roster {
                 }
                 let mut entry = self.pending_hosts.remove(i);
                 entry.state = PeerState::Active;
+                entry.sas_required = false;
                 if let Some(replaced) = self.entries.remove(&label)
                     && replaced.signing_pub == entry.signing_pub
                 {
@@ -1840,6 +1915,7 @@ impl Roster {
                 claim.v2_secrets = None;
                 claim.refusal = None;
                 claim.last_pairing_sas = None;
+                claim.sas_required = false;
                 self.entries.insert(key, claim.clone());
             }
         }
@@ -2551,6 +2627,7 @@ impl Roster {
             existing.signing_pub = Some(signing_pub);
             existing.state = PeerState::Active;
             existing.last_pairing_sas = None;
+            existing.sas_required = false;
             self.drop_pending_host_claims(&id);
             return Ok(&self.entries[&id]);
         }
@@ -2564,6 +2641,7 @@ impl Roster {
             rotation_seq: 0,
             state: PeerState::Active,
             last_pairing_sas: None,
+            sas_required: false,
             grants: Vec::new(),
             relay_hints: Vec::new(),
             min_wire_version: WIRE_VERSION,
@@ -3175,6 +3253,7 @@ impl Roster {
         entry.v2_secrets = None;
         entry.refusal = None;
         entry.last_pairing_sas = None;
+        entry.sas_required = false;
         entry.routes.clear();
         entry.route_meta = None;
         entry.approved_signed.clear();
@@ -5049,6 +5128,7 @@ mod refusal_tests {
             rotation_seq: 0,
             state,
             last_pairing_sas: None,
+            sas_required: false,
             grants: Vec::new(),
             relay_hints: Vec::new(),
             min_wire_version: floor,

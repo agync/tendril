@@ -4,6 +4,7 @@ use std::fmt;
 
 use thiserror::Error;
 
+use crate::meeting::MeetingFailure;
 use crate::session::SessionCloseCode;
 
 /// Why a responder refused to admit an authenticated, known initiator.
@@ -290,6 +291,16 @@ pub enum CoreError {
 
     #[error("group wire version downgrade rejected: stored floor v{current}, got v{got}")]
     GroupWireDowngrade { current: u8, got: u8 },
+
+    /// A meeting ended or could not start (`spec/pairing-v1.md` Section 8).
+    #[error("meeting failed: {0}")]
+    Meeting(MeetingFailure),
+
+    #[error("meeting not found")]
+    MeetingNotFound,
+
+    #[error("meeting expired")]
+    MeetingExpired,
 }
 
 impl CoreError {
@@ -297,7 +308,8 @@ impl CoreError {
     ///
     /// Bindings expose this string so callers branch on it, never on message text. The match
     /// is exhaustive, so a new variant cannot ship without a code. [`CoreError::PeerRefused`]
-    /// maps to `refused_revoked`, `refused_pending` or `refused` by its reason.
+    /// maps to `refused_revoked`, `refused_pending` or `refused` by its reason, and
+    /// [`CoreError::Meeting`] to the `meeting_*` code of its [`MeetingFailure`].
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
@@ -364,6 +376,9 @@ impl CoreError {
             Self::GroupUnauthorized(_) => "group_unauthorized",
             Self::GroupManifestTooLarge { .. } => "group_manifest_too_large",
             Self::GroupWireDowngrade { .. } => "group_wire_downgrade",
+            Self::Meeting(failure) => failure.code(),
+            Self::MeetingNotFound => "meeting_not_found",
+            Self::MeetingExpired => "meeting_expired",
         }
     }
 
@@ -730,8 +745,42 @@ mod tests {
                 CoreError::GroupWireDowngrade { current: 0, got: 0 },
                 "group_wire_downgrade",
             ),
+            (
+                CoreError::Meeting(MeetingFailure::RelayUnsupported),
+                "meeting_relay_unsupported",
+            ),
+            (
+                CoreError::Meeting(MeetingFailure::QuotaExhausted),
+                "meeting_quota_exhausted",
+            ),
+            (
+                CoreError::Meeting(MeetingFailure::RelayFull),
+                "meeting_relay_full",
+            ),
+            (
+                CoreError::Meeting(MeetingFailure::RelayError),
+                "meeting_relay_error",
+            ),
+            (
+                CoreError::Meeting(MeetingFailure::AdmissionRequired),
+                "meeting_admission_required",
+            ),
+            (
+                CoreError::Meeting(MeetingFailure::Displaced),
+                "meeting_displaced",
+            ),
+            (
+                CoreError::Meeting(MeetingFailure::DecoyCap),
+                "meeting_decoy_cap",
+            ),
+            (
+                CoreError::Meeting(MeetingFailure::CodeSpent),
+                "meeting_code_spent",
+            ),
+            (CoreError::MeetingNotFound, "meeting_not_found"),
+            (CoreError::MeetingExpired, "meeting_expired"),
         ];
-        assert_eq!(table.len(), 65);
+        assert_eq!(table.len(), 75);
         for (err, expected) in &table {
             assert_eq!(err.code(), *expected, "{err:?}");
         }
