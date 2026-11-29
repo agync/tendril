@@ -14,7 +14,7 @@ categories.workspace = true
 
 [features]
 default = []
-p2p-iroh = ["dep:iroh"]
+p2p-iroh = ["dep:iroh", "dep:n0-future"]
 p2p-iroh-services = ["p2p-iroh", "dep:iroh-services", "dep:data-encoding"]
 # Native interface enumeration for `advertise: auto` hosts (not used on Android).
 auto-advertise = ["dep:netdev"]
@@ -31,6 +31,7 @@ h2.workspace = true
 http.workspace = true
 iroh = { workspace = true, optional = true }
 iroh-services = { workspace = true, optional = true }
+n0-future = { version = "0.3", optional = true }
 ring.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
