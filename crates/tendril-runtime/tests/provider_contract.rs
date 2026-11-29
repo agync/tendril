@@ -17,6 +17,10 @@ use tendril_core::policy::{CandidateEndpoint, PathPolicyConfig, ProviderId};
 use tendril_core::roster::{PeerState, Roster};
 use tendril_core::wire::ResumableFrameReader;
 use tendril_relay::{RelayConfig, RelayHandle, RelayServer};
+#[cfg(unix)]
+use tendril_runtime::providers::egress::{
+    AddrPolicy, EgressAddrPolicy, HostResolver, SkipReason, with_addr_policy,
+};
 use tendril_runtime::{
     BrokerDialer, BrokerListener, BrokerServerConfig, ConcurrentSession, DEFAULT_PRE_AUTH_TIMEOUT,
     DEFAULT_WRITE_TIMEOUT, DirectDialer, DirectListener, EmbeddedRelay, LocalDialer, LocalListener,
@@ -1283,11 +1287,13 @@ async fn overlay_scoped_unix_helper_roundtrip() {
 
     let helper_dial_listener = UnixListener::bind(&dial_sock).expect("bind helper dial");
     let listen_sock_c = listen_sock.clone();
+    let (req_tx, req_rx) = tokio::sync::oneshot::channel::<String>();
     tokio::spawn(async move {
         if let Ok((cli_ipc, _)) = helper_dial_listener.accept().await {
             let mut reader = BufReader::new(cli_ipc);
             let mut req_line = String::new();
             let _ = reader.read_line(&mut req_line).await;
+            let _ = req_tx.send(req_line);
             let mut cli_ipc = reader.into_inner();
             let mut srv_ipc = UnixStream::connect(&listen_sock_c)
                 .await
@@ -1314,12 +1320,23 @@ async fn overlay_scoped_unix_helper_roundtrip() {
     });
 
     let dialer = OverlayHelperDialer::new(&dial_sock);
+    let policy: Arc<dyn AddrPolicy> = Arc::new(EgressAddrPolicy::new(Arc::new(FixedAnswer(vec![
+        "100.64.0.10:0".parse().expect("addr"),
+    ]))));
     let (acc, dialed) = tokio::join!(
         overlay_listener.accept(),
-        dialer.dial("overlay-helper://demo-host.ts.net:443")
+        with_addr_policy(policy, dialer.dial("overlay-helper://demo-host.ts.net:443"))
     );
     let mut srv_stream = acc.expect("accept helper");
     let mut cli_stream = dialed.expect("dial helper");
+    let req: serde_json::Value =
+        serde_json::from_str(req_rx.await.expect("helper saw dial").trim()).expect("dial json");
+    assert_eq!(req["op"], "dial");
+    assert_eq!(req["target"], "100.64.0.10:443");
+    assert_eq!(
+        cli_stream.peer_ip(),
+        Some("100.64.0.10".parse().expect("ip"))
+    );
     assert_eq!(srv_stream.provider_id(), ProviderId::Overlay);
     assert_eq!(cli_stream.provider_id(), ProviderId::Overlay);
     assert_eq!(
@@ -1339,30 +1356,237 @@ async fn overlay_scoped_unix_helper_roundtrip() {
     // Verify {"ok":false} helper rejection and oversized control line rejection.
     let err_sock = ipc_dir.join("err-dial.sock");
     let err_listener = UnixListener::bind(&err_sock).expect("bind err sock");
+    let contacted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let contacted_c = Arc::clone(&contacted);
     tokio::spawn(async move {
         if let Ok((mut s, _)) = err_listener.accept().await {
             let mut reader = BufReader::new(&mut s);
             let mut line = String::new();
             let _ = reader.read_line(&mut line).await;
+            contacted_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let _ = s.write_all(b"{\"ok\":false,\"error\":\"denied\"}\n").await;
         }
         if let Ok((mut s, _)) = err_listener.accept().await {
             let mut reader = BufReader::new(&mut s);
             let mut line = String::new();
             let _ = reader.read_line(&mut line).await;
+            contacted_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let long_line = vec![b'x'; 2048];
             let _ = s.write_all(&long_line).await;
         }
     });
     let err_dialer = OverlayHelperDialer::new(&err_sock);
     assert!(matches!(
-        err_dialer.dial("overlay-helper://x").await,
+        err_dialer.dial("overlay-helper://100.64.0.10:443").await,
         Err(RuntimeError::Protocol(_))
     ));
+    assert_eq!(contacted.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(matches!(
-        err_dialer.dial("overlay-helper://x").await,
+        err_dialer.dial("overlay-helper://100.64.0.10:443").await,
         Err(RuntimeError::Protocol(_))
     ));
+    assert_eq!(contacted.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+/// Stub resolver answering every host name with fixed addresses.
+#[cfg(unix)]
+struct FixedAnswer(Vec<SocketAddr>);
+
+#[cfg(unix)]
+#[async_trait]
+impl HostResolver for FixedAnswer {
+    async fn resolve(&self, _host: &str, port: u16) -> Result<Vec<SocketAddr>, RuntimeError> {
+        Ok(self
+            .0
+            .iter()
+            .map(|a| SocketAddr::new(a.ip(), port))
+            .collect())
+    }
+}
+
+/// Fake helper socket that counts accepts, records each request line, and answers connection `n`
+/// with `replies[n]`. Once `replies` runs out it stays silent, and it holds every accepted
+/// socket open on purpose so the dialer sees a helper that never answers.
+#[cfg(unix)]
+struct FakeHelper {
+    lines: Arc<Mutex<Vec<String>>>,
+    accepts: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(unix)]
+impl FakeHelper {
+    fn spawn(sock: &std::path::Path, replies: Vec<&'static [u8]>) -> Self {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::UnixListener::bind(sock).expect("bind");
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let lines_c = Arc::clone(&lines);
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_c = Arc::clone(&accepts);
+        tokio::spawn(async move {
+            let mut n = 0;
+            let mut held = Vec::new();
+            while let Ok((mut s, _)) = listener.accept().await {
+                accepts_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut line = String::new();
+                let _ = BufReader::new(&mut s).read_line(&mut line).await;
+                lines_c.lock().expect("lock").push(line);
+                if let Some(reply) = replies.get(n) {
+                    let _ = s.write_all(reply).await;
+                }
+                n += 1;
+                held.push(s);
+            }
+        });
+        Self { lines, accepts }
+    }
+
+    fn accepts(&self) -> usize {
+        self.accepts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn seen(&self) -> Vec<String> {
+        self.lines.lock().expect("lock").clone()
+    }
+}
+
+#[cfg(unix)]
+fn stub_policy(answers: &[&str]) -> Arc<dyn AddrPolicy> {
+    Arc::new(EgressAddrPolicy::new(Arc::new(FixedAnswer(
+        answers.iter().map(|a| a.parse().expect("addr")).collect(),
+    ))))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn overlay_helper_tries_each_address_in_order() {
+    let tmp = TempDir::new().expect("tempdir");
+    let sock = tmp.path().join("dial.sock");
+    let helper = FakeHelper::spawn(
+        &sock,
+        vec![
+            b"{\"ok\":false,\"error\":\"unreachable\"}\n",
+            b"{\"ok\":true}\n",
+            b"{\"ok\":true}\n",
+        ],
+    );
+    let dialer = OverlayHelperDialer::new(&sock);
+    let stream = dialer
+        .dial("overlay-helper://100.64.0.10:443,100.64.0.11:443")
+        .await
+        .expect("second address wins");
+    assert_eq!(stream.peer_ip(), Some("100.64.0.11".parse().expect("ip")));
+    let seen = helper.seen();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].contains("\"target\":\"100.64.0.10:443\""));
+    assert!(seen[1].contains("\"target\":\"100.64.0.11:443\""));
+
+    let stream = dialer
+        .dial("overlay://100.64.0.10:443")
+        .await
+        .expect("overlay:// prefix");
+    assert_eq!(stream.peer_ip(), Some("100.64.0.10".parse().expect("ip")));
+    let seen = helper.seen();
+    assert_eq!(seen.len(), 3);
+    assert!(seen[2].contains("\"target\":\"100.64.0.10:443\""));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn overlay_helper_never_sees_refused_targets() {
+    let tmp = TempDir::new().expect("tempdir");
+    let sock = tmp.path().join("dial.sock");
+    let helper = FakeHelper::spawn(&sock, vec![]);
+    let dialer = OverlayHelperDialer::new(&sock);
+
+    let err = with_addr_policy(
+        stub_policy(&[]),
+        dialer.dial("overlay-helper://[2001::1]:443"),
+    )
+    .await
+    .err()
+    .expect("blocked literal");
+    assert_eq!(
+        err.skip_reason(),
+        Some(SkipReason::BlockedAddress),
+        "{err:?}"
+    );
+
+    let mixed = stub_policy(&["8.8.8.8:0", "169.254.169.254:0"]);
+    let err = with_addr_policy(mixed, dialer.dial("overlay-helper://mixed.example:443"))
+        .await
+        .err()
+        .expect("mixed answer");
+    assert_eq!(
+        err.skip_reason(),
+        Some(SkipReason::BlockedAddress),
+        "{err:?}"
+    );
+
+    let err = dialer
+        .dial("overlay://10.0.0.1:1,169.254.169.254:1")
+        .await
+        .err()
+        .expect("list refused whole");
+    assert_eq!(
+        err.skip_reason(),
+        Some(SkipReason::BlockedAddress),
+        "{err:?}"
+    );
+
+    let err = with_addr_policy(
+        stub_policy(&[]),
+        dialer.dial("overlay-helper://gone.example:443"),
+    )
+    .await
+    .err()
+    .expect("empty answer");
+    assert_eq!(err.skip_reason(), Some(SkipReason::Unresolved), "{err:?}");
+
+    assert_eq!(helper.accepts(), 0, "helper saw a refused target");
+    assert!(helper.seen().is_empty());
+}
+
+#[cfg(unix)]
+/// Dials two addresses against a helper that never replies and returns the virtual time taken.
+#[cfg(unix)]
+async fn silent_helper_dial_time(budget: Duration) -> Duration {
+    let tmp = TempDir::new().expect("tempdir");
+    let sock = tmp.path().join("dial.sock");
+    let helper = FakeHelper::spawn(&sock, vec![]);
+    let dialer = OverlayHelperDialer::new(&sock).with_connect_timeout(budget);
+    let started = tokio::time::Instant::now();
+    let err = dialer
+        .dial("overlay-helper://100.64.0.10:443,100.64.0.11:443")
+        .await
+        .err()
+        .expect("silent helper");
+    let elapsed = started.elapsed();
+    assert!(matches!(err, RuntimeError::Timeout(_)), "{err:?}");
+    let seen = helper.seen();
+    assert_eq!(seen.len(), 2, "both addresses attempted");
+    assert!(seen[0].contains("100.64.0.10:443"));
+    assert!(seen[1].contains("100.64.0.11:443"));
+    elapsed
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn overlay_helper_attempts_share_one_deadline() {
+    let elapsed = silent_helper_dial_time(Duration::from_millis(500)).await;
+    assert!(
+        elapsed >= Duration::from_millis(4900) && elapsed < Duration::from_millis(5500),
+        "one 5 s budget shared, not one per address: {elapsed:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn overlay_helper_budget_follows_connect_timeout() {
+    let elapsed = silent_helper_dial_time(Duration::from_secs(8)).await;
+    assert!(
+        elapsed >= Duration::from_millis(7900) && elapsed < Duration::from_millis(8500),
+        "one 8 s budget shared: {elapsed:?}"
+    );
 }
 
 #[tokio::test]
