@@ -38,6 +38,7 @@ use crate::group::{
 use crate::identity::{
     EndpointIdentity, RotationRecord, SigningKeyPin, is_valid_host_id, verify_rotation_chain_pin,
 };
+use crate::meeting::MeetingCode;
 use crate::noise::{MSG1_LEN, NoiseHfsHandshake, NoiseHfsHandshakeBuilder, NoiseTransport};
 #[cfg(any(test, feature = "test-utils"))]
 use crate::pairing::KeyClaimTamper;
@@ -236,6 +237,31 @@ impl Roster {
         host_name: impl Into<String>,
         relay_hints: Vec<String>,
     ) -> Result<String, CoreError> {
+        self.apply_initiator_outcome(outcome, host_name.into(), relay_hints, false)
+    }
+
+    /// Persists the outcome of a meeting pairing (`spec/pairing-v1.md` Section 8).
+    ///
+    /// The unconfirmed host claim it records always carries `sas_required`, so `pair.confirm`
+    /// needs a matching SAS. A host that is already `Active` with the same keys stays `Active`
+    /// and is never flagged. A [`MeetingPairOutcome`] is accepted by no other apply method, so
+    /// a caller of the meeting APIs does not choose the requirement.
+    pub fn apply_meeting_pair_outcome(
+        &mut self,
+        outcome: &MeetingPairOutcome,
+        host_name: impl Into<String>,
+        relay_hints: Vec<String>,
+    ) -> Result<String, CoreError> {
+        self.apply_initiator_outcome(&outcome.outcome, host_name.into(), relay_hints, true)
+    }
+
+    fn apply_initiator_outcome(
+        &mut self,
+        outcome: &V2PairOutcome,
+        name: String,
+        relay_hints: Vec<String>,
+        requiring_sas: bool,
+    ) -> Result<String, CoreError> {
         let V2PairOutcome::InitiatorPending {
             host_id,
             host_static_pub,
@@ -252,7 +278,6 @@ impl Roster {
             ));
         };
         let mut staged = self.clone();
-        let name = host_name.into();
         let slot = if *host_pin_verified {
             staged.insert_pinned_host(
                 host_id.clone(),
@@ -264,7 +289,7 @@ impl Roster {
             )?;
             HostSlot::Entry(host_id.clone())
         } else {
-            staged.record_pending_host_slot(
+            staged.record_pending_host_slot_with(
                 host_id.clone(),
                 name,
                 *host_static_pub,
@@ -272,6 +297,7 @@ impl Roster {
                 *host_rotation_seq,
                 pairing_sas.clone(),
                 relay_hints,
+                requiring_sas,
             )?
         };
         staged.with_host_slot(&slot, |r, id| r.upgrade_peer_to_v2(id, v2_secrets.clone()))?;
@@ -293,6 +319,27 @@ impl Roster {
         host_name: impl Into<String>,
         plan: &PersistPlan,
     ) -> Result<(String, PairMergeOutcome), CoreError> {
+        self.apply_initiator_outcome_with_plan(outcome, host_name.into(), plan, false)
+    }
+
+    /// [`Self::apply_meeting_pair_outcome`] with a route plan, merged as
+    /// [`Self::apply_v2_pair_initiator_outcome_with_plan`] merges it.
+    pub fn apply_meeting_pair_outcome_with_plan(
+        &mut self,
+        outcome: &MeetingPairOutcome,
+        host_name: impl Into<String>,
+        plan: &PersistPlan,
+    ) -> Result<(String, PairMergeOutcome), CoreError> {
+        self.apply_initiator_outcome_with_plan(&outcome.outcome, host_name.into(), plan, true)
+    }
+
+    fn apply_initiator_outcome_with_plan(
+        &mut self,
+        outcome: &V2PairOutcome,
+        name: String,
+        plan: &PersistPlan,
+        requiring_sas: bool,
+    ) -> Result<(String, PairMergeOutcome), CoreError> {
         let V2PairOutcome::InitiatorPending {
             host_id,
             host_static_pub,
@@ -309,7 +356,6 @@ impl Roster {
             ));
         };
         let mut staged = self.clone();
-        let name = host_name.into();
         let slot = if *host_pin_verified {
             staged.insert_pinned_host(
                 host_id.clone(),
@@ -321,7 +367,7 @@ impl Roster {
             )?;
             HostSlot::Entry(host_id.clone())
         } else {
-            staged.record_pending_host_slot(
+            staged.record_pending_host_slot_with(
                 host_id.clone(),
                 name,
                 *host_static_pub,
@@ -329,6 +375,7 @@ impl Roster {
                 *host_rotation_seq,
                 pairing_sas.clone(),
                 Vec::new(),
+                requiring_sas,
             )?
         };
         // Upgrade before the merge so an operator `/v2/relay` route in the plan sees the
@@ -4611,6 +4658,144 @@ pub enum V2PairOutcome {
     },
 }
 
+/// Outcome of a meeting pairing as the initiator (`spec/pairing-v1.md` Section 8).
+///
+/// Its fields are private and no other `Roster` method takes it, so the claim it records
+/// always carries `sas_required`.
+///
+/// ```compile_fail,E0308
+/// use tendril_core::roster::Roster;
+/// use tendril_core::v2::MeetingPairOutcome;
+/// fn plain_apply(roster: &mut Roster, outcome: &MeetingPairOutcome) {
+///     let _ = roster.apply_v2_pair_initiator_outcome(outcome, "Host", Vec::new());
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeetingPairOutcome {
+    outcome: V2PairOutcome,
+    device_id: String,
+    host_id: String,
+    host_static_pub: [u8; 32],
+    pairing_sas: String,
+}
+
+impl MeetingPairOutcome {
+    fn from_initiator(outcome: V2PairOutcome) -> Option<Self> {
+        let V2PairOutcome::InitiatorPending {
+            device_id,
+            host_id,
+            host_static_pub,
+            pairing_sas,
+            ..
+        } = &outcome
+        else {
+            return None;
+        };
+        Some(Self {
+            device_id: device_id.clone(),
+            host_id: host_id.clone(),
+            host_static_pub: *host_static_pub,
+            pairing_sas: pairing_sas.clone(),
+            outcome,
+        })
+    }
+
+    /// The device id the host assigned to this initiator.
+    #[must_use]
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    /// The unauthenticated `host_id` the host named.
+    #[must_use]
+    pub fn host_id(&self) -> &str {
+        &self.host_id
+    }
+
+    /// The host's static key.
+    #[must_use]
+    pub const fn host_static_pub(&self) -> &[u8; 32] {
+        &self.host_static_pub
+    }
+
+    /// The pairing SAS both sides compare.
+    #[must_use]
+    pub fn pairing_sas(&self) -> &str {
+        &self.pairing_sas
+    }
+}
+
+/// Actions emitted by [`V2MeetingInitiator`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MeetingPairAction {
+    WriteBytes(Vec<u8>),
+    SasReady {
+        pairing_sas: String,
+        host_id: String,
+        host_static_pub: [u8; 32],
+    },
+    Completed(Box<MeetingPairOutcome>),
+    /// The host refused the claim with a bounded wire error code.
+    Rejected {
+        error: String,
+    },
+    CloseTransport(String),
+}
+
+/// Wire v2 PAKE initiator of a meeting pairing, built by [`V2PakePairInitiator::for_meeting`].
+pub struct V2MeetingInitiator {
+    inner: V2PakePairInitiator,
+}
+
+impl fmt::Debug for V2MeetingInitiator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("V2MeetingInitiator")
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
+impl V2MeetingInitiator {
+    /// Emits the preamble and `msg1`, as [`V2PakePairInitiator::start`].
+    pub fn start(&mut self) -> Result<Vec<MeetingPairAction>, CoreError> {
+        Self::convert(self.inner.start()?)
+    }
+
+    /// Consumes inbound bytes, as [`V2PakePairInitiator::feed_bytes`].
+    pub fn feed_bytes(&mut self, chunk: &[u8]) -> Result<Vec<MeetingPairAction>, CoreError> {
+        Self::convert(self.inner.feed_bytes(chunk)?)
+    }
+
+    fn convert(actions: Vec<V2PairAction>) -> Result<Vec<MeetingPairAction>, CoreError> {
+        actions
+            .into_iter()
+            .map(|action| match action {
+                V2PairAction::WriteBytes(bytes) => Ok(MeetingPairAction::WriteBytes(bytes)),
+                V2PairAction::SasReady {
+                    pairing_sas,
+                    host_id,
+                    host_static_pub,
+                } => Ok(MeetingPairAction::SasReady {
+                    pairing_sas,
+                    host_id,
+                    host_static_pub,
+                }),
+                V2PairAction::CloseTransport(reason) => {
+                    Ok(MeetingPairAction::CloseTransport(reason))
+                }
+                V2PairAction::Completed(V2PairOutcome::Rejected { error }) => {
+                    Ok(MeetingPairAction::Rejected { error })
+                }
+                V2PairAction::Completed(outcome) => MeetingPairOutcome::from_initiator(outcome)
+                    .map(|outcome| MeetingPairAction::Completed(Box::new(outcome)))
+                    .ok_or(CoreError::ProtocolViolation(
+                        "unexpected responder outcome in a meeting pairing",
+                    )),
+            })
+            .collect()
+    }
+}
+
 enum PakeInitPhase {
     Init,
     AwaitMsg2 {
@@ -4795,6 +4980,29 @@ impl V2PakePairInitiator {
     pub fn with_fixed_ephemeral_for_testing_only(mut self, eph_seed: [u8; 32]) -> Self {
         self.fixed_ephemeral = Some(eph_seed);
         self
+    }
+
+    /// Creates the initiator of a meeting pairing (`spec/pairing-v1.md` Section 8).
+    ///
+    /// It takes the typed code by value, pins no host and binds no route. The returned
+    /// [`V2MeetingInitiator`] reports its outcome as a [`MeetingPairOutcome`], which only
+    /// [`Roster::apply_meeting_pair_outcome`] accepts, so the meeting APIs carry the SAS requirement without the caller choosing it.
+    pub fn for_meeting(
+        identity: &EndpointIdentity,
+        device_name: impl Into<String>,
+        device_kind: impl Into<String>,
+        code: MeetingCode,
+        params: PakeArgon2Params,
+    ) -> Result<V2MeetingInitiator, CoreError> {
+        let inner = Self::new(
+            identity,
+            device_name,
+            device_kind,
+            code.as_str().to_owned(),
+            None,
+            params,
+        )?;
+        Ok(V2MeetingInitiator { inner })
     }
 
     /// Defers `msg3`: a verified `msg2` emits only `SasReady` and parks until
@@ -5350,6 +5558,7 @@ pub struct V2PakePairResponder {
     host_signing_pub: HybridSigningPublicKey,
     path: PairingPathKind,
     params: PakeArgon2Params,
+    sas_required: bool,
     #[cfg(any(test, feature = "test-utils"))]
     fixed_ephemeral: Option<[u8; 32]>,
     #[cfg(test)]
@@ -5390,11 +5599,22 @@ impl V2PakePairResponder {
             host_signing_pub: identity.signing_key().public_key().clone(),
             path,
             params,
+            sas_required: false,
             #[cfg(any(test, feature = "test-utils"))]
             fixed_ephemeral: None,
             #[cfg(test)]
             route_set_injection: None,
         })
+    }
+
+    /// Records the initiator as a `Pending` entry that carries `sas_required` (a meeting
+    /// pairing, `spec/pairing-v1.md` Section 8). An entry that stays `Active`, because the same
+    /// keys paired before, is not flagged. Only [`crate::meeting::MeetingBook::responder`]
+    /// calls this.
+    #[must_use]
+    pub(crate) fn with_sas_required(mut self) -> Self {
+        self.sas_required = true;
+        self
     }
 
     /// Overrides ephemeral Noise randomness strictly in tests.
@@ -5776,6 +5996,7 @@ impl V2PakePairResponder {
                     &claim.kind,
                     &sas,
                     &v2_secrets,
+                    self.sas_required,
                 ) {
                     Ok(id) => id,
                     Err(err) => {
@@ -5822,6 +6043,7 @@ impl V2PakePairResponder {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_responder_v2_record(
     roster: &mut Roster,
     peer_static: [u8; 32],
@@ -5830,15 +6052,17 @@ fn apply_responder_v2_record(
     kind: &str,
     sas: &str,
     v2_secrets: &V2PeerSecrets,
+    requiring_sas: bool,
 ) -> Result<String, CoreError> {
     let mut staged = roster.clone();
     let peer_id = staged
-        .record_pending_pair(
+        .record_pending_pair_with(
             peer_static,
             signing_pub,
             name.to_string(),
             kind.to_string(),
             sas.to_string(),
+            requiring_sas,
         )?
         .device_id
         .clone();
