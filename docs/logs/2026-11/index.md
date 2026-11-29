@@ -57,3 +57,4 @@ Entries from November 2026.
 - [Add meeting bindings for Node, Python and the browser](29-add-meeting-bindings-for-node-python.md)
 - [Add meeting mailbox calls to the C ABI, Go, Swift and Kotlin](29-add-meeting-mailbox-calls-to-the.md)
 - [Document typed-code meeting pairing and relay hosting](29-document-typed-code-meeting-pairing-and.md)
+- [List egress behaviour changes in the 0.3 upgrade notes](29-list-egress-behaviour-changes-in-the.md)
