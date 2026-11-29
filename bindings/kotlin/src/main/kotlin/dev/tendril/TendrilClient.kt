@@ -646,6 +646,35 @@ class TendrilEndpoint private constructor(handle: Long) : Closeable {
   fun pairV2Accept(timeoutMs: Long): String =
     withHandle { TendrilNative.endpointPairV2Accept(it, timeoutMs) }
 
+  /**
+   * Opens a meeting on [relayUrl] and returns its JSON (`meeting_id`, `code`, `issued_at`,
+   * `expires_at`, `epochs`, `admission`). Blocks until every epoch is registered, so call it off the
+   * main thread. [optionsJson] is `null` or `{"expected_host", "ttl_secs", "issuer_seed_b64",
+   * "require_relay_admission"}`. Throws [TendrilMeetingException].
+   */
+  fun openMeeting(relayUrl: String, optionsJson: String? = null): String =
+    withHandle { TendrilNative.endpointMeetingOpen(it, relayUrl, optionsJson) }
+
+  /**
+   * Waits up to [timeoutMs] for the next event of a meeting. Returns `{"event":"paired",...}`,
+   * `{"event":"failed",...}` or `{"event":"expired"}`, and `{"status":"would_block"}` on a timeout.
+   * `failed` and `expired` end the meeting.
+   */
+  fun waitMeeting(meetingId: String, timeoutMs: Long): String =
+    withHandle { TendrilNative.endpointMeetingWait(it, meetingId, timeoutMs) }
+
+  fun closeMeeting(meetingId: String) =
+    withHandle { TendrilNative.endpointMeetingClose(it, meetingId) }
+
+  /**
+   * Pairs with the host of a typed meeting [code] and returns `host_id`, `host_device_id`, `sas` and
+   * `state` as JSON. Blocks, so call it off the main thread. [optionsJson] is `null` or
+   * `{"expected_host", "name", "kind"}`. The host is recorded unconfirmed: confirm it with
+   * [confirmPeer] and the SAS.
+   */
+  fun pairMeeting(relayUrl: String, code: String, optionsJson: String? = null): String =
+    withHandle { TendrilNative.endpointPairMeeting(it, relayUrl, code, optionsJson) }
+
   fun confirmPeer(peerId: String, sas: String? = null) =
     withHandle { TendrilNative.endpointConfirmPeer(it, peerId, sas) }
 

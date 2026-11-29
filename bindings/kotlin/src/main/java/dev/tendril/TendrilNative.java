@@ -91,6 +91,39 @@ final class TendrilNative {
 
   public static native String endpointPairV2Accept(long ptr, long timeoutMs);
 
+  /**
+   * Opens a meeting on the relay and returns its JSON: {@code meeting_id}, {@code code}, {@code
+   * issued_at}, {@code expires_at}, {@code epochs} and {@code admission}. Blocks until every epoch
+   * is registered. {@code optionsJson} may be null. Throws {@link TendrilMeetingException}.
+   */
+  public static native String endpointMeetingOpen(long ptr, String relayUrl, String optionsJson);
+
+  /**
+   * Waits for the next meeting event and returns its JSON ({@code paired}, {@code failed} or
+   * {@code expired}), or {@code {"status":"would_block"}} when {@code timeoutMs} passes first.
+   */
+  public static native String endpointMeetingWait(long ptr, String meetingId, long timeoutMs);
+
+  /** Releases a meeting. An unknown or ended meeting is a no-op. */
+  public static native void endpointMeetingClose(long ptr, String meetingId);
+
+  /**
+   * Pairs with the host of a typed meeting code and returns {@code host_id}, {@code
+   * host_device_id}, {@code sas} and {@code state}. Blocks. {@code optionsJson} may be null.
+   */
+  public static native String endpointPairMeeting(
+      long ptr, String relayUrl, String code, String optionsJson);
+
+  /**
+   * The 32-byte mailbox public key of a meeting epoch for a typed code and a bare relay host. A
+   * diagnostic and vector helper that blocks for one Argon2id pass; the secret key never leaves the
+   * core.
+   */
+  public static native byte[] meetingMailboxPub(String code, String relayHost, long epoch);
+
+  /** {@link #meetingMailboxPub} for a {@code ws://} or {@code wss://} relay URL. */
+  public static native byte[] meetingMailboxPubForUrl(String code, String relayUrl, long epoch);
+
   public static native void endpointConfirmPeer(long ptr, String peerId, String sas);
 
   public static native String endpointMintGrant(

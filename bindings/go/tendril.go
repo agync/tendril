@@ -22,6 +22,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 )
 
@@ -856,6 +857,275 @@ func (ep *Endpoint) PairV2Accept(timeoutMs uint64) (PairAcceptResult, error) {
 		return json.Unmarshal([]byte(takeOutCStr(out)), &res)
 	})
 	return res, err
+}
+
+// wipeFree zeroes a C string and frees it. The meeting calls pass the issuer seed and the typed
+// code through such buffers. The Go strings they were copied from are immutable and cannot be
+// wiped, so a secret stays in Go memory until the garbage collector reuses it; this only limits
+// the C copy.
+func wipeFree(p *C.char) {
+	if p == nil {
+		return
+	}
+	C.memset(unsafe.Pointer(p), 0, C.strlen(p))
+	C.free(unsafe.Pointer(p))
+}
+
+// MeetingError is the failure of a meeting call. Code is the stable machine code of the core
+// ("meeting_relay_unsupported", "meeting_not_found", "pairing_code_invalid",
+// "invalid_pairing_uri", ...) and is empty when the failure has none. Match it with errors.As.
+type MeetingError struct {
+	Code string
+	// Message is the redacted last-error text of the failing call.
+	Message string
+}
+
+func (e *MeetingError) Error() string {
+	if e.Code == "" {
+		return fmt.Sprintf("tendril: meeting: %s", e.Message)
+	}
+	return fmt.Sprintf("tendril: meeting (%s): %s", e.Code, e.Message)
+}
+
+// meetingErr reads the message and the stable code of the failing call. The caller is inside a
+// runtime.LockOSThread scope that started before the failing call.
+func meetingErr(rc C.int32_t) error {
+	msg, code := failure()
+	if msg == "" {
+		msg = fmt.Sprintf("code %d", int(rc))
+	}
+	return &MeetingError{Code: code, Message: msg}
+}
+
+// MeetingOptions tunes Endpoint.OpenMeeting. The zero value uses the endpoint identity as the
+// ticket issuer and a 900 s code lifetime. IssuerSeed is secret: the binding wipes its C copies,
+// but Go strings cannot be wiped, so the caller should zero its own slice after the call.
+type MeetingOptions struct {
+	// ExpectedHost is the relay host to bind the meeting to; empty takes the host of the URL.
+	ExpectedHost string
+	// TTLSecs is the code lifetime in seconds, 1 to 900; 0 means 900.
+	TTLSecs uint64
+	// IssuerSeed is a dedicated 32-byte Ed25519 issuer seed for a relay that allowlists a key other
+	// than the endpoint's. Nil signs with the endpoint identity.
+	IssuerSeed []byte
+	// RequireRelayAdmission refuses a relay that admits register without a ticket.
+	RequireRelayAdmission bool
+}
+
+// OpenedMeeting is a meeting whose every epoch is registered and whose code is ready to show.
+type OpenedMeeting struct {
+	MeetingID string   `json:"meeting_id"`
+	Code      string   `json:"code"`
+	IssuedAt  uint64   `json:"issued_at"`
+	ExpiresAt uint64   `json:"expires_at"`
+	Epochs    []uint64 `json:"epochs"`
+	// Admission is "ticket" when the relay admitted every registration by ticket and "open" when
+	// at least one was admitted without one.
+	Admission string `json:"admission"`
+}
+
+// MeetingEvent is one event of a meeting from Endpoint.WaitMeeting.
+type MeetingEvent struct {
+	// Event is "paired", "failed" or "expired". "failed" and "expired" end the meeting.
+	Event string `json:"event"`
+	// PeerID and SAS identify a paired client; confirm it with Endpoint.ConfirmPeer and the SAS.
+	PeerID string `json:"peer_id,omitempty"`
+	SAS    string `json:"sas,omitempty"`
+	// Reason names why a meeting failed ("relay_unsupported", "quota_exhausted", "relay_full",
+	// "relay_error", "admission_required", "displaced", "decoy_cap" or "code_spent").
+	Reason string `json:"reason,omitempty"`
+}
+
+// PairMeetingOptions tunes Endpoint.PairMeeting.
+type PairMeetingOptions struct {
+	// ExpectedHost is the relay host to verify and salt with; empty takes the host of the URL.
+	ExpectedHost string `json:"expected_host,omitempty"`
+	// Name and Kind label this device on the host. Empty uses "ffi-device" and "ffi".
+	Name string `json:"name,omitempty"`
+	Kind string `json:"kind,omitempty"`
+}
+
+// PairMeetingResult is the recorded host of a meeting pairing.
+type PairMeetingResult struct {
+	HostID       string `json:"host_id"`
+	HostDeviceID string `json:"host_device_id"`
+	SAS          string `json:"sas"`
+	// State is "pending" for a new host claim, which needs the SAS to confirm, and "active" for a
+	// host already confirmed under the same keys.
+	State string `json:"state"`
+}
+
+// OpenMeeting issues a typed meeting code and registers its mailboxes on the relay at relayURL.
+// It blocks until the relay admitted every registration and returns the code. Failures are a
+// *MeetingError.
+func (ep *Endpoint) OpenMeeting(relayURL string, opts *MeetingOptions) (OpenedMeeting, error) {
+	var res OpenedMeeting
+	err := ep.withHandle(func(h *C.TendrilEndpoint) error {
+		crelay, err := toCStr(relayURL, "relayURL")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(crelay))
+		var copts *C.char
+		if opts != nil {
+			raw := map[string]any{}
+			if opts.ExpectedHost != "" {
+				raw["expected_host"] = opts.ExpectedHost
+			}
+			if opts.TTLSecs != 0 {
+				raw["ttl_secs"] = opts.TTLSecs
+			}
+			if opts.IssuerSeed != nil {
+				if len(opts.IssuerSeed) != 32 {
+					return errors.New("tendril: IssuerSeed must be 32 bytes")
+				}
+				raw["issuer_seed_b64"] = base64.RawURLEncoding.EncodeToString(opts.IssuerSeed)
+			}
+			if opts.RequireRelayAdmission {
+				raw["require_relay_admission"] = true
+			}
+			enc, err := json.Marshal(raw)
+			if err != nil {
+				return err
+			}
+			copts, err = toCStr(string(enc), "options")
+			for i := range enc {
+				enc[i] = 0
+			}
+			if err != nil {
+				return err
+			}
+			defer wipeFree(copts)
+		}
+		var out *C.char
+		rc := C.tendril_endpoint_meeting_open(h, crelay, copts, &out)
+		if rc != C.TENDRIL_OK {
+			return meetingErr(rc)
+		}
+		return json.Unmarshal([]byte(takeOutCStr(out)), &res)
+	})
+	return res, err
+}
+
+// WaitMeeting waits up to timeout for the next event of a meeting and returns ErrWouldBlock when
+// none arrives. A "failed" or "expired" event ends the meeting; later calls return a
+// *MeetingError with code "meeting_not_found".
+func (ep *Endpoint) WaitMeeting(meetingID string, timeout time.Duration) (MeetingEvent, error) {
+	var res MeetingEvent
+	err := ep.withHandle(func(h *C.TendrilEndpoint) error {
+		cid, err := toCStr(meetingID, "meetingID")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(cid))
+		var ms uint64
+		if timeout > 0 {
+			ms = uint64(timeout / time.Millisecond)
+		}
+		var out *C.char
+		rc := C.tendril_endpoint_meeting_wait(h, cid, C.uint64_t(ms), &out)
+		if rc == C.TENDRIL_WOULD_BLOCK {
+			return ErrWouldBlock
+		}
+		if rc != C.TENDRIL_OK {
+			return meetingErr(rc)
+		}
+		return json.Unmarshal([]byte(takeOutCStr(out)), &res)
+	})
+	return res, err
+}
+
+// CloseMeeting releases a meeting and burns an unused code. An unknown or ended meeting is a no-op.
+func (ep *Endpoint) CloseMeeting(meetingID string) error {
+	return ep.withHandle(func(h *C.TendrilEndpoint) error {
+		cid, err := toCStr(meetingID, "meetingID")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(cid))
+		if rc := C.tendril_endpoint_meeting_close(h, cid); rc != C.TENDRIL_OK {
+			return meetingErr(rc)
+		}
+		return nil
+	})
+}
+
+// PairMeeting pairs with the host of a typed meeting code over the relay at relayURL. It blocks
+// until the pairing completes or fails. Failures are a *MeetingError.
+func (ep *Endpoint) PairMeeting(relayURL, code string, opts *PairMeetingOptions) (PairMeetingResult, error) {
+	var res PairMeetingResult
+	err := ep.withHandle(func(h *C.TendrilEndpoint) error {
+		crelay, err := toCStr(relayURL, "relayURL")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(crelay))
+		ccode, err := toCStr(code, "code")
+		if err != nil {
+			return err
+		}
+		defer wipeFree(ccode)
+		var optsJSON string
+		if opts != nil {
+			enc, err := json.Marshal(opts)
+			if err != nil {
+				return err
+			}
+			optsJSON = string(enc)
+		}
+		var out *C.char
+		var rc C.int32_t
+		if err := withOptCStr(optsJSON, "options", func(co *C.char) error {
+			rc = C.tendril_endpoint_pair_meeting(h, crelay, ccode, co, &out)
+			return nil
+		}); err != nil {
+			return err
+		}
+		if rc != C.TENDRIL_OK {
+			return meetingErr(rc)
+		}
+		return json.Unmarshal([]byte(takeOutCStr(out)), &res)
+	})
+	return res, err
+}
+
+// MeetingMailboxPub returns the 32-byte mailbox public key of a meeting epoch for a typed code
+// and a bare relay host. It is a diagnostic and vector helper that runs one Argon2id pass and
+// blocks for about 50 to 150 ms; the secret key never leaves the core.
+func MeetingMailboxPub(code, relayHost string, epoch uint64) ([32]byte, error) {
+	return meetingMailboxPub(code, relayHost, epoch, false)
+}
+
+// MeetingMailboxPubForURL is MeetingMailboxPub for a ws:// or wss:// relay URL, whose host is
+// canonicalized as the core reads it.
+func MeetingMailboxPubForURL(code, relayURL string, epoch uint64) ([32]byte, error) {
+	return meetingMailboxPub(code, relayURL, epoch, true)
+}
+
+func meetingMailboxPub(code, relay string, epoch uint64, forURL bool) ([32]byte, error) {
+	var out [32]byte
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	ccode, err := toCStr(code, "code")
+	if err != nil {
+		return out, err
+	}
+	defer wipeFree(ccode)
+	crelay, err := toCStr(relay, "relay")
+	if err != nil {
+		return out, err
+	}
+	defer C.free(unsafe.Pointer(crelay))
+	var rc C.int32_t
+	if forURL {
+		rc = C.tendril_meeting_mailbox_pub_for_url(ccode, crelay, C.uint64_t(epoch), (*C.uint8_t)(unsafe.Pointer(&out[0])))
+	} else {
+		rc = C.tendril_meeting_mailbox_pub(ccode, crelay, C.uint64_t(epoch), (*C.uint8_t)(unsafe.Pointer(&out[0])))
+	}
+	if rc != C.TENDRIL_OK {
+		return [32]byte{}, meetingErr(rc)
+	}
+	return out, nil
 }
 
 // ConfirmPeer promotes a paired peer to Active, asserting sas when non-empty.

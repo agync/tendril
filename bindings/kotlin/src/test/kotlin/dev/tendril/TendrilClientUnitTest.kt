@@ -89,6 +89,31 @@ class TendrilClientUnitTest {
   }
 
   @Test
+  fun tendrilEndpointAndNativeExposeMeetingMethods() {
+    val epMethods = TendrilEndpoint::class.java.declaredMethods.map { it.name }.toSet()
+    for (name in listOf("openMeeting", "waitMeeting", "closeMeeting", "pairMeeting")) {
+      assertTrue("missing TendrilEndpoint.$name", epMethods.contains(name))
+    }
+
+    val nativeMethods = TendrilNative::class.java.declaredMethods.map { it.name }.toSet()
+    for (name in
+      listOf(
+        "endpointMeetingOpen",
+        "endpointMeetingWait",
+        "endpointMeetingClose",
+        "endpointPairMeeting",
+        "meetingMailboxPub",
+        "meetingMailboxPubForUrl",
+      )) {
+      assertTrue("missing TendrilNative.$name", nativeMethods.contains(name))
+    }
+
+    val failure = TendrilMeetingException("meeting_not_found", "no such meeting")
+    assertEquals("meeting_not_found", failure.code)
+    assertEquals("no such meeting", failure.message)
+  }
+
+  @Test
   fun tendrilEndpointGroupAndNativeExposeGroupMethods() {
     val epMethods = TendrilEndpoint::class.java.declaredMethods.map { it.name }.toSet()
     for (name in

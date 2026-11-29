@@ -2,7 +2,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::fmt;
 use std::net::SocketAddr;
@@ -24,6 +24,10 @@ use tendril_core::grants::{Grant, RevocationList, authorize_grant, canonical_jso
 use tendril_core::identity::{
     EndpointIdentity, RotationRecord, SigningKeyPin, is_valid_host_id, verify_rotation_chain,
 };
+use tendril_core::meeting::{
+    MAX_MEETING_CODE_TTL_SECS, MeetingAdmission, MeetingCode, MeetingFailure, MeetingHostConfig,
+    MeetingId, meeting_mailbox_pub_for_host, meeting_mailbox_pub_for_url,
+};
 use tendril_core::pairing::{
     DroppedHint, EnrollmentPolicy, IssueOptions, PairAction, PairOutcome, PairingCodeKind,
     PairingConfig, PairingInitiator, PairingManager, PairingUri, PersistOpts, PinnedHost,
@@ -31,10 +35,8 @@ use tendril_core::pairing::{
 };
 use tendril_core::policy::{CandidateEndpoint, ProviderId};
 use tendril_core::relay_auth::{RelayAuthRole, RelayAuthSecret, RelayTicket, origin_allowed};
-#[cfg(test)]
-use tendril_core::roster::PeerState;
 use tendril_core::roster::{
-    AnchorState, RefusalPolicy, Roster, RouteMeta, RouteSource, StoredRoute,
+    AnchorState, PeerState, RefusalPolicy, Roster, RouteMeta, RouteSource, StoredRoute,
 };
 use tendril_core::v2::{V2PairOutcome, V2PinnedHost, canonical_relay_host};
 use tendril_runtime::announce::unix_ms;
@@ -50,7 +52,8 @@ use tendril_runtime::{
     ConcurrentV2Session, DEFAULT_PRE_AUTH_TIMEOUT, DEFAULT_WRITE_TIMEOUT, DirectDialer,
     DirectListener, GroupEvent, GroupFrameKind, GroupFrameOutcome, GroupHub, GroupPool,
     GroupPoolConfig, InboundQueue, InboundRouter, InboundSession, LastRouteSet, LocalDialer,
-    LocalReachability, M2mEnrollOptions, MAX_OUTER_FRAME_LEN, NetworkSnapshot, OverlayDialer,
+    LocalReachability, M2mEnrollOptions, MAX_OUTER_FRAME_LEN, MeetingEvent, MeetingHost,
+    MeetingHostOptions, MeetingIssuer, MeetingPairOptions, NetworkSnapshot, OverlayDialer,
     PathDialer, PathListener, PathStream, PowerProfile, PreAuthRateLimiter, RelayClientAuth,
     RelayDialer, RelayListener, RelayListenerConfig, RelayV2Dialer, RelayV2Listener,
     RelayV2ListenerConfig, RosterAccess, RouteAnnouncer, RouteSetSink, RuntimeError,
@@ -250,6 +253,12 @@ unsafe fn write_out_cstring(out: *mut *mut c_char, val: &str) -> i32 {
         *out = cs.into_raw();
     }
     TENDRIL_OK
+}
+
+fn lock_meetings(meetings: &StdMutex<MeetingTable>) -> std::sync::MutexGuard<'_, MeetingTable> {
+    meetings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn lock_roster(roster: &StdMutex<Roster>) -> std::sync::MutexGuard<'_, Roster> {
@@ -1103,6 +1112,9 @@ pub struct TendrilEndpoint {
     /// `/v1/relay` URLs this endpoint registered its identity mailbox on through
     /// `tendril_endpoint_serve_relay`; the group hub never registers a pool there.
     served_v1_relays: StdMutex<Vec<String>>,
+    /// Meetings opened through `tendril_endpoint_meeting_open` that have not ended or closed,
+    /// keyed by their hex id. A leaf lock.
+    meetings: StdMutex<MeetingTable>,
     /// Roster handle shared by pairing, Day-2 connects, route ingest and the route setter; it
     /// wraps `store` and `roster` and records each peer's last route set.
     route_access: RosterAccess,
@@ -1129,6 +1141,7 @@ pub struct TendrilEndpoint {
 impl Drop for TendrilEndpoint {
     fn drop(&mut self) {
         self.router.close();
+        self.release_meetings();
         self.stop_p2p_v2_listeners();
         let groups = self
             .group_rt
@@ -1144,6 +1157,56 @@ impl Drop for TendrilEndpoint {
 }
 
 impl TendrilEndpoint {
+    /// Drops every held meeting host, which releases its registrations.
+    fn release_meetings(&self) {
+        let held: Vec<HeldMeeting> = lock_meetings(&self.meetings)
+            .held
+            .drain()
+            .map(|(_, m)| m)
+            .collect();
+        let _runtime = self.rt.enter();
+        drop(held);
+    }
+
+    /// Drops the meetings that nobody can still need, which releases their hosts.
+    ///
+    /// A meeting is dropped only when its code expired more than [`MEETING_REAP_GRACE_SECS`] ago,
+    /// no wait is in flight on it and it holds no unread `paired` event. Before it decides, it
+    /// moves the events the runtime still queues into the meeting's own stash, so a `paired`
+    /// event nobody read keeps the meeting and stays readable. The meeting `keep` names, the one
+    /// the calling wait or close is about, is not dropped by that call itself. The `failed` and
+    /// `expired` events of a meeting that nobody waits on may be dropped with it. Dropping a
+    /// meeting wakes any wait parked on it.
+    fn reap_meetings(&self, keep: Option<&str>) {
+        let now = now_unix();
+        let reaped: Vec<HeldMeeting> = {
+            let mut table = lock_meetings(&self.meetings);
+            let mut stale = Vec::new();
+            for (key, m) in &mut table.held {
+                if keep == Some(key.as_str())
+                    || m.waits > 0
+                    || m.paired_unread
+                    || now < m.expires_at.saturating_add(MEETING_REAP_GRACE_SECS)
+                {
+                    continue;
+                }
+                while let Ok(event) = self.rt.block_on(m.host.next_event(&m.id, Duration::ZERO)) {
+                    m.paired_unread |= matches!(event, MeetingEvent::Paired(_));
+                    m.stash.push_back(event);
+                }
+                if !m.paired_unread {
+                    stale.push(key.clone());
+                }
+            }
+            stale
+                .iter()
+                .filter_map(|key| table.held.remove(key))
+                .collect()
+        };
+        let _runtime = self.rt.enter();
+        drop(reaped);
+    }
+
     #[cfg(test)]
     fn configure_transports_json_with_root_certs(
         &self,
@@ -1790,6 +1853,7 @@ fn build_endpoint_handle(
         group_rt: StdMutex::new(None),
         group_ready: tokio::sync::Notify::new(),
         served_v1_relays: StdMutex::new(Vec::new()),
+        meetings: StdMutex::new(MeetingTable::default()),
         route_access,
         announcer,
         hosting: StdMutex::new(HostingState::Idle),
@@ -2887,6 +2951,7 @@ pub unsafe extern "C" fn tendril_endpoint_close(ep: *mut TendrilEndpoint) -> i32
         }
         let ep = unsafe { &*ep };
         ep.router.close();
+        ep.release_meetings();
         ep.stop_p2p_v2_listeners();
         if let Some(groups) = ep.group_runtime() {
             groups.shutdown();
@@ -5449,6 +5514,590 @@ pub unsafe extern "C" fn tendril_endpoint_pair_v2_accept(
                 rc
             }
         }
+    })
+}
+
+/// Most meetings one endpoint holds open at once, counting opens still in flight.
+const MAX_OPEN_MEETINGS: usize = 32;
+
+/// Seconds after its code expired that an idle meeting is kept before a later meeting call may
+/// drop it. A meeting that is waited on, or that holds an unread `paired` event, is never dropped.
+const MEETING_REAP_GRACE_SECS: u64 = 10;
+
+/// A meeting opened through [`tendril_endpoint_meeting_open`] and not yet ended or closed.
+struct HeldMeeting {
+    id: MeetingId,
+    host: Arc<MeetingHost>,
+    /// Never sent on: a wait holds a receiver, and dropping the meeting drops this sender, which
+    /// wakes every wait parked on it.
+    cancel: tokio::sync::watch::Sender<()>,
+    expires_at: u64,
+    /// Waits in flight on this meeting.
+    waits: usize,
+    /// Events moved out of the runtime queue by the reaper, still unread by the caller.
+    stash: VecDeque<MeetingEvent>,
+    /// Whether the stash holds a `paired` event.
+    paired_unread: bool,
+}
+
+/// The meetings of one endpoint and the slots that opens in flight have reserved.
+#[derive(Default)]
+struct MeetingTable {
+    held: HashMap<String, HeldMeeting>,
+    reserved: usize,
+}
+
+/// One wait in flight on a meeting. Dropping it, on any exit or a panic, ends the count.
+struct MeetingWait<'a> {
+    table: &'a StdMutex<MeetingTable>,
+    key: &'a str,
+}
+
+impl Drop for MeetingWait<'_> {
+    fn drop(&mut self) {
+        if let Some(m) = lock_meetings(self.table).held.get_mut(self.key) {
+            m.waits = m.waits.saturating_sub(1);
+        }
+    }
+}
+
+/// A slot of the meeting table held by an open in flight. Dropping it, on any exit or a panic,
+/// frees the slot; [`Self::fill`] turns it into the meeting.
+struct MeetingSlot<'a> {
+    table: &'a StdMutex<MeetingTable>,
+    live: bool,
+}
+
+impl<'a> MeetingSlot<'a> {
+    fn reserve(table: &'a StdMutex<MeetingTable>) -> Option<Self> {
+        let mut guard = lock_meetings(table);
+        if guard.held.len() + guard.reserved >= MAX_OPEN_MEETINGS {
+            return None;
+        }
+        guard.reserved += 1;
+        Some(Self { table, live: true })
+    }
+
+    fn fill(mut self, key: String, meeting: HeldMeeting) {
+        let mut guard = lock_meetings(self.table);
+        guard.reserved -= 1;
+        guard.held.insert(key, meeting);
+        self.live = false;
+    }
+}
+
+impl Drop for MeetingSlot<'_> {
+    fn drop(&mut self) {
+        if self.live {
+            lock_meetings(self.table).reserved -= 1;
+        }
+    }
+}
+
+/// A secret string that is wiped on drop and never printed.
+struct SecretString(Zeroizing<String>);
+
+impl<'de> Deserialize<'de> for SecretString {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(|s| Self(Zeroizing::new(s)))
+    }
+}
+
+/// Not `Debug`: `issuer_seed_b64` is a secret that is wiped wherever the input is dropped.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct MeetingOpenInput {
+    expected_host: Option<String>,
+    ttl_secs: Option<u64>,
+    issuer_seed_b64: Option<SecretString>,
+    require_relay_admission: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct MeetingPairInput {
+    expected_host: Option<String>,
+    name: Option<String>,
+    kind: Option<String>,
+}
+
+fn parse_meeting_options<T: Default + serde::de::DeserializeOwned>(
+    raw: Option<&str>,
+    name: &str,
+) -> Result<T, i32> {
+    let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(T::default());
+    };
+    serde_json::from_str(raw).map_err(|e| {
+        set_last_error(json_error(name, &e));
+        TENDRIL_ERR_INVALID_ARG
+    })
+}
+
+fn parse_meeting_id(raw: &str) -> Result<MeetingId, i32> {
+    if raw.len() != 32 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        set_last_error("invalid meeting_id: expected 32 hex digits");
+        return Err(TENDRIL_ERR_INVALID_ARG);
+    }
+    let mut id = [0u8; 16];
+    for (slot, pair) in id.iter_mut().zip(raw.as_bytes().chunks_exact(2)) {
+        let pair = std::str::from_utf8(pair).unwrap_or("00");
+        *slot = u8::from_str_radix(pair, 16).unwrap_or(0);
+    }
+    Ok(MeetingId(id))
+}
+
+/// Result code of a meeting core error: a bad code is an argument error, anything else a protocol
+/// failure. The stable code of the error is stored for [`tendril_last_error_code`].
+fn fail_meeting_core(err: &CoreError) -> i32 {
+    set_last_typed_error(err.to_string(), err.code());
+    if matches!(err, CoreError::PairingCodeInvalid) {
+        TENDRIL_ERR_INVALID_ARG
+    } else {
+        TENDRIL_ERR_PROTOCOL
+    }
+}
+
+const fn peer_state_name(state: PeerState) -> &'static str {
+    match state {
+        PeerState::Pending => "pending",
+        PeerState::Active => "active",
+        PeerState::Revoked => "revoked",
+    }
+}
+
+/// Opens a meeting on `relay_url`: issues a typed `Remote3Group` code and registers every epoch
+/// it spans, then returns the code. Blocks until the relay admitted every registration.
+///
+/// `options_json` is `NULL` or `{"expected_host": str, "ttl_secs": 1..=900, "issuer_seed_b64": str
+/// (32 bytes, URL-safe base64), "require_relay_admission": bool}`. `out_json` is
+/// `{"meeting_id": "<32 hex>", "code": "TND-XXXX-XXXX-XXXX", "issued_at": u64, "expires_at": u64,
+/// "epochs": [u64], "admission": "ticket" | "open"}`.
+///
+/// Failures return `TENDRIL_ERR_PROTOCOL` and set [`tendril_last_error_code`] to a stable code
+/// such as `meeting_relay_unsupported`, `meeting_quota_exhausted`, `meeting_relay_full`,
+/// `meeting_relay_error` or `meeting_admission_required`.
+///
+/// # Safety
+/// `ep`, `relay_url` and `out_json` must be valid non-null pointers; `options_json` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tendril_endpoint_meeting_open(
+    ep: *mut TendrilEndpoint,
+    relay_url: *const c_char,
+    options_json: *const c_char,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    ffi_i32(|| {
+        if ep.is_null() || out_json.is_null() {
+            set_last_error("null endpoint or out_json");
+            return TENDRIL_ERR_INVALID_ARG;
+        }
+        let Ok(url_s) = (unsafe { cstr_to_str(relay_url, "relay_url") }) else {
+            return TENDRIL_ERR_INVALID_ARG;
+        };
+        let Ok(options_s) = (unsafe { opt_cstr_to_str(options_json, "options_json") }) else {
+            return TENDRIL_ERR_INVALID_ARG;
+        };
+        let ep = unsafe { &*ep };
+        if ep.client_only {
+            set_last_error("endpoint configured as client_only");
+            return TENDRIL_ERR_INVALID_ARG;
+        }
+        let mut input = match parse_meeting_options::<MeetingOpenInput>(options_s, "options_json") {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        let mut config = MeetingHostConfig::default();
+        if let Some(ttl) = input.ttl_secs {
+            if !(1..=MAX_MEETING_CODE_TTL_SECS).contains(&ttl) {
+                set_last_error(format!(
+                    "invalid ttl_secs: expected 1..={MAX_MEETING_CODE_TTL_SECS}"
+                ));
+                return TENDRIL_ERR_INVALID_ARG;
+            }
+            config.code_ttl_secs = ttl;
+        }
+        let seed_b64 = input.issuer_seed_b64.take();
+        let issuer = match seed_b64 {
+            Some(raw) => match b64url_decode_array::<32>(&raw.0) {
+                Ok(seed) => MeetingIssuer::Seed(Zeroizing::new(seed)),
+                Err(_) => {
+                    set_last_error("invalid issuer_seed_b64: expected 32 bytes, URL-safe base64");
+                    return TENDRIL_ERR_INVALID_ARG;
+                }
+            },
+            None => MeetingIssuer::Identity,
+        };
+        ep.reap_meetings(None);
+        let Some(slot) = MeetingSlot::reserve(&ep.meetings) else {
+            set_last_typed_error(
+                "too many open meetings on this endpoint",
+                MeetingFailure::QuotaExhausted.code(),
+            );
+            return TENDRIL_ERR_PROTOCOL;
+        };
+
+        let mut opts = MeetingHostOptions::new(url_s);
+        opts.expected_host = input.expected_host.take().filter(|h| !h.is_empty());
+        opts.issuer = issuer;
+        opts.config = config;
+        opts.require_relay_admission = input.require_relay_admission;
+        if let Err(e) = ep.commit_held_revocations() {
+            set_last_error(e);
+            return TENDRIL_ERR_INTERNAL;
+        }
+        let host = Arc::new(MeetingHost::new(
+            Arc::new(ep.identity.clone()),
+            ep.route_access.clone(),
+            opts,
+        ));
+        let opened = match ep.rt.block_on(host.open()) {
+            Ok(opened) => opened,
+            Err(e) => return fail_session_err(&e),
+        };
+        let out = Zeroizing::new(
+            serde_json::json!({
+                "meeting_id": opened.id.to_string(),
+                "code": opened.code,
+                "issued_at": opened.issued_at,
+                "expires_at": opened.expires_at,
+                "epochs": opened.epochs,
+                "admission": match opened.admission {
+                    MeetingAdmission::Ticket => "ticket",
+                    MeetingAdmission::Open => "open",
+                },
+            })
+            .to_string(),
+        );
+        slot.fill(
+            opened.id.to_string(),
+            HeldMeeting {
+                id: opened.id,
+                host,
+                expires_at: opened.expires_at,
+                cancel: tokio::sync::watch::channel(()).0,
+                waits: 0,
+                stash: VecDeque::new(),
+                paired_unread: false,
+            },
+        );
+        unsafe { write_out_cstring(out_json, &out) }
+    })
+}
+
+/// Waits up to `timeout_ms` for the next event of a meeting.
+///
+/// `out_json` is `{"event": "paired", "peer_id": str, "sas": str}`, `{"event": "failed", "reason":
+/// "relay_unsupported" | "quota_exhausted" | "relay_full" | "relay_error" | "admission_required" |
+/// "displaced" | "decoy_cap" | "code_spent"}` or `{"event": "expired"}`. A `failed` or `expired`
+/// event ends the meeting: the next call reports `meeting_not_found`. A paired peer is recorded
+/// `pending` and needs its SAS to confirm. A wait that times out returns `TENDRIL_WOULD_BLOCK` and
+/// leaves the last-error code empty, as [`tendril_endpoint_pair_v2_accept`] does. A wait parked on a
+/// meeting that is closed, dropped or freed with its endpoint returns `meeting_not_found` at once. A meeting that
+/// nobody waits on and that holds no unread `paired` event is dropped by a later meeting call 10 s
+/// after its code expired, with its unread `failed` and `expired` events.
+///
+/// # Safety
+/// `ep`, `meeting_id` and `out_json` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tendril_endpoint_meeting_wait(
+    ep: *mut TendrilEndpoint,
+    meeting_id: *const c_char,
+    timeout_ms: u64,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    ffi_i32(|| {
+        if ep.is_null() || out_json.is_null() {
+            set_last_error("null endpoint or out_json");
+            return TENDRIL_ERR_INVALID_ARG;
+        }
+        let Ok(id_s) = (unsafe { cstr_to_str(meeting_id, "meeting_id") }) else {
+            return TENDRIL_ERR_INVALID_ARG;
+        };
+        let id = match parse_meeting_id(id_s) {
+            Ok(id) => id,
+            Err(rc) => return rc,
+        };
+        let ep = unsafe { &*ep };
+        let key = id.to_string();
+        ep.reap_meetings(Some(&key));
+        let next = {
+            let mut table = lock_meetings(&ep.meetings);
+            table.held.get_mut(&key).map(|m| match m.stash.pop_front() {
+                Some(event) => {
+                    m.paired_unread = m.stash.iter().any(|e| matches!(e, MeetingEvent::Paired(_)));
+                    Ok(event)
+                }
+                None => {
+                    m.waits += 1;
+                    Err((Arc::clone(&m.host), m.cancel.subscribe()))
+                }
+            })
+        };
+        let not_found = || {
+            set_last_typed_error(
+                CoreError::MeetingNotFound.to_string(),
+                CoreError::MeetingNotFound.code(),
+            );
+            TENDRIL_ERR_PROTOCOL
+        };
+        let result = match next {
+            None => return not_found(),
+            Some(Ok(event)) => Ok(event),
+            Some(Err((host, mut cancelled))) => {
+                let _wait = MeetingWait {
+                    table: &ep.meetings,
+                    key: &key,
+                };
+                let wait = Duration::from_millis(timeout_ms);
+                let woken = ep.rt.block_on(async {
+                    tokio::select! {
+                        result = host.next_event(&id, wait) => Some(result),
+                        _ = cancelled.changed() => None,
+                    }
+                });
+                match woken {
+                    Some(result) => result,
+                    None => return not_found(),
+                }
+            }
+        };
+        match result {
+            Ok(MeetingEvent::Paired(outcome)) => match *outcome {
+                V2PairOutcome::ResponderPending {
+                    device_id,
+                    pairing_sas,
+                    ..
+                } => {
+                    let out = serde_json::json!({
+                        "event": "paired",
+                        "peer_id": device_id,
+                        "sas": pairing_sas,
+                    });
+                    unsafe { write_out_cstring(out_json, &out.to_string()) }
+                }
+                V2PairOutcome::InitiatorPending { .. } | V2PairOutcome::Rejected { .. } => {
+                    set_last_error("unexpected meeting pairing outcome");
+                    TENDRIL_ERR_INTERNAL
+                }
+            },
+            Ok(MeetingEvent::Failed(reason)) => {
+                lock_meetings(&ep.meetings).held.remove(&key);
+                let out = serde_json::json!({ "event": "failed", "reason": reason.reason() });
+                unsafe { write_out_cstring(out_json, &out.to_string()) }
+            }
+            Ok(MeetingEvent::Expired) => {
+                lock_meetings(&ep.meetings).held.remove(&key);
+                let out = serde_json::json!({ "event": "expired" });
+                unsafe { write_out_cstring(out_json, &out.to_string()) }
+            }
+            Err(RuntimeError::Timeout(_)) => {
+                set_last_error("timed out waiting for a meeting event");
+                TENDRIL_WOULD_BLOCK
+            }
+            Err(e) => fail_session_err(&e),
+        }
+    })
+}
+
+/// Closes a meeting: its registrations are released and an unused code is burned. An unknown or
+/// already ended meeting is a no-op.
+///
+/// # Safety
+/// `ep` and `meeting_id` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tendril_endpoint_meeting_close(
+    ep: *mut TendrilEndpoint,
+    meeting_id: *const c_char,
+) -> i32 {
+    ffi_i32(|| {
+        if ep.is_null() {
+            set_last_error("null endpoint");
+            return TENDRIL_ERR_INVALID_ARG;
+        }
+        let Ok(id_s) = (unsafe { cstr_to_str(meeting_id, "meeting_id") }) else {
+            return TENDRIL_ERR_INVALID_ARG;
+        };
+        let id = match parse_meeting_id(id_s) {
+            Ok(id) => id,
+            Err(rc) => return rc,
+        };
+        let ep = unsafe { &*ep };
+        let key = id.to_string();
+        ep.reap_meetings(Some(&key));
+        let Some(held) = lock_meetings(&ep.meetings).held.remove(&key) else {
+            return TENDRIL_OK;
+        };
+        match ep.rt.block_on(held.host.close(&held.id)) {
+            Ok(()) => TENDRIL_OK,
+            Err(e) => fail_session_err(&e),
+        }
+    })
+}
+
+/// Pairs with the host of a meeting `code` over `relay_url`. Blocks until the pairing completes
+/// or fails.
+///
+/// `options_json` is `NULL` or `{"expected_host": str, "name": str, "kind": str}`. `out_json` is
+/// `{"host_id": str, "host_device_id": str, "sas": str, "state": "pending" | "active"}`: the state
+/// of the recorded host entry, `active` for a host already confirmed under the same keys. A new
+/// host is recorded `pending` and needs its SAS to confirm. No route is persisted.
+///
+/// A malformed code returns `TENDRIL_ERR_INVALID_ARG`; every other failure returns
+/// `TENDRIL_ERR_PROTOCOL` with a stable [`tendril_last_error_code`] such as `meeting_not_found`.
+///
+/// # Safety
+/// `ep`, `relay_url`, `code` and `out_json` must be valid non-null pointers; `options_json` may
+/// be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tendril_endpoint_pair_meeting(
+    ep: *mut TendrilEndpoint,
+    relay_url: *const c_char,
+    code: *const c_char,
+    options_json: *const c_char,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    ffi_i32(|| {
+        if ep.is_null() || out_json.is_null() {
+            set_last_error("null endpoint or out_json");
+            return TENDRIL_ERR_INVALID_ARG;
+        }
+        let Ok(url_s) = (unsafe { cstr_to_str(relay_url, "relay_url") }) else {
+            return TENDRIL_ERR_INVALID_ARG;
+        };
+        let Ok(code_s) = (unsafe { cstr_to_str(code, "code") }) else {
+            return TENDRIL_ERR_INVALID_ARG;
+        };
+        let Ok(options_s) = (unsafe { opt_cstr_to_str(options_json, "options_json") }) else {
+            return TENDRIL_ERR_INVALID_ARG;
+        };
+        let input = match parse_meeting_options::<MeetingPairInput>(options_s, "options_json") {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        let code = match MeetingCode::parse_typed(code_s) {
+            Ok(code) => code,
+            Err(e) => return fail_meeting_core(&e),
+        };
+        let ep = unsafe { &*ep };
+        let cfg = ep.snapshot_transport_cfg();
+        if let Err(e) = ep.commit_held_revocations() {
+            set_last_error(e);
+            return TENDRIL_ERR_INTERNAL;
+        }
+        let mut opts = MeetingPairOptions::new(url_s);
+        opts.expected_host = input.expected_host.filter(|h| !h.is_empty());
+        opts.device_name = input
+            .name
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "ffi-device".to_owned());
+        opts.device_kind = input
+            .kind
+            .filter(|k| !k.is_empty())
+            .unwrap_or_else(|| "ffi".to_owned());
+        opts.relay_auth = cfg.relay_auth.clone();
+        opts.relay_auth_origins.clone_from(&cfg.relay_auth_origins);
+        match ep.rt.block_on(tendril_runtime::pair_meeting(
+            &ep.identity,
+            ep.route_access.clone(),
+            code,
+            opts,
+        )) {
+            Ok(paired) => {
+                let out = serde_json::json!({
+                    "host_id": paired.host_id,
+                    "host_device_id": paired.host_device_id,
+                    "sas": paired.sas,
+                    "state": peer_state_name(paired.state),
+                });
+                unsafe { write_out_cstring(out_json, &out.to_string()) }
+            }
+            Err(err) => {
+                set_last_typed_error(attempt_error_message(&err), err.error.code());
+                TENDRIL_ERR_PROTOCOL
+            }
+        }
+    })
+}
+
+unsafe fn meeting_mailbox_pub_with(
+    code: *const c_char,
+    relay: *const c_char,
+    relay_name: &str,
+    epoch: u64,
+    out_pub_32: *mut u8,
+    derive: fn(&str, &str, u64) -> Result<[u8; 32], CoreError>,
+) -> i32 {
+    if out_pub_32.is_null() {
+        set_last_error("null out_pub_32");
+        return TENDRIL_ERR_INVALID_ARG;
+    }
+    let Ok(code_s) = (unsafe { cstr_to_str(code, "code") }) else {
+        return TENDRIL_ERR_INVALID_ARG;
+    };
+    let Ok(relay_s) = (unsafe { cstr_to_str(relay, relay_name) }) else {
+        return TENDRIL_ERR_INVALID_ARG;
+    };
+    match derive(code_s, relay_s, epoch) {
+        Ok(public) => {
+            unsafe { ptr::copy_nonoverlapping(public.as_ptr(), out_pub_32, 32) };
+            TENDRIL_OK
+        }
+        Err(e) => fail_meeting_core(&e),
+    }
+}
+
+/// Writes the 32-byte mailbox public key of meeting `epoch` for a typed `code` and a bare
+/// `relay_host` (not a URL) into `out_pub_32`. Only the public key leaves the core.
+///
+/// A diagnostic and vector helper. It blocks while it runs one 19 MiB `Argon2id` pass (about 50
+/// to 150 ms). A malformed code returns `TENDRIL_ERR_INVALID_ARG`; a malformed host returns
+/// `TENDRIL_ERR_PROTOCOL` with `invalid_pairing_uri`.
+///
+/// # Safety
+/// `code` and `relay_host` must be valid NUL-terminated strings and `out_pub_32` must point to 32
+/// writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tendril_meeting_mailbox_pub(
+    code: *const c_char,
+    relay_host: *const c_char,
+    epoch: u64,
+    out_pub_32: *mut u8,
+) -> i32 {
+    ffi_i32(|| unsafe {
+        meeting_mailbox_pub_with(
+            code,
+            relay_host,
+            "relay_host",
+            epoch,
+            out_pub_32,
+            meeting_mailbox_pub_for_host,
+        )
+    })
+}
+
+/// [`tendril_meeting_mailbox_pub`] for a `ws://` or `wss://` relay URL: the host of the URL is
+/// taken as the core reads it, in its A-label form.
+///
+/// # Safety
+/// `code` and `relay_url` must be valid NUL-terminated strings and `out_pub_32` must point to 32
+/// writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tendril_meeting_mailbox_pub_for_url(
+    code: *const c_char,
+    relay_url: *const c_char,
+    epoch: u64,
+    out_pub_32: *mut u8,
+) -> i32 {
+    ffi_i32(|| unsafe {
+        meeting_mailbox_pub_with(
+            code,
+            relay_url,
+            "relay_url",
+            epoch,
+            out_pub_32,
+            meeting_mailbox_pub_for_url,
+        )
     })
 }
 
