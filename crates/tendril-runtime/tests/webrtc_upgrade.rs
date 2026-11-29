@@ -15,6 +15,7 @@ use tendril_core::policy::ProviderId;
 use tendril_core::roster::{PeerState, Roster, V2PeerSecrets};
 use tendril_core::wire::{PathUpgradeMsg, encode_frame};
 use tendril_runtime::driver::{SessionDriver, SessionEvent};
+use tendril_runtime::providers::SkipReason;
 use tendril_runtime::providers::webrtc::{WebRtcActiveDialer, WebRtcUpgradeEndpoint};
 use tendril_runtime::v2_driver::{V2ResponderConfig, V2ResponderState, V2SessionDriver};
 use tendril_runtime::{
@@ -747,4 +748,111 @@ async fn dropping_handles_and_streams_exits_mux_cleanly() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+fn rewrite_candidate_addrs(sdp: &str, addr: &str) -> String {
+    sdp.split_inclusive('\n')
+        .map(|line| {
+            if !line.starts_with("a=candidate:") {
+                return line.to_owned();
+            }
+            let ending = &line[line.trim_end_matches(['\r', '\n']).len()..];
+            let mut fields: Vec<&str> = line.trim_end_matches(['\r', '\n']).split(' ').collect();
+            fields[4] = addr;
+            format!("{}{ending}", fields.join(" "))
+        })
+        .collect()
+}
+
+fn assert_blocked_bind(err: Option<RuntimeError>) {
+    match err.expect("bind must be refused") {
+        RuntimeError::Egress { reason, .. } => assert_eq!(reason, SkipReason::BlockedAddress),
+        other => panic!("expected Egress(BlockedAddress), got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn blocked_bind_addresses_are_refused_before_binding() {
+    for addr in [
+        SocketAddr::from(([224, 0, 0, 1], 0)),
+        "[fe80::1]:0".parse().expect("link-local"),
+        SocketAddr::from(([169, 254, 169, 254], 0)),
+    ] {
+        assert_blocked_bind(WebRtcUpgradeEndpoint::bind(addr).await.err());
+        let dial = WebRtcActiveDialer::dial(addr, |_| async {
+            panic!("exchange_sdp must not run for a blocked bind")
+        })
+        .await;
+        assert_blocked_bind(dial.err());
+    }
+}
+
+#[tokio::test]
+async fn active_dial_refuses_when_every_answer_candidate_is_blocked() {
+    let (handle, _listener) = WebRtcUpgradeEndpoint::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("bind endpoint");
+    let started = std::time::Instant::now();
+    let dial = WebRtcActiveDialer::dial(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        |offer_sdp| async move {
+            let answer = handle.accept_offer(&offer_sdp).await?;
+            Ok(rewrite_candidate_addrs(&answer, "169.254.169.254"))
+        },
+    )
+    .await;
+    match dial.err().expect("blocked answer must fail") {
+        RuntimeError::Egress { reason, .. } => assert_eq!(reason, SkipReason::BlockedAddress),
+        other => panic!("expected Egress(BlockedAddress), got {other:?}"),
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "refusal must not wait for the handshake timeout"
+    );
+}
+
+#[tokio::test]
+async fn active_dial_without_usable_answer_candidate_is_a_protocol_error() {
+    let (handle, _listener) = WebRtcUpgradeEndpoint::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("bind endpoint");
+    let dial = WebRtcActiveDialer::dial(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        |offer_sdp| async move {
+            let answer = handle.accept_offer(&offer_sdp).await?;
+            Ok(rewrite_candidate_addrs(&answer, "host-a.local"))
+        },
+    )
+    .await;
+    assert!(matches!(
+        dial.err().expect("mdns-only answer must fail"),
+        RuntimeError::Protocol(_)
+    ));
+}
+
+#[tokio::test]
+async fn passive_side_accepts_an_offer_with_only_mdns_candidates() {
+    let (handle, mut listener) = WebRtcUpgradeEndpoint::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("bind endpoint");
+    let dial_task = tokio::spawn(async move {
+        WebRtcActiveDialer::dial(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            |offer_sdp| async move {
+                let offer = rewrite_candidate_addrs(&offer_sdp, "host-a.local");
+                handle.accept_offer(&offer).await
+            },
+        )
+        .await
+    });
+    let _server = timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("accept timeout")
+        .expect("accept stream");
+    let client = timeout(Duration::from_secs(5), dial_task)
+        .await
+        .expect("client timeout")
+        .expect("client join")
+        .expect("dial");
+    assert_eq!(client.provider_id(), ProviderId::P2p);
 }
