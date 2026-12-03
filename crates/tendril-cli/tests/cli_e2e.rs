@@ -4539,3 +4539,74 @@ fn try_read_json_line(
         _ => None,
     }
 }
+
+#[test]
+fn cli_init_repeat_preserves_roster_inode_and_revocation() {
+    use tendril_core::identity::EndpointIdentity;
+    use tendril_core::roster::PeerState;
+    use tendril_runtime::StateStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let first = run_tendril(dir.path(), &["init", "--host-id", "init-host"]);
+    assert!(
+        first.status.success(),
+        "initial init failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    let store = StateStore::open_or_create(dir.path()).unwrap();
+    store
+        .update_roster(|r| {
+            let dummy = EndpointIdentity::generate()?;
+            r.insert_pinned_host(
+                "revoked-keep".into(),
+                "Revoked".into(),
+                *dummy.static_key().public_bytes(),
+                Some(dummy.signing_key().public_key().clone()),
+                0,
+                vec![],
+            )?;
+            r.revoke_peer("revoked-keep")?;
+            Ok(())
+        })
+        .unwrap();
+
+    let roster_path = dir.path().join("roster.json");
+    #[cfg(unix)]
+    let before_ino = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&roster_path).unwrap());
+    let before_bytes = std::fs::read(&roster_path).unwrap();
+
+    let second = run_tendril(dir.path(), &["init"]);
+    assert!(
+        second.status.success(),
+        "repeat init failed: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+
+    #[cfg(unix)]
+    {
+        let after_ino =
+            std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&roster_path).unwrap());
+        assert_eq!(
+            after_ino, before_ino,
+            "repeat tendril init must not rewrite roster.json"
+        );
+    }
+    assert_eq!(std::fs::read(&roster_path).unwrap(), before_bytes);
+    let after = store.load_roster().unwrap();
+    assert_eq!(after.get("revoked-keep").unwrap().state, PeerState::Revoked);
+
+    // Corrupt existing roster.json must fail closed rather than overwriting.
+    std::fs::write(&roster_path, b"{not-json").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&roster_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let corrupt = run_tendril(dir.path(), &["init"]);
+    assert!(
+        !corrupt.status.success(),
+        "tendril init must fail closed on corrupt roster.json"
+    );
+    assert_eq!(std::fs::read(&roster_path).unwrap(), b"{not-json");
+}

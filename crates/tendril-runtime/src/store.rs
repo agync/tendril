@@ -369,6 +369,25 @@ impl StateStore {
         Ok(true)
     }
 
+    /// Initializes the roster file with an empty [`Roster`] if absent, or validates the existing
+    /// roster file without rewriting it, under one exclusive `.roster.lock`.
+    /// Returns `true` if a new roster file was created, or `false` if an existing valid roster was
+    /// preserved untouched.
+    pub fn init_roster_if_absent(&self) -> Result<bool, RuntimeError> {
+        let _lock = self.lock_roster_file(true)?;
+        match fs::symlink_metadata(self.roster_path()) {
+            Ok(_) => {
+                let _ = self.load_roster_unlocked()?;
+                Ok(false)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.save_roster_unlocked(&Roster::new())?;
+                Ok(true)
+            }
+            Err(err) => Err(RuntimeError::Io(err)),
+        }
+    }
+
     fn refuse_identity_on_sealed(&self) -> Result<(), RuntimeError> {
         if self.is_sealed() {
             return Err(RuntimeError::Storage(
@@ -1389,5 +1408,142 @@ mod tests {
         let stamp2 = store.groups_stamp().unwrap().expect("second stamp");
         assert_eq!(stamp1.len, stamp2.len);
         assert_ne!(stamp1, stamp2);
+    }
+
+    #[test]
+    fn init_roster_if_absent_creates_once_preserves_inode_and_validates_existing() {
+        let peer_id = EndpointIdentity::from_keys(
+            StaticKeypair::from_scalar([0x51; 32]),
+            SigningKeypair::from_seed([0x52; 32]),
+        );
+
+        let check_store = |store: StateStore| {
+            assert!(
+                store.init_roster_if_absent().unwrap(),
+                "first init_roster_if_absent must create roster file"
+            );
+            assert!(store.roster_path().exists());
+
+            store
+                .update_roster(|r| {
+                    r.insert_pinned_host(
+                        "revoked-keep".into(),
+                        "Revoked".into(),
+                        *peer_id.static_key().public_bytes(),
+                        Some(peer_id.signing_key().public_key().clone()),
+                        0,
+                        vec![],
+                    )?;
+                    r.revoke_peer("revoked-keep")?;
+                    Ok(())
+                })
+                .unwrap();
+
+            let path = store.roster_path();
+            #[cfg(unix)]
+            let before_ino = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&path).unwrap());
+            let before_bytes = fs::read(&path).unwrap();
+
+            assert!(
+                !store.init_roster_if_absent().unwrap(),
+                "repeat init_roster_if_absent must preserve existing roster"
+            );
+            #[cfg(unix)]
+            assert_eq!(
+                std::os::unix::fs::MetadataExt::ino(&fs::metadata(&path).unwrap()),
+                before_ino
+            );
+            assert_eq!(fs::read(&path).unwrap(), before_bytes);
+            assert_eq!(
+                store
+                    .load_roster()
+                    .unwrap()
+                    .get("revoked-keep")
+                    .unwrap()
+                    .state,
+                tendril_core::roster::PeerState::Revoked
+            );
+
+            fs::write(&path, b"corrupt-state").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            assert!(
+                store.init_roster_if_absent().is_err(),
+                "corrupt existing roster must fail closed without overwriting"
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"corrupt-state");
+        };
+
+        let plain_dir = tempfile::tempdir().unwrap();
+        check_store(StateStore::open_or_create(plain_dir.path()).unwrap());
+
+        let sealed_dir = tempfile::tempdir().unwrap();
+        let owner = EndpointIdentity::from_keys(
+            StaticKeypair::from_scalar([0x53; 32]),
+            SigningKeypair::from_seed([0x54; 32]),
+        );
+        check_store(StateStore::open_sealed(sealed_dir.path(), &owner).unwrap());
+    }
+
+    #[test]
+    fn init_roster_if_absent_preserves_concurrent_revocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_a = StateStore::open_or_create(dir.path()).unwrap();
+        let store_b = StateStore::open_or_create(dir.path()).unwrap();
+        let peer_id = EndpointIdentity::from_keys(
+            StaticKeypair::from_scalar([0x55; 32]),
+            SigningKeypair::from_seed([0x56; 32]),
+        );
+
+        store_a
+            .update_roster(|r| {
+                r.insert_pinned_host(
+                    "peer-1".into(),
+                    "Peer".into(),
+                    *peer_id.static_key().public_bytes(),
+                    Some(peer_id.signing_key().public_key().clone()),
+                    0,
+                    vec![],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let lock_held = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let lock_held_b = Arc::clone(&lock_held);
+
+        let revoker = std::thread::spawn(move || {
+            store_a
+                .update_roster(|r| {
+                    lock_held.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    r.revoke_peer("peer-1")?;
+                    Ok(())
+                })
+                .unwrap();
+        });
+
+        let initializer = std::thread::spawn(move || {
+            lock_held_b.wait();
+            store_b.init_roster_if_absent().unwrap()
+        });
+
+        revoker.join().unwrap();
+        let created = initializer.join().unwrap();
+        assert!(!created);
+
+        let final_store = StateStore::open_or_create(dir.path()).unwrap();
+        assert_eq!(
+            final_store
+                .load_roster()
+                .unwrap()
+                .get("peer-1")
+                .unwrap()
+                .state,
+            tendril_core::roster::PeerState::Revoked
+        );
     }
 }

@@ -2832,8 +2832,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("--host-id must not be empty".into());
             }
             let id = store.load_or_generate_identity(host_id.as_deref())?;
-            let roster = store.load_roster()?;
-            store.save_roster(&roster)?;
+            store.init_roster_if_absent()?;
             print_json_line(&InitOut {
                 host_id: id.host_id().to_owned(),
                 device_id: id.device_id(),
