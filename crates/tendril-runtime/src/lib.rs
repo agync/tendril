@@ -37,12 +37,12 @@ pub use driver::{
     drive_pair_initiator_with_policy, drive_pair_initiator_with_store, drive_pair_responder,
     drive_pair_responder_with_options, drive_pair_responder_with_policy,
     drive_pair_responder_with_policy_and_store, drive_pair_responder_with_store,
-    pairing_path_kind_for_provider, pinned_pairing_floor,
+    pairing_path_kind_for_peer, pairing_path_kind_for_stream, pinned_pairing_floor,
 };
 #[allow(deprecated)]
 pub use driver::{
     drive_m2m_enroll_initiator, drive_m2m_enroll_initiator_with_timeout, drive_pair_initiator,
-    drive_pair_initiator_with_timeout,
+    drive_pair_initiator_with_timeout, pairing_path_kind_for_provider,
 };
 pub use error::{RelayOffline, RuntimeError};
 pub use group::{

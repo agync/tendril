@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -135,14 +136,55 @@ fn push_non_write_action(
 /// Default pre-authentication handshake deadline guarding responder paths (`10 s`).
 pub const DEFAULT_PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Maps an inbound [`ProviderId`] to its spec-mandated [`PairingPathKind`] policy.
+/// Classifies an inbound pairing connection by provider and peer IP (`spec/pairing-v1.md`
+/// Section 6.8 rule 2): `Local`, or `Direct` from a `Loopback` or `Lan` IP, is
+/// [`PairingPathKind::Lan`]; every other provider and every public, overlay, blocked, or
+/// unknown (`None`) direct peer is [`PairingPathKind::Remote`].
 #[must_use]
-pub const fn pairing_path_kind_for_provider(provider: ProviderId) -> PairingPathKind {
+pub fn pairing_path_kind_for_peer(
+    provider: ProviderId,
+    peer_ip: Option<IpAddr>,
+) -> PairingPathKind {
     match provider {
-        ProviderId::Local | ProviderId::Direct => PairingPathKind::Lan,
+        ProviderId::Local => PairingPathKind::Lan,
+        ProviderId::Direct => {
+            if peer_ip.is_some_and(|ip| {
+                matches!(
+                    tendril_core::net::classify_destination(ip),
+                    tendril_core::net::DestClass::Loopback | tendril_core::net::DestClass::Lan
+                )
+            }) {
+                PairingPathKind::Lan
+            } else {
+                PairingPathKind::Remote
+            }
+        }
         ProviderId::Overlay | ProviderId::P2p | ProviderId::Relay | ProviderId::Broker => {
             PairingPathKind::Remote
         }
+    }
+}
+
+/// Classifies an inbound [`PathStream`] for pairing code enforcement.
+#[must_use]
+pub fn pairing_path_kind_for_stream(stream: &dyn PathStream) -> PairingPathKind {
+    pairing_path_kind_for_peer(stream.provider_id(), stream.peer_ip())
+}
+
+/// Maps an inbound [`ProviderId`] to [`PairingPathKind`], failing closed to [`PairingPathKind::Remote`]
+/// for [`ProviderId::Direct`] because peer IP is unknown.
+#[deprecated(
+    note = "use pairing_path_kind_for_stream or pairing_path_kind_for_peer to classify Direct peer IPs"
+)]
+#[must_use]
+pub const fn pairing_path_kind_for_provider(provider: ProviderId) -> PairingPathKind {
+    match provider {
+        ProviderId::Local => PairingPathKind::Lan,
+        ProviderId::Direct
+        | ProviderId::Overlay
+        | ProviderId::P2p
+        | ProviderId::Relay
+        | ProviderId::Broker => PairingPathKind::Remote,
     }
 }
 

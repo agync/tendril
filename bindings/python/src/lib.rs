@@ -72,7 +72,7 @@ use tendril_runtime::{
     group_ingest_manifest as rt_group_ingest_manifest,
     group_remove_member as rt_group_remove_member, handle_session_group_frame,
     lookup_v2_mailbox_secret_for_pair, lookup_v2_mailbox_secret_for_target,
-    pairing_path_kind_for_provider, parse_p2p_relay_mode, parse_p2p_relay_modes,
+    pairing_path_kind_for_stream, parse_p2p_relay_mode, parse_p2p_relay_modes,
     pinned_pairing_floor, probe_p2p_v2_endpoint, usable_v2_mailbox_map,
     verify_epoch_wake_tag_window,
 };
@@ -2486,7 +2486,7 @@ impl Endpoint {
                     Err(()) => return Err(PyRuntimeError::new_err("timed out accepting pair")),
                 };
 
-                let path_kind = pairing_path_kind_for_provider(stream.provider_id());
+                let path_kind = pairing_path_kind_for_stream(stream.as_ref());
                 // The store-backed driver reads the stored roster: commit held revocations first.
                 sync_roster_async(
                     store.as_ref(),
@@ -3263,7 +3263,7 @@ impl Endpoint {
                     Ok(None) => return Err(PyRuntimeError::new_err("listener closed")),
                     Err(()) => return Err(PyRuntimeError::new_err("timed out accepting v2 pair")),
                 };
-                let path_kind = pairing_path_kind_for_provider(stream.provider_id());
+                let path_kind = pairing_path_kind_for_stream(stream.as_ref());
                 // The store-backed driver reads the stored roster: commit held revocations first.
                 sync_roster_async(
                     store_in.as_ref(),

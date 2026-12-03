@@ -594,7 +594,7 @@ router.spawn_listener(&amp;Handle::current(), Box::new(listener));
 let code = pairing.lock().unwrap().issue_code(PairingCodeKind::Lan2Group, now())?;
 
 let (mut stream, guard) = router.recv_pair(wait).await?.ok_or(&quot;closed&quot;)?;
-let kind = pairing_path_kind_for_provider(stream.provider_id());
+let kind = pairing_path_kind_for_stream(stream.as_ref());
 let res = drive_pair_responder_with_options(stream.as_mut(), &amp;identity, &amp;pairing, &amp;roster,
     kind, now(), Some(router.rate_limiter()), Some(guard), DEFAULT_PRE_AUTH_TIMEOUT).await?;
 let PairOutcome::ResponderPending { device_id, pairing_sas, .. } = res.outcome else { bail!() };

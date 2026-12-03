@@ -27,7 +27,7 @@ use tendril_runtime::{
     M2mEnrollOptions, M2mEnrollResult, PathDialer, PathListener, PathStream, PrefixedPathStream,
     RosterAccess, RuntimeError, SessionDriver, StateStore, drive_m2m_enroll_initiator_with_routes,
     drive_m2m_enroll_initiator_with_store, drive_pair_responder_with_policy_and_store,
-    pairing_path_kind_for_provider, peek_exact, send_tendril_frame,
+    pairing_path_kind_for_stream, peek_exact, send_tendril_frame,
 };
 
 fn now() -> u64 {
@@ -126,7 +126,7 @@ impl Host {
                     let mut stream: Box<dyn PathStream> =
                         Box::new(PrefixedPathStream::new(stream, prefix));
                     if intent == Intent::Pair as u8 {
-                        let kind = pairing_path_kind_for_provider(stream.provider_id());
+                        let kind = pairing_path_kind_for_stream(stream.as_ref());
                         let _ = drive_pair_responder_with_policy_and_store(
                             stream.as_mut(),
                             &host.identity,

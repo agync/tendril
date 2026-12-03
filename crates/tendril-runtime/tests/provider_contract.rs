@@ -15,8 +15,11 @@ use tendril_core::pairing::{
 };
 use tendril_core::policy::{CandidateEndpoint, PathPolicyConfig, ProviderId};
 use tendril_core::roster::{PeerState, Roster};
+use tendril_core::v2::V2PairOutcome;
 use tendril_core::wire::ResumableFrameReader;
 use tendril_relay::{RelayConfig, RelayHandle, RelayServer};
+#[allow(deprecated)]
+use tendril_runtime::pairing_path_kind_for_provider;
 #[cfg(unix)]
 use tendril_runtime::providers::egress::{
     AddrPolicy, EgressAddrPolicy, HostResolver, SkipReason, with_addr_policy,
@@ -27,9 +30,11 @@ use tendril_runtime::{
     MAX_OUTER_FRAME_LEN, OverlayConfig, OverlayDialer, OverlayListener, OverlayMode,
     OverlayResolvedMode, PathDialer, PathListener, PathReader, PathStream, PathWriter,
     PreAuthConfig, PreAuthRateLimiter, RelayDialer, RelayListener, RuntimeError, SessionDriver,
-    SessionEvent, StateStore, dial_with_policy, drive_pair_responder,
-    drive_pair_responder_with_options, is_tailnet_ip, pairing_path_kind_for_provider,
-    recv_tendril_frame, select_overlay_mode, send_tendril_frame, split_path_stream_fallback,
+    SessionEvent, StateStore, V2ResponderState, dial_with_policy, drive_pair_initiator_with_floor,
+    drive_pair_responder, drive_pair_responder_with_options,
+    drive_v2_pake_pair_initiator_with_timeout, drive_v2_pake_pair_responder, is_tailnet_ip,
+    pairing_path_kind_for_peer, pairing_path_kind_for_stream, recv_tendril_frame,
+    select_overlay_mode, send_tendril_frame, split_path_stream_fallback,
 };
 #[cfg(unix)]
 use tendril_runtime::{OverlayHelperDialer, OverlayHelperListener};
@@ -2136,24 +2141,350 @@ impl PathStream for MockPeerIdEofStream {
 }
 
 #[test]
-fn pairing_path_kind_for_provider_maps_all_providers() {
+fn pairing_path_kind_for_peer_and_stream_classify_direct_ips() {
+    let pub_ip: IpAddr = "203.0.113.10".parse().expect("pub ipv4");
+    let pub_ip6: IpAddr = "2001:db8::1".parse().expect("pub ipv6");
+    let lan_ip: IpAddr = "192.168.1.5".parse().expect("lan ipv4");
+
     assert_eq!(
-        pairing_path_kind_for_provider(ProviderId::Local),
+        pairing_path_kind_for_peer(ProviderId::Local, None),
         PairingPathKind::Lan
     );
     assert_eq!(
-        pairing_path_kind_for_provider(ProviderId::Direct),
+        pairing_path_kind_for_peer(ProviderId::Local, Some(pub_ip)),
         PairingPathKind::Lan
     );
+
+    for lan_peer in [
+        "127.0.0.1",
+        "::1",
+        "::ffff:127.0.0.1",
+        "192.168.1.5",
+        "10.0.0.4",
+        "fc00::1",
+        "fd12::1",
+        "::ffff:192.168.1.5",
+    ] {
+        let ip: IpAddr = lan_peer.parse().expect("lan/loopback ip");
+        assert_eq!(
+            pairing_path_kind_for_peer(ProviderId::Direct, Some(ip)),
+            PairingPathKind::Lan,
+            "Direct from {lan_peer} must be Lan"
+        );
+        let stream = MockPeerStream {
+            provider: ProviderId::Direct,
+            ip: Some(ip),
+        };
+        assert_eq!(
+            pairing_path_kind_for_stream(&stream),
+            PairingPathKind::Lan,
+            "stream Direct from {lan_peer} must be Lan"
+        );
+    }
+
+    for remote_peer in [
+        "203.0.113.10",
+        "2001:db8::1",
+        "100.64.0.1",
+        "169.254.169.254",
+        "0.0.0.0",
+    ] {
+        let ip: IpAddr = remote_peer.parse().expect("non-lan ip");
+        assert_eq!(
+            pairing_path_kind_for_peer(ProviderId::Direct, Some(ip)),
+            PairingPathKind::Remote,
+            "Direct from {remote_peer} must fail to Remote"
+        );
+        let stream = MockPeerStream {
+            provider: ProviderId::Direct,
+            ip: Some(ip),
+        };
+        assert_eq!(
+            pairing_path_kind_for_stream(&stream),
+            PairingPathKind::Remote,
+            "stream Direct from {remote_peer} must fail to Remote"
+        );
+    }
+
+    assert_eq!(
+        pairing_path_kind_for_peer(ProviderId::Direct, None),
+        PairingPathKind::Remote
+    );
+    assert_eq!(
+        pairing_path_kind_for_stream(&MockPeerStream {
+            provider: ProviderId::Direct,
+            ip: None,
+        }),
+        PairingPathKind::Remote
+    );
+
     for provider in [
         ProviderId::Overlay,
         ProviderId::P2p,
         ProviderId::Relay,
         ProviderId::Broker,
     ] {
+        for peer_ip in [None, Some(lan_ip), Some(pub_ip), Some(pub_ip6)] {
+            assert_eq!(
+                pairing_path_kind_for_peer(provider, peer_ip),
+                PairingPathKind::Remote
+            );
+            assert_eq!(
+                pairing_path_kind_for_stream(&MockPeerStream {
+                    provider,
+                    ip: peer_ip,
+                }),
+                PairingPathKind::Remote
+            );
+        }
+    }
+
+    #[allow(deprecated)]
+    {
         assert_eq!(
-            pairing_path_kind_for_provider(provider),
+            pairing_path_kind_for_provider(ProviderId::Local),
+            PairingPathKind::Lan
+        );
+        assert_eq!(
+            pairing_path_kind_for_provider(ProviderId::Direct),
             PairingPathKind::Remote
+        );
+    }
+}
+
+struct MockPeerStream {
+    provider: ProviderId,
+    ip: Option<IpAddr>,
+}
+
+#[async_trait]
+impl PathStream for MockPeerStream {
+    fn provider_id(&self) -> ProviderId {
+        self.provider
+    }
+
+    fn peer_ip(&self) -> Option<IpAddr> {
+        self.ip
+    }
+
+    async fn send_chunk(&mut self, _bytes: &[u8]) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
+    async fn recv_chunk(&mut self, _buf: &mut [u8]) -> Result<usize, RuntimeError> {
+        Ok(0)
+    }
+
+    async fn close(&mut self) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
+    fn into_split(self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>) {
+        split_path_stream_fallback(self)
+    }
+}
+
+struct MockDuplexDirectStream {
+    ip: Option<IpAddr>,
+    io: tokio::io::DuplexStream,
+}
+
+#[async_trait]
+impl PathStream for MockDuplexDirectStream {
+    fn provider_id(&self) -> ProviderId {
+        ProviderId::Direct
+    }
+
+    fn peer_ip(&self) -> Option<IpAddr> {
+        self.ip
+    }
+
+    async fn send_chunk(&mut self, bytes: &[u8]) -> Result<(), RuntimeError> {
+        use tokio::io::AsyncWriteExt;
+        self.io.write_all(bytes).await?;
+        self.io.flush().await?;
+        Ok(())
+    }
+
+    async fn recv_chunk(&mut self, buf: &mut [u8]) -> Result<usize, RuntimeError> {
+        use tokio::io::AsyncReadExt;
+        Ok(self.io.read(buf).await?)
+    }
+
+    async fn close(&mut self) -> Result<(), RuntimeError> {
+        use tokio::io::AsyncWriteExt;
+        let _ = self.io.shutdown().await;
+        Ok(())
+    }
+
+    async fn shutdown_write(&mut self) -> Result<(), RuntimeError> {
+        use tokio::io::AsyncWriteExt;
+        let _ = self.io.shutdown().await;
+        Ok(())
+    }
+
+    fn into_split(self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>) {
+        split_path_stream_fallback(self)
+    }
+}
+
+#[tokio::test]
+async fn direct_responders_classify_peer_ip_for_v1_and_v2() {
+    let host = EndpointIdentity::from_keys(
+        StaticKeypair::from_scalar([0x71; 32]),
+        SigningKeypair::from_seed([0x72; 32]),
+    )
+    .with_host_id("direct-classify-host");
+
+    async fn run_v1(
+        host: &EndpointIdentity,
+        peer_ip: Option<IpAddr>,
+        code_kind: PairingCodeKind,
+    ) -> bool {
+        let mgr = Arc::new(Mutex::new(PairingManager::new(PairingConfig::default())));
+        let code = mgr
+            .lock()
+            .unwrap()
+            .issue_code(code_kind, 1_795_133_000)
+            .unwrap();
+        let roster = Mutex::new(Roster::new());
+        let (srv_io, cli_io) = tokio::io::duplex(64 * 1024);
+        let mut srv_stream = MockDuplexDirectStream {
+            ip: peer_ip,
+            io: srv_io,
+        };
+        let mut cli_stream = MockDuplexDirectStream {
+            ip: None,
+            io: cli_io,
+        };
+        let path_kind = pairing_path_kind_for_stream(&srv_stream);
+        let cli_id = EndpointIdentity::generate().unwrap();
+        let (srv_res, _cli_res) = tokio::join!(
+            drive_pair_responder(
+                &mut srv_stream,
+                host,
+                &mgr,
+                &roster,
+                path_kind,
+                1_795_133_000,
+                None,
+            ),
+            drive_pair_initiator_with_floor(
+                &mut cli_stream,
+                &cli_id,
+                "cli".to_owned(),
+                "test".to_owned(),
+                code,
+                None,
+                tendril_core::WIRE_VERSION,
+                DEFAULT_PRE_AUTH_TIMEOUT,
+            )
+        );
+        matches!(
+            srv_res,
+            Ok(ref d) if matches!(d.outcome, PairOutcome::ResponderPending { .. })
+        )
+    }
+
+    async fn run_v2(
+        host: &EndpointIdentity,
+        peer_ip: Option<IpAddr>,
+        code_kind: PairingCodeKind,
+    ) -> bool {
+        let mgr = Arc::new(Mutex::new(PairingManager::new(PairingConfig::default())));
+        let code = mgr
+            .lock()
+            .unwrap()
+            .issue_code(code_kind, 1_795_133_000)
+            .unwrap();
+        let roster = Mutex::new(Roster::new());
+        let v2_state = V2ResponderState::new();
+        let (srv_io, cli_io) = tokio::io::duplex(64 * 1024);
+        let mut srv_stream = MockDuplexDirectStream {
+            ip: peer_ip,
+            io: srv_io,
+        };
+        let mut cli_stream = MockDuplexDirectStream {
+            ip: None,
+            io: cli_io,
+        };
+        let path_kind = pairing_path_kind_for_stream(&srv_stream);
+        let cli_id = EndpointIdentity::generate().unwrap();
+        let (srv_res, _cli_res) = tokio::join!(
+            drive_v2_pake_pair_responder(
+                &mut srv_stream,
+                host,
+                &mgr,
+                &roster,
+                path_kind,
+                1_795_133_000,
+                &v2_state,
+                None,
+            ),
+            drive_v2_pake_pair_initiator_with_timeout(
+                &mut cli_stream,
+                &cli_id,
+                "cli".to_owned(),
+                "test".to_owned(),
+                code,
+                None,
+                DEFAULT_PRE_AUTH_TIMEOUT,
+            )
+        );
+        matches!(
+            srv_res,
+            Ok(ref d) if matches!(d.outcome, V2PairOutcome::ResponderPending { .. })
+        )
+    }
+
+    let pub_ip: IpAddr = "203.0.113.10".parse().unwrap();
+    let lan_ip: IpAddr = "192.168.1.20".parse().unwrap();
+    let loopback_ip: IpAddr = "127.0.0.1".parse().unwrap();
+
+    for (
+        ver,
+        accepted_pub_lan,
+        accepted_none_lan,
+        accepted_lan_lan,
+        accepted_loopback_lan,
+        accepted_pub_remote,
+    ) in [
+        (
+            "v1",
+            run_v1(&host, Some(pub_ip), PairingCodeKind::Lan2Group).await,
+            run_v1(&host, None, PairingCodeKind::Lan2Group).await,
+            run_v1(&host, Some(lan_ip), PairingCodeKind::Lan2Group).await,
+            run_v1(&host, Some(loopback_ip), PairingCodeKind::Lan2Group).await,
+            run_v1(&host, Some(pub_ip), PairingCodeKind::Remote3Group).await,
+        ),
+        (
+            "v2",
+            run_v2(&host, Some(pub_ip), PairingCodeKind::Lan2Group).await,
+            run_v2(&host, None, PairingCodeKind::Lan2Group).await,
+            run_v2(&host, Some(lan_ip), PairingCodeKind::Lan2Group).await,
+            run_v2(&host, Some(loopback_ip), PairingCodeKind::Lan2Group).await,
+            run_v2(&host, Some(pub_ip), PairingCodeKind::Remote3Group).await,
+        ),
+    ] {
+        assert!(
+            !accepted_pub_lan,
+            "{ver}: public direct peer must not pair with LAN code"
+        );
+        assert!(
+            !accepted_none_lan,
+            "{ver}: unknown direct peer must not pair with LAN code"
+        );
+        assert!(
+            accepted_lan_lan,
+            "{ver}: LAN direct peer should pair with LAN code"
+        );
+        assert!(
+            accepted_loopback_lan,
+            "{ver}: loopback direct peer should pair with LAN code"
+        );
+        assert!(
+            accepted_pub_remote,
+            "{ver}: public direct peer should pair with Remote code"
         );
     }
 }

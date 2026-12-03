@@ -66,7 +66,7 @@ use tendril_runtime::{
     drive_v2_pake_pair_responder_with_options, drive_v2_pake_pair_responder_with_store,
     group_add_member, group_create, group_ingest_manifest, group_remove_member,
     handle_session_group_frame, lookup_v2_mailbox_secret_for_pair,
-    lookup_v2_mailbox_secret_for_target, pairing_path_kind_for_provider, pinned_pairing_floor,
+    lookup_v2_mailbox_secret_for_target, pairing_path_kind_for_stream, pinned_pairing_floor,
     recv_routed, serialize_identity_json, verify_epoch_wake_tag_window,
 };
 #[cfg(feature = "p2p-iroh")]
@@ -3560,7 +3560,7 @@ pub unsafe extern "C" fn tendril_endpoint_pair_accept(
                 }
             };
 
-            let path_kind = pairing_path_kind_for_provider(stream.provider_id());
+            let path_kind = pairing_path_kind_for_stream(stream.as_ref());
             if let Some(ref store) = ep.store {
                 ep.held_revocations()
                     .commit()
@@ -5433,7 +5433,7 @@ pub unsafe extern "C" fn tendril_endpoint_pair_v2_accept(
                 }
             };
             accepted.set(true);
-            let path_kind = pairing_path_kind_for_provider(stream.provider_id());
+            let path_kind = pairing_path_kind_for_stream(stream.as_ref());
             if let Some(ref store) = ep.store {
                 ep.held_revocations()
                     .commit()
@@ -10588,5 +10588,210 @@ mod roster_lookup_tests {
         assert_eq!(revoke_error_code(&err), TENDRIL_ERR_PROTOCOL);
         let err = roster.revoke_peer("nobody").unwrap_err();
         assert_eq!(revoke_error_code(&err), TENDRIL_ERR_NOT_FOUND);
+    }
+}
+
+#[cfg(test)]
+mod direct_pair_classification_tests {
+    use super::*;
+    use std::net::IpAddr;
+    use std::thread;
+    use tendril_runtime::{
+        PathReader, PathWriter, drive_pair_initiator_with_floor, split_path_stream_fallback,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct MockDirectStream {
+        peer_ip: Option<IpAddr>,
+        io: tokio::io::DuplexStream,
+    }
+
+    #[async_trait::async_trait]
+    impl PathStream for MockDirectStream {
+        fn provider_id(&self) -> ProviderId {
+            ProviderId::Direct
+        }
+
+        fn peer_ip(&self) -> Option<IpAddr> {
+            self.peer_ip
+        }
+
+        async fn send_chunk(&mut self, bytes: &[u8]) -> Result<(), RuntimeError> {
+            self.io.write_all(bytes).await?;
+            self.io.flush().await?;
+            Ok(())
+        }
+
+        async fn recv_chunk(&mut self, buf: &mut [u8]) -> Result<usize, RuntimeError> {
+            Ok(self.io.read(buf).await?)
+        }
+
+        async fn close(&mut self) -> Result<(), RuntimeError> {
+            let _ = self.io.shutdown().await;
+            Ok(())
+        }
+
+        async fn shutdown_write(&mut self) -> Result<(), RuntimeError> {
+            let _ = self.io.shutdown().await;
+            Ok(())
+        }
+
+        fn into_split(self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>) {
+            split_path_stream_fallback(self)
+        }
+    }
+
+    struct ChannelListener {
+        rx: tokio::sync::mpsc::Receiver<Box<dyn PathStream>>,
+    }
+
+    #[async_trait::async_trait]
+    impl PathListener for ChannelListener {
+        async fn accept(&mut self) -> Result<Box<dyn PathStream>, RuntimeError> {
+            self.rx.recv().await.ok_or(RuntimeError::Closed)
+        }
+
+        fn local_endpoint(&self) -> String {
+            "direct:mock".to_owned()
+        }
+    }
+
+    fn cs(s: &str) -> CString {
+        CString::new(s).expect("no interior NUL")
+    }
+
+    fn take_str(p: *mut c_char) -> String {
+        assert!(!p.is_null());
+        let s = unsafe { CStr::from_ptr(p) }.to_str().unwrap().to_owned();
+        unsafe { tendril_string_free(p) };
+        s
+    }
+
+    fn last_err() -> String {
+        LAST_ERROR.with(|c| c.borrow().0.clone())
+    }
+
+    fn make_ep(dir: &std::path::Path, host_id: &str) -> *mut TendrilEndpoint {
+        let d = cs(dir.to_str().unwrap());
+        let h = cs(host_id);
+        let ep = unsafe { tendril_endpoint_new(d.as_ptr(), h.as_ptr()) };
+        assert!(!ep.is_null(), "{}", last_err());
+        ep
+    }
+
+    fn issue_code(ep: *mut TendrilEndpoint, kind: &str) -> String {
+        let kind_c = cs(kind);
+        let mut out: *mut c_char = ptr::null_mut();
+        let rc = unsafe { tendril_endpoint_issue_code(ep, kind_c.as_ptr(), &raw mut out) };
+        assert_eq!(rc, TENDRIL_OK, "{}", last_err());
+        take_str(out)
+    }
+
+    #[test]
+    fn direct_pair_accept_classifies_peer_ip_for_v1_and_v2() {
+        struct EpGuard(*mut TendrilEndpoint);
+        impl Drop for EpGuard {
+            fn drop(&mut self) {
+                unsafe { tendril_endpoint_free(self.0) };
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ep_guard = EpGuard(make_ep(tmp.path(), "ffi-direct-classify"));
+        let ep = ep_guard.0;
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        unsafe { &*ep }.spawn_listener(Box::new(ChannelListener { rx }));
+
+        let run_case = |v2: bool, peer_ip: Option<IpAddr>, code_kind: &str| -> i32 {
+            let code = issue_code(ep, code_kind);
+            let (srv_io, cli_io) = tokio::io::duplex(64 * 1024);
+            let srv_stream: Box<dyn PathStream> = Box::new(MockDirectStream {
+                peer_ip,
+                io: srv_io,
+            });
+            let mut cli_stream = MockDirectStream {
+                peer_ip: None,
+                io: cli_io,
+            };
+            let ep_addr = ep as usize;
+            let acc_thr = thread::spawn(move || {
+                let mut out: *mut c_char = ptr::null_mut();
+                let rc = unsafe {
+                    if v2 {
+                        tendril_endpoint_pair_v2_accept(
+                            ep_addr as *mut TendrilEndpoint,
+                            5_000,
+                            &raw mut out,
+                        )
+                    } else {
+                        tendril_endpoint_pair_accept(
+                            ep_addr as *mut TendrilEndpoint,
+                            5_000,
+                            &raw mut out,
+                        )
+                    }
+                };
+                if !out.is_null() {
+                    let _ = take_str(out);
+                }
+                rc
+            });
+            let rt = Arc::clone(&unsafe { &*ep }.rt);
+            let tx_c = tx.clone();
+            rt.block_on(async move {
+                tx_c.send(srv_stream).await.unwrap();
+                let cli_id = EndpointIdentity::generate().unwrap();
+                if v2 {
+                    let _ = drive_v2_pake_pair_initiator_with_timeout(
+                        &mut cli_stream,
+                        &cli_id,
+                        "cli".to_owned(),
+                        "ffi-test".to_owned(),
+                        code,
+                        None,
+                        Duration::from_secs(5),
+                    )
+                    .await;
+                } else {
+                    let _ = drive_pair_initiator_with_floor(
+                        &mut cli_stream,
+                        &cli_id,
+                        "cli".to_owned(),
+                        "ffi-test".to_owned(),
+                        code,
+                        None,
+                        tendril_core::WIRE_VERSION,
+                        Duration::from_secs(5),
+                    )
+                    .await;
+                }
+            });
+            acc_thr.join().unwrap()
+        };
+
+        let public_ip: IpAddr = "203.0.113.10".parse().unwrap();
+        let lan_ip: IpAddr = "192.168.1.20".parse().unwrap();
+
+        for v2 in [false, true] {
+            let rc_pub = run_case(v2, Some(public_ip), "lan");
+            assert_eq!(
+                rc_pub, TENDRIL_ERR_PROTOCOL,
+                "v2={v2}: public direct peer must not pair with LAN code"
+            );
+            let rc_unknown = run_case(v2, None, "lan");
+            assert_eq!(
+                rc_unknown, TENDRIL_ERR_PROTOCOL,
+                "v2={v2}: unknown direct peer IP must fail closed for LAN code"
+            );
+            let rc_lan = run_case(v2, Some(lan_ip), "lan");
+            assert_eq!(
+                rc_lan, TENDRIL_OK,
+                "v2={v2}: LAN direct peer should pair with LAN code"
+            );
+            let rc_pub_remote = run_case(v2, Some(public_ip), "remote");
+            assert_eq!(
+                rc_pub_remote, TENDRIL_OK,
+                "v2={v2}: public direct peer should pair with Remote code"
+            );
+        }
     }
 }

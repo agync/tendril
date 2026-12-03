@@ -15,8 +15,7 @@ use tendril_core::grants::{Grant, canonical_json};
 use tendril_core::identity::{EndpointIdentity, SigningKeyPin};
 use tendril_core::pairing::{
     EnrollmentPolicy, PairAction, PairOutcome, PairingCodeKind, PairingConfig, PairingInitiator,
-    PairingManager, PairingPathKind, PinnedHost,
-    mint_enrollment_token as core_mint_enrollment_token,
+    PairingManager, PinnedHost, mint_enrollment_token as core_mint_enrollment_token,
 };
 use tendril_core::policy::ProviderId;
 use tendril_core::relay_auth::{RelayAuthRole, RelayAuthSecret, RelayTicket};
@@ -34,8 +33,9 @@ use tendril_runtime::{
     WebRtcUpgradeEndpoint, WebRtcUpgradeHandle, WtDialer, WtListener, active_v2_mailbox_secrets,
     build_wake_provider, drive_pair_responder_with_policy, drive_v2_pake_pair_initiator,
     drive_v2_pake_pair_responder, lookup_v2_mailbox_secret_for_pair,
-    lookup_v2_mailbox_secret_for_target, parse_p2p_relay_mode, parse_p2p_relay_modes, peek_exact,
-    pinned_pairing_floor, probe_p2p_v2_endpoint, wake_and_connect_v2_session,
+    lookup_v2_mailbox_secret_for_target, pairing_path_kind_for_stream, parse_p2p_relay_mode,
+    parse_p2p_relay_modes, peek_exact, pinned_pairing_floor, probe_p2p_v2_endpoint,
+    wake_and_connect_v2_session,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -1400,11 +1400,7 @@ async fn dispatch_cmd(state: &mut PeerState, cmd: PeerCmd) -> (serde_json::Value
                     return (err_json(e), false);
                 }
                 let mut wrapped = PrefixedPathStream::new(stream, peeked);
-                let path_kind = if wrapped.provider_id() == ProviderId::Relay {
-                    PairingPathKind::Remote
-                } else {
-                    PairingPathKind::Lan
-                };
+                let path_kind = pairing_path_kind_for_stream(&wrapped);
                 let policy = if state.self_m2m_enabled
                     || state
                         .roster
@@ -1634,11 +1630,7 @@ async fn dispatch_cmd(state: &mut PeerState, cmd: PeerCmd) -> (serde_json::Value
                 return (err_json(e), false);
             }
             let mut wrapped = PrefixedPathStream::new(stream, peeked);
-            let path_kind = if wrapped.provider_id() == ProviderId::Relay {
-                PairingPathKind::Remote
-            } else {
-                PairingPathKind::Lan
-            };
+            let path_kind = pairing_path_kind_for_stream(&wrapped);
             let mgr_arc = Arc::new(StdMutex::new(std::mem::replace(
                 &mut state.pair_mgr,
                 PairingManager::new(PairingConfig::default()),

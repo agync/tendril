@@ -21,14 +21,13 @@ use tendril_core::identity::SigningKeyPin;
 use tendril_core::meeting::MeetingCode;
 use tendril_core::pairing::{
     DEFAULT_ENROLLMENT_TTL_SECS, EnrollmentPolicy, IssueOptions, PairOutcome, PairingCodeKind,
-    PairingConfig, PairingManager, PairingPathKind, PairingUri, PersistOpts, PinnedHost,
-    RoutePolicy, mint_enrollment_token,
+    PairingConfig, PairingManager, PairingUri, PersistOpts, PinnedHost, RoutePolicy,
+    mint_enrollment_token,
 };
 use tendril_core::policy::ProviderId;
 use tendril_core::relay_auth::{RelayAuthRole, RelayAuthSecret, RelayTicket, origin_allowed};
 use tendril_core::roster::{AnchorState, PeerState, Roster, RouteSource, StoredRoute};
 use tendril_core::v2::{V2PairOutcome, canonical_relay_host};
-use tendril_runtime::providers::egress::{DestClass, classify_destination};
 use tendril_runtime::providers::hints::{
     HintDialerConfig, HintDialers, RouteApplyOpts, apply_signed_route_uri, clear_peer_routes,
     peer_routes, set_peer_routes,
@@ -51,8 +50,9 @@ use tendril_runtime::{
     default_p2p_listener_port_mapping, dial_endpoint_with_auth as runtime_dial_endpoint_with_auth,
     drive_m2m_enroll_initiator_with_routes, drive_pair_initiator_with_policy,
     drive_pair_responder_with_store, drive_v2_pair_initiator_with_policy,
-    drive_v2_pake_pair_responder_with_store, pair_meeting, parse_p2p_bind_addrs,
-    parse_p2p_relay_mode, parse_p2p_relay_modes, probe_p2p_v2_endpoint, recv_routed,
+    drive_v2_pake_pair_responder_with_store, pair_meeting, pairing_path_kind_for_stream,
+    parse_p2p_bind_addrs, parse_p2p_relay_mode, parse_p2p_relay_modes, probe_p2p_v2_endpoint,
+    recv_routed,
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use zeroize::{Zeroize, Zeroizing};
@@ -1620,25 +1620,6 @@ where
     })
 }
 
-fn responder_path_kind(stream: &dyn PathStream) -> PairingPathKind {
-    match stream.provider_id() {
-        ProviderId::Local => PairingPathKind::Lan,
-        ProviderId::Direct => {
-            if stream.peer_ip().is_some_and(|ip| {
-                matches!(
-                    classify_destination(ip),
-                    DestClass::Loopback | DestClass::Lan
-                )
-            }) {
-                PairingPathKind::Lan
-            } else {
-                PairingPathKind::Remote
-            }
-        }
-        _ => PairingPathKind::Remote,
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn handle_v1_pair(
     mut stream: Box<dyn PathStream>,
@@ -1652,7 +1633,7 @@ async fn handle_v1_pair(
     redact_logs: bool,
 ) {
     let now = now_unix();
-    let path_kind = responder_path_kind(stream.as_ref());
+    let path_kind = pairing_path_kind_for_stream(stream.as_ref());
     let policy = if allow_enroll {
         EnrollmentPolicy::enabled_default()
     } else {
@@ -1731,7 +1712,7 @@ async fn handle_v2_pair(
     rate_limiter: PreAuthRateLimiter,
 ) {
     let now = now_unix();
-    let path_kind = responder_path_kind(stream.as_ref());
+    let path_kind = pairing_path_kind_for_stream(stream.as_ref());
     match drive_v2_pake_pair_responder_with_store(
         stream.as_mut(),
         &identity,

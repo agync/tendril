@@ -24,7 +24,7 @@ use tendril_runtime::{
     PrefixedPathStream, RelayListener, RosterAccess, RuntimeError, V2ResponderState,
     drive_pair_initiator_with_policy, drive_pair_responder, drive_v2_pair_initiator_with_policy,
     drive_v2_pake_pair_initiator_with_timeout, drive_v2_pake_pair_responder,
-    initiator_argon2_available, initiator_argon2_peak, pairing_path_kind_for_provider, peek_exact,
+    initiator_argon2_available, initiator_argon2_peak, pairing_path_kind_for_stream, peek_exact,
     split_path_stream_fallback,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -117,7 +117,7 @@ impl Host {
                     tokio::time::sleep(host.delay).await;
                     let mut stream: Box<dyn PathStream> =
                         Box::new(PrefixedPathStream::new(stream, prefix));
-                    let kind = pairing_path_kind_for_provider(stream.provider_id());
+                    let kind = pairing_path_kind_for_stream(stream.as_ref());
                     match host.wire {
                         Wire::V1 => {
                             let _ = drive_pair_responder(
