@@ -1,3 +1,9 @@
 # December 2026
 
 Entries from December 2026.
+
+- [Classify direct pairing streams by peer IP across runtime and SDK responders](03-classify-direct-pairing-streams-by-peer.md)
+- [Make CLI roster initialization atomic under one exclusive lock](03-make-cli-roster-initialization-atomic-under.md)
+- [Add crash-safe two-phase sealed state rekeying for key rotation](03-add-crash-safe-two-phase-sealed.md)
+- [Clarify v2 secret storage custody for headless CLI deployments](03-clarify-v2-secret-storage-custody-for.md)
+- [Add --pairing-out for 0o600 pairing delivery with --redact-logs](03-add-pairing-out-for-0o600-pairing.md)

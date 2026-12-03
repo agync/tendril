@@ -347,6 +347,9 @@ enum Command {
         webrtc_upgrade: Option<SocketAddr>,
         #[arg(long, value_enum)]
         issue_code: Option<PairKindArg>,
+        /// Write the issued pairing code and URI as JSON to a private `0o600` file (requires `--issue-code`).
+        #[arg(long, value_name = "PATH", requires = "issue_code")]
+        pairing_out: Option<PathBuf>,
         /// Extra route to advertise in pairing URIs and route sets (repeatable).
         #[arg(long = "advertise-endpoint", value_name = "HINT")]
         advertise_endpoints: Vec<String>,
@@ -2883,6 +2886,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             webtransport,
             webrtc_upgrade,
             issue_code,
+            pairing_out,
             advertise_endpoints,
             no_route_signature,
             allow_enroll,
@@ -3171,6 +3175,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Err(err) => tracing::warn!(error = %err, "route publication failed"),
                 }
             }
+            if let (Some(out_path), Some(i)) = (pairing_out.as_deref(), issued.as_ref()) {
+                #[derive(serde::Serialize)]
+                struct PairingOutPayload<'a> {
+                    host_id: &'a str,
+                    device_id: &'a str,
+                    pairing_code: &'a str,
+                    pairing_uri: &'a str,
+                    advertised_endpoints: &'a Option<Vec<String>>,
+                    uri_len: usize,
+                    qr_version_m: u8,
+                    route_seq: Option<u64>,
+                }
+                let mut payload = Zeroizing::new(serde_json::to_string(&PairingOutPayload {
+                    host_id: identity.host_id(),
+                    device_id: &identity.device_id(),
+                    pairing_code: i.parsed.code.as_str(),
+                    pairing_uri: &i.uri,
+                    advertised_endpoints: &advertised,
+                    uri_len: i.uri_len,
+                    qr_version_m: i.qr_version_m,
+                    route_seq,
+                })?);
+                payload.push('\n');
+                if let Err(err) = write_private_token_file(out_path, &payload) {
+                    if let Some(mut i) = issued {
+                        i.parsed.code.zeroize();
+                        i.uri.zeroize();
+                    }
+                    return Err(err);
+                }
+            }
             let announcer_timer = announcer.spawn(None);
 
             let shown = |v: &str| -> String {
@@ -3212,6 +3247,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             drop(pairing_uri);
             drop(pairing_code);
             if let Some(mut i) = issued {
+                i.parsed.code.zeroize();
                 i.uri.zeroize();
             }
 

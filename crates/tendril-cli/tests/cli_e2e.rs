@@ -4610,3 +4610,130 @@ fn cli_init_repeat_preserves_roster_inode_and_revocation() {
     );
     assert_eq!(std::fs::read(&roster_path).unwrap(), b"{not-json");
 }
+
+#[test]
+fn cli_serve_redact_logs_with_pairing_out_delivers_code_and_pairs_v1_and_v2() {
+    for wire_v2 in [false, true] {
+        let host_dir = tempfile::tempdir().unwrap();
+        let client_dir = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let pairing_out = out_dir.path().join("pairing.json");
+
+        let mut cmd = std::process::Command::new(tendril_bin());
+        cmd.arg("--state-dir")
+            .arg(host_dir.path())
+            .args([
+                "serve",
+                "--listen",
+                "127.0.0.1:0",
+                "--issue-code",
+                "lan",
+                "--redact-logs",
+                "--pairing-out",
+            ])
+            .arg(&pairing_out);
+        if wire_v2 {
+            cmd.arg("--wire-v2");
+        }
+        let mut child = KillOnDrop(
+            cmd.stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn serve"),
+        );
+        let mut stdout = BufReader::new(child.0.stdout.take().expect("serve stdout"));
+        let listening = read_json_line(&mut stdout);
+        assert_eq!(listening["event"], "listening");
+        assert_eq!(listening["pairing_code"], "<redacted>");
+        assert_eq!(listening["pairing_uri"], "<redacted>");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&pairing_out)
+                .expect("pairing-out written before listening")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "pairing-out must be 0o600");
+        }
+
+        let delivered: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&pairing_out).expect("read pairing-out before listening"),
+        )
+        .expect("pairing-out valid json");
+        assert_eq!(delivered["host_id"], listening["host_id"]);
+        assert_eq!(delivered["device_id"], listening["device_id"]);
+        assert_eq!(
+            delivered["advertised_endpoints"],
+            listening["advertised_endpoints"]
+        );
+        assert_eq!(delivered["uri_len"], listening["uri_len"]);
+        assert_eq!(delivered["qr_version_m"], listening["qr_version_m"]);
+        assert_eq!(delivered["route_seq"], listening["route_seq"]);
+
+        let code = delivered["pairing_code"].as_str().expect("pairing_code");
+        assert!(!code.is_empty() && code != "<redacted>", "{delivered}");
+        let uri = delivered["pairing_uri"].as_str().expect("pairing_uri");
+        assert!(uri.starts_with("tendril://pair?"), "{delivered}");
+
+        let mut pair_args = vec!["pair", "--pairing-uri", uri];
+        if wire_v2 {
+            pair_args.push("--wire-v2");
+        }
+        let paired = run_tendril(client_dir.path(), &pair_args);
+        assert!(
+            paired.status.success(),
+            "wire_v2={wire_v2}: pair failed: {}",
+            String::from_utf8_lossy(&paired.stderr)
+        );
+        assert_eq!(read_json_line(&mut stdout)["event"], "paired");
+    }
+}
+
+#[test]
+fn cli_serve_pairing_out_rejects_symlink_and_requires_issue_code() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing_path = tmp.path().join("pairing.json");
+    let missing = run_tendril(
+        tmp.path(),
+        &[
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--pairing-out",
+            missing_path.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !missing.status.success(),
+        "--pairing-out without --issue-code must fail"
+    );
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("--issue-code"), "{stderr}");
+    assert!(!missing_path.exists());
+
+    #[cfg(unix)]
+    {
+        let target = tmp.path().join("victim.txt");
+        std::fs::write(&target, b"untouched").unwrap();
+        let link = tmp.path().join("link.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let sym = run_tendril(
+            tmp.path(),
+            &[
+                "serve",
+                "--listen",
+                "127.0.0.1:0",
+                "--issue-code",
+                "lan",
+                "--pairing-out",
+                link.to_str().unwrap(),
+            ],
+        );
+        assert!(!sym.status.success(), "--pairing-out must refuse symlinks");
+        let sym_stderr = String::from_utf8_lossy(&sym.stderr);
+        assert!(sym_stderr.contains("symlink"), "{sym_stderr}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+    }
+}
