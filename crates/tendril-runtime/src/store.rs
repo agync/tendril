@@ -85,7 +85,16 @@ const GROUPS_FILE: &str = "groups.json";
 const GROUPS_LOCK_FILE: &str = ".groups.lock";
 const SEALED_ROSTER_FILE: &str = "rt-roster.sealed";
 const SEALED_GROUPS_FILE: &str = "rt-groups.sealed";
+const SEALED_REKEY_FILE: &str = "rt-rekey.sealed";
 const EXTERNAL_MLDSA65_CUSTODY: &str = "external_mldsa65";
+
+fn path_present(path: &Path) -> Result<bool, RuntimeError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(RuntimeError::Io(err)),
+    }
+}
 
 /// Snapshot metadata identifying the on-disk state of `roster.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,10 +302,15 @@ impl StateStore {
     ) -> Result<Self, RuntimeError> {
         let dir = dir.as_ref().to_path_buf();
         create_durable_dir(&dir)?;
+        Self::init_sealed_store(dir, identity)
+    }
+
+    fn init_sealed_store(dir: PathBuf, identity: &EndpointIdentity) -> Result<Self, RuntimeError> {
         let store = Self {
             dir,
             codec: Codec::Sealed(Arc::new(StateKey::derive(identity.static_key()))),
         };
+        store.recover_sealed_rekey_if_present()?;
         store.load_roster()?;
         store.load_group_book()?;
         Ok(store)
@@ -313,13 +327,7 @@ impl StateStore {
         let dir = dir.as_ref().to_path_buf();
         if Self::sealed_state_exists(&dir)? {
             crate::providers::create_private_dir_0700(&dir)?;
-            let store = Self {
-                dir,
-                codec: Codec::Sealed(Arc::new(StateKey::derive(identity.static_key()))),
-            };
-            store.load_roster()?;
-            store.load_group_book()?;
-            return Ok(store);
+            return Self::init_sealed_store(dir, identity);
         }
         Self::open_sealed(dir, identity)
     }
@@ -327,11 +335,9 @@ impl StateStore {
     /// Reports whether `dir` already holds sealed runtime state.
     pub fn sealed_state_exists(dir: impl AsRef<Path>) -> Result<bool, RuntimeError> {
         let dir = dir.as_ref();
-        for name in [SEALED_ROSTER_FILE, SEALED_GROUPS_FILE] {
-            match fs::symlink_metadata(dir.join(name)) {
-                Ok(_) => return Ok(true),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(RuntimeError::Io(err)),
+        for name in [SEALED_ROSTER_FILE, SEALED_GROUPS_FILE, SEALED_REKEY_FILE] {
+            if path_present(&dir.join(name))? {
+                return Ok(true);
             }
         }
         Ok(false)
@@ -345,7 +351,8 @@ impl StateStore {
 
     /// Persists `roster` only when neither the roster nor the group book file exists yet, so a
     /// legacy seed never lands in a store that is already initialized. Holds the exclusive roster
-    /// lock, then the shared groups lock (the only place both are held). Returns whether it wrote.
+    /// lock, then the shared groups lock (sharing the `.roster.lock` then `.groups.lock` order with
+    /// sealed rekeying). Returns whether it wrote.
     pub fn seed_roster_if_absent(&self, roster: &Roster) -> Result<bool, RuntimeError> {
         self.seed_roster_if_absent_with(|| Ok(roster))
     }
@@ -432,6 +439,142 @@ impl StateStore {
         match self.codec {
             Codec::Plain => self.dir.join(GROUPS_FILE),
             Codec::Sealed(_) => self.dir.join(SEALED_GROUPS_FILE),
+        }
+    }
+
+    fn rekey_path(&self) -> PathBuf {
+        self.dir.join(SEALED_REKEY_FILE)
+    }
+
+    /// Rotates a sealed store's identity key cleanly under exclusive `.roster.lock` + `.groups.lock`:
+    /// writes `rt-rekey.sealed` encrypted under `new_identity`, invokes `persist_new_identity`
+    /// while the journal is durable (removing the journal if persistence returns an error), and
+    /// then re-seals existing `rt-roster.sealed` and `rt-groups.sealed` files before removing the
+    /// journal.
+    pub fn rekey_sealed_with<F>(
+        &self,
+        new_identity: &EndpointIdentity,
+        persist_new_identity: F,
+    ) -> Result<Self, RuntimeError>
+    where
+        F: FnOnce() -> Result<(), RuntimeError>,
+    {
+        if !matches!(self.codec, Codec::Sealed(_)) {
+            return Err(RuntimeError::Storage(
+                "rekey_sealed_with requires a sealed store".to_owned(),
+            ));
+        }
+
+        let _roster_lock = self.lock_roster_file(true)?;
+        let _groups_lock = self.lock_groups_file(true)?;
+
+        let rekey_path = self.rekey_path();
+        if path_present(&rekey_path)? {
+            return Err(RuntimeError::Storage(
+                "interrupted sealed rekey already pending; reopen store to recover".to_owned(),
+            ));
+        }
+
+        let roster = if path_present(&self.roster_path())? {
+            Some(self.load_roster_unlocked()?)
+        } else {
+            None
+        };
+        let groups = if path_present(&self.groups_path())? {
+            Some(self.load_group_book_unlocked()?)
+        } else {
+            None
+        };
+
+        let new_key = Arc::new(StateKey::derive(new_identity.static_key()));
+        let new_store = Self {
+            dir: self.dir.clone(),
+            codec: Codec::Sealed(Arc::clone(&new_key)),
+        };
+
+        if roster.is_none() && groups.is_none() {
+            persist_new_identity()?;
+            return Ok(new_store);
+        }
+
+        let journal = sealed::RekeyJournal { roster, groups };
+        let sealed_journal = Zeroizing::new(sealed::seal(&new_key, StateKind::Rekey, &journal)?);
+        self.atomic_write_0600(&rekey_path, &sealed_journal)?;
+
+        if let Err(err) = persist_new_identity() {
+            let _ = fs::remove_file(&rekey_path);
+            let _ = sync_dir(&self.dir);
+            return Err(err);
+        }
+
+        new_store.apply_sealed_rekey_unlocked(&journal)?;
+        Ok(new_store)
+    }
+
+    fn apply_sealed_rekey_unlocked(
+        &self,
+        journal: &sealed::RekeyJournal,
+    ) -> Result<(), RuntimeError> {
+        if let Some(roster) = &journal.roster {
+            fault::inject(fault::Step::RekeyApplyRoster)?;
+            self.save_roster_unlocked(roster)?;
+        }
+        if let Some(groups) = &journal.groups {
+            fault::inject(fault::Step::RekeyApplyGroups)?;
+            self.save_group_book_unlocked(groups)?;
+        }
+        fault::inject(fault::Step::RekeyRemoveJournal)?;
+        let rekey_path = self.rekey_path();
+        match fs::remove_file(&rekey_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(RuntimeError::Io(err)),
+        }
+        sync_dir(&self.dir)
+            .map_err(|err| RuntimeError::Storage(format!("state commit not durable: {err}")))?;
+        Ok(())
+    }
+
+    fn recover_sealed_rekey_if_present(&self) -> Result<(), RuntimeError> {
+        let Codec::Sealed(ref key) = self.codec else {
+            return Ok(());
+        };
+        let rekey_path = self.rekey_path();
+        if !path_present(&rekey_path)? {
+            return Ok(());
+        }
+
+        let _roster_lock = self.lock_roster_file(true)?;
+        let _groups_lock = self.lock_groups_file(true)?;
+        if !path_present(&rekey_path)? {
+            return Ok(());
+        }
+
+        verify_private_file_0600(&rekey_path)?;
+        match sealed::try_load_rekey(key, &rekey_path) {
+            Ok(journal) => self.apply_sealed_rekey_unlocked(&journal),
+            Err(sealed::SealedDecodeError::Fatal(err)) => Err(err),
+            Err(sealed::SealedDecodeError::AuthFailed(auth_err)) => {
+                // If persist_new_identity crashed before phase 2 rewrote any state file, opening
+                // with the intact old identity validates all present files cleanly and removes the
+                // orphaned journal. Otherwise fail closed without deleting the journal.
+                let roster_exists = path_present(&self.roster_path())?;
+                let groups_exists = path_present(&self.groups_path())?;
+                if !roster_exists && !groups_exists {
+                    return Err(auth_err);
+                }
+                if roster_exists && self.load_roster_unlocked().is_err() {
+                    return Err(auth_err);
+                }
+                if groups_exists && self.load_group_book_unlocked().is_err() {
+                    return Err(auth_err);
+                }
+                fs::remove_file(&rekey_path)?;
+                sync_dir(&self.dir).map_err(|err| {
+                    RuntimeError::Storage(format!("state commit not durable: {err}"))
+                })?;
+                Ok(())
+            }
         }
     }
 
@@ -906,6 +1049,9 @@ mod fault {
         WriteTemp,
         Rename,
         SyncDir,
+        RekeyApplyRoster,
+        RekeyApplyGroups,
+        RekeyRemoveJournal,
     }
 
     #[cfg(test)]

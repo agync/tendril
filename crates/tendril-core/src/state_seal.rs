@@ -31,6 +31,8 @@ pub enum StateKind {
     Roster,
     /// Group book.
     Groups,
+    /// Pending key-rotation journal holding both states under the next key.
+    Rekey,
 }
 
 impl StateKind {
@@ -40,6 +42,7 @@ impl StateKind {
         match self {
             Self::Roster => 0x01,
             Self::Groups => 0x02,
+            Self::Rekey => 0x03,
         }
     }
 
@@ -49,6 +52,7 @@ impl StateKind {
         match self {
             Self::Roster => "roster",
             Self::Groups => "groups",
+            Self::Rekey => "rekey",
         }
     }
 }
@@ -206,5 +210,14 @@ mod tests {
         let b = seal_state(&key, StateKind::Roster, b"x").unwrap();
         assert_ne!(a[1..25], b[1..25], "nonces must be fresh");
         assert!(!format!("{key:?}").contains("17"));
+
+        let rekey = seal_state(&key, StateKind::Rekey, b"{\"roster\":null}").unwrap();
+        assert_eq!(
+            &*open_state(&key, StateKind::Rekey, &rekey).unwrap(),
+            b"{\"roster\":null}"
+        );
+        assert_cannot_open(open_state(&key, StateKind::Roster, &rekey));
+        assert_cannot_open(open_state(&key, StateKind::Groups, &rekey));
+        assert_cannot_open(open_state(&key, StateKind::Rekey, &roster));
     }
 }

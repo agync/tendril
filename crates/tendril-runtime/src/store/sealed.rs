@@ -1,15 +1,61 @@
-//! Codec helpers for sealed runtime state (`rt-roster.sealed`, `rt-groups.sealed`).
+//! Codec helpers for sealed runtime state (`rt-roster.sealed`, `rt-groups.sealed`,
+//! `rt-rekey.sealed`).
 
 use std::fs;
 use std::path::Path;
 
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use tendril_core::error::CoreError;
+use tendril_core::group::GroupBook;
+use tendril_core::roster::Roster;
 use tendril_core::state_seal::{StateKey, StateKind, open_state, seal_state};
 use zeroize::Zeroizing;
 
 use crate::error::RuntimeError;
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct RekeyJournal {
+    pub(super) roster: Option<Roster>,
+    pub(super) groups: Option<GroupBook>,
+}
+
+pub(super) enum SealedDecodeError {
+    AuthFailed(RuntimeError),
+    Fatal(RuntimeError),
+}
+
+impl SealedDecodeError {
+    fn into_runtime(self) -> RuntimeError {
+        match self {
+            Self::AuthFailed(err) | Self::Fatal(err) => err,
+        }
+    }
+}
+
+fn decode<T: DeserializeOwned>(
+    key: &StateKey,
+    kind: StateKind,
+    path: &Path,
+) -> Result<T, SealedDecodeError> {
+    let raw = Zeroizing::new(fs::read(path).map_err(|err| SealedDecodeError::Fatal(err.into()))?);
+    let plain = open_state(key, kind, &raw).map_err(|err| match err {
+        CoreError::UnsupportedVersion(v) => SealedDecodeError::Fatal(RuntimeError::Storage(
+            format!("unsupported sealed state version {v}"),
+        )),
+        _ => SealedDecodeError::AuthFailed(RuntimeError::Storage(format!(
+            "sealed {} state cannot be opened (corrupt, tampered, wrong kind, or another identity)",
+            kind.label()
+        ))),
+    })?;
+    serde_json::from_slice(&plain).map_err(|err| {
+        SealedDecodeError::Fatal(RuntimeError::Storage(format!(
+            "invalid sealed {} state: {}",
+            kind.label(),
+            crate::redact::redact_json_error(&err)
+        )))
+    })
+}
 
 /// Reads, opens, and parses the sealed `kind` file at `path`. The caller has already checked the
 /// file is a private regular file.
@@ -18,23 +64,16 @@ pub(super) fn load<T: DeserializeOwned>(
     kind: StateKind,
     path: &Path,
 ) -> Result<T, RuntimeError> {
-    let raw = Zeroizing::new(fs::read(path)?);
-    let plain = open_state(key, kind, &raw).map_err(|err| match err {
-        CoreError::UnsupportedVersion(v) => {
-            RuntimeError::Storage(format!("unsupported sealed state version {v}"))
-        }
-        _ => RuntimeError::Storage(format!(
-            "sealed {} state cannot be opened (corrupt, tampered, wrong kind, or another identity)",
-            kind.label()
-        )),
-    })?;
-    serde_json::from_slice(&plain).map_err(|err| {
-        RuntimeError::Storage(format!(
-            "invalid sealed {} state: {}",
-            kind.label(),
-            crate::redact::redact_json_error(&err)
-        ))
-    })
+    decode(key, kind, path).map_err(SealedDecodeError::into_runtime)
+}
+
+/// Reads, opens, and parses a sealed rekey journal, distinguishing key/AEAD rejection from
+/// version/JSON/I/O failures. The caller has already verified private `0o600` regular-file state.
+pub(super) fn try_load_rekey(
+    key: &StateKey,
+    path: &Path,
+) -> Result<RekeyJournal, SealedDecodeError> {
+    decode(key, StateKind::Rekey, path)
 }
 
 /// Serializes `value` as compact JSON and seals it as a `kind` file.
@@ -667,5 +706,360 @@ mod tests {
         );
         storage_err(reopened.load_identity(), "binding-sealed");
         storage_err(reopened.save_identity(&me), "binding-sealed");
+    }
+
+    #[cfg(unix)]
+    fn set_private_0600(path: &Path) {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[cfg(not(unix))]
+    fn set_private_0600(_path: &Path) {}
+
+    #[test]
+    fn rekey_sealed_happy_path_rotates_roster_and_groups() {
+        let (_tmp, dir) = state_dir();
+        let old_id = ident(1);
+        let new_id = ident(2);
+        let peer = ident(4);
+        let sibling = ident(3);
+        let group = Group::new(ident(5), &[&old_id, &sibling]);
+
+        let store = StateStore::open_sealed(&dir, &old_id).unwrap();
+        store.update_roster(|r| pin(r, &peer)).unwrap();
+        ingest(&store, &group.manifest);
+
+        let mut persisted = false;
+        let rotated = store
+            .rekey_sealed_with(&new_id, || {
+                persisted = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(persisted);
+        assert!(!dir.join("rt-rekey.sealed").exists());
+        assert!(
+            rotated
+                .load_roster()
+                .unwrap()
+                .get(&peer.device_id())
+                .is_some()
+        );
+        assert!(is_member(&rotated, &group.gid, &sibling));
+
+        let reopened_new = StateStore::open_sealed(&dir, &new_id).unwrap();
+        assert!(
+            reopened_new
+                .load_roster()
+                .unwrap()
+                .get(&peer.device_id())
+                .is_some()
+        );
+        assert!(is_member(&reopened_new, &group.gid, &sibling));
+
+        storage_err(StateStore::open_sealed(&dir, &old_id), "cannot be opened");
+    }
+
+    #[test]
+    fn rekey_sealed_rejects_plain_store() {
+        let (_tmp, dir) = state_dir();
+        let plain = StateStore::open_or_create(&dir).unwrap();
+        let mut called = false;
+        storage_err(
+            plain.rekey_sealed_with(&ident(2), || {
+                called = true;
+                Ok(())
+            }),
+            "requires a sealed store",
+        );
+        assert!(!called);
+    }
+
+    #[test]
+    fn rekey_sealed_persist_failure_rolls_back_and_preserves_old_key() {
+        let (_tmp, dir) = state_dir();
+        let old_id = ident(1);
+        let new_id = ident(2);
+        let peer = ident(4);
+        let sibling = ident(3);
+        let group = Group::new(ident(5), &[&old_id, &sibling]);
+
+        let store = StateStore::open_sealed(&dir, &old_id).unwrap();
+        store.update_roster(|r| pin(r, &peer)).unwrap();
+        ingest(&store, &group.manifest);
+
+        let mut journal_seen = false;
+        storage_err(
+            store.rekey_sealed_with(&new_id, || {
+                journal_seen = dir.join("rt-rekey.sealed").exists();
+                Err(RuntimeError::Storage("keystore write failed".into()))
+            }),
+            "keystore write failed",
+        );
+        assert!(
+            journal_seen,
+            "journal must be durable before identity commit"
+        );
+        assert!(
+            !dir.join("rt-rekey.sealed").exists(),
+            "persist failure must roll back temporary journal"
+        );
+
+        let reopened = StateStore::open_sealed(&dir, &old_id).unwrap();
+        assert!(
+            reopened
+                .load_roster()
+                .unwrap()
+                .get(&peer.device_id())
+                .is_some()
+        );
+        assert!(is_member(&reopened, &group.gid, &sibling));
+    }
+
+    #[test]
+    fn rekey_sealed_aborted_pre_commit_journal_recovered_by_old_key() {
+        let (_tmp, dir) = state_dir();
+        let old_id = ident(1);
+        let new_id = ident(2);
+        let peer = ident(4);
+        let sibling = ident(3);
+        let group = Group::new(ident(5), &[&old_id, &sibling]);
+
+        let store = StateStore::open_sealed(&dir, &old_id).unwrap();
+        store.update_roster(|r| pin(r, &peer)).unwrap();
+        ingest(&store, &group.manifest);
+
+        let mut aborted_journal = Vec::new();
+        let _ = store.rekey_sealed_with(&new_id, || {
+            aborted_journal = fs::read(dir.join("rt-rekey.sealed")).unwrap();
+            Err(RuntimeError::Storage("simulated crash".into()))
+        });
+        assert!(!aborted_journal.is_empty());
+        fs::write(dir.join("rt-rekey.sealed"), &aborted_journal).unwrap();
+        set_private_0600(&dir.join("rt-rekey.sealed"));
+
+        let recovered = StateStore::open_sealed(&dir, &old_id).unwrap();
+        assert!(
+            !dir.join("rt-rekey.sealed").exists(),
+            "old key must clean up aborted pre-commit rekey journal"
+        );
+        assert!(
+            recovered
+                .load_roster()
+                .unwrap()
+                .get(&peer.device_id())
+                .is_some()
+        );
+        assert!(is_member(&recovered, &group.gid, &sibling));
+    }
+
+    #[test]
+    fn rekey_sealed_crash_before_roster_rewrite_recovers_on_new_key() {
+        let (_tmp, dir) = state_dir();
+        let old_id = ident(1);
+        let new_id = ident(2);
+        let peer = ident(4);
+        let sibling = ident(3);
+        let group = Group::new(ident(5), &[&old_id, &sibling]);
+
+        let store = StateStore::open_sealed(&dir, &old_id).unwrap();
+        store.update_roster(|r| pin(r, &peer)).unwrap();
+        ingest(&store, &group.manifest);
+
+        reset_faults();
+        fault::FAIL_AT.with(|f| f.set(Some(fault::Step::RekeyApplyRoster)));
+        let mut committed = false;
+        storage_err(
+            store.rekey_sealed_with(&new_id, || {
+                committed = true;
+                Ok(())
+            }),
+            "injected fault",
+        );
+        reset_faults();
+        assert!(committed);
+        assert!(dir.join("rt-rekey.sealed").exists());
+
+        let recovered = StateStore::open_sealed(&dir, &new_id).unwrap();
+        assert!(!dir.join("rt-rekey.sealed").exists());
+        assert!(
+            recovered
+                .load_roster()
+                .unwrap()
+                .get(&peer.device_id())
+                .is_some()
+        );
+        assert!(is_member(&recovered, &group.gid, &sibling));
+        storage_err(StateStore::open_sealed(&dir, &old_id), "cannot be opened");
+    }
+
+    #[test]
+    fn rekey_sealed_crash_between_roster_and_groups_recovers_on_new_key() {
+        let (_tmp, dir) = state_dir();
+        let old_id = ident(1);
+        let new_id = ident(2);
+        let wrong_id = ident(9);
+        let peer = ident(4);
+        let sibling = ident(3);
+        let group = Group::new(ident(5), &[&old_id, &sibling]);
+
+        let store = StateStore::open_sealed(&dir, &old_id).unwrap();
+        store.update_roster(|r| pin(r, &peer)).unwrap();
+        ingest(&store, &group.manifest);
+
+        reset_faults();
+        fault::FAIL_AT.with(|f| f.set(Some(fault::Step::RekeyApplyGroups)));
+        storage_err(
+            store.rekey_sealed_with(&new_id, || Ok(())),
+            "injected fault",
+        );
+        reset_faults();
+        assert!(dir.join("rt-rekey.sealed").exists());
+        assert!(StateStore::sealed_state_exists(&dir).unwrap());
+
+        // Split-key window: rt-roster.sealed is already under new_id while rt-groups.sealed is still
+        // under old_id. Opening with old_id or an unrelated key must fail closed and retain journal.
+        assert!(StateStore::open_sealed(&dir, &old_id).is_err());
+        assert!(dir.join("rt-rekey.sealed").exists());
+        assert!(StateStore::open_sealed(&dir, &wrong_id).is_err());
+        assert!(dir.join("rt-rekey.sealed").exists());
+
+        // Opening with new_id via fast path replays the journal and converges both files.
+        let recovered = StateStore::open_sealed_existing_fast(&dir, &new_id).unwrap();
+        assert!(!dir.join("rt-rekey.sealed").exists());
+        assert!(
+            recovered
+                .load_roster()
+                .unwrap()
+                .get(&peer.device_id())
+                .is_some()
+        );
+        assert!(is_member(&recovered, &group.gid, &sibling));
+        storage_err(StateStore::open_sealed(&dir, &old_id), "cannot be opened");
+    }
+
+    #[test]
+    fn rekey_sealed_crash_before_journal_removal_recovers_idempotently() {
+        let (_tmp, dir) = state_dir();
+        let old_id = ident(1);
+        let new_id = ident(2);
+        let peer = ident(4);
+        let sibling = ident(3);
+        let group = Group::new(ident(5), &[&old_id, &sibling]);
+
+        let store = StateStore::open_sealed(&dir, &old_id).unwrap();
+        store.update_roster(|r| pin(r, &peer)).unwrap();
+        ingest(&store, &group.manifest);
+
+        reset_faults();
+        fault::FAIL_AT.with(|f| f.set(Some(fault::Step::RekeyRemoveJournal)));
+        storage_err(
+            store.rekey_sealed_with(&new_id, || Ok(())),
+            "injected fault",
+        );
+        reset_faults();
+        assert!(dir.join("rt-rekey.sealed").exists());
+
+        let recovered = StateStore::open_sealed(&dir, &new_id).unwrap();
+        assert!(!dir.join("rt-rekey.sealed").exists());
+        assert!(
+            recovered
+                .load_roster()
+                .unwrap()
+                .get(&peer.device_id())
+                .is_some()
+        );
+        assert!(is_member(&recovered, &group.gid, &sibling));
+    }
+
+    #[test]
+    fn rekey_sealed_tampered_journal_and_wrong_key_fail_closed() {
+        let (_tmp, dir) = state_dir();
+        let old_id = ident(1);
+        let new_id = ident(2);
+        let wrong_id = ident(9);
+        let peer = ident(4);
+
+        let store = StateStore::open_sealed(&dir, &old_id).unwrap();
+        store.update_roster(|r| pin(r, &peer)).unwrap();
+
+        let mut journal_bytes = Vec::new();
+        let _ = store.rekey_sealed_with(&new_id, || {
+            journal_bytes = fs::read(dir.join("rt-rekey.sealed")).unwrap();
+            Err(RuntimeError::Storage("stop".into()))
+        });
+        fs::write(dir.join("rt-rekey.sealed"), &journal_bytes).unwrap();
+        set_private_0600(&dir.join("rt-rekey.sealed"));
+
+        // An unrelated key must never delete a journal protecting old state.
+        assert!(StateStore::open_sealed(&dir, &wrong_id).is_err());
+        assert!(dir.join("rt-rekey.sealed").exists());
+
+        // Tampered journal when files are not opened by old key must fail closed and stay on disk.
+        let mut tampered = journal_bytes.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x55;
+        fs::write(dir.join("rt-rekey.sealed"), &tampered).unwrap();
+        set_private_0600(&dir.join("rt-rekey.sealed"));
+        assert!(StateStore::open_sealed(&dir, &new_id).is_err());
+        assert!(dir.join("rt-rekey.sealed").exists());
+
+        // sealed_state_exists treats standalone rt-rekey.sealed as existing sealed state, and
+        // opening with old_id when neither roster nor groups exists fails closed.
+        let (_tmp2, jdir) = state_dir();
+        StateStore::open_sealed(&jdir, &old_id).unwrap();
+        fs::write(jdir.join("rt-rekey.sealed"), &journal_bytes).unwrap();
+        set_private_0600(&jdir.join("rt-rekey.sealed"));
+        assert!(StateStore::sealed_state_exists(&jdir).unwrap());
+        assert!(StateStore::open_sealed(&jdir, &old_id).is_err());
+        assert!(jdir.join("rt-rekey.sealed").exists());
+        let recovered = StateStore::open_sealed(&jdir, &new_id).unwrap();
+        assert!(!jdir.join("rt-rekey.sealed").exists());
+        assert!(
+            recovered
+                .load_roster()
+                .unwrap()
+                .get(&peer.device_id())
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn rekey_sealed_roster_only_and_empty_store() {
+        let (_tmp, dir) = state_dir();
+        let old_id = ident(1);
+        let new_id = ident(2);
+        let peer = ident(4);
+
+        let store = StateStore::open_sealed(&dir, &old_id).unwrap();
+        store.update_roster(|r| pin(r, &peer)).unwrap();
+        assert!(dir.join("rt-roster.sealed").exists());
+        assert!(!dir.join("rt-groups.sealed").exists());
+
+        let rotated = store.rekey_sealed_with(&new_id, || Ok(())).unwrap();
+        assert!(dir.join("rt-roster.sealed").exists());
+        assert!(!dir.join("rt-groups.sealed").exists());
+        assert!(!dir.join("rt-rekey.sealed").exists());
+        assert!(
+            rotated
+                .load_roster()
+                .unwrap()
+                .get(&peer.device_id())
+                .is_some()
+        );
+        storage_err(StateStore::open_sealed(&dir, &old_id), "cannot be opened");
+
+        // Empty sealed store persists new identity without creating files.
+        let (_tmp2, empty_dir) = state_dir();
+        let empty = StateStore::open_sealed(&empty_dir, &old_id).unwrap();
+        let mut persisted = false;
+        let _rotated_empty = empty
+            .rekey_sealed_with(&new_id, || {
+                persisted = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(persisted);
+        assert!(!StateStore::sealed_state_exists(&empty_dir).unwrap());
     }
 }

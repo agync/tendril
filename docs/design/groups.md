@@ -95,7 +95,7 @@ See [Wire protocol and pairing](wire-and-pairing.md) and [Wire v2 privacy profil
 | Field | Value |
 |---|---|
 | Key | `K = HKDF-SHA256(ikm = X25519 static secret, salt = empty, info = "tendril-local-state-v1")`, derived once at open and held in zeroizing memory |
-| Kind | `0x01` roster (`rt-roster.sealed`), `0x02` groups (`rt-groups.sealed`); supplied by the caller, never read from the file |
+| Kind | `0x01` roster (`rt-roster.sealed`), `0x02` groups (`rt-groups.sealed`), `0x03` rekey journal (`rt-rekey.sealed`); supplied by the caller, never read from the file |
 | File | `0x01 (version) \|\| nonce (24 B, CSPRNG) \|\| XChaCha20-Poly1305(K, nonce, AAD, plaintext)` |
 | AAD | `"tendril-local-state-v1\0" \|\| 0x01 \|\| kind` (25 bytes) |
 | Plaintext | The compact serde JSON of `Roster` or `GroupBook`, so every load-time invariant applies and per-record fields such as `pinned_by` ride along |
@@ -103,7 +103,7 @@ See [Wire protocol and pairing](wire-and-pairing.md) and [Wire v2 privacy profil
 
 | `rt-*` files | Identity | Open result |
 |---|---|---|
-| Absent | Given | Empty book. A non-empty `roster_json_opt` (the legacy binding `roster.sealed`) seeds `rt-roster.sealed` durably before the call returns. The seed is parsed, checked, and written under the exclusive roster lock and then the shared groups lock (the only place both are held), so it never lands next to an existing `rt-groups.sealed` |
+| Absent | Given | Empty book. A non-empty `roster_json_opt` (the legacy binding `roster.sealed`) seeds `rt-roster.sealed` durably before the call returns. The seed is parsed, checked, and written under the exclusive roster lock and then the shared groups lock (sharing the `.roster.lock` then `.groups.lock` order with sealed rekeying), so it never lands next to an existing `rt-groups.sealed` |
 | Absent | NULL | A generated identity and nothing written. A non-empty `roster_json_opt` is refused (`a roster seed requires the saved identity`), so no runtime state ever exists under an identity the caller has not saved |
 | Present | Given | Both files are opened eagerly and fail closed; `roster_json_opt` is ignored without being parsed, so a malformed seed fails only when it would be used |
 | Present | NULL | Refused, so a lost `identity.sealed` never silently becomes a new identity |
@@ -114,7 +114,7 @@ Every open of a store (plain or sealed) creates the directory if needed, syncs i
 
 Every state write (plain and sealed) creates a `0o600` temp file, writes and syncs it, renames it over the target, then syncs the directory. A failure before the rename leaves the target untouched; a failure of the directory sync returns `state commit not durable: ...` with the new bytes visible but unacknowledged. Success is returned only after the directory sync.
 
-Identity rotation is not exposed over the FFI. Before it is, rotation must reseal both `rt-*` files under the new key inside the identity lock. Deleting `rt-groups.sealed` is a trust reset (all group pins and pairwise secrets are lost; groups re-pin only through a fresh first-contact push); deleting `rt-roster.sealed` drops all pairings. Both are recovery of last resort.
+Identity rotation is not exposed over the FFI. Inside the runtime, `StateStore::rekey_sealed_with` implements crash-safe two-phase sealed state rekeying under exclusive `.roster.lock` and `.groups.lock`: it seals the current roster and group book under the new key into `rt-rekey.sealed` (`0x03`) before invoking the caller's identity-persistence callback (rolling back `rt-rekey.sealed` if persistence returns an error), then re-seals `rt-roster.sealed` and `rt-groups.sealed` under the new key and removes `rt-rekey.sealed`. On reopen, `open_sealed` and `open_sealed_existing_fast` replay an authenticated `rt-rekey.sealed` to converge both state files, remove an abandoned pre-commit journal only when all existing files validate cleanly under the old key, and fail closed otherwise. Deleting `rt-groups.sealed` is a trust reset (all group pins and pairwise secrets are lost; groups re-pin only through a fresh first-contact push); deleting `rt-roster.sealed` drops all pairings. Both are recovery of last resort.
 
 Command-line use is covered in [CLI demo](../usage/cli-demo.md) and host-language surfaces in [FFI ABI and bindings](../reference/ffi-and-bindings.md).
 
