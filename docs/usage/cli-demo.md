@@ -42,7 +42,7 @@ tendril --state-dir ./issuer-state relay-ticket \
 
 ## Endpoint lifecycle with `tendril`
 
-Each endpoint isolates its `0o700` state directory containing `0o600` `identity.json` and `roster.json` files:
+Each CLI endpoint isolates its plain `0o700` state directory containing `0o600` `identity.json`, `roster.json`, and `groups.json` files protected by OS user filesystem custody (and host full-disk encryption where configured). Mobile and embedded SDK bindings that use `StateStore::open_sealed` (`tendril_endpoint_new_sealed`) keep the identity in the OS Keychain or Keystore and seal runtime state on disk instead:
 
 ```bash
 # 1. Initialize host and client identities
