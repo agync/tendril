@@ -611,6 +611,7 @@ fn b2_expired_meetings_are_reaped_and_the_cap_holds() {
             ..MeetingTicketConfig::default()
         }),
         max_active_per_ip: 400,
+        ip_burst_capacity: 400,
         ..RelayConfig::default()
     });
 
