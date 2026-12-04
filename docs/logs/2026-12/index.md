@@ -8,3 +8,4 @@ Entries from December 2026.
 - [Clarify v2 secret storage custody for headless CLI deployments](03-clarify-v2-secret-storage-custody-for.md)
 - [Add --pairing-out for 0o600 pairing delivery with --redact-logs](03-add-pairing-out-for-0o600-pairing.md)
 - [Skip release signing on unsigned workflow_dispatch dry runs](04-skip-release-signing-on-unsigned-workflow.md)
+- [Verify release PR XCFramework checksum in CI](04-verify-release-pr-xcframework-checksum-in.md)
