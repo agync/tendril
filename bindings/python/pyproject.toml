@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "tendril-sdk"
-version = "0.3.0"
+version = "0.4.0"
 description = "Python bindings for Tendril private device-to-device links."
 readme = "README.md"
 requires-python = ">=3.9"

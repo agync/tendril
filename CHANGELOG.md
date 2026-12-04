@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.4.0](https://github.com/agync/tendril/compare/v0.3.0...v0.4.0) (2026-12-04)
+
+
+### Features
+
+* **cli:** add --pairing-out for redacted serve ([f287c8a](https://github.com/agync/tendril/commit/f287c8a6bd62c975e17ca372f718c61d900aece4))
+* **overlay:** run the helper IPC on Windows ([6e6ef70](https://github.com/agync/tendril/commit/6e6ef703655db380db37848f7f21121c839ebc39))
+* **site:** refresh for 0.3 and meeting pairing ([7a1179d](https://github.com/agync/tendril/commit/7a1179d8166d1801dc306e9546f249bdbe6424b5))
+* **store:** add crash-safe sealed state rekeying ([8bd9449](https://github.com/agync/tendril/commit/8bd94497fef015ff65e26e845e0823c0444e075f))
+
+
+### Bug Fixes
+
+* **cli:** initialize roster under one lock ([a578e71](https://github.com/agync/tendril/commit/a578e71da5594668cf6dc87fe61ae69a6aa1b2ed))
+* **runtime:** classify direct pairing by peer IP ([ecd3b22](https://github.com/agync/tendril/commit/ecd3b22afe2264541d226ae5d5bb43cfc22fbf7c))
+
 ## [0.3.0](https://github.com/agync/tendril/compare/v0.2.1...v0.3.0) (2026-11-29)
 
 
