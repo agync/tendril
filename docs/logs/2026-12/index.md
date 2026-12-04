@@ -7,3 +7,4 @@ Entries from December 2026.
 - [Add crash-safe two-phase sealed state rekeying for key rotation](03-add-crash-safe-two-phase-sealed.md)
 - [Clarify v2 secret storage custody for headless CLI deployments](03-clarify-v2-secret-storage-custody-for.md)
 - [Add --pairing-out for 0o600 pairing delivery with --redact-logs](03-add-pairing-out-for-0o600-pairing.md)
+- [Skip release signing on unsigned workflow_dispatch dry runs](04-skip-release-signing-on-unsigned-workflow.md)
