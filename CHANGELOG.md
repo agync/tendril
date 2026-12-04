@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/agync/tendril/compare/v0.4.0...v0.4.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **ci:** verify release PR xcframework checksum ([31ae7f2](https://github.com/agync/tendril/commit/31ae7f2198fb15d8304cbca05dcd8d8a44f1718d))
+
 ## [0.4.0](https://github.com/agync/tendril/compare/v0.3.0...v0.4.0) (2026-12-04)
 
 
