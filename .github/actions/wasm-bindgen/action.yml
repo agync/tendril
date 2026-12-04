@@ -1,0 +1,22 @@
+name: wasm-bindgen CLI
+description: Install the pinned wasm-bindgen-cli binary with SHA-256 verification.
+
+runs:
+  using: composite
+  steps:
+    - name: Install pinned wasm-bindgen-cli
+      shell: bash
+      env:
+        WB_VERSION: "0.2.130"
+        WB_SHA256: "9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f"
+      run: |
+        set -euo pipefail
+        tgz="wasm-bindgen-${WB_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+        curl -fsSL --retry 3 -o "$RUNNER_TEMP/$tgz" \
+          "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WB_VERSION}/${tgz}"
+        echo "${WB_SHA256}  $RUNNER_TEMP/${tgz}" | sha256sum --check --status -
+        bin_dir="${CARGO_HOME:-$HOME/.cargo}/bin"
+        mkdir -p "$bin_dir"
+        tar -xzf "$RUNNER_TEMP/$tgz" --strip-components=1 -C "$bin_dir" \
+          "wasm-bindgen-${WB_VERSION}-x86_64-unknown-linux-musl/wasm-bindgen"
+        command -v wasm-bindgen >/dev/null
