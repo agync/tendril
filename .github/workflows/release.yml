@@ -430,7 +430,7 @@ jobs:
           subject-path: release-assets/*
       - name: Install Cosign
         if: '!github.event.repository.private'
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Keyless Cosign blob signatures
         if: '!github.event.repository.private'
         run: |
@@ -526,7 +526,7 @@ jobs:
           digest=$(skopeo inspect --raw "docker://${OCI_IMAGE}:${TAG}" | sha256sum | awk '{print "sha256:" $1}')
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - if: '!github.event.repository.private'
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Log in Cosign to GHCR
         if: '!github.event.repository.private'
         env:
