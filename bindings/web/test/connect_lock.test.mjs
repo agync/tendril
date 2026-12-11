@@ -1325,23 +1325,32 @@ test("lowPower option, LKG route affinity, and app-data idleTimeoutMs", async ()
 
     dialedUrls.length = 0;
     failDeadImmediately = false;
-    const second = await fx.connect({
-      allowInsecureWs: true,
-      lowPower: true,
-      maxInFlight: 1,
-      idleTimeoutMs: 220,
-      timeoutMs: 8000,
-    });
-    assert.equal(dialedUrls[0], relay.wsUrl, "LKG route must be dialed first");
-    await delay(120);
-    assert.equal(second.isClosed(), false);
-    await second.sendData("reset-idle-timer");
-    await delay(140);
-    assert.equal(second.isClosed(), false, "app-data sendData resets idle timer");
-    for (let i = 0; i < 20 && !second.isClosed(); i += 1) {
-      await delay(30);
+    const idleTimeoutMs = 1000;
+    // Start host accept in parallel so host-side roster fsync does not consume
+    // the client idleTimeoutMs budget after client.connect() resolves.
+    const acceptedSecond = fx.host.peer.call({ op: "connect" });
+    acceptedSecond.catch(() => {});
+    try {
+      const second = await fx.client.connect({
+        targetHostId: fx.hostId,
+        grantJson: fx.grantJson,
+        allowInsecureWs: true,
+        lowPower: true,
+        maxInFlight: 1,
+        idleTimeoutMs,
+        timeoutMs: 8000,
+      });
+      assert.equal(dialedUrls[0], relay.wsUrl, "LKG route must be dialed first");
+      await delay(550);
+      assert.equal(second.isClosed(), false);
+      await second.sendData("reset-idle-timer");
+      await delay(550);
+      assert.equal(second.isClosed(), false, "app-data sendData resets idle timer");
+      await waitFor(() => second.isClosed(), "idle session to close after idleTimeoutMs", 3000);
+      await acceptedSecond;
+    } finally {
+      await acceptedSecond.catch(() => {});
     }
-    assert.equal(second.isClosed(), true, "idle session closes after idleTimeoutMs");
 
     await fx.client.setPeerRoutes(fx.hostId, [deadUrl, relay.wsUrl]);
     dialedUrls.length = 0;
