@@ -10,3 +10,4 @@ Entries from December 2026.
 - [Skip release signing on unsigned workflow_dispatch dry runs](04-skip-release-signing-on-unsigned-workflow.md)
 - [Verify release PR XCFramework checksum in CI](04-verify-release-pr-xcframework-checksum-in.md)
 - [Gate OCI manifest publish and clean up release workflows](04-gate-oci-manifest-publish-and-clean.md)
+- [Draft ADR 0007 and groups-v2 quorum specification](19-draft-adr-0007-and-groups-v2.md)

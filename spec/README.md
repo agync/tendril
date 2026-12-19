@@ -11,5 +11,6 @@ Normative wire, pairing, capability grant, relay, and conformance specifications
 - [relay-v1.md](relay-v1.md): stateless WebSocket ciphertext forwarding protocol, Ed25519 challenge-response mailbox registration and accept proofs, frame limits, and abuse bounds.
 - [relay-v2.md](relay-v2.md): stateless WSS `/v2/relay` protocol with hourly HKDF-derived Ed25519 `mailbox_id` rotation, `VerifiedRelayHost` binding, `conn_id`-bound `dial_token` verification, and separate control sockets per epoch window.
 - [groups-v1.md](groups-v1.md): small peer mesh groups (up to 32 devices) with hybrid-signed `GroupManifest`, co-admin `admin_grant`, group-scoped capabilities, `0x0A`/`0x0B` frames, rendezvous bootstrap derivations, and `SessionHello.groups` gossip.
+- [groups-v2.md](groups-v2.md): draft v2 multi-root quorum groups with `GenesisAnchor`, TUF-style `EpochBatch` root rotation, topological member modes (`root`, `mesh`, `spoke`, `observer`, `operator`), `QuorumGrant` and `QuorumRevocationList`, and `0x0E`/`0x0F` framing.
 - [conformance.md](conformance.md): vector, cross-language transcript, and fault-injection conformance contract.
 - [vectors/README.md](vectors/README.md): canonical test vectors and independent Go verification suite.
