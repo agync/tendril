@@ -1,4 +1,4 @@
-//! Verifies all canonical v1 vectors under `spec/vectors/*.json` and negative cases.
+//! Verifies all canonical v1 and groups-v2 vectors under `spec/vectors/*.json` and negative cases.
 
 use std::fs;
 use std::path::PathBuf;
@@ -2942,4 +2942,874 @@ fn meeting_ticket_matches_vectors() {
         )
         .is_err()
     );
+}
+
+mod groups_v2_vectors {
+    use super::*;
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+    use tendril_core::grants::canonical_json;
+    use tendril_core::group::GroupBook;
+    use tendril_core::group_v2::{
+        EDGE_BOOTSTRAP_HASH_DOMAIN, EDGE_BOOTSTRAP_INFO_PREFIX, EpochBatch, EpochBatchOutcome,
+        GROUP_EDGE_BOOTSTRAP_FRAME_LEN, GROUP_EDGE_MAILBOX_INFO_PREFIX, GenesisAnchor,
+        GroupManifestV2, GroupRootV2, GroupSyncSummary, MAX_BUNDLE_CHUNK_PAYLOAD,
+        MAX_BUNDLE_CHUNKS, MAX_CATCHUP_EPOCHS, MAX_EDGE_PEERS_TOTAL, MAX_EPOCH_BATCH_LEN,
+        MAX_GROUP_SYNC_SUMMARY_LEN, MAX_GROUP_V2_BUNDLE_LEN, MAX_GROUP_V2_MANIFEST_LEN,
+        MAX_GROUP_V2_MEMBERS, MAX_GROUP_V2_REVOKED, MAX_GROUP_V2_ROOTS, MAX_GROUP_V2_SEQ,
+        MAX_GROUP_V2_SEQ_JUMP, MAX_INFLIGHT_BUNDLES_PER_SESSION, MAX_MANIFEST_V2_VALIDITY_SECS,
+        MAX_PENDING_CATCHUPS, MAX_QUORUM_CRL_DEVICES, MAX_QUORUM_CRL_LEN, MAX_QUORUM_CRL_NONCES,
+        MAX_QUORUM_GRANT_LEN, MAX_QUORUM_GRANT_VALIDITY_SECS, MAX_ROOT_WEIGHT,
+        MAX_SIGS_PER_MANIFEST, MIN_NON_FINAL_CHUNK_LEN, PriorManifestContextV2, ProposalValidation,
+        QuorumGrant, QuorumGrantVerifierRole, QuorumRevocationList, RV_KEY_HASH_DOMAIN,
+        RecoveryAnchor, derive_edge_bootstrap, derive_genesis_hash,
+        derive_group_edge_mailbox_secret, derive_recovery_commitment, edge_bootstrap_hash,
+        epoch_hash_from_signed_bytes, evaluate_epoch_overlap_precondition,
+        group_id_from_genesis_hash, manifest_v2_signed_bytes, quorum_crl_signed_bytes,
+        quorum_grant_signed_bytes, recovery_signed_bytes_from_manifest, rendezvous_key_hash,
+        validate_genesis_anchor, validate_recovery_anchor, verify_group_manifest_v2,
+        verify_quorum_crl, verify_quorum_grant,
+    };
+
+    fn collect_gv2_ids(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Object(map) => {
+                if let Some(id) = map.get("id").and_then(Value::as_str)
+                    && id.starts_with("GV2-")
+                {
+                    out.push(id.to_string());
+                }
+                for val in map.values() {
+                    collect_gv2_ids(val, out);
+                }
+            }
+            Value::Array(items) => {
+                for val in items {
+                    collect_gv2_ids(val, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn load_doc() -> Value {
+        let raw = fs::read_to_string(vectors_dir().join("groups_v2.json")).unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    fn err_variant(err: &CoreError) -> &'static str {
+        match err {
+            CoreError::InvalidGroupManifest(_) => "InvalidGroupManifest",
+            CoreError::InvalidGroupCapabilityScope(_) => "InvalidGroupCapabilityScope",
+            CoreError::GroupSeqRollback { .. } => "GroupSeqRollback",
+            CoreError::GroupManifestFork { .. } => "GroupManifestFork",
+            CoreError::GroupMemberRevoked(_) => "GroupMemberRevoked",
+            CoreError::GroupNotFound(_) => "GroupNotFound",
+            CoreError::GroupUnauthorized(_) => "GroupUnauthorized",
+            CoreError::GroupManifestTooLarge { .. } => "GroupManifestTooLarge",
+            CoreError::GroupWireDowngrade { .. } => "GroupWireDowngrade",
+            CoreError::GroupVersionDowngrade { .. } => "GroupVersionDowngrade",
+            CoreError::GroupQuorumInsufficient { .. } => "GroupQuorumInsufficient",
+            CoreError::GroupEpochMismatch { .. } => "GroupEpochMismatch",
+            CoreError::GroupEpochChainInvalid(_) => "GroupEpochChainInvalid",
+            CoreError::GroupEquivocation(_) => "GroupEquivocation",
+            CoreError::GroupModeDenied(_) => "GroupModeDenied",
+            CoreError::GroupRendezvousMismatch(_) => "GroupRendezvousMismatch",
+            CoreError::GroupRecoveryInvalid(_) => "GroupRecoveryInvalid",
+            CoreError::GroupBundleTooLarge { .. } => "GroupBundleTooLarge",
+            CoreError::GroupBundleTimeout => "GroupBundleTimeout",
+            CoreError::InvalidSignature => "InvalidSignature",
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+    }
+
+    fn build_ctx(doc: &Value, name: &str) -> PriorManifestContextV2 {
+        let ce = &doc["contexts"][name];
+        let manifest: GroupManifestV2 = serde_json::from_value(ce["manifest"].clone()).unwrap();
+        let refs: BTreeMap<String, String> =
+            serde_json::from_value(ce["pinned_root_key_refs"].clone()).unwrap();
+        let pubs: BTreeMap<String, HybridSigningPublicKey> = refs
+            .into_iter()
+            .map(|(dev_id, key_ref)| {
+                let pub_hex = vstr(&doc["keys"][&key_ref], "signing_pub_hex");
+                (dev_id, decode_hybrid_pub(pub_hex))
+            })
+            .collect();
+        let epoch_hash = decode_hex_array::<32>(vstr(ce, "local_epoch_opening_hash_hex"));
+        let recovery_commitment = ce["local_recovery_commitment_hex"]
+            .as_str()
+            .map(decode_hex_array::<32>);
+        PriorManifestContextV2::new(manifest, pubs, epoch_hash, recovery_commitment)
+    }
+
+    fn key_static_pub(doc: &Value, label: &str) -> [u8; 32] {
+        decode_hex_array::<32>(vstr(&doc["keys"][label], "static_pub_hex"))
+    }
+
+    fn key_device_id<'a>(doc: &'a Value, label: &str) -> &'a str {
+        vstr(&doc["keys"][label], "device_id")
+    }
+
+    #[test]
+    fn groups_v2_vectors_match() {
+        let doc = load_doc();
+        let now = vu64(&doc, "now_unix");
+
+        // Global GV2-* ID uniqueness
+        let mut all_ids = Vec::new();
+        collect_gv2_ids(&doc, &mut all_ids);
+        let mut seen = std::collections::BTreeSet::new();
+        for id in &all_ids {
+            assert!(seen.insert(id.as_str()), "duplicate GV2 ID: {id}");
+        }
+
+        // Domains and limits
+        let domains = &doc["domains"];
+        assert_eq!(
+            vstr(domains, "genesis_hex"),
+            hex::encode(b"tendril-group-v2-genesis\0")
+        );
+        assert_eq!(
+            vstr(domains, "manifest_hex"),
+            hex::encode(b"tendril-group-v2\0")
+        );
+        assert_eq!(
+            vstr(domains, "recovery_commitment_hex"),
+            hex::encode(b"tendril-group-v2-recovery\0")
+        );
+        assert_eq!(
+            vstr(domains, "recovery_exec_hex"),
+            hex::encode(b"tendril-group-v2-recovery-exec\0")
+        );
+        assert_eq!(
+            vstr(domains, "grant_hex"),
+            hex::encode(b"tendril-grant-v2\0")
+        );
+        assert_eq!(vstr(domains, "crl_hex"), hex::encode(b"tendril-crl-v2\0"));
+        assert_eq!(
+            vstr(domains, "rv_key_hash_hex"),
+            hex::encode(RV_KEY_HASH_DOMAIN)
+        );
+        assert_eq!(
+            vstr(domains, "edge_bootstrap_hash_hex"),
+            hex::encode(EDGE_BOOTSTRAP_HASH_DOMAIN)
+        );
+        assert_eq!(
+            vstr(domains, "edge_bootstrap_info_hex"),
+            hex::encode(EDGE_BOOTSTRAP_INFO_PREFIX)
+        );
+        assert_eq!(
+            vstr(domains, "edge_mailbox_info_hex"),
+            hex::encode(GROUP_EDGE_MAILBOX_INFO_PREFIX)
+        );
+
+        let limits = &doc["limits"];
+        assert_eq!(vu64(limits, "max_roots"), MAX_GROUP_V2_ROOTS as u64);
+        assert_eq!(vu64(limits, "max_root_weight"), u64::from(MAX_ROOT_WEIGHT));
+        assert_eq!(
+            vu64(limits, "max_sigs_per_manifest"),
+            MAX_SIGS_PER_MANIFEST as u64
+        );
+        assert_eq!(vu64(limits, "max_members"), MAX_GROUP_V2_MEMBERS as u64);
+        assert_eq!(vu64(limits, "max_revoked"), MAX_GROUP_V2_REVOKED as u64);
+        assert_eq!(
+            vu64(limits, "max_manifest_len"),
+            MAX_GROUP_V2_MANIFEST_LEN as u64
+        );
+        assert_eq!(
+            vu64(limits, "max_quorum_grant_len"),
+            MAX_QUORUM_GRANT_LEN as u64
+        );
+        assert_eq!(
+            vu64(limits, "max_quorum_crl_len"),
+            MAX_QUORUM_CRL_LEN as u64
+        );
+        assert_eq!(
+            vu64(limits, "max_sync_summary_len"),
+            MAX_GROUP_SYNC_SUMMARY_LEN as u64
+        );
+        assert_eq!(
+            vu64(limits, "max_bundle_len"),
+            MAX_GROUP_V2_BUNDLE_LEN as u64
+        );
+        assert_eq!(
+            vu64(limits, "max_bundle_chunk_payload"),
+            MAX_BUNDLE_CHUNK_PAYLOAD as u64
+        );
+        assert_eq!(vu64(limits, "max_bundle_chunks"), MAX_BUNDLE_CHUNKS as u64);
+        assert_eq!(
+            vu64(limits, "min_non_final_chunk_len"),
+            MIN_NON_FINAL_CHUNK_LEN as u64
+        );
+        assert_eq!(
+            vu64(limits, "max_inflight_bundles"),
+            MAX_INFLIGHT_BUNDLES_PER_SESSION as u64
+        );
+        assert_eq!(
+            vu64(limits, "max_epoch_batch_len"),
+            MAX_EPOCH_BATCH_LEN as u64
+        );
+        assert_eq!(
+            vu64(limits, "max_pending_catchups"),
+            MAX_PENDING_CATCHUPS as u64
+        );
+        assert_eq!(
+            vu64(limits, "max_catchup_epochs"),
+            MAX_CATCHUP_EPOCHS as u64
+        );
+        assert_eq!(vu64(limits, "max_seq"), MAX_GROUP_V2_SEQ);
+        assert_eq!(vu64(limits, "max_seq_jump"), MAX_GROUP_V2_SEQ_JUMP);
+        assert_eq!(
+            vu64(limits, "max_manifest_validity_secs"),
+            MAX_MANIFEST_V2_VALIDITY_SECS
+        );
+        assert_eq!(
+            vu64(limits, "max_grant_validity_secs"),
+            MAX_QUORUM_GRANT_VALIDITY_SECS
+        );
+        assert_eq!(
+            vu64(limits, "max_crl_devices"),
+            MAX_QUORUM_CRL_DEVICES as u64
+        );
+        assert_eq!(vu64(limits, "max_crl_nonces"), MAX_QUORUM_CRL_NONCES as u64);
+        assert_eq!(
+            vu64(limits, "max_edge_peers_total"),
+            MAX_EDGE_PEERS_TOTAL as u64
+        );
+        assert_eq!(
+            vu64(limits, "frame_0f_len"),
+            GROUP_EDGE_BOOTSTRAP_FRAME_LEN as u64
+        );
+
+        // Keys
+        for (label, k) in doc["keys"].as_object().unwrap() {
+            let scalar = decode_hex_array::<32>(vstr(k, "static_scalar_hex"));
+            let st_pub = x25519_public_from_scalar(&scalar);
+            assert_eq!(hex::encode(st_pub), vstr(k, "static_pub_hex"), "{label}");
+            assert_eq!(device_id(&st_pub), vstr(k, "device_id"), "{label}");
+        }
+
+        // 1. GV2-GEN-*
+        let genesis = doc["genesis"].as_array().unwrap();
+        assert_eq!(genesis.len(), 3);
+        for g in genesis {
+            let id = vstr(g, "id");
+            let anchor: GenesisAnchor = serde_json::from_value(g["anchor"].clone()).unwrap();
+            validate_genesis_anchor(&anchor).unwrap();
+            assert_eq!(canonical_json(&anchor).unwrap(), vstr(g, "jcs"), "{id}");
+            let h = derive_genesis_hash(&anchor).unwrap();
+            assert_eq!(hex::encode(h), vstr(g, "genesis_hash_hex"), "{id}");
+            assert_eq!(b64url_encode(&h), vstr(g, "genesis_hash_b64url"), "{id}");
+            assert_eq!(group_id_from_genesis_hash(&h), vstr(g, "group_id"), "{id}");
+        }
+        assert_ne!(
+            vstr(&genesis[0], "genesis_hash_hex"),
+            vstr(&genesis[1], "genesis_hash_hex")
+        );
+        assert_ne!(vstr(&genesis[0], "group_id"), vstr(&genesis[1], "group_id"));
+
+        // 2. GV2-MAN-*
+        let manifests = doc["manifests"].as_array().unwrap();
+        assert_eq!(manifests.len(), 4);
+        for me in manifests {
+            let id = vstr(me, "id");
+            let m: GroupManifestV2 = serde_json::from_value(me["manifest"].clone()).unwrap();
+            let v = verify_group_manifest_v2(&m, now, false, false, None, None).unwrap();
+            assert_eq!(
+                hex::encode(v.signed_bytes()),
+                vstr(me, "signed_bytes_hex"),
+                "{id}"
+            );
+            assert_eq!(
+                hex::encode(v.epoch_hash()),
+                vstr(me, "epoch_hash_hex"),
+                "{id}"
+            );
+            assert_eq!(
+                m.to_wire_bytes().unwrap().len(),
+                usize::try_from(vu64(me, "wire_len")).unwrap(),
+                "{id}"
+            );
+        }
+
+        // 3. GV2-EPOCH-*
+        let ec = &doc["epoch_chains"];
+        let prog = &ec["progressive_chain"];
+        let prog_gen = decode_hex_array::<32>(vstr(prog, "genesis_hash_hex"));
+        let mut prior: Option<PriorManifestContextV2> = None;
+        for (i, me) in prog["epochs"].as_array().unwrap().iter().enumerate() {
+            let id = vstr(me, "id");
+            let m: GroupManifestV2 = serde_json::from_value(me["manifest"].clone()).unwrap();
+            let v = verify_group_manifest_v2(
+                &m,
+                now + (i as u64) * 10,
+                false,
+                false,
+                Some(&prog_gen),
+                prior.as_ref(),
+            )
+            .unwrap();
+            assert_eq!(
+                hex::encode(v.signed_bytes()),
+                vstr(me, "signed_bytes_hex"),
+                "{id}"
+            );
+            assert_eq!(
+                hex::encode(v.epoch_hash()),
+                vstr(me, "epoch_hash_hex"),
+                "{id}"
+            );
+            assert_eq!(
+                m.to_wire_bytes().unwrap().len(),
+                usize::try_from(vu64(me, "wire_len")).unwrap(),
+                "{id}"
+            );
+            prior = Some(PriorManifestContextV2::new(
+                v.manifest().clone(),
+                v.root_signing_pubs().clone(),
+                *v.epoch_hash(),
+                None,
+            ));
+        }
+
+        let ev = &ec["eviction_replacement"];
+        let ev_prior = build_ctx(&doc, vstr(ev, "prior_key"));
+        let ev_entry = &ev["manifest"];
+        let ev_id = vstr(ev_entry, "id");
+        let ev_m: GroupManifestV2 = serde_json::from_value(ev_entry["manifest"].clone()).unwrap();
+        let ev_v =
+            verify_group_manifest_v2(&ev_m, now + 20, false, false, None, Some(&ev_prior)).unwrap();
+        assert_eq!(
+            hex::encode(ev_v.signed_bytes()),
+            vstr(ev_entry, "signed_bytes_hex"),
+            "{ev_id}"
+        );
+        assert_eq!(
+            hex::encode(ev_v.epoch_hash()),
+            vstr(ev_entry, "epoch_hash_hex"),
+            "{ev_id}"
+        );
+        assert_eq!(
+            ev_m.to_wire_bytes().unwrap().len(),
+            usize::try_from(vu64(ev_entry, "wire_len")).unwrap(),
+            "{ev_id}"
+        );
+
+        // Expired intermediate EpochBatch catch-up
+        let exp = &ec["expired_intermediate_catchup"];
+        let exp_gen = decode_hex_array::<32>(vstr(exp, "genesis_hash_hex"));
+        let inter_batch: EpochBatch =
+            serde_json::from_value(exp["intermediate_batch"].clone()).unwrap();
+        let final_batch: EpochBatch = serde_json::from_value(exp["final_batch"].clone()).unwrap();
+        assert!(inter_batch.tip.is_none());
+        assert!(final_batch.epoch_manifests.is_empty());
+        assert_eq!(inter_batch.group_id, final_batch.group_id);
+        let first_exp = &inter_batch.epoch_manifests[0];
+        assert_eq!(first_exp.group_id, inter_batch.group_id);
+        assert_eq!(
+            b64url_encode(&exp_gen),
+            first_exp.genesis_hash,
+            "GV2-EPOCH-003 genesis_hash"
+        );
+        for pair in inter_batch.epoch_manifests.windows(2) {
+            assert_eq!(pair[1].root_epoch, pair[0].root_epoch + 1);
+            assert!(pair[1].seq > pair[0].seq);
+            assert!(pair[1].ts >= pair[0].ts);
+        }
+        let mut book = GroupBook::new();
+        book.register_pinned_genesis_hash(exp_gen, None).unwrap();
+        let r1_id = key_device_id(&doc, "r1");
+        let r1_pub = key_static_pub(&doc, "r1");
+        let pending = book
+            .ingest_epoch_batch(1, &inter_batch, r1_id, &r1_pub, now, None, None, None)
+            .unwrap();
+        assert!(matches!(pending, EpochBatchOutcome::CatchupPending { .. }));
+        assert!(book.manifest_v2(&inter_batch.group_id).is_none());
+        let committed = book
+            .ingest_epoch_batch(1, &final_batch, r1_id, &r1_pub, now, None, None, None)
+            .unwrap();
+        assert!(matches!(committed, EpochBatchOutcome::Committed { .. }));
+        let exp_tip = book.manifest_v2(&inter_batch.group_id).unwrap();
+        let last_inter = inter_batch.epoch_manifests.last().unwrap();
+        assert_eq!(exp_tip.root_epoch, last_inter.root_epoch + 1);
+        assert!(exp_tip.seq > last_inter.seq);
+        assert!(exp_tip.ts >= last_inter.ts);
+        assert_eq!(
+            hex::encode(manifest_v2_signed_bytes(&exp_tip.unsigned()).unwrap()),
+            vstr(exp, "expected_tip_signed_bytes_hex")
+        );
+
+        // Tip skipping > 65_536 seq values (both direct rejection and GroupBook::ingest_epoch_batch)
+        let jump = &ec["seq_jump_tip"];
+        let jump_prior = build_ctx(&doc, vstr(jump, "prior_key"));
+        let jump_batch: EpochBatch = serde_json::from_value(jump["batch"].clone()).unwrap();
+        let jump_tip = jump_batch.tip.as_ref().unwrap();
+        assert_eq!(
+            err_variant(
+                &verify_group_manifest_v2(jump_tip, now + 5, false, false, None, Some(&jump_prior))
+                    .unwrap_err()
+            ),
+            "InvalidGroupManifest"
+        );
+        let jump_v =
+            verify_group_manifest_v2(jump_tip, now + 5, false, true, None, Some(&jump_prior))
+                .unwrap();
+        assert_eq!(
+            hex::encode(jump_v.signed_bytes()),
+            vstr(jump, "expected_tip_signed_bytes_hex")
+        );
+        let jump_gen = b64url_decode_array::<32>(&jump_prior.local_manifest.genesis_hash).unwrap();
+        let mut jump_book = GroupBook::new();
+        jump_book
+            .register_pinned_genesis_hash(jump_gen, None)
+            .unwrap();
+        jump_book
+            .ingest_group_manifest_v2(&jump_prior.local_manifest, r1_id, &r1_pub, now, None, None)
+            .unwrap();
+        assert_eq!(
+            err_variant(
+                &jump_book
+                    .ingest_group_manifest_v2(jump_tip, r1_id, &r1_pub, now + 5, None, None)
+                    .unwrap_err()
+            ),
+            "InvalidGroupManifest"
+        );
+        let jump_out = jump_book
+            .ingest_epoch_batch(3, &jump_batch, r1_id, &r1_pub, now + 5, None, None, None)
+            .unwrap();
+        assert!(matches!(jump_out, EpochBatchOutcome::Committed { .. }));
+        assert_eq!(
+            hex::encode(
+                manifest_v2_signed_bytes(
+                    &jump_book
+                        .manifest_v2(&jump_batch.group_id)
+                        .unwrap()
+                        .unsigned()
+                )
+                .unwrap()
+            ),
+            vstr(jump, "expected_tip_signed_bytes_hex")
+        );
+
+        // Out-of-band checkpoint onboarding with checkpoint_signing_pubs
+        let cp = &ec["checkpoint_onboarding"];
+        let cp_gen = decode_hex_array::<32>(vstr(cp, "genesis_hash_hex"));
+        let cp_epoch = vu64(cp, "checkpoint_root_epoch");
+        let cp_hash = decode_hex_array::<32>(vstr(cp, "checkpoint_epoch_opening_hash_hex"));
+        let cp_batch: EpochBatch = serde_json::from_value(cp["batch"].clone()).unwrap();
+        assert_eq!(cp_batch.group_id, cp_batch.epoch_manifests[0].group_id);
+        assert_eq!(cp_batch.tip.as_ref().unwrap().root_epoch, cp_epoch + 1);
+        let mut cp_book = GroupBook::new();
+        cp_book
+            .register_pinned_genesis_hash(cp_gen, Some((cp_epoch, cp_hash)))
+            .unwrap();
+        let cp_out = cp_book
+            .ingest_epoch_batch(2, &cp_batch, r1_id, &r1_pub, now + 25, None, None, None)
+            .unwrap();
+        assert!(matches!(cp_out, EpochBatchOutcome::Committed { .. }));
+        let cp_tip = cp_book.manifest_v2(&cp_batch.group_id).unwrap();
+        assert_eq!(
+            hex::encode(manifest_v2_signed_bytes(&cp_tip.unsigned()).unwrap()),
+            vstr(cp, "expected_tip_signed_bytes_hex")
+        );
+
+        // R12 overlap preconditions
+        for oc in ec["overlap_preconditions"].as_array().unwrap() {
+            let id = vstr(oc, "id");
+            let old_r: Vec<GroupRootV2> = serde_json::from_value(oc["old_roots"].clone()).unwrap();
+            let old_t = u16::try_from(vu64(oc, "old_threshold")).unwrap();
+            let new_r: Vec<GroupRootV2> = serde_json::from_value(oc["new_roots"].clone()).unwrap();
+            let new_t = u16::try_from(vu64(oc, "new_threshold")).unwrap();
+            let presign: Vec<String> =
+                serde_json::from_value(oc["pre_signed_new_ids"].clone()).unwrap();
+            let got = evaluate_epoch_overlap_precondition(&old_r, old_t, &new_r, new_t, &presign)
+                .unwrap();
+            let exp = &oc["expected"];
+            let want = ProposalValidation {
+                required_pre_signed_new_weight: u32::try_from(vu64(
+                    exp,
+                    "required_pre_signed_new_weight",
+                ))
+                .unwrap(),
+                clamped: exp["clamped"].as_bool().unwrap(),
+                overlap_new_weight_needed: u32::try_from(vu64(exp, "overlap_new_weight_needed"))
+                    .unwrap(),
+                critical_overlap_roots: serde_json::from_value(
+                    exp["critical_overlap_roots"].clone(),
+                )
+                .unwrap(),
+            };
+            assert_eq!(got, want, "{id}");
+        }
+
+        // 4. GV2-REC-*
+        let ra = &doc["recovery"]["anchor"];
+        let rec_anchor: RecoveryAnchor = serde_json::from_value(ra["anchor"].clone()).unwrap();
+        validate_recovery_anchor(&rec_anchor).unwrap();
+        assert_eq!(canonical_json(&rec_anchor).unwrap(), vstr(ra, "jcs"));
+        let rec_commit = derive_recovery_commitment(&rec_anchor).unwrap();
+        assert_eq!(hex::encode(rec_commit), vstr(ra, "recovery_commitment_hex"));
+        assert_eq!(
+            b64url_encode(&rec_commit),
+            vstr(ra, "recovery_commitment_b64url")
+        );
+
+        let rt = &doc["recovery"]["transition"];
+        let rec_prior = build_ctx(&doc, vstr(rt, "prior_key"));
+        let rec_m: GroupManifestV2 = serde_json::from_value(rt["manifest"].clone()).unwrap();
+        let rec_v =
+            verify_group_manifest_v2(&rec_m, now + 15, false, false, None, Some(&rec_prior))
+                .unwrap();
+        assert_eq!(
+            hex::encode(rec_v.signed_bytes()),
+            vstr(rt, "manifest_signed_bytes_hex")
+        );
+        assert_eq!(
+            hex::encode(recovery_signed_bytes_from_manifest(rec_v.signed_bytes())),
+            vstr(rt, "recovery_signed_bytes_hex")
+        );
+        assert_eq!(
+            hex::encode(epoch_hash_from_signed_bytes(rec_v.signed_bytes())),
+            hex::encode(rec_v.epoch_hash())
+        );
+        let new_ra: RecoveryAnchor =
+            serde_json::from_value(rt["new_recovery_anchor"].clone()).unwrap();
+        assert_eq!(
+            hex::encode(derive_recovery_commitment(&new_ra).unwrap()),
+            vstr(rt, "new_recovery_commitment_hex")
+        );
+
+        // 5. GV2-GRANT-*, GV2-CRL-*, GV2-SYNC-*
+        for gv in doc["grants"].as_array().unwrap() {
+            let id = vstr(gv, "id");
+            let ctx = build_ctx(&doc, vstr(gv, "target_key"));
+            let sub_ref = vstr(gv, "subject_key_ref");
+            let sub_id = key_device_id(&doc, sub_ref);
+            let sub_pub = key_static_pub(&doc, sub_ref);
+            let grant: QuorumGrant = serde_json::from_value(gv["grant"].clone()).unwrap();
+            let vg = verify_quorum_grant(
+                &grant,
+                &ctx.local_manifest,
+                &ctx.pinned_root_pubs,
+                None,
+                QuorumGrantVerifierRole::Hub {
+                    authenticated_remote_device_id: sub_id,
+                    authenticated_remote_static_pub: &sub_pub,
+                },
+                now + 10,
+            )
+            .unwrap();
+            assert_eq!(
+                hex::encode(vg.signed_bytes()),
+                vstr(gv, "signed_bytes_hex"),
+                "{id}"
+            );
+            assert_eq!(
+                hex::encode(quorum_grant_signed_bytes(&grant.unsigned()).unwrap()),
+                vstr(gv, "signed_bytes_hex"),
+                "{id}"
+            );
+        }
+
+        let crl_v = &doc["crl"];
+        let crl_ctx = build_ctx(&doc, vstr(crl_v, "target_key"));
+        let crl: QuorumRevocationList = serde_json::from_value(crl_v["crl"].clone()).unwrap();
+        let vcrl = verify_quorum_crl(
+            &crl,
+            &crl_ctx.local_manifest,
+            &crl_ctx.pinned_root_pubs,
+            None,
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            hex::encode(vcrl.signed_bytes()),
+            vstr(crl_v, "signed_bytes_hex")
+        );
+        assert_eq!(
+            hex::encode(quorum_crl_signed_bytes(&crl.unsigned()).unwrap()),
+            vstr(crl_v, "signed_bytes_hex")
+        );
+
+        let sync = &doc["sync_summary"];
+        let bare = GroupSyncSummary::from_wire_bytes(vstr(sync, "bare_json").as_bytes()).unwrap();
+        assert_eq!(bare.v, 2);
+        assert_eq!(bare.group_id, crl_ctx.local_manifest.group_id);
+        assert_eq!((bare.root_epoch, bare.seq), (1, 1));
+        assert_eq!((bare.crl_epoch, bare.crl_seq), (None, None));
+        assert_eq!(
+            bare.to_wire_bytes().unwrap(),
+            vstr(sync, "bare_json").as_bytes()
+        );
+        let with_crl =
+            GroupSyncSummary::from_wire_bytes(vstr(sync, "with_crl_json").as_bytes()).unwrap();
+        assert_eq!(with_crl.v, 2);
+        assert_eq!(with_crl.group_id, crl_ctx.local_manifest.group_id);
+        assert_eq!((with_crl.root_epoch, with_crl.seq), (1, 1));
+        assert_eq!((with_crl.crl_epoch, with_crl.crl_seq), (Some(1), Some(1)));
+        assert_eq!(
+            with_crl.to_wire_bytes().unwrap(),
+            vstr(sync, "with_crl_json").as_bytes()
+        );
+
+        // 6. GV2-KDF-*
+        for kv in doc["kdf"].as_array().unwrap() {
+            let id = vstr(kv, "id");
+            match vstr(kv, "kind") {
+                "edge_bootstrap" => {
+                    let rv_key = decode_hex_array::<32>(vstr(kv, "group_rendezvous_key_hex"));
+                    let salt = decode_hex_array::<32>(vstr(kv, "salt_genesis_hash_hex"));
+                    let gid = vstr(kv, "group_id");
+                    let mut info = EDGE_BOOTSTRAP_INFO_PREFIX.to_vec();
+                    info.extend_from_slice(gid.as_bytes());
+                    assert_eq!(hex::encode(&info), vstr(kv, "info_hex"), "{id}");
+                    let got = derive_edge_bootstrap(&rv_key, &salt, gid).unwrap();
+                    assert_eq!(hex::encode(*got), vstr(kv, "output_hex"), "{id}");
+                }
+                "group_edge_mailbox" => {
+                    let edge = decode_hex_array::<32>(vstr(kv, "edge_bootstrap_hex"));
+                    let rv_seq = vu64(kv, "rv_seq");
+                    let member_id = vstr(kv, "member_device_id");
+                    let mut info = GROUP_EDGE_MAILBOX_INFO_PREFIX.to_vec();
+                    info.extend_from_slice(member_id.as_bytes());
+                    assert_eq!(hex::encode(&info), vstr(kv, "info_hex"), "{id}");
+                    let got = derive_group_edge_mailbox_secret(&edge, rv_seq, member_id).unwrap();
+                    assert_eq!(hex::encode(*got), vstr(kv, "output_hex"), "{id}");
+                }
+                "rendezvous_key_hash" => {
+                    assert_eq!(
+                        hex::encode(RV_KEY_HASH_DOMAIN),
+                        vstr(kv, "domain_hex"),
+                        "{id}"
+                    );
+                    let gid = vstr(kv, "group_id");
+                    let rv_key = decode_hex_array::<32>(vstr(kv, "group_rendezvous_key_hex"));
+                    let got = rendezvous_key_hash(gid, &rv_key).unwrap();
+                    assert_eq!(hex::encode(got), vstr(kv, "output_hex"), "{id}");
+                    assert_eq!(b64url_encode(&got), vstr(kv, "output_b64url"), "{id}");
+                }
+                "edge_bootstrap_hash" => {
+                    assert_eq!(
+                        hex::encode(EDGE_BOOTSTRAP_HASH_DOMAIN),
+                        vstr(kv, "domain_hex"),
+                        "{id}"
+                    );
+                    let gid = vstr(kv, "group_id");
+                    let edge = decode_hex_array::<32>(vstr(kv, "edge_bootstrap_hex"));
+                    let got = edge_bootstrap_hash(gid, &edge).unwrap();
+                    assert_eq!(hex::encode(got), vstr(kv, "output_hex"), "{id}");
+                    assert_eq!(b64url_encode(&got), vstr(kv, "output_b64url"), "{id}");
+                }
+                "frame_0f" => {
+                    let gid = vstr(kv, "group_id");
+                    let rv_seq = vu64(kv, "rv_seq");
+                    let edge = decode_hex_array::<32>(vstr(kv, "edge_bootstrap_hex"));
+                    let mut frame = Vec::with_capacity(GROUP_EDGE_BOOTSTRAP_FRAME_LEN);
+                    frame.extend_from_slice(gid.as_bytes());
+                    frame.extend_from_slice(&rv_seq.to_be_bytes());
+                    frame.extend_from_slice(&edge);
+                    assert_eq!(frame.len(), GROUP_EDGE_BOOTSTRAP_FRAME_LEN, "{id}");
+                    assert_eq!(
+                        usize::try_from(vu64(kv, "frame_len")).unwrap(),
+                        GROUP_EDGE_BOOTSTRAP_FRAME_LEN,
+                        "{id}"
+                    );
+                    assert_eq!(hex::encode(&frame), vstr(kv, "frame_hex"), "{id}");
+                }
+                other => panic!("{id}: unknown kdf kind {other}"),
+            }
+        }
+
+        // 7. GV2-NEG-*
+        let negatives = doc["negatives"].as_array().unwrap();
+        assert_eq!(negatives.len(), 50);
+        for neg in negatives {
+            let id = vstr(neg, "id");
+            let name = vstr(neg, "name");
+            let want = vstr(neg, "expected_error");
+            let got = match vstr(neg, "kind") {
+                "manifest" => {
+                    let raw = serde_json::to_vec(&neg["payload"]).unwrap();
+                    match GroupManifestV2::from_wire_bytes(&raw) {
+                        Err(e) => e,
+                        Ok(m) => {
+                            let prior = neg["prior_key"].as_str().map(|k| build_ctx(&doc, k));
+                            verify_group_manifest_v2(
+                                &m,
+                                now + 25,
+                                false,
+                                false,
+                                None,
+                                prior.as_ref(),
+                            )
+                            .unwrap_err()
+                        }
+                    }
+                }
+                "genesis_anchor" => {
+                    match serde_json::from_value::<GenesisAnchor>(neg["payload"].clone()) {
+                        Err(e) => CoreError::InvalidGroupManifest(e.to_string()),
+                        Ok(a) => validate_genesis_anchor(&a).unwrap_err(),
+                    }
+                }
+                "recovery_anchor" => {
+                    match serde_json::from_value::<RecoveryAnchor>(neg["payload"].clone()) {
+                        Err(e) => CoreError::InvalidGroupManifest(e.to_string()),
+                        Ok(a) => validate_recovery_anchor(&a).unwrap_err(),
+                    }
+                }
+                "grant" => {
+                    let raw = serde_json::to_vec(&neg["payload"]).unwrap();
+                    match QuorumGrant::from_wire_bytes(&raw) {
+                        Err(e) => e,
+                        Ok(grant) => {
+                            let ctx = build_ctx(&doc, vstr(neg, "target_key"));
+                            let sub_id = vstr(neg, "subject_device_id");
+                            let sub_pub =
+                                decode_hex_array::<32>(vstr(neg, "subject_static_pub_hex"));
+                            verify_quorum_grant(
+                                &grant,
+                                &ctx.local_manifest,
+                                &ctx.pinned_root_pubs,
+                                None,
+                                QuorumGrantVerifierRole::Hub {
+                                    authenticated_remote_device_id: sub_id,
+                                    authenticated_remote_static_pub: &sub_pub,
+                                },
+                                now + 10,
+                            )
+                            .unwrap_err()
+                        }
+                    }
+                }
+                "crl" => {
+                    let raw = serde_json::to_vec(&neg["payload"]).unwrap();
+                    match QuorumRevocationList::from_wire_bytes(&raw) {
+                        Err(e) => e,
+                        Ok(crl) => {
+                            let ctx = build_ctx(&doc, vstr(neg, "target_key"));
+                            let active = neg.get("active_crl").map(|v| {
+                                let active_raw = serde_json::to_vec(v).unwrap();
+                                QuorumRevocationList::from_wire_bytes(&active_raw).unwrap()
+                            });
+                            verify_quorum_crl(
+                                &crl,
+                                &ctx.local_manifest,
+                                &ctx.pinned_root_pubs,
+                                active.as_ref(),
+                                now,
+                            )
+                            .unwrap_err()
+                        }
+                    }
+                }
+                "sync_summary" => {
+                    GroupSyncSummary::from_wire_bytes(vstr(neg, "raw_json").as_bytes()).unwrap_err()
+                }
+                other => panic!("{id}: unknown negative kind {other}"),
+            };
+            assert_eq!(err_variant(&got), want, "{id} ({name}): {got:?}");
+        }
+
+        // 8. Parametric oversize byte-limit and count-bound negatives (kept out of JSON fixture)
+        let man_ctx = build_ctx(&doc, "man_2");
+        let base_man_val = doc["contexts"]["man_2"]["manifest"].clone();
+        let base_man: GroupManifestV2 = serde_json::from_value(base_man_val.clone()).unwrap();
+        let base_grant_val = doc["grants"][0]["grant"].clone();
+        let base_crl_val = doc["crl"]["crl"].clone();
+
+        // Manifest > MAX_GROUP_V2_MANIFEST_LEN (exact +1 byte compact JSON)
+        let mut big_man_val = base_man_val.clone();
+        let base_man_len = serde_json::to_vec(&big_man_val).unwrap().len();
+        let man_name_len = big_man_val["name"].as_str().unwrap().len();
+        let man_pad_len = MAX_GROUP_V2_MANIFEST_LEN + 1 - base_man_len + man_name_len;
+        big_man_val["name"] = Value::String("a".repeat(man_pad_len));
+        let big_man_bytes = serde_json::to_vec(&big_man_val).unwrap();
+        assert_eq!(big_man_bytes.len(), MAX_GROUP_V2_MANIFEST_LEN + 1);
+        assert_eq!(
+            err_variant(&GroupManifestV2::from_wire_bytes(&big_man_bytes).unwrap_err()),
+            "GroupManifestTooLarge"
+        );
+
+        // Grant > MAX_QUORUM_GRANT_LEN (exact +1 byte compact JSON)
+        let mut big_grant_val = base_grant_val;
+        let base_grant_len = serde_json::to_vec(&big_grant_val).unwrap().len();
+        let grant_nonce_len = big_grant_val["nonce"].as_str().unwrap().len();
+        let grant_pad_len = MAX_QUORUM_GRANT_LEN + 1 - base_grant_len + grant_nonce_len;
+        big_grant_val["nonce"] = Value::String("a".repeat(grant_pad_len));
+        let big_grant_bytes = serde_json::to_vec(&big_grant_val).unwrap();
+        assert_eq!(big_grant_bytes.len(), MAX_QUORUM_GRANT_LEN + 1);
+        assert_eq!(
+            err_variant(&QuorumGrant::from_wire_bytes(&big_grant_bytes).unwrap_err()),
+            "GroupBundleTooLarge"
+        );
+
+        // CRL > MAX_QUORUM_CRL_LEN (exact +1 byte compact JSON)
+        let mut big_crl_val = base_crl_val;
+        let base_crl_len = serde_json::to_vec(&big_crl_val).unwrap().len();
+        let crl_first_len = big_crl_val["revoked_devices"][0].as_str().unwrap().len();
+        let crl_pad_len = MAX_QUORUM_CRL_LEN + 1 - base_crl_len + crl_first_len;
+        big_crl_val["revoked_devices"][0] = Value::String("a".repeat(crl_pad_len));
+        let big_crl_bytes = serde_json::to_vec(&big_crl_val).unwrap();
+        assert_eq!(big_crl_bytes.len(), MAX_QUORUM_CRL_LEN + 1);
+        assert_eq!(
+            err_variant(&QuorumRevocationList::from_wire_bytes(&big_crl_bytes).unwrap_err()),
+            "GroupBundleTooLarge"
+        );
+
+        // members = 257 (> MAX_GROUP_V2_MEMBERS)
+        let mut many_members_man = base_man.clone();
+        let template_member = base_man.members[3].clone();
+        many_members_man.members = (0..=MAX_GROUP_V2_MEMBERS)
+            .map(|_| template_member.clone())
+            .collect();
+        assert!(many_members_man.to_wire_bytes().unwrap().len() <= MAX_GROUP_V2_MANIFEST_LEN);
+        assert_eq!(
+            err_variant(
+                &verify_group_manifest_v2(&many_members_man, now, false, false, None, None)
+                    .unwrap_err()
+            ),
+            "InvalidGroupManifest"
+        );
+
+        // revoked = 1025 (> MAX_GROUP_V2_REVOKED)
+        let mut many_revoked_man = base_man;
+        many_revoked_man.revoked_members = (0..=MAX_GROUP_V2_REVOKED)
+            .map(|i| format!("dev_{i:016x}"))
+            .collect();
+        assert!(many_revoked_man.to_wire_bytes().unwrap().len() <= MAX_GROUP_V2_MANIFEST_LEN);
+        assert_eq!(
+            err_variant(
+                &verify_group_manifest_v2(&many_revoked_man, now, false, false, None, None)
+                    .unwrap_err()
+            ),
+            "InvalidGroupManifest"
+        );
+
+        // batch = 17 (> MAX_EPOCH_BATCH_LEN)
+        let mut over_batch_book = GroupBook::new();
+        let man_gen = b64url_decode_array::<32>(&man_ctx.local_manifest.genesis_hash).unwrap();
+        over_batch_book
+            .register_pinned_genesis_hash(man_gen, None)
+            .unwrap();
+        let over_batch = EpochBatch {
+            v: 2,
+            group_id: man_ctx.local_manifest.group_id.clone(),
+            epoch_manifests: (0..=MAX_EPOCH_BATCH_LEN)
+                .map(|_| man_ctx.local_manifest.clone())
+                .collect(),
+            checkpoint_signing_pubs: None,
+            tip: None,
+            quorum_grant: None,
+        };
+        assert!(over_batch.to_wire_bytes().unwrap().len() <= MAX_GROUP_V2_BUNDLE_LEN);
+        assert_eq!(
+            err_variant(
+                &over_batch_book
+                    .ingest_epoch_batch(1, &over_batch, r1_id, &r1_pub, now, None, None, None)
+                    .unwrap_err()
+            ),
+            "InvalidGroupManifest"
+        );
+    }
 }
