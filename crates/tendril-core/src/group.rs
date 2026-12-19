@@ -21,6 +21,7 @@ use crate::grants::{
     Capability, Grant, GrantUnsigned, MAX_CLOCK_SKEW_SECS, RevocationList, canonical_json,
     sign_grant, sign_grant_deterministic, verify_crl_signature, verify_grant_with_chain,
 };
+use crate::group_v2::{EpochCatchupState, GroupRecordV2, PinnedGenesisReservation, SigningGuardV2};
 use crate::identity::{format_rfc3339_utc, parse_rfc3339_utc};
 use crate::pairing::is_valid_pairing_endpoint_hint;
 use crate::roster::{PeerState, Roster, RosterEntry, V2PeerSecrets};
@@ -1003,6 +1004,12 @@ pub fn is_active_member(manifest: &GroupManifest, device_id: &str) -> bool {
 #[serde(deny_unknown_fields)]
 struct GroupBookRepr {
     groups: BTreeMap<String, GroupRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    groups_v2: BTreeMap<String, GroupRecordV2>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pinned_genesis_hashes: BTreeMap<String, PinnedGenesisReservation>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    signing_guards_v2: BTreeMap<String, SigningGuardV2>,
 }
 
 /// Serializable per-endpoint store of pinned groups, current manifests, and local secrets.
@@ -1010,6 +1017,14 @@ struct GroupBookRepr {
 #[serde(try_from = "GroupBookRepr")]
 pub struct GroupBook {
     groups: BTreeMap<String, GroupRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) groups_v2: BTreeMap<String, GroupRecordV2>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) pinned_genesis_hashes: BTreeMap<String, PinnedGenesisReservation>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) signing_guards_v2: BTreeMap<String, SigningGuardV2>,
+    #[serde(skip)]
+    pub(crate) pending_epoch_catchups: BTreeMap<(u64, [u8; 32]), EpochCatchupState>,
 }
 
 impl TryFrom<GroupBookRepr> for GroupBook {
@@ -1034,8 +1049,22 @@ impl TryFrom<GroupBookRepr> for GroupBook {
                 return Err(invalid("persisted group secrets are ahead of the manifest"));
             }
         }
+        for (id, record) in repr.groups_v2.iter_mut() {
+            record.normalize_loaded(id)?;
+        }
+        for (id, pin) in &repr.pinned_genesis_hashes {
+            pin.validate(id)?;
+        }
+        for guard_key in repr.signing_guards_v2.keys() {
+            b64url_decode_array::<32>(guard_key)
+                .map_err(|_| invalid("persisted signing guard key must be 32 bytes b64url"))?;
+        }
         Ok(Self {
             groups: repr.groups,
+            groups_v2: repr.groups_v2,
+            pinned_genesis_hashes: repr.pinned_genesis_hashes,
+            signing_guards_v2: repr.signing_guards_v2,
+            pending_epoch_catchups: BTreeMap::new(),
         })
     }
 }
@@ -1216,7 +1245,9 @@ impl GroupBook {
         root_crl: Option<&RevocationList>,
         pinned_by: &BTreeSet<String>,
     ) -> Result<GroupIngestOutcome, CoreError> {
-        if self.groups.contains_key(&manifest.group_id) {
+        if self.groups.contains_key(&manifest.group_id)
+            || self.groups_v2.contains_key(&manifest.group_id)
+        {
             return self.ingest_inner(manifest, now_unix, root_crl, true);
         }
         if pinned_by.is_empty() {
@@ -1228,7 +1259,12 @@ impl GroupBook {
             .groups
             .values()
             .filter(|r| !r.pinned_by.is_disjoint(pinned_by))
-            .count();
+            .count()
+            + self
+                .groups_v2
+                .values()
+                .filter(|r| !r.pinned_by.is_disjoint(pinned_by))
+                .count();
         if attributed >= MAX_GROUPS_PER_SIGNER {
             return Err(CoreError::GroupUnauthorized(format!(
                 "more than {MAX_GROUPS_PER_SIGNER} groups pinned by this peer"
@@ -1259,6 +1295,11 @@ impl GroupBook {
         root_crl: Option<&RevocationList>,
         allow_pin: bool,
     ) -> Result<GroupIngestOutcome, CoreError> {
+        if self.groups_v2.contains_key(&manifest.group_id)
+            || self.pinned_genesis_hashes.contains_key(&manifest.group_id)
+        {
+            return Err(CoreError::GroupVersionDowngrade { current: 2, got: 1 });
+        }
         let existing = self.groups.get(&manifest.group_id);
         if existing.is_none() && !allow_pin {
             return Err(CoreError::GroupNotFound(manifest.group_id.clone()));
@@ -1610,6 +1651,50 @@ impl GroupBook {
                 || self.root_device_id(group_id).as_deref() == Some(local_device_id)
         })
     }
+
+    pub(crate) fn v1_group_count(&self) -> usize {
+        self.groups.len()
+    }
+
+    pub(crate) fn v1_held_group_count(&self, local_device_id: &str) -> usize {
+        self.groups
+            .keys()
+            .filter(|id| self.holds_group(local_device_id, id))
+            .count()
+    }
+
+    pub(crate) fn v1_has_group(&self, group_id: &str) -> bool {
+        self.groups.contains_key(group_id)
+    }
+
+    pub(crate) fn v1_is_unpinned(&self, group_id: &str) -> bool {
+        self.groups
+            .get(group_id)
+            .is_some_and(|r| !r.pinned_by.is_empty())
+    }
+
+    pub(crate) fn v1_pinned_by_count(&self, handles: &BTreeSet<String>) -> usize {
+        self.groups
+            .values()
+            .filter(|r| !r.pinned_by.is_disjoint(handles))
+            .count()
+    }
+
+    pub(crate) fn v1_remove_group(&mut self, group_id: &str) -> bool {
+        self.groups.remove(group_id).is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn v1_rekey_for_test(
+        &mut self,
+        from: &str,
+        to: String,
+        pinned_by: BTreeSet<String>,
+    ) {
+        let mut rec = self.groups.remove(from).expect("v1 group present");
+        rec.pinned_by = pinned_by;
+        self.groups.insert(to, rec);
+    }
 }
 
 /// Resolves the roster entry whose pinned static key derives the device id `wanted`, selected as
@@ -1826,7 +1911,7 @@ pub fn check_first_contact(
     Ok(peer_handles(roster, key, entry))
 }
 
-fn peer_handles(roster: &Roster, key: &str, entry: &RosterEntry) -> BTreeSet<String> {
+pub(crate) fn peer_handles(roster: &Roster, key: &str, entry: &RosterEntry) -> BTreeSet<String> {
     let shares_signing = |other: &RosterEntry| match (&entry.signing_pub, &other.signing_pub) {
         (Some(a), Some(b)) => a == b || a.ed25519_bytes() == b.ed25519_bytes(),
         _ => false,
@@ -1862,10 +1947,10 @@ pub fn check_group_capacity(
     local_device_id: &str,
     group_id: &str,
 ) -> Result<(), CoreError> {
-    if book.manifest(group_id).is_some() {
+    if book.manifest(group_id).is_some() || book.groups_v2.contains_key(group_id) {
         return Ok(());
     }
-    if book.groups.len() >= MAX_STORED_GROUPS {
+    if book.groups.len() + book.groups_v2.len() >= MAX_STORED_GROUPS {
         return Err(CoreError::GroupUnauthorized(format!(
             "more than {MAX_STORED_GROUPS} stored groups"
         )));
@@ -1874,7 +1959,12 @@ pub fn check_group_capacity(
         .groups
         .keys()
         .filter(|id| book.holds_group(local_device_id, id))
-        .count();
+        .count()
+        + book
+            .groups_v2
+            .keys()
+            .filter(|id| book.holds_group_v2(local_device_id, id))
+            .count();
     if held < MAX_LOCAL_GROUPS {
         return Ok(());
     }
