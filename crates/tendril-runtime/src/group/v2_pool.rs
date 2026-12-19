@@ -1,0 +1,6539 @@
+//! Lazy pairwise session pool and admission engine for Tendril multi-root quorum groups v2.
+//!
+//! Lock order: `LinkV2::bundle_tx` -> driver writer lock -> `InnerV2::state` -> `edge_cache`.
+//! Store file locks (`.roster.lock` and `.groups.lock`) are never nested: roster reads always
+//! complete before locking `InnerV2::state` or invoking `StateStore::update_group_book`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::Duration;
+
+use subtle::ConstantTimeEq;
+use tendril_core::PREAMBLE_LEN;
+use tendril_core::crypto::b64url_decode_array;
+use tendril_core::error::CoreError;
+use tendril_core::grants::AuditEvent;
+use tendril_core::group::{GroupBook, derive_pair_bootstrap};
+use tendril_core::group_v2::{
+    EpochBatch, EpochBatchOutcome, GrantIngestOutcome, GrantReplacementAction, GroupBundleArtifact,
+    GroupBundleKind, GroupEdgeBootstrapFrame, GroupManifestV2, GroupMemberMode, GroupSeqV2,
+    GroupSyncSummary, GroupV2IngestOutcome, MAX_PENDING_CATCHUPS, QuorumGrant,
+    QuorumGrantVerifierRole, QuorumRevocationList, VerifiedQuorumCrl, VerifiedQuorumGrant,
+    check_quorum_grant_replacement, derive_edge_bootstrap, reverify_quorum_grant_live,
+    verify_quorum_grant,
+};
+use tendril_core::identity::EndpointIdentity;
+use tendril_core::policy::CandidateEndpoint;
+use tendril_core::roster::{PeerState, Roster, V2PeerSecrets};
+use tendril_core::v2::MAX_PADDED_PAYLOAD_LEN;
+use tendril_core::wire::{Intent, Preamble};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc};
+use tokio::task::AbortHandle;
+use tokio::time::{Instant, timeout};
+use zeroize::Zeroizing;
+
+use super::admin::{GroupV2GrantSender, group_v2_ingest_local_grant};
+use super::v2_gossip::{
+    BundlePacer, PlannedBundle, V2AdmitKind, build_group_v2_msg1_candidates,
+    direction_allows_connect, find_clean_roster_entry, find_roster_v2_secret_match,
+    group_seq_v2_for, has_active_roster_pair, is_edge_mode,
+    is_syntactically_valid_superseded_grant, local_group_mode, local_v2_groups,
+    member_static_matches_v2, plan_responder_gossip, plan_summary_reply,
+};
+use super::v2_secrets::EdgePeerSecretCache;
+use super::{
+    BOOTSTRAP_COMMIT_TIMEOUT, BroadcastReport, CLOSE_GRACE, CONTROL_EVENT_RESERVE, Delivery,
+    EVENT_QUEUE_CAP, GatedStore, GroupPoolConfig, MAX_CONCURRENT_GROUP_DIALS,
+    MAX_PENDING_BOOTSTRAP_COMMITS, PeerPendingSlot, blocking, candidates_from_hints, into_report,
+};
+use crate::driver::{
+    ConcurrentSession, DEFAULT_PRE_AUTH_TIMEOUT, SessionDriver, SessionEvent, V1GroupV2Init,
+    current_unix_secs, dial_with_policy_verified,
+};
+use crate::error::RuntimeError;
+use crate::provider::{PathDialer, PathListener, PathStream, PrefixedPathStream, peek_exact};
+use crate::providers::RelayV2Dialer;
+use crate::rate_limit::{HalfOpenGuard, PreAuthRateLimiter};
+use crate::store::{RosterStamp, StateStore, store_change_notifier, store_change_seq};
+use crate::v2_driver::{
+    ConcurrentV2Session, StagedCommit, V2GroupV2Init, V2ResponderConfig, V2ResponderState,
+    V2SessionDriver,
+};
+use crate::wake::{DEFAULT_WAKE_TIMEOUT, WakeProvider};
+
+/// Unified inbound event surfaced by [`GroupPoolV2::poll_event`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupV2Event {
+    /// Application data from an authorized sender.
+    AppData {
+        sender_device_id: String,
+        payload: Vec<u8>,
+    },
+    /// A newer `GroupManifestV2` was committed.
+    ManifestUpdated { root_epoch: u64, seq: u64 },
+    /// A newer `QuorumRevocationList` was committed.
+    CrlUpdated { root_epoch: u64, seq: u64 },
+    /// A local or peer `QuorumGrant` was updated.
+    GrantUpdated { mode: GroupMemberMode },
+    /// A device joined `members`.
+    MemberJoined { device_id: String },
+    /// A device was revoked.
+    MemberRevoked { device_id: String },
+    /// A denied or dropped inbound action.
+    Audit(AuditEvent),
+}
+
+pub(crate) enum AcceptedV2Io {
+    V1(SessionDriver),
+    V2(V2SessionDriver),
+}
+
+pub(crate) struct AcceptedV2 {
+    pub(crate) io: AcceptedV2Io,
+    pub(crate) peer_id: String,
+    pub(crate) peer_static: [u8; 32],
+    pub(crate) peer_group_v2: Option<bool>,
+    pub(crate) peer_groups_v2: Option<Vec<GroupSeqV2>>,
+    pub(crate) peer_quorum_grant: Option<QuorumGrant>,
+    pub(crate) peer_v1_groups_present: bool,
+    pub(crate) has_v1_grant: bool,
+    pub(crate) exported: Option<V2PeerSecrets>,
+    pub(crate) matched: Option<Zeroizing<[u8; 32]>>,
+}
+
+impl AcceptedV2 {
+    pub(crate) const fn wire(&self) -> u8 {
+        match self.io {
+            AcceptedV2Io::V1(_) => 1,
+            AcceptedV2Io::V2(_) => 2,
+        }
+    }
+
+    pub(crate) fn close(self) {
+        drop(self.io);
+    }
+}
+
+enum LinkV2Io {
+    V1(ConcurrentSession),
+    V2(ConcurrentV2Session),
+}
+
+impl LinkV2Io {
+    fn shutdown(&self) {
+        match self {
+            Self::V1(s) => s.shutdown(),
+            Self::V2(s) => s.shutdown(),
+        }
+    }
+
+    fn set_group_session_binding(
+        &self,
+        group_id: Option<String>,
+        local_mode: Option<GroupMemberMode>,
+        peer_mode: Option<GroupMemberMode>,
+    ) {
+        match self {
+            Self::V1(s) => s.set_group_session_binding(group_id, local_mode, peer_mode),
+            Self::V2(s) => s.set_group_session_binding(group_id, local_mode, peer_mode),
+        }
+    }
+
+    async fn next_event(
+        &self,
+        roster: &Mutex<Roster>,
+    ) -> Result<Option<SessionEvent>, RuntimeError> {
+        match self {
+            Self::V1(s) => s.next_event_locked_now(roster).await,
+            Self::V2(s) => s.next_event_locked_now(roster).await,
+        }
+    }
+
+    async fn send_data_authorized(
+        &self,
+        payload: &[u8],
+        verify: impl FnOnce() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        match self {
+            Self::V1(s) => s.send_data_authorized(payload, verify).await,
+            Self::V2(s) => s.send_data_authorized(payload, verify).await,
+        }
+    }
+
+    async fn send_rendezvous_authorized(
+        &self,
+        secrets: &tendril_core::group::V2GroupSecrets,
+        group_id: &str,
+        verify: impl FnOnce() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        match self {
+            Self::V1(s) => {
+                s.send_group_rendezvous_authorized(secrets, group_id, verify)
+                    .await
+            }
+            Self::V2(s) => {
+                s.send_group_rendezvous_authorized(secrets, group_id, verify)
+                    .await
+            }
+        }
+    }
+
+    async fn send_bundle_authorized(
+        &self,
+        kind: GroupBundleKind,
+        payload: &[u8],
+        verify: impl FnOnce() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        match self {
+            Self::V1(s) => s.send_group_bundle_authorized(kind, payload, verify).await,
+            Self::V2(s) => s.send_group_bundle_authorized(kind, payload, verify).await,
+        }
+    }
+
+    async fn send_edge_bootstrap_authorized(
+        &self,
+        frame: &GroupEdgeBootstrapFrame,
+        verify: impl FnOnce() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        match self {
+            Self::V1(s) => s.send_group_edge_bootstrap_authorized(frame, verify).await,
+            Self::V2(s) => s.send_group_edge_bootstrap_authorized(frame, verify).await,
+        }
+    }
+
+    async fn send_commit_cover(&self) -> Result<(), RuntimeError> {
+        match self {
+            Self::V1(_) => Ok(()),
+            Self::V2(s) => s.send_commit_cover().await,
+        }
+    }
+
+    async fn tick_group_v2(&self) -> Result<(), RuntimeError> {
+        match self {
+            Self::V1(s) => s.tick_group_v2().await,
+            Self::V2(s) => s.tick_group_v2().await,
+        }
+    }
+
+    async fn send_close(&self, code: u16, reason: &str) -> Result<(), RuntimeError> {
+        match self {
+            Self::V1(s) => s.send_close(code, reason).await,
+            Self::V2(s) => s.send_close(code, reason).await,
+        }
+    }
+}
+
+struct LinkMeta {
+    peer_mode: GroupMemberMode,
+    local_mode: GroupMemberMode,
+    session_grant: Option<VerifiedQuorumGrant>,
+    forwarded_local_grant_hash: Option<[u8; 32]>,
+    promotion_push_hold: Option<(u64, u64)>,
+    evidenced_peer_version: (u64, u64),
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
+pub(crate) struct LinkV2 {
+    id: u64,
+    peer_id: String,
+    peer_static: [u8; 32],
+    wire: u8,
+    initiator_id: String,
+    is_local_initiator: bool,
+    io: LinkV2Io,
+    roster: Arc<Mutex<Roster>>,
+    peer_group_seq: Option<GroupSeqV2>,
+    meta: Mutex<LinkMeta>,
+    bundle_tx: AsyncMutex<BundlePacer>,
+    closed: AtomicBool,
+    cancel: Notify,
+}
+
+impl LinkV2 {
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn lock_meta(&self) -> MutexGuard<'_, LinkMeta> {
+        self.meta
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn is_push_held(&self) -> bool {
+        let mut meta = self.lock_meta();
+        if let Some(target) = meta.promotion_push_hold
+            && meta.evidenced_peer_version >= target
+        {
+            meta.promotion_push_hold = None;
+        }
+        meta.promotion_push_hold.is_some()
+    }
+
+    fn note_peer_version(&self, root_epoch: u64, seq: u64) {
+        let mut meta = self.lock_meta();
+        if (root_epoch, seq) > meta.evidenced_peer_version {
+            meta.evidenced_peer_version = (root_epoch, seq);
+        }
+        if let Some(target) = meta.promotion_push_hold
+            && meta.evidenced_peer_version >= target
+        {
+            meta.promotion_push_hold = None;
+        }
+    }
+
+    fn shutdown(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.cancel.notify_waiters();
+        self.io.shutdown();
+    }
+
+    async fn cancelled(&self) {
+        let notified = self.cancel.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_closed() {
+            return;
+        }
+        notified.await;
+    }
+
+    fn close_transport(self: &Arc<Self>) {
+        self.shutdown();
+        let link = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = timeout(CLOSE_GRACE, link.io.send_close(1000, "group v2 closed")).await;
+        });
+    }
+
+    async fn send_bundle_paced(
+        &self,
+        kind: GroupBundleKind,
+        payload: &[u8],
+        auth: &WriteAuthorityV2,
+    ) -> Result<(), RuntimeError> {
+        let mut pacer = self.bundle_tx.lock().await;
+        pacer.wait_slot(kind).await;
+        let res = self
+            .io
+            .send_bundle_authorized(kind, payload, || auth.verify())
+            .await;
+        if res.is_ok() {
+            pacer.record_sent(kind);
+        }
+        res
+    }
+}
+
+type AuthorityCheckV2 =
+    dyn Fn(&GroupBook, &Roster, &LinkV2, bool, u64) -> Result<(), RuntimeError> + Send + Sync;
+
+#[derive(Clone)]
+struct WriteAuthorityV2 {
+    inner: Arc<InnerV2>,
+    link: Arc<LinkV2>,
+    check: Arc<AuthorityCheckV2>,
+    denied: Arc<AtomicBool>,
+}
+
+impl WriteAuthorityV2 {
+    fn new(inner: &Arc<InnerV2>, link: &Arc<LinkV2>, check: Arc<AuthorityCheckV2>) -> Self {
+        Self {
+            inner: Arc::clone(inner),
+            link: Arc::clone(link),
+            check,
+            denied: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn verify(&self) -> Result<(), RuntimeError> {
+        let res = self.inner.write_authority(&self.link, &*self.check);
+        if res.is_err() {
+            self.denied.store(true, Ordering::Release);
+        }
+        res
+    }
+
+    fn was_denied(&self) -> bool {
+        self.denied.load(Ordering::Acquire)
+    }
+}
+
+struct StagedCatchup {
+    genesis_hash: [u8; 32],
+    pages: Vec<(EpochBatch, u64)>,
+    bound_sender: Option<(String, bool)>,
+    deadline_unix: u64,
+}
+
+struct PoolStateV2 {
+    book: GroupBook,
+    stamp: Option<RosterStamp>,
+    roster: Roster,
+    roster_stamp: Option<RosterStamp>,
+    mesh_routes_edges: bool,
+    slots: HashMap<String, Arc<LinkV2>>,
+    staged_catchups: BTreeMap<u64, StagedCatchup>,
+}
+
+struct InnerV2 {
+    store: GatedStore,
+    identity: Arc<EndpointIdentity>,
+    local_id: String,
+    local_static: [u8; 32],
+    group_id: String,
+    cfg: GroupPoolConfig,
+    wake: Option<Arc<dyn WakeProvider>>,
+    edge_cache: Arc<Mutex<EdgePeerSecretCache>>,
+    state: Mutex<PoolStateV2>,
+    peer_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    dial_sem: Semaphore,
+    next_link_id: AtomicU64,
+    events_tx: mpsc::Sender<GroupV2Event>,
+    events_rx: AsyncMutex<mpsc::Receiver<GroupV2Event>>,
+    v2_state: V2ResponderState,
+    admission: PreAuthRateLimiter,
+    pending_commits: Arc<Semaphore>,
+    pending_by_peer: Arc<Mutex<HashMap<String, usize>>>,
+    closed: AtomicBool,
+    close_notify: Arc<Notify>,
+    watcher_started: AtomicBool,
+    tasks: Mutex<Vec<AbortHandle>>,
+}
+
+impl Drop for InnerV2 {
+    fn drop(&mut self) {
+        let state = self
+            .state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for link in state.slots.values() {
+            link.shutdown();
+        }
+        for task in self
+            .tasks
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+        {
+            task.abort();
+        }
+    }
+}
+
+/// Verified admission facts returned before staging or installing an inbound/outbound link.
+struct AdmissionOutcome {
+    local_mode: GroupMemberMode,
+    peer_mode: GroupMemberMode,
+    peer_is_inline: bool,
+    session_grant: Option<VerifiedQuorumGrant>,
+}
+
+enum DialError {
+    Offline(String),
+    Failed(String),
+}
+
+enum DialPlan {
+    WireV2 {
+        secret: [u8; 32],
+        mailbox: Option<Zeroizing<[u8; 32]>>,
+        hints: Vec<String>,
+        target_host_id: String,
+        roster: Roster,
+        kind: V2AdmitKind,
+    },
+    WireV1 {
+        hints: Vec<String>,
+        target_host_id: String,
+        roster: Roster,
+        kind: V2AdmitKind,
+    },
+}
+
+/// Lazy pairwise session pool for one v2 group (`GroupManifestV2` / `QuorumGrant`).
+#[derive(Clone)]
+pub struct GroupPoolV2 {
+    inner: Arc<InnerV2>,
+}
+
+impl GroupPoolV2 {
+    /// Opens a v2 pool with a fresh endpoint-local [`EdgePeerSecretCache`].
+    pub fn open(
+        store: StateStore,
+        identity: Arc<EndpointIdentity>,
+        group_id: &str,
+        config: GroupPoolConfig,
+        wake: Option<Arc<dyn WakeProvider>>,
+    ) -> Result<Self, RuntimeError> {
+        let cache = Arc::new(Mutex::new(EdgePeerSecretCache::new()));
+        Self::open_with_edge_cache(store, identity, group_id, config, wake, cache)
+    }
+
+    /// Opens a v2 pool sharing `edge_cache` with a [`super::GroupHub`] or sibling pools.
+    pub fn open_with_edge_cache(
+        store: StateStore,
+        identity: Arc<EndpointIdentity>,
+        group_id: &str,
+        config: GroupPoolConfig,
+        wake: Option<Arc<dyn WakeProvider>>,
+        edge_cache: Arc<Mutex<EdgePeerSecretCache>>,
+    ) -> Result<Self, RuntimeError> {
+        let local_id = identity.device_id();
+        let local_static = *identity.static_key().public_bytes();
+        let now = current_unix_secs();
+        let (roster, roster_stamp) = store.load_roster_with_stamp()?;
+        let stamp = store.groups_stamp()?;
+        let book = store.load_group_book()?;
+        if book.manifest_v2(group_id).is_none() {
+            return Err(CoreError::GroupNotFound(group_id.to_owned()).into());
+        }
+        if local_group_mode(&book, group_id, &local_id, &local_static, now).is_none() {
+            return Err(CoreError::GroupUnauthorized(format!(
+                "{local_id} does not hold an active v2 membership or valid grant for {group_id}"
+            ))
+            .into());
+        }
+        if !local_v2_groups(&book, &local_id, &local_static, now)
+            .iter()
+            .any(|g| g == group_id)
+        {
+            return Err(CoreError::GroupUnauthorized(format!(
+                "more than {} local groups",
+                super::MAX_LOCAL_GROUPS
+            ))
+            .into());
+        }
+        let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE_CAP);
+        let v2_state = V2ResponderState::with_config(V2ResponderConfig {
+            padding: config.padding.clone(),
+            ..V2ResponderConfig::default()
+        });
+        let dials = config
+            .max_concurrent_dials
+            .clamp(1, MAX_CONCURRENT_GROUP_DIALS);
+        let mesh_routes_edges = config.mesh_routes_edges;
+        let pool = Self {
+            inner: Arc::new(InnerV2 {
+                store: GatedStore::new(store),
+                identity,
+                local_id,
+                local_static,
+                group_id: group_id.to_owned(),
+                dial_sem: Semaphore::new(dials),
+                admission: PreAuthRateLimiter::new(config.pre_auth.clone()),
+                pending_commits: Arc::new(Semaphore::new(MAX_PENDING_BOOTSTRAP_COMMITS)),
+                pending_by_peer: Arc::new(Mutex::new(HashMap::new())),
+                cfg: config,
+                wake,
+                edge_cache,
+                state: Mutex::new(PoolStateV2 {
+                    book,
+                    stamp,
+                    roster,
+                    roster_stamp,
+                    mesh_routes_edges,
+                    slots: HashMap::new(),
+                    staged_catchups: BTreeMap::new(),
+                }),
+                peer_locks: Mutex::new(HashMap::new()),
+                next_link_id: AtomicU64::new(1),
+                events_tx,
+                events_rx: AsyncMutex::new(events_rx),
+                v2_state,
+                closed: AtomicBool::new(false),
+                close_notify: Arc::new(Notify::new()),
+                watcher_started: AtomicBool::new(false),
+                tasks: Mutex::new(Vec::new()),
+            }),
+        };
+        pool.ensure_book_watcher();
+        Ok(pool)
+    }
+
+    /// Returns the group ID served by this pool.
+    #[must_use]
+    pub fn group_id(&self) -> &str {
+        &self.inner.group_id
+    }
+
+    /// Reports whether [`Self::close`] has been called.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::Acquire)
+    }
+
+    /// Returns the current stored `GroupManifestV2`.
+    pub fn manifest_v2(&self) -> Result<GroupManifestV2, RuntimeError> {
+        let book = self.inner.view_book()?;
+        book.manifest_v2(&self.inner.group_id)
+            .cloned()
+            .ok_or_else(|| CoreError::GroupNotFound(self.inner.group_id.clone()).into())
+    }
+
+    /// Returns sorted device IDs with live sessions.
+    #[must_use]
+    pub fn connected_peers(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .inner
+            .lock_state()
+            .slots
+            .iter()
+            .filter(|(_, l)| !l.is_closed())
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Updates `mesh_routes_edges` and immediately runs Section 6.3's sweep.
+    pub fn set_mesh_routes_edges(&self, enabled: bool) -> Result<(), RuntimeError> {
+        self.inner.ensure_open()?;
+        let migrated = {
+            let mut st = self.inner.lock_state();
+            st.mesh_routes_edges = enabled;
+            self.inner.sweep_locked(&mut st)
+        };
+        self.inner.persist_migrated_inline(migrated);
+        Ok(())
+    }
+
+    pub(crate) fn mesh_routes_edges(&self) -> bool {
+        self.inner.lock_state().mesh_routes_edges
+    }
+
+    /// Sends application data to a single authorized peer (reusing or dialing its link).
+    pub async fn send_to(
+        &self,
+        peer_id: &str,
+        cap: Option<&str>,
+        payload: &[u8],
+    ) -> Result<(), RuntimeError> {
+        self.inner.ensure_open()?;
+        self.ensure_book_watcher();
+        if payload.len() > MAX_PADDED_PAYLOAD_LEN {
+            return Err(RuntimeError::FrameTooLarge {
+                size: payload.len(),
+                max: MAX_PADDED_PAYLOAD_LEN,
+            });
+        }
+        let gid = self.inner.group_id.clone();
+        let send_cap = cap
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("group.send:{gid}"));
+        let recv_cap = format!("group.recv:{gid}");
+        let check = self.inner.app_send_check(send_cap, recv_cap);
+        let outcome = self
+            .inner
+            .deliver_to_peer(peer_id, check, |link, auth| async move {
+                link.io
+                    .send_data_authorized(payload, || auth.verify())
+                    .await
+            })
+            .await;
+        match outcome {
+            Delivery::Delivered => Ok(()),
+            Delivery::Offline => Err(RuntimeError::Protocol(format!("peer {peer_id} offline"))),
+            Delivery::Failed(err) => Err(RuntimeError::Protocol(err)),
+        }
+    }
+
+    /// Fans `payload` out to every authorized inline member and connected edge peer holding
+    /// `group.recv:<group_id>`.
+    pub async fn broadcast(
+        &self,
+        cap: Option<&str>,
+        payload: &[u8],
+    ) -> Result<BroadcastReport, RuntimeError> {
+        self.inner.ensure_open()?;
+        self.ensure_book_watcher();
+        if payload.len() > MAX_PADDED_PAYLOAD_LEN {
+            return Err(RuntimeError::FrameTooLarge {
+                size: payload.len(),
+                max: MAX_PADDED_PAYLOAD_LEN,
+            });
+        }
+        let gid = self.inner.group_id.clone();
+        let send_cap = cap
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("group.send:{gid}"));
+        let recv_cap = format!("group.recv:{gid}");
+        let now = current_unix_secs();
+        let (targets, check) = self.inner.refresh_with_state(|st| {
+            let Some((local_mode, local_is_inline)) = local_group_mode(
+                &st.book,
+                &gid,
+                &self.inner.local_id,
+                &self.inner.local_static,
+                now,
+            ) else {
+                return Err(CoreError::GroupUnauthorized(
+                    "local device lacks active group membership".to_owned(),
+                )
+                .into());
+            };
+            st.book.authorize_group_v2(
+                &gid,
+                &self.inner.local_id,
+                &self.inner.local_static,
+                &self.inner.local_id,
+                None,
+                &send_cap,
+                now,
+            )?;
+            let manifest = st
+                .book
+                .manifest_v2(&gid)
+                .ok_or_else(|| CoreError::GroupNotFound(gid.clone()))?;
+            let mut peers: BTreeSet<String> = BTreeSet::new();
+            for member in &manifest.members {
+                if member.device_id == self.inner.local_id {
+                    continue;
+                }
+                if direction_allows_connect(
+                    local_mode,
+                    local_is_inline,
+                    member.mode,
+                    true,
+                    true,
+                    st.mesh_routes_edges,
+                )
+                .is_err()
+                {
+                    continue;
+                }
+                if st
+                    .book
+                    .authorize_group_v2(
+                        &gid,
+                        &self.inner.local_id,
+                        &self.inner.local_static,
+                        &member.device_id,
+                        None,
+                        &recv_cap,
+                        now,
+                    )
+                    .is_ok()
+                {
+                    peers.insert(member.device_id.clone());
+                }
+            }
+            for (peer_id, link) in &st.slots {
+                if link.is_closed() || peers.contains(peer_id) {
+                    continue;
+                }
+                let grant = link.lock_meta().session_grant.clone();
+                if st
+                    .book
+                    .authorize_group_v2(
+                        &gid,
+                        &self.inner.local_id,
+                        &self.inner.local_static,
+                        peer_id,
+                        grant.as_ref(),
+                        &recv_cap,
+                        now,
+                    )
+                    .is_ok()
+                {
+                    peers.insert(peer_id.clone());
+                }
+            }
+            Ok((
+                peers.into_iter().collect::<Vec<_>>(),
+                self.inner.app_send_check(send_cap, recv_cap),
+            ))
+        })?;
+        let results = futures_util::future::join_all(targets.into_iter().map(|peer_id| {
+            let inner = Arc::clone(&self.inner);
+            let check = Arc::clone(&check);
+            async move {
+                let outcome = inner
+                    .deliver_to_peer(&peer_id, check, |link, auth| async move {
+                        link.io
+                            .send_data_authorized(payload, || auth.verify())
+                            .await
+                    })
+                    .await;
+                (peer_id, outcome)
+            }
+        }))
+        .await;
+        let report = into_report(results);
+        for peer in &report.offline {
+            self.inner.nudge(peer).await;
+        }
+        Ok(report)
+    }
+
+    /// Pushes current manifest/epoch delta, gossipable CRL, and (for active `root`s) `0x0B`/`0x0F`
+    /// secrets to every reachable peer, respecting `promotion_push_hold` and R11 `operator` rules.
+    pub async fn sync(&self) -> Result<BroadcastReport, RuntimeError> {
+        self.inner.ensure_open()?;
+        self.ensure_book_watcher();
+        let gid = self.inner.group_id.clone();
+        let now = current_unix_secs();
+        let targets: Vec<String> = self.inner.refresh_with_state(|st| {
+            let Some((local_mode, local_is_inline)) = local_group_mode(
+                &st.book,
+                &gid,
+                &self.inner.local_id,
+                &self.inner.local_static,
+                now,
+            ) else {
+                return Err(CoreError::GroupUnauthorized(
+                    "local device lacks active group membership".to_owned(),
+                )
+                .into());
+            };
+            let manifest = st
+                .book
+                .manifest_v2(&gid)
+                .ok_or_else(|| CoreError::GroupNotFound(gid.clone()))?;
+            let mut peers: BTreeSet<String> = BTreeSet::new();
+            if local_mode.is_hub() {
+                for m in &manifest.members {
+                    if m.device_id == self.inner.local_id {
+                        continue;
+                    }
+                    if direction_allows_connect(
+                        local_mode,
+                        local_is_inline,
+                        m.mode,
+                        true,
+                        true,
+                        st.mesh_routes_edges,
+                    )
+                    .is_ok()
+                        || st.slots.get(&m.device_id).is_some_and(|l| !l.is_closed())
+                    {
+                        peers.insert(m.device_id.clone());
+                    }
+                }
+                for (peer_id, link) in &st.slots {
+                    if !link.is_closed() {
+                        peers.insert(peer_id.clone());
+                    }
+                }
+            }
+            Ok(peers.into_iter().collect())
+        })?;
+        let results = futures_util::future::join_all(targets.into_iter().map(|peer_id| {
+            let inner = Arc::clone(&self.inner);
+            async move {
+                let outcome = inner.sync_peer(&peer_id).await;
+                (peer_id, outcome)
+            }
+        }))
+        .await;
+        Ok(into_report(results))
+    }
+
+    /// Pushes a mid-session `0x0E kind = 0x04` `QuorumGrant` refresh from hub to connected edge
+    /// peer `peer_id`, updating `session_grant` and closing if the new mode violates Section 6.1.
+    pub async fn push_quorum_grant(
+        &self,
+        peer_id: &str,
+        grant: &QuorumGrant,
+    ) -> Result<(), RuntimeError> {
+        self.inner.ensure_open()?;
+        self.ensure_book_watcher();
+        let link = self
+            .inner
+            .healthy_link(peer_id)
+            .ok_or_else(|| RuntimeError::Protocol(format!("peer {peer_id} not connected")))?;
+        let now = current_unix_secs();
+        let verified = self.inner.refresh_with_state(|st| {
+            let Some((local_mode, local_is_inline)) = local_group_mode(
+                &st.book,
+                &self.inner.group_id,
+                &self.inner.local_id,
+                &self.inner.local_static,
+                now,
+            ) else {
+                return Err(
+                    CoreError::GroupUnauthorized("local membership missing".to_owned()).into(),
+                );
+            };
+            if !local_is_inline || !local_mode.is_hub() {
+                return Err(CoreError::GroupModeDenied(
+                    "only root or routed mesh may push QuorumGrant".to_owned(),
+                )
+                .into());
+            }
+            if local_mode == GroupMemberMode::Mesh && !st.mesh_routes_edges {
+                return Err(CoreError::GroupModeDenied(
+                    "unrouted mesh cannot push QuorumGrant".to_owned(),
+                )
+                .into());
+            }
+            let manifest = st
+                .book
+                .manifest_v2(&self.inner.group_id)
+                .ok_or_else(|| CoreError::GroupNotFound(self.inner.group_id.clone()))?;
+            let pubs = st
+                .book
+                .pinned_root_pubs_v2(&self.inner.group_id)
+                .ok_or_else(|| CoreError::GroupNotFound(self.inner.group_id.clone()))?;
+            let active_crl = st.book.active_crl_v2(&self.inner.group_id);
+            let verified = verify_quorum_grant(
+                grant,
+                manifest,
+                pubs,
+                active_crl,
+                QuorumGrantVerifierRole::Hub {
+                    authenticated_remote_device_id: &link.peer_id,
+                    authenticated_remote_static_pub: &link.peer_static,
+                },
+                now,
+            )?;
+            let cur = link.lock_meta().session_grant.clone();
+            if cur.is_none() {
+                return Err(CoreError::GroupModeDenied(
+                    "cannot push QuorumGrant to inline member session".to_owned(),
+                )
+                .into());
+            }
+            let _ =
+                check_quorum_grant_replacement(cur.as_ref(), &verified, manifest, active_crl, now)?;
+            Ok(verified)
+        })?;
+        let payload = grant.to_wire_bytes()?;
+        let check = self.inner.bundle_send_check(GroupBundleKind::QuorumGrant);
+        let auth = WriteAuthorityV2::new(&self.inner, &link, check);
+        link.send_bundle_paced(GroupBundleKind::QuorumGrant, &payload, &auth)
+            .await?;
+
+        let post_now = current_unix_secs();
+        let mut close_doomed = false;
+        let post_res = self.inner.refresh_with_state(|st| {
+            let current =
+                !link.is_closed() && st.slots.get(&link.peer_id).is_some_and(|l| l.id == link.id);
+            if !current {
+                return Err(RuntimeError::Closed);
+            }
+            let Some((local_mode, local_is_inline)) = local_group_mode(
+                &st.book,
+                &self.inner.group_id,
+                &self.inner.local_id,
+                &self.inner.local_static,
+                post_now,
+            ) else {
+                close_doomed = true;
+                return Err(
+                    CoreError::GroupUnauthorized("local membership missing".to_owned()).into(),
+                );
+            };
+            let manifest = st.book.manifest_v2(&self.inner.group_id).ok_or_else(|| {
+                close_doomed = true;
+                CoreError::GroupNotFound(self.inner.group_id.clone())
+            })?;
+            let active_crl = st.book.active_crl_v2(&self.inner.group_id);
+            let live_ok = local_is_inline
+                && local_mode.is_hub()
+                && !(local_mode == GroupMemberMode::Mesh && !st.mesh_routes_edges)
+                && !manifest.members.iter().any(|m| m.device_id == link.peer_id)
+                && !manifest.revoked_members.iter().any(|r| r == &link.peer_id)
+                && !active_crl
+                    .is_some_and(|c| c.revoked_devices.iter().any(|r| r == &link.peer_id))
+                && reverify_quorum_grant_live(&verified, manifest, active_crl, post_now).is_ok()
+                && (manifest.min_wire_version != 1
+                    || find_clean_roster_entry(&st.roster, &link.peer_static, link.wire).is_some())
+                && direction_allows_connect(
+                    local_mode,
+                    local_is_inline,
+                    verified.grant().mode,
+                    false,
+                    link.is_local_initiator,
+                    st.mesh_routes_edges,
+                )
+                .is_ok();
+            if !live_ok {
+                close_doomed = true;
+                st.staged_catchups.remove(&link.id);
+                st.book.drop_pending_epoch_catchups_for_session(link.id);
+                if st.slots.get(&link.peer_id).is_some_and(|l| l.id == link.id) {
+                    st.slots.remove(&link.peer_id);
+                }
+                self.inner
+                    .edge_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .purge_peer(&self.inner.group_id, &link.peer_id);
+                return Err(CoreError::GroupModeDenied(
+                    "new QuorumGrant mode disallowed on this hub link".to_owned(),
+                )
+                .into());
+            }
+            let mut meta = link.lock_meta();
+            meta.local_mode = local_mode;
+            meta.peer_mode = verified.grant().mode;
+            meta.session_grant = Some(verified.clone());
+            Ok(local_mode)
+        });
+        if close_doomed {
+            link.close_transport();
+        }
+        let local_mode = post_res?;
+        link.io.set_group_session_binding(
+            Some(self.inner.group_id.clone()),
+            Some(local_mode),
+            Some(verified.grant().mode),
+        );
+        self.inner
+            .update_edge_cache_grant(&link, &verified, post_now);
+        Ok(())
+    }
+
+    /// Ingests `manifest`, persists it, and immediately runs Section 6.3's cascading sweep.
+    pub async fn ingest_manifest_v2(
+        &self,
+        manifest: &GroupManifestV2,
+    ) -> Result<GroupV2IngestOutcome, RuntimeError> {
+        self.inner.ensure_open()?;
+        self.ensure_book_watcher();
+        self.inner.apply_manifest_v2(manifest, None).await
+    }
+
+    /// Ingests an `EpochBatch`, persists on commit, and runs Section 6.3's cascading sweep.
+    pub async fn ingest_epoch_batch_v2(
+        &self,
+        batch: &EpochBatch,
+    ) -> Result<EpochBatchOutcome, RuntimeError> {
+        self.inner.ensure_open()?;
+        self.ensure_book_watcher();
+        self.inner.apply_epoch_batch(0, batch, None, None).await
+    }
+
+    /// Ingests a `QuorumRevocationList`, persists it, and runs Section 6.3's cascading sweep.
+    pub async fn ingest_crl_v2(
+        &self,
+        crl: &QuorumRevocationList,
+    ) -> Result<VerifiedQuorumCrl, RuntimeError> {
+        self.inner.ensure_open()?;
+        self.ensure_book_watcher();
+        self.inner.apply_crl_v2(crl).await
+    }
+
+    /// Ingests a local `QuorumGrant`, syncs surviving `Some(G)` sessions, and runs Section 6.3's
+    /// cascading sweep.
+    pub async fn ingest_local_grant_v2(
+        &self,
+        grant: &QuorumGrant,
+        sender: GroupV2GrantSender<'_>,
+    ) -> Result<GrantIngestOutcome, RuntimeError> {
+        self.inner.ensure_open()?;
+        self.ensure_book_watcher();
+        self.inner
+            .apply_local_grant(grant, sender, None)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Checks `authorize_group_v2` for `peer_id` holding `cap` at the current wall clock.
+    pub fn authorize_peer(&self, peer_id: &str, cap: &str) -> Result<(), RuntimeError> {
+        let now = current_unix_secs();
+        self.inner.refresh_with_state(|st| {
+            let session_grant = st
+                .slots
+                .get(peer_id)
+                .and_then(|l| l.lock_meta().session_grant.clone());
+            st.book.authorize_group_v2(
+                &self.inner.group_id,
+                &self.inner.local_id,
+                &self.inner.local_static,
+                peer_id,
+                session_grant.as_ref(),
+                cap,
+                now,
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Accepts one inbound stream onto this standalone v2 pool listener.
+    ///
+    /// Refuses with [`CoreError::GroupModeDenied`] for `Observer`, `Operator`, and un-membered
+    /// `QuorumGrant` peers (including `QuorumGrant Spoke`).
+    pub async fn accept(&self, stream: Box<dyn PathStream>) -> Result<String, RuntimeError> {
+        self.inner.ensure_open()?;
+        self.ensure_book_watcher();
+        self.inner.ensure_listener_allowed()?;
+        let guard = self.inner.admission.try_acquire_for_stream(
+            stream.provider_id(),
+            stream.peer_ip(),
+            stream.peer_transport_id().as_deref(),
+        )?;
+        Arc::clone(&self.inner).accept_stream(stream, guard).await
+    }
+
+    /// Spawns an accept loop over `listener`. Fails closed if local mode forbids listeners.
+    pub fn serve(&self, listener: Box<dyn PathListener>) -> Result<(), RuntimeError> {
+        self.inner.ensure_open()?;
+        self.ensure_book_watcher();
+        self.inner.ensure_listener_allowed()?;
+        let weak: Weak<InnerV2> = Arc::downgrade(&self.inner);
+        let handle = tokio::spawn(accept_loop_v2(weak, listener, true));
+        self.inner.track(handle.abort_handle());
+        Ok(())
+    }
+
+    /// Waits up to `wait` for the next inbound event.
+    pub async fn poll_event(&self, wait: Duration) -> Option<GroupV2Event> {
+        self.ensure_book_watcher();
+        let inner = &self.inner;
+        let next = async {
+            let mut rx = inner.events_rx.lock().await;
+            loop {
+                let closed = inner.close_notify.notified();
+                tokio::pin!(closed);
+                closed.as_mut().enable();
+                if let Ok(event) = rx.try_recv() {
+                    return Some(event);
+                }
+                if inner.closed.load(Ordering::Acquire) {
+                    return None;
+                }
+                tokio::select! {
+                    event = rx.recv() => return event,
+                    () = &mut closed => {}
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            event = next => event,
+            () = tokio::time::sleep(wait) => None,
+        }
+    }
+
+    /// Closes every live session slot while keeping the pool open.
+    pub fn disconnect_all(&self) {
+        let links: Vec<Arc<LinkV2>> = {
+            let mut st = self.inner.lock_state();
+            st.staged_catchups.clear();
+            st.slots.drain().map(|(_, l)| l).collect()
+        };
+        for link in links {
+            link.close_transport();
+        }
+    }
+
+    /// Closes every session slot and stops accepting further operations.
+    pub fn close(&self) {
+        self.inner.closed.store(true, Ordering::Release);
+        self.inner.close_notify.notify_waiters();
+        self.disconnect_all();
+        for task in self
+            .inner
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+        {
+            task.abort();
+        }
+        self.inner.store.close();
+    }
+
+    pub(crate) async fn install_routed_inbound(
+        &self,
+        accepted: AcceptedV2,
+        kind: V2AdmitKind,
+        peer_group_seq: GroupSeqV2,
+        peer_grant: Option<QuorumGrant>,
+    ) -> Result<Arc<LinkV2>, RuntimeError> {
+        self.ensure_book_watcher();
+        if let Err(err) = self.inner.ensure_open() {
+            accepted.close();
+            return Err(err);
+        }
+        self.inner
+            .install_inbound(accepted, kind, peer_group_seq, peer_grant)
+            .await
+    }
+
+    fn ensure_book_watcher(&self) {
+        if self.inner.watcher_started.load(Ordering::Acquire) || self.is_closed() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self.inner.watcher_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let weak = Arc::downgrade(&self.inner);
+        let fallback = self
+            .inner
+            .cfg
+            .power_profile
+            .group_watch_fallback_interval(self.inner.cfg.relay_listen);
+        let task = runtime.spawn(async move {
+            let store_notify = store_change_notifier();
+            let mut last_seq = store_change_seq();
+            let mut first_pass = true;
+            loop {
+                if !first_pass {
+                    let notified = store_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let Some(inner) = weak.upgrade() else {
+                        return;
+                    };
+                    if inner.closed.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let close_notify = Arc::clone(&inner.close_notify);
+                    drop(inner);
+                    let closed = close_notify.notified();
+                    tokio::pin!(closed);
+                    closed.as_mut().enable();
+                    if weak
+                        .upgrade()
+                        .is_none_or(|inner| inner.closed.load(Ordering::Acquire))
+                    {
+                        return;
+                    }
+                    if store_change_seq() == last_seq {
+                        tokio::select! {
+                            biased;
+                            () = &mut closed => return,
+                            () = &mut notified => {}
+                            () = async {
+                                match fallback {
+                                    Some(d) => tokio::time::sleep(d).await,
+                                    None => std::future::pending().await,
+                                }
+                            } => {}
+                        }
+                    }
+                }
+                first_pass = false;
+                last_seq = store_change_seq();
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                if inner.closed.load(Ordering::Acquire) {
+                    return;
+                }
+                let migrated = {
+                    let mut st = inner.lock_state();
+                    match inner.refresh_locked(&mut st) {
+                        Ok(migrated) => migrated,
+                        Err(err) => {
+                            tracing::debug!(error = %err, "group v2 book refresh failed");
+                            Vec::new()
+                        }
+                    }
+                };
+                inner.persist_migrated_inline(migrated);
+            }
+        });
+        self.inner.track(task.abort_handle());
+    }
+}
+
+async fn accept_loop_v2(weak: Weak<InnerV2>, mut listener: Box<dyn PathListener>, retry: bool) {
+    loop {
+        let mut stream = match listener.accept().await {
+            Ok(s) => s,
+            Err(RuntimeError::Closed) if !retry => return,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if weak.strong_count() == 0 {
+                    return;
+                }
+                continue;
+            }
+        };
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        if inner.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let guard = match inner.admission.try_acquire_for_stream(
+            stream.provider_id(),
+            stream.peer_ip(),
+            stream.peer_transport_id().as_deref(),
+        ) {
+            Ok(g) => g,
+            Err(err) => {
+                tracing::debug!(error = %err, "group v2 inbound not admitted");
+                let _ = stream.close().await;
+                continue;
+            }
+        };
+        let task = tokio::spawn(async move {
+            if let Err(err) = Arc::clone(&inner).accept_stream(stream, guard).await {
+                tracing::debug!(error = %err, "group v2 inbound refused");
+            }
+        });
+        if let Some(inner) = weak.upgrade() {
+            inner.track(task.abort_handle());
+        }
+    }
+}
+
+impl InnerV2 {
+    fn ensure_open(&self) -> Result<(), RuntimeError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(RuntimeError::Closed);
+        }
+        Ok(())
+    }
+
+    fn ensure_listener_allowed(&self) -> Result<(), RuntimeError> {
+        let now = current_unix_secs();
+        let book = self.view_book()?;
+        match local_group_mode(&book, &self.group_id, &self.local_id, &self.local_static, now) {
+            Some((
+                GroupMemberMode::Root | GroupMemberMode::Mesh | GroupMemberMode::Spoke,
+                true,
+            )) => Ok(()),
+            Some((mode, is_inline)) => Err(CoreError::GroupModeDenied(format!(
+                "local mode {mode:?} (inline={is_inline}) cannot accept inbound group v2 connections"
+            ))
+            .into()),
+            None => Err(CoreError::GroupUnauthorized(
+                "local device lacks active group v2 membership".to_owned(),
+            )
+            .into()),
+        }
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, PoolStateV2> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn track(&self, handle: AbortHandle) {
+        let mut tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.closed.load(Ordering::Acquire) {
+            handle.abort();
+            return;
+        }
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(handle);
+    }
+
+    fn view_book(&self) -> Result<GroupBook, RuntimeError> {
+        let (book, migrated) = {
+            let mut st = self.lock_state();
+            let migrated = self.refresh_locked(&mut st)?;
+            (st.book.clone(), migrated)
+        };
+        self.persist_migrated_inline(migrated);
+        Ok(book)
+    }
+
+    fn emit_control(&self, event: GroupV2Event) {
+        if self.events_tx.try_send(event).is_err() {
+            tracing::warn!("group v2 event queue full; dropping control event");
+        }
+    }
+
+    fn emit_data(&self, sender: &str, payload: Vec<u8>) {
+        if self.events_tx.capacity() > CONTROL_EVENT_RESERVE {
+            let _ = self.events_tx.try_send(GroupV2Event::AppData {
+                sender_device_id: sender.to_owned(),
+                payload,
+            });
+            return;
+        }
+        let ev = self.audit(
+            sender,
+            &format!("group.send:{}", self.group_id),
+            "event queue full; app data dropped".to_owned(),
+        );
+        self.emit_control(ev);
+    }
+
+    fn audit(&self, subject: &str, cap: &str, reason: String) -> GroupV2Event {
+        GroupV2Event::Audit(AuditEvent {
+            ts: current_unix_secs(),
+            subject: subject.to_owned(),
+            cap: cap.to_owned(),
+            grant_nonce: None,
+            allow: false,
+            reason,
+        })
+    }
+
+    fn peer_lock(&self, peer: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self
+            .peer_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            locks
+                .entry(peer.to_owned())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    fn healthy_link(&self, peer: &str) -> Option<Arc<LinkV2>> {
+        self.lock_state()
+            .slots
+            .get(peer)
+            .filter(|l| !l.is_closed())
+            .cloned()
+    }
+
+    fn remove_slot(&self, link: &Arc<LinkV2>) {
+        link.closed.store(true, Ordering::Release);
+        link.cancel.notify_waiters();
+        let mut st = self.lock_state();
+        st.staged_catchups.remove(&link.id);
+        st.book.drop_pending_epoch_catchups_for_session(link.id);
+        if st.slots.get(&link.peer_id).is_some_and(|l| l.id == link.id) {
+            st.slots.remove(&link.peer_id);
+        }
+    }
+
+    async fn nudge(&self, peer: &str) {
+        let (Some(provider), Some((target, secret))) =
+            (&self.wake, self.cfg.wake_targets.get(peer))
+        else {
+            return;
+        };
+        let now = current_unix_secs();
+        let tag = secret.derive_tag(now);
+        let _ = timeout(
+            DEFAULT_WAKE_TIMEOUT,
+            provider.notify_best_effort(target, &tag, now),
+        )
+        .await;
+    }
+
+    fn refresh_with_state<T>(
+        &self,
+        f: impl FnOnce(&mut PoolStateV2) -> Result<T, RuntimeError>,
+    ) -> Result<T, RuntimeError> {
+        let (migrated, res) = {
+            let mut st = self.lock_state();
+            match self.refresh_locked(&mut st) {
+                Ok(migrated) => (migrated, f(&mut st)),
+                Err(err) => (Vec::new(), Err(err)),
+            }
+        };
+        self.persist_migrated_inline(migrated);
+        res
+    }
+
+    fn refresh_locked(
+        &self,
+        st: &mut PoolStateV2,
+    ) -> Result<Vec<(String, V2PeerSecrets)>, RuntimeError> {
+        let roster_stamp = self.store.roster_stamp()?;
+        let roster = if roster_stamp == st.roster_stamp {
+            None
+        } else {
+            Some(self.store.load_roster()?)
+        };
+        let stamp = self.store.groups_stamp()?;
+        let book = if stamp == st.stamp {
+            None
+        } else {
+            Some(self.store.load_group_book()?)
+        };
+        let now = current_unix_secs();
+        let manifest_expired = st
+            .book
+            .verified_member_pins_v2(&self.group_id, now)
+            .is_err();
+        let local_grant_expired = st
+            .book
+            .verified_local_grant_v2(&self.group_id)
+            .is_some_and(|g| now >= g.not_after_unix());
+        let slot_grant_expired = st.slots.values().any(|l| {
+            !l.is_closed()
+                && l.lock_meta()
+                    .session_grant
+                    .as_ref()
+                    .is_some_and(|g| now >= g.not_after_unix())
+        });
+        if roster.is_none()
+            && book.is_none()
+            && !manifest_expired
+            && !local_grant_expired
+            && !slot_grant_expired
+        {
+            return Ok(Vec::new());
+        }
+        if let Some(roster) = roster {
+            st.roster = roster;
+            st.roster_stamp = roster_stamp;
+        }
+        if let Some(mut new_book) = book {
+            let prev_manifest = st.book.manifest_v2(&self.group_id).cloned();
+            let prev_crl = st.book.active_crl_v2(&self.group_id).cloned();
+            let prev_local_mode = local_group_mode(
+                &st.book,
+                &self.group_id,
+                &self.local_id,
+                &self.local_static,
+                now,
+            )
+            .map(|(m, _)| m);
+            let cur_manifest = new_book.manifest_v2(&self.group_id).cloned();
+            let cur_crl = new_book.active_crl_v2(&self.group_id).cloned();
+            let manifest_changed = match (prev_manifest.as_ref(), cur_manifest.as_ref()) {
+                (Some(p), Some(c)) => (p.root_epoch, p.seq) != (c.root_epoch, c.seq),
+                (None, Some(_)) | (Some(_), None) => true,
+                (None, None) => false,
+            };
+            if manifest_changed {
+                if let Some(gh) = cur_manifest
+                    .as_ref()
+                    .and_then(|_| new_book.genesis_hash_v2(&self.group_id))
+                    .copied()
+                {
+                    st.staged_catchups.retain(|_, c| c.genesis_hash != gh);
+                }
+            } else {
+                // Re-seed in-memory multi-page EpochBatch staging onto the reloaded book.
+                let mut replay_ok = Vec::new();
+                for (&sid, catchup) in &st.staged_catchups {
+                    let bs_ref = catchup.bound_sender.as_ref().map(|(s, r)| (s.as_str(), *r));
+                    let mut ok = true;
+                    for (page, page_now) in &catchup.pages {
+                        if new_book
+                            .ingest_epoch_batch(
+                                sid,
+                                page,
+                                &self.local_id,
+                                &self.local_static,
+                                *page_now,
+                                bs_ref.is_some().then_some(self.group_id.as_str()),
+                                None,
+                                bs_ref,
+                            )
+                            .is_err()
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        replay_ok.push(sid);
+                    }
+                }
+                st.staged_catchups.retain(|sid, _| replay_ok.contains(sid));
+            }
+
+            if let Some(current) = cur_manifest.as_ref() {
+                self.emit_manifest_diff(prev_manifest.as_ref(), current);
+                if let Some(m_self) = current
+                    .members
+                    .iter()
+                    .find(|m| m.device_id == self.local_id)
+                    && member_static_matches_v2(m_self, &self.local_static)
+                {
+                    let was_edge = matches!(
+                        prev_local_mode,
+                        Some(
+                            GroupMemberMode::Spoke
+                                | GroupMemberMode::Observer
+                                | GroupMemberMode::Operator
+                        )
+                    );
+                    if was_edge && m_self.mode.is_hub() {
+                        let target = (current.root_epoch, current.seq);
+                        for link in st.slots.values() {
+                            let mut meta = link.lock_meta();
+                            if meta.evidenced_peer_version < target {
+                                meta.promotion_push_hold = Some(target);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(current_crl) = cur_crl.as_ref()
+                && prev_crl.as_ref().is_none_or(|p| {
+                    (p.root_epoch, p.seq) != (current_crl.root_epoch, current_crl.seq)
+                })
+            {
+                self.emit_control(GroupV2Event::CrlUpdated {
+                    root_epoch: current_crl.root_epoch,
+                    seq: current_crl.seq,
+                });
+            }
+            st.book = new_book;
+            st.stamp = stamp;
+        }
+        Ok(self.sweep_locked(st))
+    }
+
+    fn emit_manifest_diff(&self, previous: Option<&GroupManifestV2>, current: &GroupManifestV2) {
+        let Some(previous) = previous else {
+            return;
+        };
+        if (previous.root_epoch, previous.seq) == (current.root_epoch, current.seq) {
+            return;
+        }
+        self.emit_control(GroupV2Event::ManifestUpdated {
+            root_epoch: current.root_epoch,
+            seq: current.seq,
+        });
+        for member in &current.members {
+            if !previous
+                .members
+                .iter()
+                .any(|m| m.device_id == member.device_id)
+            {
+                self.emit_control(GroupV2Event::MemberJoined {
+                    device_id: member.device_id.clone(),
+                });
+            }
+        }
+        for id in &current.revoked_members {
+            if !previous.revoked_members.contains(id) {
+                self.emit_control(GroupV2Event::MemberRevoked {
+                    device_id: id.clone(),
+                });
+            }
+        }
+    }
+
+    /// Executes Section 6.3 cascading sweep: unconditional edge-LRU migration/sweep BEFORE
+    /// `session_grant_opt` closure, live inline-promotion upgrade, promoted-peer upgrade, and
+    /// closing revoked/expired/quorum-lost/mode-denied sessions.
+    fn sweep_locked(&self, st: &mut PoolStateV2) -> Vec<(String, V2PeerSecrets)> {
+        let now = current_unix_secs();
+        let gid = &self.group_id;
+        let mesh_routes = st.mesh_routes_edges;
+
+        let prev_pairwise: BTreeMap<String, V2PeerSecrets> = st
+            .book
+            .manifest_v2(gid)
+            .map(|m| {
+                m.members
+                    .iter()
+                    .filter_map(|mem| {
+                        let s = st.book.pairwise_secrets_v2(gid, &mem.device_id)?.clone();
+                        Some((mem.device_id.clone(), s))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let report = self
+            .edge_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sweep_for_group(
+                &mut st.book,
+                gid,
+                &self.local_id,
+                &self.local_static,
+                mesh_routes,
+                now,
+            );
+
+        let migrated: Vec<(String, V2PeerSecrets)> = if report.migrated_to_inline > 0 {
+            st.book
+                .manifest_v2(gid)
+                .map(|m| {
+                    m.members
+                        .iter()
+                        .filter_map(|mem| {
+                            if prev_pairwise.contains_key(&mem.device_id) {
+                                return None;
+                            }
+                            let s = st.book.pairwise_secrets_v2(gid, &mem.device_id)?.clone();
+                            Some((mem.device_id.clone(), s))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let Some(manifest) = st.book.manifest_v2(gid).cloned() else {
+            self.close_all_slots_locked(st);
+            return migrated;
+        };
+        if st.book.verified_member_pins_v2(gid, now).is_err() {
+            self.close_all_slots_locked(st);
+            return migrated;
+        }
+        let Some((local_mode, local_is_inline)) =
+            local_group_mode(&st.book, gid, &self.local_id, &self.local_static, now)
+        else {
+            self.close_all_slots_locked(st);
+            return migrated;
+        };
+        let active_crl = st.book.active_crl_v2(gid);
+        let mut doomed = Vec::new();
+        for (peer_id, link) in &st.slots {
+            if link.is_closed() {
+                doomed.push(peer_id.clone());
+                continue;
+            }
+            if link.wire < manifest.min_wire_version {
+                doomed.push(peer_id.clone());
+                continue;
+            }
+            if manifest.revoked_members.iter().any(|r| r == peer_id)
+                || active_crl.is_some_and(|c| c.revoked_devices.iter().any(|r| r == peer_id))
+            {
+                doomed.push(peer_id.clone());
+                continue;
+            }
+
+            let cur_grant = link.lock_meta().session_grant.clone();
+            if let Some(inline_member) = manifest.members.iter().find(|m| &m.device_id == peer_id) {
+                if !member_static_matches_v2(inline_member, &link.peer_static) {
+                    doomed.push(peer_id.clone());
+                    continue;
+                }
+                if direction_allows_connect(
+                    local_mode,
+                    local_is_inline,
+                    inline_member.mode,
+                    true,
+                    link.is_local_initiator,
+                    mesh_routes,
+                )
+                .is_err()
+                {
+                    doomed.push(peer_id.clone());
+                    continue;
+                }
+                // Hub-side live inline promotion upgrade or promoted-peer clearing session_grant.
+                let mut meta = link.lock_meta();
+                let changed = meta.session_grant.is_some()
+                    || meta.local_mode != local_mode
+                    || meta.peer_mode != inline_member.mode;
+                meta.session_grant = None;
+                meta.local_mode = local_mode;
+                meta.peer_mode = inline_member.mode;
+                drop(meta);
+                if changed || cur_grant.is_some() {
+                    link.io.set_group_session_binding(
+                        Some(gid.clone()),
+                        Some(local_mode),
+                        Some(inline_member.mode),
+                    );
+                }
+            } else {
+                // Peer is un-membered; must hold a live-valid session QuorumGrant.
+                let Some(vg) = cur_grant else {
+                    doomed.push(peer_id.clone());
+                    continue;
+                };
+                if reverify_quorum_grant_live(&vg, &manifest, active_crl, now).is_err() {
+                    doomed.push(peer_id.clone());
+                    continue;
+                }
+                if manifest.min_wire_version == 1
+                    && find_clean_roster_entry(&st.roster, &link.peer_static, link.wire).is_none()
+                {
+                    doomed.push(peer_id.clone());
+                    continue;
+                }
+                if direction_allows_connect(
+                    local_mode,
+                    local_is_inline,
+                    vg.grant().mode,
+                    false,
+                    link.is_local_initiator,
+                    mesh_routes,
+                )
+                .is_err()
+                {
+                    doomed.push(peer_id.clone());
+                    continue;
+                }
+                let mut meta = link.lock_meta();
+                let changed = meta.local_mode != local_mode || meta.peer_mode != vg.grant().mode;
+                meta.local_mode = local_mode;
+                meta.peer_mode = vg.grant().mode;
+                drop(meta);
+                if changed {
+                    link.io.set_group_session_binding(
+                        Some(gid.clone()),
+                        Some(local_mode),
+                        Some(vg.grant().mode),
+                    );
+                }
+            }
+        }
+        for id in doomed {
+            if let Some(link) = st.slots.remove(&id) {
+                st.staged_catchups.remove(&link.id);
+                st.book.drop_pending_epoch_catchups_for_session(link.id);
+                link.close_transport();
+                self.edge_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .purge_peer(gid, &id);
+            }
+        }
+        migrated
+    }
+
+    fn close_all_slots_locked(&self, st: &mut PoolStateV2) {
+        st.staged_catchups.clear();
+        for (_, link) in st.slots.drain() {
+            st.book.drop_pending_epoch_catchups_for_session(link.id);
+            link.close_transport();
+        }
+        self.edge_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .purge_group(&self.group_id);
+    }
+
+    fn persist_migrated_inline(&self, migrated: Vec<(String, V2PeerSecrets)>) {
+        if migrated.is_empty() {
+            return;
+        }
+        let gid = self.group_id.clone();
+        let _ = self.store.update_group_book(|book| {
+            for (peer_id, secrets) in migrated {
+                if book.pairwise_secrets_v2(&gid, &peer_id).is_none() {
+                    let _ = book.set_pairwise_secrets_v2(&gid, &peer_id, secrets);
+                }
+            }
+            Ok(())
+        });
+    }
+
+    fn update_edge_cache_grant(
+        &self,
+        link: &LinkV2,
+        verified: &VerifiedQuorumGrant,
+        now_unix: u64,
+    ) {
+        let mut cache = self
+            .edge_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(existing) = cache.peek(&self.group_id, &link.peer_id).cloned() else {
+            return;
+        };
+        let _ = cache.insert(
+            &self.group_id,
+            &link.peer_id,
+            existing.peer_static_pub,
+            verified.grant().mode,
+            existing.secrets,
+            &verified.grant().nonce,
+            verified.not_after_unix(),
+            now_unix,
+        );
+    }
+
+    fn write_authority(&self, link: &LinkV2, check: &AuthorityCheckV2) -> Result<(), RuntimeError> {
+        let now = current_unix_secs();
+        self.refresh_with_state(|st| {
+            let current =
+                !link.is_closed() && st.slots.get(&link.peer_id).is_some_and(|l| l.id == link.id);
+            if !current {
+                Err(RuntimeError::Closed)
+            } else {
+                check(&st.book, &st.roster, link, st.mesh_routes_edges, now)
+            }
+        })
+    }
+
+    fn app_send_check(&self, send_cap: String, recv_cap: String) -> Arc<AuthorityCheckV2> {
+        let gid = self.group_id.clone();
+        let local_id = self.local_id.clone();
+        let local_static = self.local_static;
+        Arc::new(move |book, roster, link, _mesh_routes_edges, now| {
+            let session_grant = link.lock_meta().session_grant.clone();
+            let manifest = book
+                .manifest_v2(&gid)
+                .ok_or_else(|| CoreError::GroupNotFound(gid.clone()))?;
+            if manifest.min_wire_version == 1
+                && session_grant.is_some()
+                && find_clean_roster_entry(roster, &link.peer_static, link.wire).is_none()
+            {
+                return Err(CoreError::GroupUnauthorized(
+                    "min_wire_version == 1 QuorumGrant peer missing active Roster entry".to_owned(),
+                )
+                .into());
+            }
+            book.authorize_group_v2(
+                &gid,
+                &local_id,
+                &local_static,
+                &local_id,
+                session_grant.as_ref(),
+                &send_cap,
+                now,
+            )?;
+            book.authorize_group_v2(
+                &gid,
+                &local_id,
+                &local_static,
+                &link.peer_id,
+                session_grant.as_ref(),
+                &recv_cap,
+                now,
+            )?;
+            Ok(())
+        })
+    }
+
+    fn admin_secret_check(&self, for_edge_bootstrap: bool) -> Arc<AuthorityCheckV2> {
+        let gid = self.group_id.clone();
+        let local_id = self.local_id.clone();
+        let local_static = self.local_static;
+        Arc::new(move |book, roster, link, _mesh_routes_edges, now| {
+            let meta = link.lock_meta();
+            let peer_mode = meta.peer_mode;
+            let session_grant = meta.session_grant.clone();
+            drop(meta);
+            let manifest = book
+                .manifest_v2(&gid)
+                .ok_or_else(|| CoreError::GroupNotFound(gid.clone()))?;
+            if manifest.min_wire_version != 2 {
+                return Err(CoreError::GroupRendezvousMismatch(
+                    "0x0B/0x0F requires min_wire_version == 2".to_owned(),
+                )
+                .into());
+            }
+            book.authorize_group_v2(
+                &gid,
+                &local_id,
+                &local_static,
+                &local_id,
+                session_grant.as_ref(),
+                &format!("group.admin:{gid}"),
+                now,
+            )?;
+            if for_edge_bootstrap {
+                if peer_mode.is_hub() {
+                    return Err(CoreError::GroupModeDenied(
+                        "0x0F forbidden for root or mesh".to_owned(),
+                    )
+                    .into());
+                }
+                if peer_mode == GroupMemberMode::Operator
+                    && has_active_roster_pair(roster, &link.peer_static)
+                {
+                    return Err(CoreError::GroupModeDenied(
+                        "0x0F withheld from Roster-paired operator per R11".to_owned(),
+                    )
+                    .into());
+                }
+            } else if !peer_mode.is_hub() {
+                return Err(CoreError::GroupModeDenied(
+                    "0x0B restricted to root or mesh".to_owned(),
+                )
+                .into());
+            }
+            Ok(())
+        })
+    }
+
+    fn bundle_send_check(&self, kind: GroupBundleKind) -> Arc<AuthorityCheckV2> {
+        let gid = self.group_id.clone();
+        let local_id = self.local_id.clone();
+        let local_static = self.local_static;
+        Arc::new(move |book, roster, link, mesh_routes_edges, now| {
+            let meta = link.lock_meta();
+            let peer_mode = meta.peer_mode;
+            let session_grant = meta.session_grant.clone();
+            drop(meta);
+            reverify_link_authorized(
+                book,
+                roster,
+                &gid,
+                &local_id,
+                &local_static,
+                link,
+                session_grant.as_ref(),
+                mesh_routes_edges,
+                now,
+            )?;
+            if matches!(
+                kind,
+                GroupBundleKind::ManifestV2
+                    | GroupBundleKind::EpochBatch
+                    | GroupBundleKind::QuorumCrl
+                    | GroupBundleKind::GroupSyncSummary
+            ) {
+                let Some((local_mode, _)) =
+                    local_group_mode(book, &gid, &local_id, &local_static, now)
+                else {
+                    return Err(CoreError::GroupUnauthorized(
+                        "local membership missing".to_owned(),
+                    )
+                    .into());
+                };
+                if !local_mode.is_hub() {
+                    return Err(CoreError::GroupModeDenied(
+                        "bundle kind requires root or mesh sender".to_owned(),
+                    )
+                    .into());
+                }
+                if kind == GroupBundleKind::GroupSyncSummary && !peer_mode.is_hub() {
+                    return Err(CoreError::GroupModeDenied(
+                        "GroupSyncSummary requires hub peer".to_owned(),
+                    )
+                    .into());
+                }
+            }
+            Ok(())
+        })
+    }
+
+    async fn deliver_to_peer<F, Fut>(
+        self: &Arc<Self>,
+        peer_id: &str,
+        check: Arc<AuthorityCheckV2>,
+        op: F,
+    ) -> Delivery
+    where
+        F: FnOnce(Arc<LinkV2>, WriteAuthorityV2) -> Fut,
+        Fut: std::future::Future<Output = Result<(), RuntimeError>>,
+    {
+        let link = match self.link_for(peer_id).await {
+            Ok(link) => link,
+            Err(DialError::Offline(reason)) => {
+                tracing::debug!(peer = %peer_id, %reason, "group v2 peer offline");
+                return Delivery::Offline;
+            }
+            Err(DialError::Failed(err)) => return Delivery::Failed(err),
+        };
+        let auth = WriteAuthorityV2::new(self, &link, check);
+        match auth.verify() {
+            Ok(()) => {}
+            Err(RuntimeError::Closed) => return Delivery::Failed("session closed".to_owned()),
+            Err(err) => return Delivery::Failed(err.to_string()),
+        }
+        let write = timeout(self.cfg.write_timeout, op(Arc::clone(&link), auth.clone()));
+        let res = tokio::select! {
+            biased;
+            () = link.cancelled() => return Delivery::Failed("session closed".to_owned()),
+            res = write => res,
+        };
+        match res {
+            Ok(Ok(())) => Delivery::Delivered,
+            Ok(Err(RuntimeError::Closed)) if auth.was_denied() => {
+                Delivery::Failed("session closed".to_owned())
+            }
+            Ok(Err(err)) if auth.was_denied() => Delivery::Failed(err.to_string()),
+            Ok(Err(err)) => {
+                self.remove_slot(&link);
+                link.close_transport();
+                Delivery::Failed(err.to_string())
+            }
+            Err(_) => {
+                self.remove_slot(&link);
+                link.close_transport();
+                Delivery::Failed("write timed out".to_owned())
+            }
+        }
+    }
+
+    async fn sync_peer(self: &Arc<Self>, peer_id: &str) -> Delivery {
+        let link = match self.link_for(peer_id).await {
+            Ok(link) => link,
+            Err(DialError::Offline(reason)) => {
+                return Delivery::Offline.with_debug(peer_id, reason);
+            }
+            Err(DialError::Failed(err)) => return Delivery::Failed(err),
+        };
+        if link.is_push_held() {
+            return Delivery::Delivered;
+        }
+        let res = self.push_state_to_link(&link, false, true).await;
+        match res {
+            Ok(()) => Delivery::Delivered,
+            Err(err) => Delivery::Failed(err.to_string()),
+        }
+    }
+
+    async fn link_for(self: &Arc<Self>, peer_id: &str) -> Result<Arc<LinkV2>, DialError> {
+        if let Some(link) = self.healthy_link(peer_id) {
+            return Ok(link);
+        }
+        let lock = self.peer_lock(peer_id);
+        let _guard = lock.lock().await;
+        if let Some(link) = self.healthy_link(peer_id) {
+            return Ok(link);
+        }
+        let _permit = self
+            .dial_sem
+            .acquire()
+            .await
+            .map_err(|_| DialError::Failed("pool closed".to_owned()))?;
+        self.dial(peer_id).await
+    }
+
+    async fn dial(self: &Arc<Self>, peer_id: &str) -> Result<Arc<LinkV2>, DialError> {
+        let failed = |e: RuntimeError| DialError::Failed(e.to_string());
+        let now = current_unix_secs();
+        let persisted_roster = self.store.load_roster().map_err(failed)?;
+        let (member, group_seq, local_grant, plans) = self
+            .refresh_with_state(|st| {
+                let Some((local_mode, local_is_inline)) = local_group_mode(
+                    &st.book,
+                    &self.group_id,
+                    &self.local_id,
+                    &self.local_static,
+                    now,
+                ) else {
+                    return Err(RuntimeError::Protocol("local membership missing".to_owned()));
+                };
+                let manifest = st
+                    .book
+                    .manifest_v2(&self.group_id)
+                    .ok_or_else(|| RuntimeError::Protocol("group not found".to_owned()))?;
+                if manifest.revoked_members.iter().any(|r| r == peer_id)
+                    || st
+                        .book
+                        .active_crl_v2(&self.group_id)
+                        .is_some_and(|c| c.revoked_devices.iter().any(|r| r == peer_id))
+                {
+                    return Err(RuntimeError::Protocol("peer revoked".to_owned()));
+                }
+                let member = manifest
+                    .members
+                    .iter()
+                    .find(|m| m.device_id == peer_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        RuntimeError::Protocol(
+                            "cannot dial un-membered QuorumGrant peer".to_owned(),
+                        )
+                    })?;
+                direction_allows_connect(
+                    local_mode,
+                    local_is_inline,
+                    member.mode,
+                    true,
+                    true,
+                    st.mesh_routes_edges,
+                )?;
+
+                let peer_static = b64url_decode_array::<32>(&member.static_pub)?;
+                let peer_signing_hash = b64url_decode_array::<32>(&member.signing_pub_hash)?;
+                let roster_key_opt = find_clean_roster_entry(&persisted_roster, &peer_static, 2);
+                if manifest.min_wire_version == 1 && !local_is_inline && roster_key_opt.is_none() {
+                    return Err(RuntimeError::Protocol(
+                        "min_wire_version == 1 QuorumGrant requires active ordinary Roster entry"
+                            .to_owned(),
+                    ));
+                }
+                let local_grant = if local_is_inline {
+                    None
+                } else {
+                    st.book.local_grant_v2(&self.group_id).cloned()
+                };
+                let group_seq = group_seq_v2_for(&st.book, &self.group_id)
+                    .ok_or_else(|| RuntimeError::Protocol("missing group seq".to_owned()))?;
+
+                let mut plans = Vec::new();
+                let mut inline_roster = Roster::new();
+                inline_roster.insert_pinned_host(
+                    member.device_id.clone(),
+                    member.name.clone(),
+                    peer_static,
+                    None,
+                    0,
+                    Vec::new(),
+                )?;
+                inline_roster.pin_signing_hash(&member.device_id, peer_signing_hash)?;
+
+                // (1) Cached per-group pairwise V2PeerSecrets.
+                if let Some(pw) = st.book.pairwise_secrets_v2(&self.group_id, peer_id) {
+                    let mut r = inline_roster.clone();
+                    r.upgrade_peer_to_v2(&member.device_id, pw.clone())?;
+                    plans.push(DialPlan::WireV2 {
+                        secret: *pw.reconnect_secret(),
+                        mailbox: Some(Zeroizing::new(*pw.mailbox_secret())),
+                        hints: member.endpoints.clone(),
+                        target_host_id: member.device_id.clone(),
+                        roster: r,
+                        kind: V2AdmitKind::WireV2InlinePairwise {
+                            peer_device_id: peer_id.to_owned(),
+                        },
+                    });
+                }
+
+                // (2) Held bootstrap secret (min_wire_version == 2 only).
+                if manifest.min_wire_version == 2 {
+                    let rv_secrets = st
+                        .book
+                        .secrets_v2(&self.group_id)
+                        .filter(|s| s.seq() == manifest.seq);
+                    let genesis_hash = st.book.genesis_hash_v2(&self.group_id).copied();
+
+                    if local_mode.is_hub() && member.mode.is_hub() {
+                        if let Some(rv) = rv_secrets {
+                            let pair = derive_pair_bootstrap(
+                                rv.group_rendezvous_key(),
+                                rv.seq(),
+                                &self.local_id,
+                                peer_id,
+                            );
+                            let mb = tendril_core::group::derive_group_mailbox_secret(
+                                rv.group_rendezvous_key(),
+                                rv.seq(),
+                                peer_id,
+                            );
+                            let mut r = inline_roster.clone();
+                            r.upgrade_peer_to_v2(
+                                &member.device_id,
+                                V2PeerSecrets::new(*pair, *mb),
+                            )?;
+                            plans.push(DialPlan::WireV2 {
+                                secret: *pair,
+                                mailbox: Some(mb),
+                                hints: member.endpoints.clone(),
+                                target_host_id: member.device_id.clone(),
+                                roster: r,
+                                kind: V2AdmitKind::WireV2PairBootstrap {
+                                    peer_device_id: peer_id.to_owned(),
+                                    seq: rv.seq(),
+                                },
+                            });
+                        } else if st.book.edge_secrets_outbound_only(&self.group_id)
+                            && member.mode == GroupMemberMode::Root
+                            && let Some(edge) = st
+                                .book
+                                .edge_secrets_v2(&self.group_id)
+                                .filter(|s| s.rv_seq() == manifest.rv_seq)
+                            && let Ok(mb) =
+                                tendril_core::group_v2::derive_group_edge_mailbox_secret(
+                                    edge.edge_bootstrap(),
+                                    edge.rv_seq(),
+                                    peer_id,
+                                )
+                        {
+                            let mut r = inline_roster.clone();
+                            r.upgrade_peer_to_v2(
+                                &member.device_id,
+                                V2PeerSecrets::new(*edge.edge_bootstrap(), *mb),
+                            )?;
+                            plans.push(DialPlan::WireV2 {
+                                secret: *edge.edge_bootstrap(),
+                                mailbox: Some(mb),
+                                hints: member.endpoints.clone(),
+                                target_host_id: member.device_id.clone(),
+                                roster: r,
+                                kind: V2AdmitKind::WireV2EdgeBootstrap {
+                                    rv_seq: edge.rv_seq(),
+                                },
+                            });
+                        }
+                    } else if local_mode == GroupMemberMode::Root
+                        && member.mode == GroupMemberMode::Spoke
+                    {
+                        if let (Some(rv), Some(gh)) = (rv_secrets, genesis_hash)
+                            && let Ok(edge_key) = derive_edge_bootstrap(
+                                rv.group_rendezvous_key(),
+                                &gh,
+                                &self.group_id,
+                            )
+                            && let Ok(mb) =
+                                tendril_core::group_v2::derive_group_edge_mailbox_secret(
+                                    &edge_key,
+                                    manifest.rv_seq,
+                                    peer_id,
+                                )
+                        {
+                            let mut r = inline_roster.clone();
+                            r.upgrade_peer_to_v2(
+                                &member.device_id,
+                                V2PeerSecrets::new(*edge_key, *mb),
+                            )?;
+                            plans.push(DialPlan::WireV2 {
+                                secret: *edge_key,
+                                mailbox: Some(mb),
+                                hints: member.endpoints.clone(),
+                                target_host_id: member.device_id.clone(),
+                                roster: r,
+                                kind: V2AdmitKind::WireV2EdgeBootstrap {
+                                    rv_seq: manifest.rv_seq,
+                                },
+                            });
+                        }
+                    } else if is_edge_mode(local_mode)
+                        && member.mode.is_hub()
+                        && let Some(edge) = st
+                            .book
+                            .edge_secrets_v2(&self.group_id)
+                            .filter(|s| s.rv_seq() == manifest.rv_seq)
+                        && let Ok(mb) = tendril_core::group_v2::derive_group_edge_mailbox_secret(
+                            edge.edge_bootstrap(),
+                            edge.rv_seq(),
+                            peer_id,
+                        )
+                    {
+                        let mut r = inline_roster.clone();
+                        r.upgrade_peer_to_v2(
+                            &member.device_id,
+                            V2PeerSecrets::new(*edge.edge_bootstrap(), *mb),
+                        )?;
+                        plans.push(DialPlan::WireV2 {
+                            secret: *edge.edge_bootstrap(),
+                            mailbox: Some(mb),
+                            hints: member.endpoints.clone(),
+                            target_host_id: member.device_id.clone(),
+                            roster: r,
+                            kind: V2AdmitKind::WireV2EdgeBootstrap {
+                                rv_seq: edge.rv_seq(),
+                            },
+                        });
+                    }
+                }
+
+                // (3) Active v1-CRL-clean ordinary persisted Roster fallback (min_wire_version <= 2).
+                if let Some(ref rkey) = roster_key_opt
+                    && let Some(entry) = persisted_roster.get(rkey)
+                    && let Some(v2_sec) = entry.v2_secrets.as_ref()
+                {
+                    let mut r = Roster::new();
+                    r.insert_pinned_host(
+                        rkey.clone(),
+                        entry.name.clone(),
+                        entry.static_pub,
+                        entry.signing_pub.clone(),
+                        entry.rotation_seq,
+                        entry.relay_hints.clone(),
+                    )?;
+                    if entry.signing_pub.is_none() {
+                        r.pin_signing_hash(rkey, peer_signing_hash)?;
+                    }
+                    r.upgrade_peer_to_v2(rkey, v2_sec.clone())?;
+                    let mut hints = member.endpoints.clone();
+                    for h in &entry.relay_hints {
+                        if !hints.contains(h) {
+                            hints.push(h.clone());
+                        }
+                    }
+                    plans.push(DialPlan::WireV2 {
+                        secret: *v2_sec.reconnect_secret(),
+                        mailbox: Some(Zeroizing::new(*v2_sec.mailbox_secret())),
+                        hints,
+                        target_host_id: rkey.clone(),
+                        roster: r,
+                        kind: V2AdmitKind::WireV2OrdinaryRoster {
+                            roster_key: rkey.clone(),
+                            peer_device_id: peer_id.to_owned(),
+                        },
+                    });
+                }
+
+                // Wire v1 allowed when manifest.min_wire_version == 1.
+                if manifest.min_wire_version == 1 {
+                    if let Some(ref rkey) = roster_key_opt
+                        && let Some(entry) = persisted_roster.get(rkey)
+                        && entry.min_wire_version <= 1
+                    {
+                        let mut r = Roster::new();
+                        r.insert_pinned_host(
+                            rkey.clone(),
+                            entry.name.clone(),
+                            entry.static_pub,
+                            entry.signing_pub.clone(),
+                            entry.rotation_seq,
+                            entry.relay_hints.clone(),
+                        )?;
+                        if entry.signing_pub.is_none() {
+                            r.pin_signing_hash(rkey, peer_signing_hash)?;
+                        }
+                        let mut hints = member.endpoints.clone();
+                        for h in &entry.relay_hints {
+                            if !hints.contains(h) {
+                                hints.push(h.clone());
+                            }
+                        }
+                        plans.push(DialPlan::WireV1 {
+                            hints,
+                            target_host_id: rkey.clone(),
+                            roster: r,
+                            kind: if local_is_inline {
+                                V2AdmitKind::WireV1Inline
+                            } else {
+                                V2AdmitKind::WireV1Roster
+                            },
+                        });
+                    } else if local_is_inline && persisted_roster.pairing_floor(&peer_static) <= 1 {
+                        plans.push(DialPlan::WireV1 {
+                            hints: member.endpoints.clone(),
+                            target_host_id: member.device_id.clone(),
+                            roster: inline_roster,
+                            kind: V2AdmitKind::WireV1Inline,
+                        });
+                    }
+                }
+
+                if plans.is_empty() {
+                    return Err(RuntimeError::Protocol(
+                        "no usable v2 or v1 dial secret".to_owned(),
+                    ));
+                }
+                Ok((member, group_seq, local_grant, plans))
+            })
+            .map_err(failed)?;
+
+        let deadline = Instant::now() + self.cfg.dial_budget;
+        let mut last = "no usable endpoint".to_owned();
+        for plan in plans {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let (kind, needs_commit, mailbox, plan_hints) = match &plan {
+                DialPlan::WireV2 {
+                    kind,
+                    mailbox,
+                    hints,
+                    ..
+                } => (
+                    kind.clone(),
+                    kind.needs_bootstrap_commit(),
+                    mailbox.as_deref(),
+                    hints.as_slice(),
+                ),
+                DialPlan::WireV1 { kind, hints, .. } => {
+                    (kind.clone(), false, None, hints.as_slice())
+                }
+            };
+            let v2_relay = mailbox.is_some();
+            let v2_p2p = cfg!(feature = "p2p-iroh") && v2_relay;
+            let candidates = candidates_from_hints(plan_hints, v2_relay, v2_p2p);
+            if candidates.is_empty() {
+                last = "no usable endpoint".to_owned();
+                continue;
+            }
+            let dialers = self.dialers_for(mailbox, mailbox, &member.relay_pub);
+            match self
+                .dial_once(
+                    plan,
+                    &dialers,
+                    candidates,
+                    group_seq.clone(),
+                    local_grant.clone(),
+                    left,
+                )
+                .await
+            {
+                Ok(accepted) => {
+                    let (link, kept) = self
+                        .install(
+                            accepted,
+                            self.local_id.clone(),
+                            true,
+                            kind.clone(),
+                            group_seq.clone(),
+                            local_grant.clone(),
+                        )
+                        .map_err(failed)?;
+                    if kept
+                        && needs_commit
+                        && let Err(err) = link.io.send_commit_cover().await
+                    {
+                        self.remove_slot(&link);
+                        link.close_transport();
+                        return Err(DialError::Failed(err.to_string()));
+                    }
+                    if kept {
+                        if let V2AdmitKind::WireV2OrdinaryRoster { roster_key, .. } = &kind {
+                            let rk = roster_key.clone();
+                            let _ = self.store.run(|s| {
+                                s.update_roster(|r| {
+                                    r.set_peer_min_wire_version(&rk, 2)?;
+                                    Ok(())
+                                })
+                            });
+                        }
+                        let weak = Arc::downgrade(self);
+                        let pushed = Arc::clone(&link);
+                        let push_task = tokio::spawn(async move {
+                            let Some(inner) = weak.upgrade() else {
+                                return;
+                            };
+                            if let Err(err) = inner.push_state_to_link(&pushed, true, false).await {
+                                tracing::debug!(error = %err, "initiator group v2 push failed");
+                            }
+                        });
+                        self.track(push_task.abort_handle());
+                    }
+                    return Ok(link);
+                }
+                Err(err) => last = err.to_string(),
+            }
+        }
+        Err(DialError::Offline(last))
+    }
+
+    fn dialers_for(
+        &self,
+        mailbox: Option<&[u8; 32]>,
+        p2p_mailbox: Option<&[u8; 32]>,
+        relay_pub: &str,
+    ) -> Vec<Arc<dyn PathDialer>> {
+        let mut dialers = self.cfg.dialers.clone();
+        let position = dialers
+            .iter()
+            .position(|d| d.provider_id() == tendril_core::policy::ProviderId::Relay);
+        let sibling: Arc<dyn PathDialer> = Arc::new(super::SiblingRelayDialer {
+            v1: position.map(|i| Arc::clone(&dialers[i])),
+            v2: mailbox.map(|m| RelayV2Dialer::new(*m).with_auth(self.cfg.relay_auth.clone())),
+            relay_pub: relay_pub.to_owned(),
+        });
+        match position {
+            Some(i) => dialers[i] = sibling,
+            None => dialers.push(sibling),
+        }
+        #[cfg(feature = "p2p-iroh")]
+        {
+            let _ = p2p_mailbox;
+        }
+        #[cfg(not(feature = "p2p-iroh"))]
+        let _ = p2p_mailbox;
+        dialers
+    }
+
+    async fn dial_once(
+        self: &Arc<Self>,
+        plan: DialPlan,
+        dialers: &[Arc<dyn PathDialer>],
+        candidates: Vec<CandidateEndpoint>,
+        group_seq: GroupSeqV2,
+        local_grant: Option<QuorumGrant>,
+        budget: Duration,
+    ) -> Result<AcceptedV2, RuntimeError> {
+        let identity = Arc::clone(&self.identity);
+        let padding = self.cfg.padding.clone();
+        let dialed = match plan {
+            DialPlan::WireV2 {
+                secret,
+                target_host_id,
+                roster,
+                ..
+            } => {
+                let roster = Arc::new(Mutex::new(roster));
+                timeout(
+                    budget,
+                    dial_with_policy_verified(
+                        dialers,
+                        self.cfg.policy,
+                        candidates,
+                        move |_cand, stream| {
+                            let identity = Arc::clone(&identity);
+                            let target = target_host_id.clone();
+                            let roster = Arc::clone(&roster);
+                            let padding = padding.clone();
+                            let group_seq = group_seq.clone();
+                            let local_grant = local_grant.clone();
+                            let init = V2GroupV2Init::group(group_seq.clone(), local_grant.clone());
+                            async move {
+                                let now = current_unix_secs();
+                                let driver = V2SessionDriver::connect_with_group_v2(
+                                    stream, &identity, &target, secret, padding, &roster, init, now,
+                                )
+                                .await?;
+                                Ok(AcceptedV2 {
+                                    peer_id: driver.peer_device_id().to_owned(),
+                                    peer_static: *driver.peer_static_pub(),
+                                    peer_group_v2: Some(true),
+                                    peer_groups_v2: Some(vec![group_seq]),
+                                    peer_quorum_grant: local_grant,
+                                    peer_v1_groups_present: false,
+                                    has_v1_grant: false,
+                                    exported: driver.exported_v2_secrets().cloned(),
+                                    matched: Some(Zeroizing::new(secret)),
+                                    io: AcceptedV2Io::V2(driver),
+                                })
+                            }
+                        },
+                    ),
+                )
+                .await
+                .map_err(|_| RuntimeError::Timeout("group v2 dial budget exceeded"))??
+            }
+            DialPlan::WireV1 {
+                target_host_id,
+                roster,
+                ..
+            } => {
+                let roster = Arc::new(Mutex::new(roster));
+                timeout(
+                    budget,
+                    dial_with_policy_verified(
+                        dialers,
+                        self.cfg.policy,
+                        candidates,
+                        move |_cand, stream| {
+                            let identity = Arc::clone(&identity);
+                            let target = target_host_id.clone();
+                            let roster = Arc::clone(&roster);
+                            let group_seq = group_seq.clone();
+                            let local_grant = local_grant.clone();
+                            let init = V1GroupV2Init::group(group_seq.clone(), local_grant.clone());
+                            async move {
+                                let now = current_unix_secs();
+                                let driver = SessionDriver::connect_with_group_v2(
+                                    stream, &identity, &target, &roster, init, now,
+                                )
+                                .await?;
+                                let peer_id = driver
+                                    .peer_device_id()
+                                    .ok_or_else(|| {
+                                        RuntimeError::Protocol("missing peer device_id".to_owned())
+                                    })?
+                                    .to_owned();
+                                let peer_static = *driver.peer_static_pub().ok_or_else(|| {
+                                    RuntimeError::Protocol("missing peer static key".to_owned())
+                                })?;
+                                Ok(AcceptedV2 {
+                                    peer_id,
+                                    peer_static,
+                                    peer_group_v2: Some(true),
+                                    peer_groups_v2: Some(vec![group_seq]),
+                                    peer_quorum_grant: local_grant,
+                                    peer_v1_groups_present: false,
+                                    has_v1_grant: false,
+                                    exported: None,
+                                    matched: None,
+                                    io: AcceptedV2Io::V1(driver),
+                                })
+                            }
+                        },
+                    ),
+                )
+                .await
+                .map_err(|_| RuntimeError::Timeout("group v2 dial budget exceeded"))??
+            }
+        };
+        Ok(dialed.1)
+    }
+
+    async fn accept_stream(
+        self: Arc<Self>,
+        mut stream: Box<dyn PathStream>,
+        guard: HalfOpenGuard,
+    ) -> Result<String, RuntimeError> {
+        let peeked = timeout(
+            DEFAULT_PRE_AUTH_TIMEOUT,
+            peek_exact(stream.as_mut(), PREAMBLE_LEN),
+        )
+        .await
+        .map_err(|_| RuntimeError::Timeout("group v2 preamble read timed out"))??;
+        let preamble = Preamble::decode(&peeked[..PREAMBLE_LEN])?;
+        if preamble.intent != Intent::Session {
+            return Err(RuntimeError::Protocol(
+                "group v2 pool accepts session intents only".to_owned(),
+            ));
+        }
+        let stream: Box<dyn PathStream> = Box::new(PrefixedPathStream::new(stream, peeked));
+        let wire = if preamble.version >= 2 { 2 } else { 1 };
+        let now = current_unix_secs();
+
+        let persisted_roster = self.store.load_roster()?;
+        let (mut accept_roster, candidates, meta) = self.refresh_with_state(|st| {
+            let manifest = st
+                .book
+                .manifest_v2(&self.group_id)
+                .ok_or_else(|| CoreError::GroupNotFound(self.group_id.clone()))?;
+            if wire < manifest.min_wire_version {
+                return Err(CoreError::GroupWireDowngrade {
+                    current: manifest.min_wire_version,
+                    got: wire,
+                }
+                .into());
+            }
+            let Some((local_mode, true)) = local_group_mode(
+                &st.book,
+                &self.group_id,
+                &self.local_id,
+                &self.local_static,
+                now,
+            ) else {
+                return Err(CoreError::GroupModeDenied(
+                    "local peer cannot accept inbound group v2 connections".to_owned(),
+                )
+                .into());
+            };
+            if !matches!(
+                local_mode,
+                GroupMemberMode::Root | GroupMemberMode::Mesh | GroupMemberMode::Spoke
+            ) {
+                return Err(CoreError::GroupModeDenied(
+                    "observer and operator cannot accept inbound".to_owned(),
+                )
+                .into());
+            }
+            let mut roster = persisted_roster.clone();
+            if wire >= 2 {
+                let revoked_keys: BTreeSet<String> = roster
+                    .entries()
+                    .filter(|(_, e)| roster.crl_revokes_entry(e))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                roster.retain_active(|k, e| e.min_wire_version <= 2 && !revoked_keys.contains(k));
+                let mut routed = BTreeSet::new();
+                if st.mesh_routes_edges {
+                    routed.insert(self.group_id.clone());
+                }
+                let cache = self
+                    .edge_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let (cands, meta) = build_group_v2_msg1_candidates(
+                    &st.book,
+                    &cache,
+                    &self.local_id,
+                    &self.local_static,
+                    &routed,
+                    Some(&self.group_id),
+                    now,
+                );
+                Ok((roster, cands, meta))
+            } else {
+                let revoked_keys: BTreeSet<String> = roster
+                    .entries()
+                    .filter(|(_, e)| roster.crl_revokes_entry(e))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                roster.retain_active(|k, e| e.min_wire_version <= 1 && !revoked_keys.contains(k));
+                let active_crl = st.book.active_crl_v2(&self.group_id);
+                for member in &manifest.members {
+                    if member.device_id == self.local_id
+                        || manifest
+                            .revoked_members
+                            .iter()
+                            .any(|r| r == &member.device_id)
+                        || active_crl.is_some_and(|c| {
+                            c.revoked_devices.iter().any(|r| r == &member.device_id)
+                        })
+                    {
+                        continue;
+                    }
+                    if direction_allows_connect(
+                        local_mode,
+                        true,
+                        member.mode,
+                        true,
+                        false,
+                        st.mesh_routes_edges,
+                    )
+                    .is_err()
+                    {
+                        continue;
+                    }
+                    let Ok(pk) = b64url_decode_array::<32>(&member.static_pub) else {
+                        continue;
+                    };
+                    if persisted_roster.pairing_floor(&pk) > 1 {
+                        continue;
+                    }
+                    let Ok(sh) = b64url_decode_array::<32>(&member.signing_pub_hash) else {
+                        continue;
+                    };
+                    if roster
+                        .entries()
+                        .any(|(_, e)| e.state == PeerState::Active && e.static_pub == pk)
+                    {
+                        continue;
+                    }
+                    if roster
+                        .insert_pinned_host(
+                            member.device_id.clone(),
+                            member.name.clone(),
+                            pk,
+                            None,
+                            0,
+                            Vec::new(),
+                        )
+                        .is_ok()
+                    {
+                        let _ = roster.pin_signing_hash(&member.device_id, sh);
+                    }
+                }
+                Ok((roster, Vec::new(), Vec::new()))
+            }
+        })?;
+
+        let roster_mutex = Mutex::new(std::mem::take(&mut accept_roster));
+        let (accepted, admit_kind) = if wire >= 2 {
+            let driver = V2SessionDriver::accept_locked_with_group_v2(
+                stream,
+                &self.identity,
+                &roster_mutex,
+                now,
+                &self.v2_state,
+                Some(&self.admission),
+                Some(guard),
+                DEFAULT_PRE_AUTH_TIMEOUT,
+                None,
+                candidates,
+            )
+            .await?;
+            let matched = driver
+                .matched_rendezvous_secret()
+                .map(|s| Zeroizing::new(*s))
+                .ok_or_else(|| RuntimeError::Protocol("missing v2 rendezvous match".to_owned()))?;
+            let kind = if driver.matched_via_group_v2() {
+                let idx = driver.matched_group_v2_index().ok_or_else(|| {
+                    RuntimeError::Protocol("missing matched group_v2 index".to_owned())
+                })?;
+                meta.get(idx)
+                    .map(|(_, k)| k.clone())
+                    .ok_or_else(|| RuntimeError::Protocol("invalid group_v2 index".to_owned()))?
+            } else {
+                let rkey = find_roster_v2_secret_match(
+                    &persisted_roster,
+                    driver.peer_static_pub(),
+                    &matched,
+                )
+                .ok_or(CoreError::HostKeyUnverified)?;
+                V2AdmitKind::WireV2OrdinaryRoster {
+                    roster_key: rkey,
+                    peer_device_id: driver.peer_device_id().to_owned(),
+                }
+            };
+            let accepted = AcceptedV2 {
+                peer_id: driver.peer_device_id().to_owned(),
+                peer_static: *driver.peer_static_pub(),
+                peer_group_v2: driver.peer_group_v2(),
+                peer_groups_v2: driver.peer_groups_v2().map(<[GroupSeqV2]>::to_vec),
+                peer_quorum_grant: driver.peer_quorum_grant().cloned(),
+                peer_v1_groups_present: driver.peer_groups().is_some(),
+                has_v1_grant: driver.active_grant().is_some(),
+                exported: driver.exported_v2_secrets().cloned(),
+                matched: Some(matched),
+                io: AcceptedV2Io::V2(driver),
+            };
+            (accepted, kind)
+        } else {
+            let driver = SessionDriver::accept_locked_with_refusal(
+                stream,
+                &self.identity,
+                &roster_mutex,
+                now,
+                Some(&self.admission),
+                Some(guard),
+                DEFAULT_PRE_AUTH_TIMEOUT,
+                Vec::new(),
+                None,
+            )
+            .await?;
+            let peer_id = driver
+                .peer_device_id()
+                .ok_or_else(|| RuntimeError::Protocol("missing peer device_id".to_owned()))?
+                .to_owned();
+            let peer_static = *driver
+                .peer_static_pub()
+                .ok_or_else(|| RuntimeError::Protocol("missing peer static key".to_owned()))?;
+            let kind = if find_clean_roster_entry(&persisted_roster, &peer_static, 1).is_some() {
+                let st = self.lock_state();
+                let is_inline = st.book.manifest_v2(&self.group_id).is_some_and(|m| {
+                    m.members.iter().any(|x| {
+                        x.device_id == peer_id && member_static_matches_v2(x, &peer_static)
+                    })
+                });
+                if is_inline {
+                    V2AdmitKind::WireV1Inline
+                } else {
+                    V2AdmitKind::WireV1Roster
+                }
+            } else {
+                V2AdmitKind::WireV1Inline
+            };
+            let accepted = AcceptedV2 {
+                peer_id,
+                peer_static,
+                peer_group_v2: driver.peer_group_v2(),
+                peer_groups_v2: driver.peer_groups_v2().map(<[GroupSeqV2]>::to_vec),
+                peer_quorum_grant: driver.peer_quorum_grant().cloned(),
+                peer_v1_groups_present: driver.peer_groups().is_some(),
+                has_v1_grant: driver.active_grant().is_some(),
+                exported: None,
+                matched: None,
+                io: AcceptedV2Io::V1(driver),
+            };
+            (accepted, kind)
+        };
+
+        let peer_group_seq = match accepted.peer_groups_v2.as_deref() {
+            Some([only]) if only.group_id == self.group_id => only.clone(),
+            _ => {
+                accepted.close();
+                return Err(CoreError::GroupUnauthorized(
+                    "group v2 listener requires matching single groups_v2 entry".to_owned(),
+                )
+                .into());
+            }
+        };
+        if accepted.peer_group_v2 != Some(true)
+            || accepted.peer_v1_groups_present
+            || accepted.has_v1_grant
+        {
+            accepted.close();
+            return Err(CoreError::GroupUnauthorized(
+                "group v2 session requires group_v2: true and no v1 grant/groups".to_owned(),
+            )
+            .into());
+        }
+        let peer_grant = accepted.peer_quorum_grant.clone();
+        let peer = accepted.peer_id.clone();
+        self.install_inbound(accepted, admit_kind, peer_group_seq, peer_grant)
+            .await?;
+        Ok(peer)
+    }
+
+    async fn install_inbound(
+        self: &Arc<Self>,
+        mut accepted: AcceptedV2,
+        kind: V2AdmitKind,
+        peer_group_seq: GroupSeqV2,
+        peer_grant: Option<QuorumGrant>,
+    ) -> Result<Arc<LinkV2>, RuntimeError> {
+        let peer = accepted.peer_id.clone();
+        if accepted.peer_group_v2 != Some(true)
+            || accepted.peer_v1_groups_present
+            || accepted.has_v1_grant
+            || peer_group_seq.group_id != self.group_id
+        {
+            accepted.close();
+            return Err(CoreError::GroupUnauthorized(
+                "invalid groups_v2 hello on inbound session".to_owned(),
+            )
+            .into());
+        }
+
+        // Pre-verify before staging bootstrap commit so unauthorized handshakes drop immediately.
+        let precheck = self.refresh_with_state(|st| {
+            self.verify_admission_locked(
+                st,
+                &accepted.peer_id,
+                &accepted.peer_static,
+                accepted.wire(),
+                false,
+                &kind,
+                accepted.matched.as_deref(),
+                &peer_group_seq,
+                peer_grant.as_ref(),
+                current_unix_secs(),
+            )
+        });
+        if let Err(err) = precheck {
+            accepted.close();
+            return Err(err);
+        }
+
+        if accepted.wire() == 2 && kind.needs_bootstrap_commit() {
+            let Some(peer_slot) = PeerPendingSlot::take(&self.pending_by_peer, &peer) else {
+                accepted.close();
+                return Err(RuntimeError::RateLimited(
+                    "pending bootstrap commit cap per peer",
+                ));
+            };
+            let Ok(permit) = Arc::clone(&self.pending_commits).try_acquire_owned() else {
+                accepted.close();
+                return Err(RuntimeError::RateLimited("pending bootstrap commit cap"));
+            };
+            let closed = self.close_notify.notified();
+            tokio::pin!(closed);
+            closed.as_mut().enable();
+            if self.closed.load(Ordering::Acquire) {
+                accepted.close();
+                return Err(RuntimeError::Closed);
+            }
+            let AcceptedV2Io::V2(driver) = &mut accepted.io else {
+                unreachable!("wire checked above");
+            };
+            let staged = tokio::select! {
+                biased;
+                () = &mut closed => Err(RuntimeError::Closed),
+                res = timeout(BOOTSTRAP_COMMIT_TIMEOUT, driver.stage_commit_frame()) => match res {
+                    Ok(Ok(StagedCommit::Commit)) => Ok(()),
+                    Ok(Ok(StagedCommit::Close)) => Err(RuntimeError::Closed),
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => Err(RuntimeError::Timeout("bootstrap commit frame timed out")),
+                },
+            };
+            drop(permit);
+            drop(peer_slot);
+            if let Err(err) = staged {
+                accepted.close();
+                return Err(err);
+            }
+        }
+
+        let (link, kept) = self.install(
+            accepted,
+            peer,
+            false,
+            kind.clone(),
+            peer_group_seq,
+            peer_grant,
+        )?;
+        if kept {
+            if let V2AdmitKind::WireV2OrdinaryRoster { roster_key, .. } = &kind {
+                let rk = roster_key.clone();
+                let _ = self.store.run(|s| {
+                    s.update_roster(|r| {
+                        r.set_peer_min_wire_version(&rk, 2)?;
+                        Ok(())
+                    })
+                });
+            }
+            let weak = Arc::downgrade(self);
+            let pushed = Arc::clone(&link);
+            let push_task = tokio::spawn(async move {
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                if let Err(err) = inner.push_state_to_link(&pushed, false, false).await {
+                    tracing::debug!(error = %err, "responder post-commit push failed");
+                }
+            });
+            self.track(push_task.abort_handle());
+        }
+        Ok(link)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_admission_locked(
+        &self,
+        st: &PoolStateV2,
+        peer_id: &str,
+        peer_static: &[u8; 32],
+        wire: u8,
+        is_local_initiator: bool,
+        kind: &V2AdmitKind,
+        matched: Option<&[u8; 32]>,
+        peer_group_seq: &GroupSeqV2,
+        peer_grant: Option<&QuorumGrant>,
+        now_unix: u64,
+    ) -> Result<AdmissionOutcome, RuntimeError> {
+        let gid = &self.group_id;
+        let manifest = st
+            .book
+            .manifest_v2(gid)
+            .ok_or_else(|| CoreError::GroupNotFound(gid.clone()))?;
+        let genesis_hash = st
+            .book
+            .genesis_hash_v2(gid)
+            .ok_or_else(|| CoreError::GroupNotFound(gid.clone()))?;
+        let active_crl = st.book.active_crl_v2(gid);
+        if st.book.verified_member_pins_v2(gid, now_unix).is_err() {
+            return Err(CoreError::GroupUnauthorized("manifest expired".to_owned()).into());
+        }
+        if wire < manifest.min_wire_version {
+            return Err(CoreError::GroupWireDowngrade {
+                current: manifest.min_wire_version,
+                got: wire,
+            }
+            .into());
+        }
+        let Some((local_mode, local_is_inline)) =
+            local_group_mode(&st.book, gid, &self.local_id, &self.local_static, now_unix)
+        else {
+            return Err(CoreError::GroupUnauthorized(
+                "local device lacks active group membership".to_owned(),
+            )
+            .into());
+        };
+        if manifest.revoked_members.iter().any(|r| r == peer_id)
+            || active_crl.is_some_and(|c| c.revoked_devices.iter().any(|r| r == peer_id))
+        {
+            return Err(CoreError::GroupMemberRevoked(peer_id.to_owned()).into());
+        }
+
+        if let Some(member) = manifest.members.iter().find(|m| m.device_id == peer_id) {
+            if !member_static_matches_v2(member, peer_static) {
+                return Err(CoreError::GroupUnauthorized(
+                    "inline member static_pub mismatch".to_owned(),
+                )
+                .into());
+            }
+            if !is_local_initiator && let Some(g) = peer_grant {
+                let lagging = (peer_group_seq.root_epoch, peer_group_seq.seq)
+                    < (manifest.root_epoch, manifest.seq);
+                if !(lagging
+                    && is_syntactically_valid_superseded_grant(
+                        g,
+                        gid,
+                        genesis_hash,
+                        member,
+                        peer_static,
+                    ))
+                {
+                    return Err(CoreError::GroupModeDenied(
+                        "inline member presented QuorumGrant".to_owned(),
+                    )
+                    .into());
+                }
+            }
+            direction_allows_connect(
+                local_mode,
+                local_is_inline,
+                member.mode,
+                true,
+                is_local_initiator,
+                st.mesh_routes_edges,
+            )?;
+            self.verify_secret_kind_locked(
+                st,
+                manifest,
+                genesis_hash,
+                local_mode,
+                member.mode,
+                true,
+                peer_id,
+                peer_static,
+                wire,
+                is_local_initiator,
+                kind,
+                matched,
+                now_unix,
+            )?;
+            return Ok(AdmissionOutcome {
+                local_mode,
+                peer_mode: member.mode,
+                peer_is_inline: true,
+                session_grant: None,
+            });
+        }
+
+        // Un-membered peer: must be a QuorumGrant peer connecting to Root or routed Mesh.
+        if is_local_initiator {
+            return Err(CoreError::GroupModeDenied(
+                "cannot initiate connection to un-membered QuorumGrant peer".to_owned(),
+            )
+            .into());
+        }
+        if !local_is_inline || !local_mode.is_hub() {
+            return Err(CoreError::GroupModeDenied(
+                "only root or routed mesh accepts QuorumGrant peers".to_owned(),
+            )
+            .into());
+        }
+        let grant = peer_grant.ok_or_else(|| {
+            CoreError::GroupUnauthorized("un-membered peer missing QuorumGrant".to_owned())
+        })?;
+        let pubs = st
+            .book
+            .pinned_root_pubs_v2(gid)
+            .ok_or_else(|| CoreError::GroupNotFound(gid.clone()))?;
+        let verified = verify_quorum_grant(
+            grant,
+            manifest,
+            pubs,
+            active_crl,
+            QuorumGrantVerifierRole::Hub {
+                authenticated_remote_device_id: peer_id,
+                authenticated_remote_static_pub: peer_static,
+            },
+            now_unix,
+        )?;
+        direction_allows_connect(
+            local_mode,
+            local_is_inline,
+            verified.grant().mode,
+            false,
+            false,
+            st.mesh_routes_edges,
+        )?;
+        if manifest.min_wire_version == 1
+            && find_clean_roster_entry(&st.roster, peer_static, wire).is_none()
+        {
+            return Err(if wire == 1 {
+                CoreError::GroupWireDowngrade { current: 2, got: 1 }
+            } else {
+                CoreError::GroupUnauthorized(
+                    "un-rostered QuorumGrant requires min_wire_version == 2".to_owned(),
+                )
+            }
+            .into());
+        }
+        self.verify_secret_kind_locked(
+            st,
+            manifest,
+            genesis_hash,
+            local_mode,
+            verified.grant().mode,
+            false,
+            peer_id,
+            peer_static,
+            wire,
+            false,
+            kind,
+            matched,
+            now_unix,
+        )?;
+        Ok(AdmissionOutcome {
+            local_mode,
+            peer_mode: verified.grant().mode,
+            peer_is_inline: false,
+            session_grant: Some(verified),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_secret_kind_locked(
+        &self,
+        st: &PoolStateV2,
+        manifest: &GroupManifestV2,
+        genesis_hash: &[u8; 32],
+        local_mode: GroupMemberMode,
+        peer_mode: GroupMemberMode,
+        peer_is_inline: bool,
+        peer_id: &str,
+        peer_static: &[u8; 32],
+        wire: u8,
+        is_local_initiator: bool,
+        kind: &V2AdmitKind,
+        matched: Option<&[u8; 32]>,
+        now_unix: u64,
+    ) -> Result<(), RuntimeError> {
+        let gid = &self.group_id;
+        let _ = now_unix;
+        match (wire, kind, matched) {
+            (1, V2AdmitKind::WireV1Inline, None) => {
+                if manifest.min_wire_version != 1 || !peer_is_inline {
+                    return Err(CoreError::GroupWireDowngrade { current: 2, got: 1 }.into());
+                }
+                Ok(())
+            }
+            (1, V2AdmitKind::WireV1Roster, None) => {
+                if manifest.min_wire_version != 1
+                    || find_clean_roster_entry(&st.roster, peer_static, 1).is_none()
+                {
+                    return Err(CoreError::GroupWireDowngrade { current: 2, got: 1 }.into());
+                }
+                Ok(())
+            }
+            (2, V2AdmitKind::WireV2InlinePairwise { .. }, Some(m)) => {
+                if is_local_initiator {
+                    return Ok(());
+                }
+                let ok = st
+                    .book
+                    .pairwise_secrets_v2(gid, peer_id)
+                    .is_some_and(|s| bool::from(s.reconnect_secret().ct_eq(m)));
+                if !ok {
+                    return Err(CoreError::GroupUnauthorized(
+                        "stale inline pairwise secret".to_owned(),
+                    )
+                    .into());
+                }
+                Ok(())
+            }
+            (2, V2AdmitKind::WireV2PairBootstrap { .. }, Some(m)) => {
+                if manifest.min_wire_version != 2 || !local_mode.is_hub() || !peer_mode.is_hub() {
+                    return Err(CoreError::GroupModeDenied(
+                        "pair_bootstrap restricted to min_wire_version 2 hubs".to_owned(),
+                    )
+                    .into());
+                }
+                if is_local_initiator {
+                    return Ok(());
+                }
+                let rv = st
+                    .book
+                    .secrets_v2(gid)
+                    .filter(|s| s.seq() == manifest.seq)
+                    .ok_or_else(|| CoreError::GroupUnauthorized("0x0B not held".to_owned()))?;
+                let expected = derive_pair_bootstrap(
+                    rv.group_rendezvous_key(),
+                    rv.seq(),
+                    &self.local_id,
+                    peer_id,
+                );
+                if !bool::from(expected.ct_eq(m)) {
+                    return Err(CoreError::GroupUnauthorized(
+                        "stale pair_bootstrap secret".to_owned(),
+                    )
+                    .into());
+                }
+                Ok(())
+            }
+            (2, V2AdmitKind::WireV2EdgeBootstrap { .. }, Some(m)) => {
+                if manifest.min_wire_version != 2 {
+                    return Err(CoreError::GroupUnauthorized(
+                        "edge_bootstrap requires min_wire_version 2".to_owned(),
+                    )
+                    .into());
+                }
+                if is_local_initiator {
+                    return Ok(());
+                }
+                let expected = match local_mode {
+                    GroupMemberMode::Root => {
+                        let rv = st
+                            .book
+                            .secrets_v2(gid)
+                            .filter(|s| s.seq() == manifest.seq)
+                            .ok_or_else(|| {
+                                CoreError::GroupUnauthorized("0x0B not held".to_owned())
+                            })?;
+                        derive_edge_bootstrap(rv.group_rendezvous_key(), genesis_hash, gid)?
+                    }
+                    GroupMemberMode::Mesh if st.mesh_routes_edges => {
+                        let rv = st
+                            .book
+                            .secrets_v2(gid)
+                            .filter(|s| s.seq() == manifest.seq)
+                            .ok_or_else(|| {
+                                CoreError::GroupUnauthorized("0x0B not held".to_owned())
+                            })?;
+                        derive_edge_bootstrap(rv.group_rendezvous_key(), genesis_hash, gid)?
+                    }
+                    GroupMemberMode::Spoke if !st.book.edge_secrets_outbound_only(gid) => {
+                        let edge = st
+                            .book
+                            .edge_secrets_v2(gid)
+                            .filter(|s| s.rv_seq() == manifest.rv_seq)
+                            .ok_or_else(|| {
+                                CoreError::GroupUnauthorized("0x0F not held".to_owned())
+                            })?;
+                        Zeroizing::new(*edge.edge_bootstrap())
+                    }
+                    _ => {
+                        return Err(CoreError::GroupModeDenied(
+                            "edge_bootstrap disallowed in current local mode".to_owned(),
+                        )
+                        .into());
+                    }
+                };
+                if !bool::from(expected.ct_eq(m)) {
+                    return Err(CoreError::GroupUnauthorized(
+                        "stale edge_bootstrap secret".to_owned(),
+                    )
+                    .into());
+                }
+                Ok(())
+            }
+            (2, V2AdmitKind::WireV2EdgeCache { .. }, Some(m)) => {
+                if is_local_initiator {
+                    return Ok(());
+                }
+                let ok = self
+                    .edge_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .peek(gid, peer_id)
+                    .is_some_and(|e| {
+                        bool::from(e.peer_static_pub.ct_eq(peer_static))
+                            && bool::from(e.secrets.reconnect_secret().ct_eq(m))
+                            && !st.book.active_crl_v2(gid).is_some_and(|c| {
+                                c.revoked_nonces.iter().any(|n| n == &e.grant_nonce)
+                            })
+                    });
+                if !ok {
+                    return Err(CoreError::GroupUnauthorized(
+                        "edge cache entry missing or stale".to_owned(),
+                    )
+                    .into());
+                }
+                Ok(())
+            }
+            (2, V2AdmitKind::WireV2OrdinaryRoster { .. }, Some(m)) => {
+                if find_roster_v2_secret_match(&st.roster, peer_static, m).is_none() {
+                    return Err(CoreError::GroupUnauthorized(
+                        "ordinary roster v2 secret missing or revoked".to_owned(),
+                    )
+                    .into());
+                }
+                Ok(())
+            }
+            _ => Err(CoreError::HostKeyUnverified.into()),
+        }
+    }
+
+    fn install(
+        self: &Arc<Self>,
+        accepted: AcceptedV2,
+        initiator_id: String,
+        is_local_initiator: bool,
+        kind: V2AdmitKind,
+        peer_group_seq: GroupSeqV2,
+        peer_grant: Option<QuorumGrant>,
+    ) -> Result<(Arc<LinkV2>, bool), RuntimeError> {
+        let now = current_unix_secs();
+        let mut st = self.lock_state();
+        let mut migrated = Vec::new();
+        let verdict = self.refresh_locked(&mut st).and_then(|m| {
+            migrated = m;
+            let outcome = self.verify_admission_locked(
+                &st,
+                &accepted.peer_id,
+                &accepted.peer_static,
+                accepted.wire(),
+                is_local_initiator,
+                &kind,
+                accepted.matched.as_deref(),
+                &peer_group_seq,
+                peer_grant.as_ref(),
+                now,
+            )?;
+            self.ensure_open()?;
+            Ok(outcome)
+        });
+        let outcome = match verdict {
+            Ok(o) => o,
+            Err(err) => {
+                drop(st);
+                self.persist_migrated_inline(migrated);
+                accepted.close();
+                return Err(err);
+            }
+        };
+
+        let mut link_roster = Roster::new();
+        let roster_alias = match (&is_local_initiator, &kind) {
+            (true, V2AdmitKind::WireV2OrdinaryRoster { roster_key, .. }) => roster_key.as_str(),
+            _ => accepted.peer_id.as_str(),
+        };
+        let _ = link_roster.insert_pinned_host(
+            roster_alias.to_owned(),
+            accepted.peer_id.clone(),
+            accepted.peer_static,
+            None,
+            0,
+            Vec::new(),
+        );
+        if let Some(m) = st
+            .book
+            .manifest_v2(&self.group_id)
+            .and_then(|m| m.members.iter().find(|x| x.device_id == accepted.peer_id))
+            && let Ok(sh) = b64url_decode_array::<32>(&m.signing_pub_hash)
+        {
+            let _ = link_roster.pin_signing_hash(roster_alias, sh);
+        }
+
+        let wire = accepted.wire();
+        let AcceptedV2 {
+            io,
+            peer_id,
+            peer_static,
+            exported,
+            ..
+        } = accepted;
+        let link_io = match io {
+            AcceptedV2Io::V1(mut d) => {
+                d.set_group_session_binding(
+                    Some(self.group_id.clone()),
+                    Some(outcome.local_mode),
+                    Some(outcome.peer_mode),
+                );
+                LinkV2Io::V1(d.into_concurrent())
+            }
+            AcceptedV2Io::V2(mut d) => {
+                d.set_group_session_binding(
+                    Some(self.group_id.clone()),
+                    Some(outcome.local_mode),
+                    Some(outcome.peer_mode),
+                );
+                LinkV2Io::V2(d.into_concurrent())
+            }
+        };
+        let evidenced = if is_local_initiator {
+            (0, 0)
+        } else {
+            (peer_group_seq.root_epoch, peer_group_seq.seq)
+        };
+        let link = Arc::new(LinkV2 {
+            id: self.next_link_id.fetch_add(1, Ordering::Relaxed),
+            peer_id: peer_id.clone(),
+            peer_static,
+            wire,
+            initiator_id,
+            is_local_initiator,
+            io: link_io,
+            roster: Arc::new(Mutex::new(link_roster)),
+            peer_group_seq: (!is_local_initiator).then_some(peer_group_seq),
+            meta: Mutex::new(LinkMeta {
+                peer_mode: outcome.peer_mode,
+                local_mode: outcome.local_mode,
+                session_grant: outcome.session_grant.clone(),
+                forwarded_local_grant_hash: None,
+                promotion_push_hold: None,
+                evidenced_peer_version: evidenced,
+            }),
+            bundle_tx: AsyncMutex::new(BundlePacer::default()),
+            closed: AtomicBool::new(false),
+            cancel: Notify::new(),
+        });
+
+        // Concurrent mutual sibling dial tie-break: lower device_id initiator survives.
+        if let Some(old) = st.slots.get(&link.peer_id).filter(|l| !l.is_closed()) {
+            if old.initiator_id < link.initiator_id {
+                let old = Arc::clone(old);
+                drop(st);
+                self.persist_migrated_inline(migrated);
+                link.close_transport();
+                return Ok((old, false));
+            }
+            old.close_transport();
+        }
+
+        // Migrate matched EdgeCache secret on inline promotion BEFORE inspecting `exported`
+        // (even if `M_prom` landed between `msg3` and commit and set `superseded_grant`).
+        if wire == 2
+            && outcome.peer_is_inline
+            && matches!(kind, V2AdmitKind::WireV2EdgeCache { .. })
+        {
+            let maybe_migrated = {
+                let mut cache = self
+                    .edge_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(member) = st
+                    .book
+                    .manifest_v2(&self.group_id)
+                    .and_then(|m| m.members.iter().find(|x| x.device_id == link.peer_id))
+                    .cloned()
+                {
+                    let mesh_routes_edges = st.mesh_routes_edges;
+                    let _ = cache.migrate_or_purge_promoted(
+                        &mut st.book,
+                        &self.group_id,
+                        &member,
+                        outcome.local_mode,
+                        mesh_routes_edges,
+                    );
+                    st.book
+                        .pairwise_secrets_v2(&self.group_id, &link.peer_id)
+                        .cloned()
+                        .map(|s| (link.peer_id.clone(), s))
+                } else {
+                    None
+                }
+            };
+            if let Some(pair) = maybe_migrated {
+                migrated.push(pair);
+            }
+        } else if wire == 2
+            && kind.needs_bootstrap_commit()
+            && let Some(secrets) = exported
+        {
+            if outcome.peer_is_inline {
+                let _ = self
+                    .edge_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .purge_peer(&self.group_id, &link.peer_id);
+                let gid = self.group_id.clone();
+                let pid = link.peer_id.clone();
+                let sec = secrets.clone();
+                if let Err(err) = self.store.update_group_book(|book| {
+                    book.set_pairwise_secrets_v2(&gid, &pid, sec)?;
+                    Ok(())
+                }) {
+                    drop(st);
+                    self.persist_migrated_inline(migrated);
+                    link.close_transport();
+                    return Err(err);
+                }
+                let _ = st
+                    .book
+                    .set_pairwise_secrets_v2(&self.group_id, &link.peer_id, secrets);
+                migrated.retain(|(p, _)| p != &link.peer_id);
+            } else if let Some(ref vg) = outcome.session_grant {
+                let _ = self
+                    .edge_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(
+                        &self.group_id,
+                        &link.peer_id,
+                        link.peer_static,
+                        vg.grant().mode,
+                        secrets,
+                        &vg.grant().nonce,
+                        vg.not_after_unix(),
+                        now,
+                    );
+            }
+        }
+
+        st.slots.insert(link.peer_id.clone(), Arc::clone(&link));
+        drop(st);
+        self.persist_migrated_inline(migrated);
+
+        let weak = Arc::downgrade(self);
+        let reader = Arc::clone(&link);
+        let handle = tokio::spawn(async move {
+            run_link_v2(weak, reader).await;
+        });
+        self.track(handle.abort_handle());
+        Ok((link, true))
+    }
+
+    async fn push_state_to_link(
+        self: &Arc<Self>,
+        link: &Arc<LinkV2>,
+        is_initiator: bool,
+        force_full_sync: bool,
+    ) -> Result<(), RuntimeError> {
+        if link.is_push_held() {
+            return Ok(());
+        }
+        let now = current_unix_secs();
+        let Some((bundles, rv_secret, edge_frame)) = self.refresh_with_state(|st| {
+            let Some(manifest) = st.book.manifest_v2(&self.group_id).cloned() else {
+                return Ok(None);
+            };
+            let meta = link.lock_meta();
+            let local_mode = meta.local_mode;
+            let peer_mode = meta.peer_mode;
+            drop(meta);
+            let root_push_edge =
+                is_initiator && local_mode == GroupMemberMode::Root && is_edge_mode(peer_mode);
+            let bundles: Vec<PlannedBundle> = if is_initiator && !force_full_sync && !root_push_edge
+            {
+                Vec::new()
+            } else if let Some(ref peer_seq) = link.peer_group_seq {
+                if force_full_sync && local_mode.is_hub() {
+                    let mut out = plan_responder_gossip(
+                        &st.book,
+                        &self.group_id,
+                        local_mode,
+                        peer_mode,
+                        peer_seq,
+                    )?;
+                    if out.is_empty() && peer_mode.is_hub() {
+                        out.push(PlannedBundle {
+                            kind: GroupBundleKind::ManifestV2,
+                            payload: manifest.to_wire_bytes()?,
+                        });
+                    }
+                    out
+                } else {
+                    plan_responder_gossip(
+                        &st.book,
+                        &self.group_id,
+                        local_mode,
+                        peer_mode,
+                        peer_seq,
+                    )?
+                }
+            } else if (force_full_sync && local_mode.is_hub()) || root_push_edge {
+                let mut out = vec![PlannedBundle {
+                    kind: GroupBundleKind::ManifestV2,
+                    payload: manifest.to_wire_bytes()?,
+                }];
+                if let Some(crl) = st.book.gossipable_crl_v2(&self.group_id) {
+                    out.push(PlannedBundle {
+                        kind: GroupBundleKind::QuorumCrl,
+                        payload: crl.to_wire_bytes()?,
+                    });
+                }
+                out
+            } else {
+                Vec::new()
+            };
+
+            let is_active_root = local_mode == GroupMemberMode::Root
+                && manifest.roots.iter().any(|r| r.device_id == self.local_id)
+                && manifest.min_wire_version == 2;
+            let rv_held = is_active_root
+                .then(|| {
+                    st.book
+                        .secrets_v2(&self.group_id)
+                        .filter(|s| s.seq() == manifest.seq)
+                        .cloned()
+                })
+                .flatten();
+            let rv_secret = if peer_mode.is_hub() {
+                rv_held.clone()
+            } else {
+                None
+            };
+            let edge_frame = if is_edge_mode(peer_mode) {
+                let withhold = peer_mode == GroupMemberMode::Operator
+                    && has_active_roster_pair(&st.roster, &link.peer_static);
+                if withhold {
+                    None
+                } else if let (Some(rv), Some(gh)) =
+                    (rv_held.as_ref(), st.book.genesis_hash_v2(&self.group_id))
+                {
+                    let edge_key =
+                        derive_edge_bootstrap(rv.group_rendezvous_key(), gh, &self.group_id)?;
+                    Some(GroupEdgeBootstrapFrame::new(
+                        &self.group_id,
+                        manifest.rv_seq,
+                        *edge_key,
+                    )?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let _ = now;
+            Ok(Some((bundles, rv_secret, edge_frame)))
+        })?
+        else {
+            return Ok(());
+        };
+
+        for bundle in bundles {
+            if link.is_push_held() || link.is_closed() {
+                return Ok(());
+            }
+            let auth = WriteAuthorityV2::new(self, link, self.bundle_send_check(bundle.kind));
+            link.send_bundle_paced(bundle.kind, &bundle.payload, &auth)
+                .await?;
+        }
+        if let Some(rv) = rv_secret
+            && !link.is_push_held()
+            && !link.is_closed()
+        {
+            let auth = WriteAuthorityV2::new(self, link, self.admin_secret_check(false));
+            let res = link
+                .io
+                .send_rendezvous_authorized(&rv, &self.group_id, || auth.verify())
+                .await;
+            if let Err(err) = res
+                && !auth.was_denied()
+            {
+                return Err(err);
+            }
+        }
+        if let Some(frame) = edge_frame
+            && !link.is_push_held()
+            && !link.is_closed()
+        {
+            let auth = WriteAuthorityV2::new(self, link, self.admin_secret_check(true));
+            let res = link
+                .io
+                .send_edge_bootstrap_authorized(&frame, || auth.verify())
+                .await;
+            if let Err(err) = res
+                && !auth.was_denied()
+            {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    async fn apply_manifest_v2(
+        self: &Arc<Self>,
+        manifest: &GroupManifestV2,
+        source_link: Option<&Arc<LinkV2>>,
+    ) -> Result<GroupV2IngestOutcome, RuntimeError> {
+        if manifest.group_id != self.group_id {
+            return Err(CoreError::GroupUnauthorized(
+                "cross-group manifest on bound pool".to_owned(),
+            )
+            .into());
+        }
+        let now = current_unix_secs();
+        let local_id = self.local_id.clone();
+        let local_static = self.local_static;
+        let bound = self.group_id.clone();
+        let m = manifest.clone();
+        let store = self.store.clone();
+        let outcome = blocking(move || {
+            store.update_group_book(|book| {
+                Ok(book.ingest_group_manifest_v2(
+                    &m,
+                    &local_id,
+                    &local_static,
+                    now,
+                    Some(&bound),
+                    None,
+                )?)
+            })
+        })
+        .await?;
+        if let Some(link) = source_link {
+            link.note_peer_version(outcome.root_epoch, outcome.seq);
+        }
+        self.post_commit_refresh(outcome.promoted_to_hub, outcome.root_epoch, outcome.seq);
+        Ok(outcome)
+    }
+
+    async fn apply_epoch_batch(
+        self: &Arc<Self>,
+        peer_session_id: u64,
+        batch: &EpochBatch,
+        bound_sender: Option<(&str, bool)>,
+        source_link: Option<&Arc<LinkV2>>,
+    ) -> Result<EpochBatchOutcome, RuntimeError> {
+        if batch.group_id != self.group_id {
+            return Err(CoreError::GroupUnauthorized(
+                "cross-group EpochBatch on bound pool".to_owned(),
+            )
+            .into());
+        }
+        let now = current_unix_secs();
+        if batch.tip.is_none() {
+            return self.refresh_with_state(|st| {
+                let bs_owned = bound_sender.map(|(s, r)| (s.to_owned(), r));
+                let outcome = st.book.ingest_epoch_batch(
+                    peer_session_id,
+                    batch,
+                    &self.local_id,
+                    &self.local_static,
+                    now,
+                    bound_sender.is_some().then_some(self.group_id.as_str()),
+                    None,
+                    bound_sender,
+                )?;
+                if let EpochBatchOutcome::CatchupPending {
+                    genesis_hash,
+                    deadline_unix,
+                    ..
+                } = &outcome
+                {
+                    st.staged_catchups.retain(|_, c| c.deadline_unix > now);
+                    let entry = st
+                        .staged_catchups
+                        .entry(peer_session_id)
+                        .or_insert_with(|| StagedCatchup {
+                            genesis_hash: *genesis_hash,
+                            pages: Vec::new(),
+                            bound_sender: bs_owned.clone(),
+                            deadline_unix: *deadline_unix,
+                        });
+                    if entry.genesis_hash != *genesis_hash {
+                        entry.genesis_hash = *genesis_hash;
+                        entry.pages.clear();
+                    }
+                    entry.bound_sender = bs_owned;
+                    entry.deadline_unix = *deadline_unix;
+                    entry.pages.push((batch.clone(), now));
+                    if st.staged_catchups.len() > MAX_PENDING_CATCHUPS
+                        && let Some(evict) = st
+                            .staged_catchups
+                            .iter()
+                            .filter(|(sid, _)| **sid != peer_session_id)
+                            .min_by_key(|(sid, c)| (c.deadline_unix, **sid))
+                            .map(|(sid, _)| *sid)
+                    {
+                        st.staged_catchups.remove(&evict);
+                    }
+                }
+                Ok(outcome)
+            });
+        }
+
+        let (prior_pages, prior_bs) = self.refresh_with_state(|st| {
+            Ok(st
+                .staged_catchups
+                .get(&peer_session_id)
+                .map(|c| (c.pages.clone(), c.bound_sender.clone()))
+                .unwrap_or_default())
+        })?;
+        let local_id = self.local_id.clone();
+        let local_static = self.local_static;
+        let bound = self.group_id.clone();
+        let final_batch = batch.clone();
+        let bs = bound_sender.map(|(s, r)| (s.to_owned(), r));
+        let store = self.store.clone();
+        let outcome = blocking(move || {
+            store.update_group_book(|book| {
+                let prior_bs_ref = prior_bs.as_ref().map(|(s, r)| (s.as_str(), *r));
+                for (page, page_now) in &prior_pages {
+                    let _ = book.ingest_epoch_batch(
+                        peer_session_id,
+                        page,
+                        &local_id,
+                        &local_static,
+                        *page_now,
+                        prior_bs_ref.is_some().then_some(bound.as_str()),
+                        None,
+                        prior_bs_ref,
+                    )?;
+                }
+                let bs_ref = bs.as_ref().map(|(s, r)| (s.as_str(), *r));
+                Ok(book.ingest_epoch_batch(
+                    peer_session_id,
+                    &final_batch,
+                    &local_id,
+                    &local_static,
+                    now,
+                    bs_ref.is_some().then_some(bound.as_str()),
+                    None,
+                    bs_ref,
+                )?)
+            })
+        })
+        .await?;
+        {
+            let mut st = self.lock_state();
+            st.staged_catchups.remove(&peer_session_id);
+        }
+        if let EpochBatchOutcome::Committed(ref o) = outcome {
+            if let Some(link) = source_link {
+                link.note_peer_version(o.root_epoch, o.seq);
+            }
+            self.post_commit_refresh(o.promoted_to_hub, o.root_epoch, o.seq);
+            if let Some(grant) = batch.quorum_grant.as_ref() {
+                self.sync_local_grant_across_links(grant, source_link.map(|l| l.id), now)
+                    .await;
+            }
+        }
+        Ok(outcome)
+    }
+
+    async fn apply_crl_v2(
+        &self,
+        crl: &QuorumRevocationList,
+    ) -> Result<VerifiedQuorumCrl, RuntimeError> {
+        if crl.group_id != self.group_id {
+            return Err(
+                CoreError::GroupUnauthorized("cross-group CRL on bound pool".to_owned()).into(),
+            );
+        }
+        let now = current_unix_secs();
+        let local_id = self.local_id.clone();
+        let c = crl.clone();
+        let store = self.store.clone();
+        let verified = blocking(move || {
+            store.update_group_book(|book| Ok(book.ingest_quorum_crl(&c, &local_id, now)?))
+        })
+        .await?;
+        self.post_commit_refresh(false, 0, 0);
+        Ok(verified)
+    }
+
+    async fn apply_local_grant(
+        self: &Arc<Self>,
+        grant: &QuorumGrant,
+        sender: GroupV2GrantSender<'_>,
+        skip_link_id: Option<u64>,
+    ) -> Result<(GrantIngestOutcome, bool), RuntimeError> {
+        if grant.group_id != self.group_id {
+            return Err(CoreError::GroupUnauthorized(
+                "cross-group QuorumGrant on bound pool".to_owned(),
+            )
+            .into());
+        }
+        let now = current_unix_secs();
+        let outcome = {
+            let store = self.store.clone();
+            let g = grant.clone();
+            let local_id = self.local_id.clone();
+            let local_static = self.local_static;
+            let sender_owned = match sender {
+                GroupV2GrantSender::GroupBound {
+                    sender_device_id,
+                    sender_is_routed_mesh,
+                } => (
+                    Some((sender_device_id.to_owned(), sender_is_routed_mesh)),
+                    None,
+                ),
+                GroupV2GrantSender::UnboundPaired { sender_device_id } => {
+                    (None, Some(sender_device_id.to_owned()))
+                }
+            };
+            blocking(move || {
+                store.run(|s| {
+                    let s_ref = match (&sender_owned.0, &sender_owned.1) {
+                        (Some((id, routed)), _) => GroupV2GrantSender::GroupBound {
+                            sender_device_id: id,
+                            sender_is_routed_mesh: *routed,
+                        },
+                        (_, Some(id)) => GroupV2GrantSender::UnboundPaired {
+                            sender_device_id: id,
+                        },
+                        (None, None) => unreachable!(),
+                    };
+                    group_v2_ingest_local_grant(s, &g, &local_id, &local_static, s_ref, now)
+                })
+            })
+            .await?
+        };
+        let changed = outcome.action == GrantReplacementAction::Replace;
+        if changed {
+            self.emit_control(GroupV2Event::GrantUpdated { mode: outcome.mode });
+        }
+        self.sync_local_grant_across_links(grant, skip_link_id, now)
+            .await;
+        Ok((outcome, changed))
+    }
+
+    async fn sync_local_grant_across_links(
+        self: &Arc<Self>,
+        grant: &QuorumGrant,
+        skip_link_id: Option<u64>,
+        _now: u64,
+    ) {
+        let (forward_links, migrated) = {
+            let mut st = self.lock_state();
+            let migrated = self.refresh_locked(&mut st).unwrap_or_default();
+            let verified = st.book.verified_local_grant_v2(&self.group_id).cloned();
+            let mut to_forward = Vec::new();
+            if let Some(vg) = verified {
+                for link in st.slots.values() {
+                    if link.is_closed() {
+                        continue;
+                    }
+                    let grant_hash = sha256_bytes(vg.signed_bytes());
+                    let mut meta = link.lock_meta();
+                    let changed = meta.forwarded_local_grant_hash != Some(grant_hash);
+                    meta.forwarded_local_grant_hash = Some(grant_hash);
+                    meta.local_mode = vg.grant().mode;
+                    let peer_mode = meta.peer_mode;
+                    drop(meta);
+                    link.io.set_group_session_binding(
+                        Some(self.group_id.clone()),
+                        Some(vg.grant().mode),
+                        Some(peer_mode),
+                    );
+                    if changed && skip_link_id != Some(link.id) {
+                        to_forward.push(Arc::clone(link));
+                    }
+                }
+            }
+            let migrated2 = self.sweep_locked(&mut st);
+            let mut all_mig = migrated;
+            all_mig.extend(migrated2);
+            (to_forward, all_mig)
+        };
+        self.persist_migrated_inline(migrated);
+        if let Ok(payload) = grant.to_wire_bytes() {
+            for link in forward_links {
+                if link.is_closed() {
+                    continue;
+                }
+                let check = self.bundle_send_check(GroupBundleKind::QuorumGrant);
+                let auth = WriteAuthorityV2::new(self, &link, check);
+                let payload_c = payload.clone();
+                let task = tokio::spawn(async move {
+                    let _ = link
+                        .send_bundle_paced(GroupBundleKind::QuorumGrant, &payload_c, &auth)
+                        .await;
+                });
+                self.track(task.abort_handle());
+            }
+        }
+    }
+
+    fn post_commit_refresh(&self, promoted_to_hub: bool, root_epoch: u64, seq: u64) {
+        let migrated = {
+            let mut st = self.lock_state();
+            if promoted_to_hub {
+                let target = (root_epoch, seq);
+                for link in st.slots.values() {
+                    let mut meta = link.lock_meta();
+                    if meta.evidenced_peer_version < target {
+                        meta.promotion_push_hold = Some(target);
+                    }
+                }
+            }
+            self.refresh_locked(&mut st).unwrap_or_default()
+        };
+        self.persist_migrated_inline(migrated);
+    }
+
+    async fn handle_event(self: &Arc<Self>, link: &Arc<LinkV2>, event: SessionEvent) -> bool {
+        match event {
+            SessionEvent::AppData(payload) => {
+                let cap = format!("group.send:{}", self.group_id);
+                let migrated = {
+                    let mut st = self.lock_state();
+                    let migrated = self.refresh_locked(&mut st).unwrap_or_default();
+                    let now = current_unix_secs();
+                    let grant = link.lock_meta().session_grant.clone();
+                    let verdict = st
+                        .book
+                        .manifest_v2(&self.group_id)
+                        .ok_or_else(|| CoreError::GroupNotFound(self.group_id.clone()).into())
+                        .and_then(|m| {
+                            if m.min_wire_version == 1
+                                && grant.is_some()
+                                && find_clean_roster_entry(&st.roster, &link.peer_static, link.wire)
+                                    .is_none()
+                            {
+                                return Err(CoreError::GroupUnauthorized(
+                                    "min_wire_version == 1 QuorumGrant peer missing active Roster entry"
+                                        .to_owned(),
+                                )
+                                .into());
+                            }
+                            Ok(())
+                        })
+                        .and_then(|()| {
+                            st.book
+                                .authorize_group_v2(
+                                    &self.group_id,
+                                    &self.local_id,
+                                    &self.local_static,
+                                    &link.peer_id,
+                                    grant.as_ref(),
+                                    &cap,
+                                    now,
+                                )
+                                .map_err(RuntimeError::from)
+                        });
+                    let current = !link.is_closed()
+                        && st.slots.get(&link.peer_id).is_some_and(|l| l.id == link.id);
+                    match verdict {
+                        Ok(()) if current => self.emit_data(&link.peer_id, payload),
+                        Ok(()) => {}
+                        Err(err) => {
+                            let ev = self.audit(&link.peer_id, &cap, err.to_string());
+                            self.emit_control(ev);
+                        }
+                    }
+                    migrated
+                };
+                self.persist_migrated_inline(migrated);
+                !link.is_closed()
+            }
+            SessionEvent::Rekeyed { .. } => {
+                let (ok, migrated) = {
+                    let mut st = self.lock_state();
+                    let migrated = self.refresh_locked(&mut st).unwrap_or_default();
+                    let now = current_unix_secs();
+                    let grant = link.lock_meta().session_grant.clone();
+                    let ok = reverify_link_authorized(
+                        &st.book,
+                        &st.roster,
+                        &self.group_id,
+                        &self.local_id,
+                        &self.local_static,
+                        link,
+                        grant.as_ref(),
+                        st.mesh_routes_edges,
+                        now,
+                    )
+                    .is_ok();
+                    (ok, migrated)
+                };
+                self.persist_migrated_inline(migrated);
+                if !ok {
+                    self.remove_slot(link);
+                    link.close_transport();
+                    return false;
+                }
+                !link.is_closed()
+            }
+            SessionEvent::GroupRendezvousReceived(frame) => {
+                let res = self.apply_rendezvous_v2(&link.peer_id, frame).await;
+                if let Err(err) = res {
+                    let ev = self.audit(&link.peer_id, "group.rendezvous", err.to_string());
+                    self.emit_control(ev);
+                }
+                !link.is_closed()
+            }
+            SessionEvent::GroupEdgeBootstrapReceived(frame) => {
+                let res = self.apply_edge_bootstrap_v2(&link.peer_id, frame).await;
+                if let Err(err) = res {
+                    let ev = self.audit(&link.peer_id, "group.edge_bootstrap", err.to_string());
+                    self.emit_control(ev);
+                }
+                !link.is_closed()
+            }
+            SessionEvent::GroupBundleReceived(artifact) => {
+                self.handle_bundle(link, *artifact).await;
+                !link.is_closed()
+            }
+            SessionEvent::Closed { .. } => false,
+            _ => !link.is_closed(),
+        }
+    }
+
+    async fn handle_bundle(self: &Arc<Self>, link: &Arc<LinkV2>, artifact: GroupBundleArtifact) {
+        if artifact.group_id() != self.group_id {
+            let ev = self.audit(
+                &link.peer_id,
+                "group.bundle",
+                "cross-group bundle dropped".to_owned(),
+            );
+            self.emit_control(ev);
+            return;
+        }
+        match artifact {
+            GroupBundleArtifact::ManifestV2(manifest) => {
+                match self.apply_manifest_v2(&manifest, Some(link)).await {
+                    Ok(_) => {}
+                    Err(RuntimeError::Core(CoreError::GroupSeqRollback { .. })) => {
+                        let same_as_current = self
+                            .lock_state()
+                            .book
+                            .manifest_v2(&self.group_id)
+                            .is_some_and(|cur| {
+                                cur.root_epoch == manifest.root_epoch
+                                    && cur.seq == manifest.seq
+                                    && cur.to_wire_bytes().ok() == manifest.to_wire_bytes().ok()
+                            });
+                        if same_as_current {
+                            link.note_peer_version(manifest.root_epoch, manifest.seq);
+                        }
+                    }
+                    Err(err) => {
+                        let ev = self.audit(&link.peer_id, "group.manifest_v2", err.to_string());
+                        self.emit_control(ev);
+                    }
+                }
+            }
+            GroupBundleArtifact::EpochBatch(batch) => {
+                let sender_routed = self
+                    .refresh_with_state(|st| {
+                        let local_is_inline =
+                            st.book.manifest_v2(&self.group_id).is_some_and(|m| {
+                                m.members.iter().any(|x| {
+                                    x.device_id == self.local_id
+                                        && member_static_matches_v2(x, &self.local_static)
+                                })
+                            });
+                        let peer_mode = link.lock_meta().peer_mode;
+                        Ok(!local_is_inline && peer_mode == GroupMemberMode::Mesh)
+                    })
+                    .unwrap_or(false);
+                if let Err(err) = self
+                    .apply_epoch_batch(
+                        link.id,
+                        &batch,
+                        Some((&link.peer_id, sender_routed)),
+                        Some(link),
+                    )
+                    .await
+                {
+                    let ev = self.audit(&link.peer_id, "group.epoch_batch", err.to_string());
+                    self.emit_control(ev);
+                }
+            }
+            GroupBundleArtifact::QuorumCrl(crl) => {
+                if let Err(err) = self.apply_crl_v2(&crl).await
+                    && !matches!(err, RuntimeError::Core(CoreError::GroupSeqRollback { .. }))
+                {
+                    let ev = self.audit(&link.peer_id, "group.crl_v2", err.to_string());
+                    self.emit_control(ev);
+                }
+            }
+            GroupBundleArtifact::QuorumGrant(grant) => {
+                self.handle_grant_bundle(link, &grant).await;
+            }
+            GroupBundleArtifact::GroupSyncSummary(summary) => {
+                self.handle_sync_summary(link, &summary).await;
+            }
+        }
+    }
+
+    async fn handle_grant_bundle(self: &Arc<Self>, link: &Arc<LinkV2>, grant: &QuorumGrant) {
+        let now = current_unix_secs();
+        let snapshot = match self.refresh_with_state(|st| {
+            let local_is_inline = st.book.manifest_v2(&self.group_id).is_some_and(|m| {
+                m.members.iter().any(|x| {
+                    x.device_id == self.local_id && member_static_matches_v2(x, &self.local_static)
+                })
+            });
+            let meta = link.lock_meta();
+            let peer_mode = meta.peer_mode;
+            let cur_grant = meta.session_grant.clone();
+            drop(meta);
+            let sender_routed = !local_is_inline && peer_mode == GroupMemberMode::Mesh;
+            if !local_is_inline {
+                return Ok((false, sender_routed, None));
+            }
+            let Some((local_mode, true)) = local_group_mode(
+                &st.book,
+                &self.group_id,
+                &self.local_id,
+                &self.local_static,
+                now,
+            ) else {
+                return Err(
+                    CoreError::GroupUnauthorized("local membership missing".to_owned()).into(),
+                );
+            };
+            let Some(cur) = cur_grant else {
+                return Err(CoreError::GroupModeDenied(
+                    "inline member cannot send QuorumGrant refresh".to_owned(),
+                )
+                .into());
+            };
+            let Some(manifest) = st.book.manifest_v2(&self.group_id) else {
+                return Ok((true, false, Some((local_mode, st.mesh_routes_edges, None))));
+            };
+            let Some(pubs) = st.book.pinned_root_pubs_v2(&self.group_id) else {
+                return Ok((true, false, Some((local_mode, st.mesh_routes_edges, None))));
+            };
+            let active_crl = st.book.active_crl_v2(&self.group_id);
+            let verified = verify_quorum_grant(
+                grant,
+                manifest,
+                pubs,
+                active_crl,
+                QuorumGrantVerifierRole::Hub {
+                    authenticated_remote_device_id: &link.peer_id,
+                    authenticated_remote_static_pub: &link.peer_static,
+                },
+                now,
+            )?;
+            let action =
+                check_quorum_grant_replacement(Some(&cur), &verified, manifest, active_crl, now)?;
+            let next = match action {
+                GrantReplacementAction::IdempotentSync => None,
+                GrantReplacementAction::Replace => Some(verified),
+            };
+            Ok((true, false, Some((local_mode, st.mesh_routes_edges, next))))
+        }) {
+            Ok(s) => s,
+            Err(err) => {
+                let ev = self.audit(&link.peer_id, "group.quorum_grant", err.to_string());
+                self.emit_control(ev);
+                return;
+            }
+        };
+        let (local_is_inline, sender_routed, hub_outcome) = snapshot;
+        if !local_is_inline {
+            let sender = GroupV2GrantSender::GroupBound {
+                sender_device_id: &link.peer_id,
+                sender_is_routed_mesh: sender_routed,
+            };
+            if let Err(err) = self.apply_local_grant(grant, sender, Some(link.id)).await {
+                let ev = self.audit(&link.peer_id, "group.quorum_grant", err.to_string());
+                self.emit_control(ev);
+            }
+            return;
+        }
+        let Some((local_mode, mesh_routes_edges, Some(verified))) = hub_outcome else {
+            return;
+        };
+        if direction_allows_connect(
+            local_mode,
+            true,
+            verified.grant().mode,
+            false,
+            link.is_local_initiator,
+            mesh_routes_edges,
+        )
+        .is_err()
+        {
+            self.remove_slot(link);
+            link.close_transport();
+            self.edge_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .purge_peer(&self.group_id, &link.peer_id);
+            return;
+        }
+        {
+            let mut meta = link.lock_meta();
+            meta.local_mode = local_mode;
+            meta.peer_mode = verified.grant().mode;
+            meta.session_grant = Some(verified.clone());
+        }
+        link.io.set_group_session_binding(
+            Some(self.group_id.clone()),
+            Some(local_mode),
+            Some(verified.grant().mode),
+        );
+        self.update_edge_cache_grant(link, &verified, now);
+        self.emit_control(GroupV2Event::GrantUpdated {
+            mode: verified.grant().mode,
+        });
+    }
+
+    async fn handle_sync_summary(self: &Arc<Self>, link: &Arc<LinkV2>, summary: &GroupSyncSummary) {
+        let Ok(bundles) = self.refresh_with_state(|st| {
+            Ok(plan_summary_reply(&st.book, &self.group_id, summary).unwrap_or_default())
+        }) else {
+            return;
+        };
+        if bundles.is_empty() {
+            return;
+        }
+        for bundle in bundles {
+            if link.is_push_held() || link.is_closed() {
+                return;
+            }
+            let auth = WriteAuthorityV2::new(self, link, self.bundle_send_check(bundle.kind));
+            if let Err(err) = link
+                .send_bundle_paced(bundle.kind, &bundle.payload, &auth)
+                .await
+            {
+                if !auth.was_denied() {
+                    let ev = self.audit(&link.peer_id, "group.sync_summary", err.to_string());
+                    self.emit_control(ev);
+                }
+                return;
+            }
+        }
+    }
+
+    async fn apply_rendezvous_v2(
+        &self,
+        sender: &str,
+        frame: tendril_core::group::GroupRendezvousFrame,
+    ) -> Result<(), RuntimeError> {
+        if frame.group_id != self.group_id {
+            return Err(
+                CoreError::GroupUnauthorized("cross-group 0x0B on bound pool".to_owned()).into(),
+            );
+        }
+        let now = current_unix_secs();
+        let secrets = frame.secrets();
+        let gid = self.group_id.clone();
+        let sender = sender.to_owned();
+        let local_id = self.local_id.clone();
+        let local_static = self.local_static;
+        let store = self.store.clone();
+        blocking(move || {
+            store.update_group_book(|book| {
+                book.install_secrets_v2(&gid, &sender, &local_id, &local_static, secrets, now)?;
+                Ok(())
+            })
+        })
+        .await?;
+        let migrated = {
+            let mut st = self.lock_state();
+            self.refresh_locked(&mut st).unwrap_or_default()
+        };
+        self.persist_migrated_inline(migrated);
+        Ok(())
+    }
+
+    async fn apply_edge_bootstrap_v2(
+        &self,
+        sender: &str,
+        frame: GroupEdgeBootstrapFrame,
+    ) -> Result<(), RuntimeError> {
+        if frame.group_id() != self.group_id {
+            return Err(
+                CoreError::GroupUnauthorized("cross-group 0x0F on bound pool".to_owned()).into(),
+            );
+        }
+        let now = current_unix_secs();
+        let gid = self.group_id.clone();
+        let sender = sender.to_owned();
+        let local_id = self.local_id.clone();
+        let local_static = self.local_static;
+        let secrets = frame.secrets();
+        let store = self.store.clone();
+        blocking(move || {
+            store.update_group_book(|book| {
+                book.install_edge_secrets_v2(
+                    &gid,
+                    &sender,
+                    &local_id,
+                    &local_static,
+                    secrets,
+                    now,
+                )?;
+                Ok(())
+            })
+        })
+        .await?;
+        let migrated = {
+            let mut st = self.lock_state();
+            self.refresh_locked(&mut st).unwrap_or_default()
+        };
+        self.persist_migrated_inline(migrated);
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reverify_link_authorized(
+    book: &GroupBook,
+    roster: &Roster,
+    group_id: &str,
+    local_id: &str,
+    local_static: &[u8; 32],
+    link: &LinkV2,
+    session_grant: Option<&VerifiedQuorumGrant>,
+    mesh_routes_edges: bool,
+    now_unix: u64,
+) -> Result<(), RuntimeError> {
+    let manifest = book
+        .manifest_v2(group_id)
+        .ok_or_else(|| CoreError::GroupNotFound(group_id.to_owned()))?;
+    book.verified_member_pins_v2(group_id, now_unix)?;
+    if link.wire < manifest.min_wire_version {
+        return Err(CoreError::GroupWireDowngrade {
+            current: manifest.min_wire_version,
+            got: link.wire,
+        }
+        .into());
+    }
+    if manifest.min_wire_version == 1
+        && session_grant.is_some()
+        && find_clean_roster_entry(roster, &link.peer_static, link.wire).is_none()
+    {
+        return Err(CoreError::GroupUnauthorized(
+            "min_wire_version == 1 QuorumGrant peer missing active Roster entry".to_owned(),
+        )
+        .into());
+    }
+    let Some((local_mode, local_is_inline)) =
+        local_group_mode(book, group_id, local_id, local_static, now_unix)
+    else {
+        return Err(CoreError::GroupUnauthorized("local membership missing".to_owned()).into());
+    };
+    let active_crl = book.active_crl_v2(group_id);
+    if manifest.revoked_members.iter().any(|r| r == &link.peer_id)
+        || active_crl.is_some_and(|c| c.revoked_devices.iter().any(|r| r == &link.peer_id))
+    {
+        return Err(CoreError::GroupMemberRevoked(link.peer_id.clone()).into());
+    }
+    let (peer_mode, peer_is_inline, probe_cap) = if let Some(m) = manifest
+        .members
+        .iter()
+        .find(|x| x.device_id == link.peer_id)
+    {
+        if !member_static_matches_v2(m, &link.peer_static) {
+            return Err(CoreError::GroupUnauthorized("peer static mismatch".to_owned()).into());
+        }
+        (m.mode, true, m.caps.first().cloned())
+    } else {
+        let vg = session_grant.ok_or_else(|| {
+            CoreError::GroupUnauthorized("un-membered peer missing session grant".to_owned())
+        })?;
+        reverify_quorum_grant_live(vg, manifest, active_crl, now_unix)?;
+        (vg.grant().mode, false, vg.grant().caps.first().cloned())
+    };
+    direction_allows_connect(
+        local_mode,
+        local_is_inline,
+        peer_mode,
+        peer_is_inline,
+        link.is_local_initiator,
+        mesh_routes_edges,
+    )?;
+    if let Some(cap) = probe_cap {
+        book.authorize_group_v2(
+            group_id,
+            local_id,
+            local_static,
+            &link.peer_id,
+            session_grant,
+            &cap,
+            now_unix,
+        )?;
+    }
+    Ok(())
+}
+
+struct AbortOnDrop(AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn run_link_v2(weak: Weak<InnerV2>, link: Arc<LinkV2>) {
+    let tick_link = Arc::clone(&link);
+    let _tick_guard = AbortOnDrop(
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = tick_link.cancelled() => break,
+                    _ = tick.tick() => {
+                        if let Err(err) = tick_link.io.tick_group_v2().await {
+                            tracing::debug!(
+                                peer = %tick_link.peer_id,
+                                error = %err,
+                                "group v2 bundle timeout tick closed link"
+                            );
+                            tick_link.shutdown();
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .abort_handle(),
+    );
+    loop {
+        let event = match link.io.next_event(&link.roster).await {
+            Ok(Some(ev)) => ev,
+            Ok(None) | Err(_) => break,
+        };
+        let Some(inner) = weak.upgrade() else {
+            break;
+        };
+        if link.is_closed() || !inner.handle_event(&link, event).await {
+            break;
+        }
+    }
+    drop(_tick_guard);
+    if let Some(inner) = weak.upgrade() {
+        inner.remove_slot(&link);
+    } else {
+        link.closed.store(true, Ordering::Release);
+    }
+}
+
+trait DeliveryExt {
+    fn with_debug(self, peer: &str, reason: String) -> Self;
+}
+
+impl DeliveryExt for Delivery {
+    fn with_debug(self, peer: &str, reason: String) -> Self {
+        tracing::debug!(peer = %peer, %reason, "group v2 peer offline");
+        self
+    }
+}
+
+#[cfg(test)]
+mod round1_tests {
+    use super::*;
+    use crate::group::admin::{
+        group_v2_ingest_epoch_batch, group_v2_ingest_manifest, group_v2_install_edge_secrets,
+        group_v2_install_secrets, group_v2_register_pinned_genesis,
+    };
+    use crate::providers::{DirectDialer, DirectListener};
+    use tendril_core::crypto::{SigningKeypair, StaticKeypair, b64url_encode};
+    use tendril_core::group::V2GroupSecrets;
+    use tendril_core::group_v2::{
+        GenesisAnchor, GenesisRoot, GroupManifestV2Unsigned, GroupMemberV2, GroupRootV2,
+        QuorumGrantUnsigned, SIG_SCHEME_HYBRID_V1, V2EdgeSecrets, assemble_quorum_grant,
+        assemble_quorum_manifest, derive_edge_bootstrap, derive_genesis_hash,
+        edge_bootstrap_hash_b64url, group_id_from_genesis_hash, rendezvous_key_hash_b64url,
+        sign_manifest_share_deterministic, sign_quorum_grant_deterministic,
+    };
+    use tendril_core::v2::PaddingPolicy;
+
+    fn now_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    fn rfc3339(secs: u64) -> String {
+        let days = (secs / 86_400) as i64;
+        let sod = secs % 86_400;
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = if m <= 2 { y + 1 } else { y };
+        format!(
+            "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+            sod / 3600,
+            (sod % 3600) / 60,
+            sod % 60
+        )
+    }
+
+    fn make_node(seed: u8) -> (tempfile::TempDir, StateStore, Arc<EndpointIdentity>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open_or_create(dir.path()).unwrap();
+        let mut scalar = [seed; 32];
+        scalar[31] = (scalar[31] & 0x7F) | 0x40;
+        let id = Arc::new(EndpointIdentity::from_keys(
+            StaticKeypair::from_scalar(scalar),
+            SigningKeypair::from_seed([seed.wrapping_add(0x40); 32]),
+        ));
+        (dir, store, id)
+    }
+
+    fn member_of(
+        id: &EndpointIdentity,
+        mode: GroupMemberMode,
+        gid: &str,
+        ep: String,
+    ) -> GroupMemberV2 {
+        GroupMemberV2::new(
+            id.static_key().public_bytes(),
+            "node",
+            mode,
+            id.signing_key().public_key(),
+            vec![ep],
+            vec![format!("group.recv:{gid}"), format!("group.send:{gid}")],
+        )
+    }
+
+    fn build_m1(
+        root: &EndpointIdentity,
+        members: &[(&EndpointIdentity, GroupMemberMode, String)],
+        rv: [u8; 32],
+        now: u64,
+    ) -> ([u8; 32], String, GroupManifestV2) {
+        let anchor = GenesisAnchor {
+            v: 2,
+            salt: b64url_encode(&[0xAB; 16]),
+            threshold: 1,
+            initial_roots: vec![GenesisRoot {
+                device_id: root.device_id(),
+                signing_pub_hash: b64url_encode(&root.signing_key().signing_pub_hash()),
+                votes: 1,
+            }],
+            recovery_commitment: None,
+        };
+        let gh = derive_genesis_hash(&anchor).unwrap();
+        let gid = group_id_from_genesis_hash(&gh);
+        let edge_key = *derive_edge_bootstrap(&rv, &gh, &gid).unwrap();
+        let mut list: Vec<GroupMemberV2> = members
+            .iter()
+            .map(|(id, mode, ep)| member_of(id, *mode, &gid, ep.clone()))
+            .collect();
+        list.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+        let body = GroupManifestV2Unsigned {
+            v: 2,
+            group_id: gid.clone(),
+            genesis_hash: b64url_encode(&gh),
+            name: "unit".to_owned(),
+            seq: 1,
+            root_epoch: 1,
+            rv_seq: 1,
+            min_wire_version: 2,
+            ts: rfc3339(now),
+            expires_at: rfc3339(now + 86_400),
+            sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+            threshold: 1,
+            roots: vec![GroupRootV2 {
+                device_id: root.device_id(),
+                votes: 1,
+            }],
+            genesis: Some(anchor),
+            prev_epoch_hash: None,
+            root_signing_pubs: Some(BTreeMap::from([(
+                root.device_id(),
+                root.signing_key().public_key().to_b64url(),
+            )])),
+            recovery_commitment: None,
+            recovery: None,
+            rendezvous_key_hash: Some(rendezvous_key_hash_b64url(&gid, &rv).unwrap()),
+            edge_bootstrap_hash: Some(edge_bootstrap_hash_b64url(&gid, &edge_key).unwrap()),
+            members: list,
+            revoked_members: Vec::new(),
+        };
+        let share = sign_manifest_share_deterministic(&body, &root.device_id(), root.signing_key())
+            .unwrap();
+        (
+            gh,
+            gid,
+            assemble_quorum_manifest(body, vec![share]).unwrap(),
+        )
+    }
+
+    fn build_m2(
+        prev: &GroupManifestV2,
+        root: &EndpointIdentity,
+        gh: &[u8; 32],
+        rv: [u8; 32],
+        members: Vec<GroupMemberV2>,
+        now: u64,
+    ) -> GroupManifestV2 {
+        let mut members = members;
+        members.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+        let edge_key = *derive_edge_bootstrap(&rv, gh, &prev.group_id).unwrap();
+        let body = GroupManifestV2Unsigned {
+            v: 2,
+            group_id: prev.group_id.clone(),
+            genesis_hash: prev.genesis_hash.clone(),
+            name: prev.name.clone(),
+            seq: prev.seq + 1,
+            root_epoch: prev.root_epoch,
+            rv_seq: prev.rv_seq,
+            min_wire_version: 2,
+            ts: rfc3339(now),
+            expires_at: rfc3339(now + 86_400),
+            sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+            threshold: 1,
+            roots: prev.roots.clone(),
+            genesis: None,
+            prev_epoch_hash: None,
+            root_signing_pubs: None,
+            recovery_commitment: None,
+            recovery: None,
+            rendezvous_key_hash: Some(rendezvous_key_hash_b64url(&prev.group_id, &rv).unwrap()),
+            edge_bootstrap_hash: Some(
+                edge_bootstrap_hash_b64url(&prev.group_id, &edge_key).unwrap(),
+            ),
+            members,
+            revoked_members: Vec::new(),
+        };
+        let share = sign_manifest_share_deterministic(&body, &root.device_id(), root.signing_key())
+            .unwrap();
+        assemble_quorum_manifest(body, vec![share]).unwrap()
+    }
+
+    fn build_grant(
+        m: &GroupManifestV2,
+        root: &EndpointIdentity,
+        subject: &EndpointIdentity,
+        mode: GroupMemberMode,
+        nonce: [u8; 16],
+        nb: u64,
+        na: u64,
+    ) -> QuorumGrant {
+        let body = QuorumGrantUnsigned {
+            v: 2,
+            group_id: m.group_id.clone(),
+            genesis_hash: m.genesis_hash.clone(),
+            root_epoch: m.root_epoch,
+            subject: subject.device_id(),
+            mode,
+            subject_static_pub: b64url_encode(subject.static_key().public_bytes()),
+            caps: vec![
+                format!("group.recv:{}", m.group_id),
+                format!("group.send:{}", m.group_id),
+            ],
+            not_before: rfc3339(nb),
+            not_after: rfc3339(na),
+            nonce: b64url_encode(&nonce),
+        };
+        let share =
+            sign_quorum_grant_deterministic(&body, &root.device_id(), root.signing_key()).unwrap();
+        assemble_quorum_grant(body, vec![share]).unwrap()
+    }
+
+    async fn make_raw_v2_pair(
+        a: &EndpointIdentity,
+        b: &EndpointIdentity,
+        secret: [u8; 32],
+        gid: &str,
+        now: u64,
+    ) -> (V2SessionDriver, V2SessionDriver) {
+        let mut l = DirectListener::bind("127.0.0.1:0".parse().unwrap(), None)
+            .await
+            .unwrap();
+        let addr = l.local_addr();
+        let mut ra = Roster::new();
+        ra.insert_pinned_host(
+            b.device_id(),
+            "b".into(),
+            *b.static_key().public_bytes(),
+            Some(b.signing_key().public_key().clone()),
+            0,
+            Vec::new(),
+        )
+        .unwrap();
+        ra.upgrade_peer_to_v2(&b.device_id(), V2PeerSecrets::new(secret, [0x22; 32]))
+            .unwrap();
+        let mut rb = Roster::new();
+        rb.insert_pinned_host(
+            a.device_id(),
+            "a".into(),
+            *a.static_key().public_bytes(),
+            Some(a.signing_key().public_key().clone()),
+            0,
+            Vec::new(),
+        )
+        .unwrap();
+        rb.upgrade_peer_to_v2(&a.device_id(), V2PeerSecrets::new(secret, [0x22; 32]))
+            .unwrap();
+        let ra_m = Mutex::new(ra);
+        let rb_m = Mutex::new(rb);
+        let v2_state = V2ResponderState::new();
+        let b_id = Arc::new(b.clone());
+        let acc = tokio::spawn(async move {
+            let s = l.accept().await.unwrap();
+            V2SessionDriver::accept_locked_with_group_v2(
+                s,
+                &b_id,
+                &rb_m,
+                now,
+                &v2_state,
+                None,
+                None,
+                Duration::from_secs(5),
+                None,
+                Vec::new(),
+            )
+            .await
+            .unwrap()
+        });
+        let s = DirectDialer::new().dial(&addr.to_string()).await.unwrap();
+        let init = V2SessionDriver::connect_with_group_v2(
+            s,
+            a,
+            &b.device_id(),
+            secret,
+            PaddingPolicy::v2_default(),
+            &ra_m,
+            V2GroupV2Init::group(
+                GroupSeqV2 {
+                    group_id: gid.to_owned(),
+                    seq: 1,
+                    root_epoch: 1,
+                    crl_epoch: None,
+                    crl_seq: None,
+                },
+                None,
+            ),
+            now,
+        )
+        .await
+        .unwrap();
+        let resp = acc.await.unwrap();
+        (init, resp)
+    }
+
+    #[tokio::test]
+    async fn edge_cache_superseded_grant_migrates_matched_secret_not_exported() {
+        let now = now_secs();
+        let (_da, store_a, id_a) = make_node(1);
+        let (_db, _store_b, id_b) = make_node(2);
+        let rv = [0x44; 32];
+        let (gh, gid, m1) = build_m1(
+            &id_a,
+            &[(&id_a, GroupMemberMode::Root, "direct:127.0.0.1:1".into())],
+            rv,
+            now,
+        );
+        let g_lag = build_grant(
+            &m1,
+            &id_a,
+            &id_b,
+            GroupMemberMode::Spoke,
+            [7; 16],
+            now,
+            now + 3600,
+        );
+        let m2 = build_m2(
+            &m1,
+            &id_a,
+            &gh,
+            rv,
+            vec![
+                member_of(
+                    &id_a,
+                    GroupMemberMode::Root,
+                    &gid,
+                    "direct:127.0.0.1:1".into(),
+                ),
+                member_of(
+                    &id_b,
+                    GroupMemberMode::Mesh,
+                    &gid,
+                    "direct:127.0.0.1:2".into(),
+                ),
+            ],
+            now + 1,
+        );
+        group_v2_register_pinned_genesis(&store_a, gh, None).unwrap();
+        group_v2_ingest_manifest(
+            &store_a,
+            &m1,
+            &id_a.device_id(),
+            id_a.static_key().public_bytes(),
+            now,
+            None,
+            None,
+        )
+        .unwrap();
+        group_v2_install_secrets(
+            &store_a,
+            &gid,
+            &id_a.device_id(),
+            &id_a.device_id(),
+            id_a.static_key().public_bytes(),
+            V2GroupSecrets::new(rv, 1),
+            now,
+        )
+        .unwrap();
+
+        let cache = Arc::new(Mutex::new(EdgePeerSecretCache::new()));
+        let cached_s = V2PeerSecrets::new([0xA1; 32], [0xA2; 32]);
+        let exported_other = V2PeerSecrets::new([0xB1; 32], [0xB2; 32]);
+        cache
+            .lock()
+            .unwrap()
+            .insert(
+                &gid,
+                &id_b.device_id(),
+                *id_b.static_key().public_bytes(),
+                GroupMemberMode::Spoke,
+                cached_s.clone(),
+                &g_lag.nonce,
+                now + 3600,
+                now,
+            )
+            .unwrap();
+
+        let pool = GroupPoolV2::open_with_edge_cache(
+            store_a.clone(),
+            Arc::clone(&id_a),
+            &gid,
+            GroupPoolConfig::new(vec![Arc::new(DirectDialer::new())]),
+            None,
+            Arc::clone(&cache),
+        )
+        .unwrap();
+        // Persist m2 and bump st.stamp to match so refresh_locked skips its sweep and
+        // install() directly hits the WireV2EdgeCache + superseded-grant branch.
+        group_v2_ingest_manifest(
+            &store_a,
+            &m2,
+            &id_a.device_id(),
+            id_a.static_key().public_bytes(),
+            now + 1,
+            None,
+            None,
+        )
+        .unwrap();
+        {
+            let mut st = pool.inner.lock_state();
+            st.stamp = store_a.groups_stamp().unwrap();
+            st.book
+                .ingest_group_manifest_v2(
+                    &m2,
+                    &id_a.device_id(),
+                    id_a.static_key().public_bytes(),
+                    now + 1,
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        let (_init, resp) =
+            make_raw_v2_pair(&id_b, &id_a, *cached_s.reconnect_secret(), &gid, now + 1).await;
+        let accepted = AcceptedV2 {
+            io: AcceptedV2Io::V2(resp),
+            peer_id: id_b.device_id(),
+            peer_static: *id_b.static_key().public_bytes(),
+            peer_group_v2: Some(true),
+            peer_groups_v2: Some(vec![GroupSeqV2 {
+                group_id: gid.clone(),
+                seq: 1,
+                root_epoch: 1,
+                crl_epoch: None,
+                crl_seq: None,
+            }]),
+            peer_quorum_grant: Some(g_lag.clone()),
+            peer_v1_groups_present: false,
+            has_v1_grant: false,
+            exported: Some(exported_other.clone()),
+            matched: Some(Zeroizing::new(*cached_s.reconnect_secret())),
+        };
+        let (_link, kept) = pool
+            .inner
+            .install(
+                accepted,
+                id_b.device_id(),
+                false,
+                V2AdmitKind::WireV2EdgeCache {
+                    peer_device_id: id_b.device_id(),
+                },
+                GroupSeqV2 {
+                    group_id: gid.clone(),
+                    seq: 1,
+                    root_epoch: 1,
+                    crl_epoch: None,
+                    crl_seq: None,
+                },
+                Some(g_lag),
+            )
+            .unwrap();
+        assert!(kept);
+        assert!(
+            cache
+                .lock()
+                .unwrap()
+                .peek(&gid, &id_b.device_id())
+                .is_none()
+        );
+        let saved = store_a
+            .load_group_book()
+            .unwrap()
+            .pairwise_secrets_v2(&gid, &id_b.device_id())
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            saved, cached_s,
+            "must migrate matched EdgeCache secret, not exported"
+        );
+        assert_ne!(saved, exported_other);
+        pool.close();
+    }
+
+    #[tokio::test]
+    async fn push_quorum_grant_rechecks_state_after_pacing_wait() {
+        let now = now_secs();
+        let (_da, store_a, id_a) = make_node(11);
+        let (_db, store_b, id_b) = make_node(12);
+        let rv = [0x55; 32];
+        let (gh, gid, m1) = build_m1(
+            &id_a,
+            &[(&id_a, GroupMemberMode::Root, "direct:127.0.0.1:1".into())],
+            rv,
+            now,
+        );
+        let edge_key = *derive_edge_bootstrap(&rv, &gh, &gid).unwrap();
+        let g1 = build_grant(
+            &m1,
+            &id_a,
+            &id_b,
+            GroupMemberMode::Spoke,
+            [1; 16],
+            now,
+            now + 3600,
+        );
+        let g2 = build_grant(
+            &m1,
+            &id_a,
+            &id_b,
+            GroupMemberMode::Observer,
+            [2; 16],
+            now + 5,
+            now + 7200,
+        );
+        group_v2_register_pinned_genesis(&store_a, gh, None).unwrap();
+        group_v2_ingest_manifest(
+            &store_a,
+            &m1,
+            &id_a.device_id(),
+            id_a.static_key().public_bytes(),
+            now,
+            None,
+            None,
+        )
+        .unwrap();
+        group_v2_install_secrets(
+            &store_a,
+            &gid,
+            &id_a.device_id(),
+            &id_a.device_id(),
+            id_a.static_key().public_bytes(),
+            V2GroupSecrets::new(rv, 1),
+            now,
+        )
+        .unwrap();
+        group_v2_register_pinned_genesis(&store_b, gh, None).unwrap();
+        group_v2_ingest_manifest(
+            &store_b,
+            &m1,
+            &id_b.device_id(),
+            id_b.static_key().public_bytes(),
+            now,
+            None,
+            None,
+        )
+        .unwrap_err();
+        drop(store_b);
+
+        let pool = GroupPoolV2::open(
+            store_a.clone(),
+            Arc::clone(&id_a),
+            &gid,
+            GroupPoolConfig::new(vec![Arc::new(DirectDialer::new())]),
+            None,
+        )
+        .unwrap();
+        let (_init, resp) = make_raw_v2_pair(&id_b, &id_a, edge_key, &gid, now).await;
+        let accepted = AcceptedV2 {
+            io: AcceptedV2Io::V2(resp),
+            peer_id: id_b.device_id(),
+            peer_static: *id_b.static_key().public_bytes(),
+            peer_group_v2: Some(true),
+            peer_groups_v2: Some(vec![GroupSeqV2 {
+                group_id: gid.clone(),
+                seq: 1,
+                root_epoch: 1,
+                crl_epoch: None,
+                crl_seq: None,
+            }]),
+            peer_quorum_grant: Some(g1.clone()),
+            peer_v1_groups_present: false,
+            has_v1_grant: false,
+            exported: Some(V2PeerSecrets::new([0xC1; 32], [0xC2; 32])),
+            matched: Some(Zeroizing::new(edge_key)),
+        };
+        let (link, kept) = pool
+            .inner
+            .install(
+                accepted,
+                id_b.device_id(),
+                false,
+                V2AdmitKind::WireV2EdgeBootstrap { rv_seq: 1 },
+                GroupSeqV2 {
+                    group_id: gid.clone(),
+                    seq: 1,
+                    root_epoch: 1,
+                    crl_epoch: None,
+                    crl_seq: None,
+                },
+                Some(g1),
+            )
+            .unwrap();
+        assert!(kept);
+        // Prime pacer so send_bundle_paced waits ~300ms before sending g2.
+        {
+            let mut pacer = link.bundle_tx.lock().await;
+            pacer.record_sent(GroupBundleKind::QuorumGrant);
+            drop(pacer);
+        }
+        // Promote id_b while send_bundle_paced is waiting (actually test via shorter hold:
+        // revoke via store right after verifying wait started -> wait 10.1s is too slow, so set
+        // a fresh last_grant_at manually via test helper).
+        {
+            let mut pacer = link.bundle_tx.lock().await;
+            // Force a 250ms wait by backdating last_grant_at to (now - (11s - 0.25s)).
+            let past = Instant::now() - Duration::from_millis(10_750);
+            pacer.last_grant_at_for_test(past);
+        }
+        let m2 = build_m2(
+            &m1,
+            &id_a,
+            &gh,
+            rv,
+            vec![
+                member_of(
+                    &id_a,
+                    GroupMemberMode::Root,
+                    &gid,
+                    "direct:127.0.0.1:1".into(),
+                ),
+                member_of(
+                    &id_b,
+                    GroupMemberMode::Mesh,
+                    &gid,
+                    "direct:127.0.0.1:2".into(),
+                ),
+            ],
+            now + 1,
+        );
+        let store_bg = store_a.clone();
+        let id_a_bg = Arc::clone(&id_a);
+        let m2_bg = m2.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = group_v2_ingest_manifest(
+                &store_bg,
+                &m2_bg,
+                &id_a_bg.device_id(),
+                id_a_bg.static_key().public_bytes(),
+                now + 1,
+                None,
+                None,
+            );
+        });
+        let err = pool
+            .push_quorum_grant(&id_b.device_id(), &g2)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            RuntimeError::Closed | RuntimeError::Core(CoreError::GroupModeDenied(_))
+        ));
+        pool.close();
+    }
+
+    #[tokio::test]
+    async fn tie_break_keeps_lower_device_id_initiator_and_matching_secret() {
+        let now = now_secs();
+        let (_da, store_a, id_a) = make_node(21);
+        let (_db, _store_b, id_b) = make_node(22);
+        let (low, high) = if id_a.device_id() < id_b.device_id() {
+            (id_a.device_id(), id_b.device_id())
+        } else {
+            (id_b.device_id(), id_a.device_id())
+        };
+        let rv = [0x66; 32];
+        let (gh, gid, m1) = build_m1(
+            &id_a,
+            &[
+                (&id_a, GroupMemberMode::Root, "direct:127.0.0.1:1".into()),
+                (&id_b, GroupMemberMode::Mesh, "direct:127.0.0.1:2".into()),
+            ],
+            rv,
+            now,
+        );
+        group_v2_register_pinned_genesis(&store_a, gh, None).unwrap();
+        group_v2_ingest_manifest(
+            &store_a,
+            &m1,
+            &id_a.device_id(),
+            id_a.static_key().public_bytes(),
+            now,
+            None,
+            None,
+        )
+        .unwrap();
+        group_v2_install_secrets(
+            &store_a,
+            &gid,
+            &id_a.device_id(),
+            &id_a.device_id(),
+            id_a.static_key().public_bytes(),
+            V2GroupSecrets::new(rv, 1),
+            now,
+        )
+        .unwrap();
+        let pool = GroupPoolV2::open(
+            store_a.clone(),
+            Arc::clone(&id_a),
+            &gid,
+            GroupPoolConfig::new(vec![Arc::new(DirectDialer::new())]),
+            None,
+        )
+        .unwrap();
+        let pair_sec = derive_pair_bootstrap(&rv, 1, &id_a.device_id(), &id_b.device_id());
+        let sec_low = V2PeerSecrets::new([0x11; 32], [0x12; 32]);
+        let sec_high = V2PeerSecrets::new([0x99; 32], [0x98; 32]);
+        let (_i1, r1) = make_raw_v2_pair(&id_b, &id_a, *pair_sec, &gid, now).await;
+        let (_i2, r2) = make_raw_v2_pair(&id_b, &id_a, *pair_sec, &gid, now).await;
+        let seq = GroupSeqV2 {
+            group_id: gid.clone(),
+            seq: 1,
+            root_epoch: 1,
+            crl_epoch: None,
+            crl_seq: None,
+        };
+        // First install higher initiator_id, then lower initiator_id replaces it.
+        let (l_hi, kept_hi) = pool
+            .inner
+            .install(
+                AcceptedV2 {
+                    io: AcceptedV2Io::V2(r1),
+                    peer_id: id_b.device_id(),
+                    peer_static: *id_b.static_key().public_bytes(),
+                    peer_group_v2: Some(true),
+                    peer_groups_v2: Some(vec![seq.clone()]),
+                    peer_quorum_grant: None,
+                    peer_v1_groups_present: false,
+                    has_v1_grant: false,
+                    exported: Some(sec_high.clone()),
+                    matched: Some(pair_sec.clone()),
+                },
+                high.clone(),
+                false,
+                V2AdmitKind::WireV2PairBootstrap {
+                    peer_device_id: id_b.device_id(),
+                    seq: 1,
+                },
+                seq.clone(),
+                None,
+            )
+            .unwrap();
+        assert!(kept_hi);
+        let (l_lo, kept_lo) = pool
+            .inner
+            .install(
+                AcceptedV2 {
+                    io: AcceptedV2Io::V2(r2),
+                    peer_id: id_b.device_id(),
+                    peer_static: *id_b.static_key().public_bytes(),
+                    peer_group_v2: Some(true),
+                    peer_groups_v2: Some(vec![seq.clone()]),
+                    peer_quorum_grant: None,
+                    peer_v1_groups_present: false,
+                    has_v1_grant: false,
+                    exported: Some(sec_low.clone()),
+                    matched: Some(pair_sec.clone()),
+                },
+                low.clone(),
+                false,
+                V2AdmitKind::WireV2PairBootstrap {
+                    peer_device_id: id_b.device_id(),
+                    seq: 1,
+                },
+                seq.clone(),
+                None,
+            )
+            .unwrap();
+        assert!(kept_lo);
+        assert!(l_hi.is_closed());
+        assert_eq!(l_lo.initiator_id, low);
+        assert_eq!(
+            store_a
+                .load_group_book()
+                .unwrap()
+                .pairwise_secrets_v2(&gid, &id_b.device_id()),
+            Some(&sec_low)
+        );
+        // Late higher initiator_id MUST lose to existing lower initiator_id without overwriting secret.
+        let (_i3, r3) = make_raw_v2_pair(&id_b, &id_a, *pair_sec, &gid, now).await;
+        let (kept_ref, kept3) = pool
+            .inner
+            .install(
+                AcceptedV2 {
+                    io: AcceptedV2Io::V2(r3),
+                    peer_id: id_b.device_id(),
+                    peer_static: *id_b.static_key().public_bytes(),
+                    peer_group_v2: Some(true),
+                    peer_groups_v2: Some(vec![seq.clone()]),
+                    peer_quorum_grant: None,
+                    peer_v1_groups_present: false,
+                    has_v1_grant: false,
+                    exported: Some(sec_high),
+                    matched: Some(pair_sec),
+                },
+                high,
+                false,
+                V2AdmitKind::WireV2PairBootstrap {
+                    peer_device_id: id_b.device_id(),
+                    seq: 1,
+                },
+                seq,
+                None,
+            )
+            .unwrap();
+        assert!(!kept3);
+        assert_eq!(kept_ref.id, l_lo.id);
+        assert_eq!(
+            store_a
+                .load_group_book()
+                .unwrap()
+                .pairwise_secrets_v2(&gid, &id_b.device_id()),
+            Some(&sec_low)
+        );
+        pool.close();
+    }
+
+    #[tokio::test]
+    async fn dial_fallback_hits_roster_relay_hint_per_plan() {
+        let now = now_secs();
+        let (_da, store_a, id_a) = make_node(31);
+        let (_db, _store_b, id_b) = make_node(32);
+        let dead_relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_relay.local_addr().unwrap();
+        let dead_srv = tokio::spawn(async move {
+            while let Ok((sock, _)) = dead_relay.accept().await {
+                drop(sock);
+            }
+        });
+        let roster_relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = roster_relay.local_addr().unwrap();
+        let hit_tx = Arc::new(Notify::new());
+        let hit_rx = Arc::clone(&hit_tx);
+        let srv = tokio::spawn(async move {
+            if let Ok((_sock, _)) = roster_relay.accept().await {
+                hit_tx.notify_one();
+            }
+        });
+        let rv = [0x77; 32];
+        let dead_url = format!("ws://{dead_addr}/v2/relay");
+        let (gh, gid, m1) = build_m1(
+            &id_a,
+            &[
+                (&id_a, GroupMemberMode::Root, "direct:127.0.0.1:1".into()),
+                // Member endpoint accepts and drops immediately so plan (1) fails fast on all OSes
+                // before dial falls back to Roster plan (3) carrying entry.relay_hints.
+                (&id_b, GroupMemberMode::Mesh, dead_url),
+            ],
+            rv,
+            now,
+        );
+        let roster_hint = format!("ws://{relay_addr}/v2/relay");
+        store_a
+            .update_roster(|r| {
+                r.insert_pinned_host(
+                    id_b.device_id(),
+                    "peer".into(),
+                    *id_b.static_key().public_bytes(),
+                    Some(id_b.signing_key().public_key().clone()),
+                    0,
+                    vec![roster_hint],
+                )?;
+                r.upgrade_peer_to_v2(
+                    &id_b.device_id(),
+                    V2PeerSecrets::new([0xD1; 32], [0xD2; 32]),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        group_v2_register_pinned_genesis(&store_a, gh, None).unwrap();
+        group_v2_ingest_manifest(
+            &store_a,
+            &m1,
+            &id_a.device_id(),
+            id_a.static_key().public_bytes(),
+            now,
+            None,
+            None,
+        )
+        .unwrap();
+        // Install stale pairwise secret so plan (1) tries dead ws://127.0.0.1:1/v2/relay
+        // before dial falls back to Roster plan (3) carrying entry.relay_hints.
+        store_a
+            .update_group_book(|b| {
+                b.set_pairwise_secrets_v2(
+                    &gid,
+                    &id_b.device_id(),
+                    V2PeerSecrets::new([0x11; 32], [0x12; 32]),
+                )
+                .map_err(Into::into)
+            })
+            .unwrap();
+        let pool = GroupPoolV2::open(
+            store_a,
+            Arc::clone(&id_a),
+            &gid,
+            GroupPoolConfig::new(vec![Arc::new(DirectDialer::new())])
+                .with_dial_budget(Duration::from_secs(5)),
+            None,
+        )
+        .unwrap();
+        let _ = pool.inner.dial(&id_b.device_id()).await;
+        timeout(Duration::from_secs(5), hit_rx.notified())
+            .await
+            .expect("plan (3) OrdinaryRoster must dial entry.relay_hints");
+        dead_srv.abort();
+        srv.abort();
+        pool.close();
+    }
+
+    #[tokio::test]
+    async fn handle_grant_bundle_refreshes_before_routing_promoted_edge() {
+        let now = now_secs();
+        let (_da, _store_a, id_a) = make_node(41);
+        let (_db, store_b, id_b) = make_node(42);
+        let rv = [0x88; 32];
+        let (gh, gid, m1) = build_m1(
+            &id_a,
+            &[(&id_a, GroupMemberMode::Root, "direct:127.0.0.1:1".into())],
+            rv,
+            now,
+        );
+        let edge_key = *derive_edge_bootstrap(&rv, &gh, &gid).unwrap();
+        let g1 = build_grant(
+            &m1,
+            &id_a,
+            &id_b,
+            GroupMemberMode::Spoke,
+            [61; 16],
+            now,
+            now + 3600,
+        );
+        let g2 = build_grant(
+            &m1,
+            &id_a,
+            &id_b,
+            GroupMemberMode::Observer,
+            [62; 16],
+            now + 5,
+            now + 7200,
+        );
+        group_v2_register_pinned_genesis(&store_b, gh, None).unwrap();
+        let batch = tendril_core::group_v2::EpochBatch {
+            v: 2,
+            group_id: gid.clone(),
+            epoch_manifests: Vec::new(),
+            checkpoint_signing_pubs: None,
+            tip: Some(m1.clone()),
+            quorum_grant: Some(g1.clone()),
+        };
+        group_v2_ingest_epoch_batch(
+            &store_b,
+            1,
+            &batch,
+            &id_b.device_id(),
+            id_b.static_key().public_bytes(),
+            now,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        group_v2_install_edge_secrets(
+            &store_b,
+            &gid,
+            &id_a.device_id(),
+            &id_b.device_id(),
+            id_b.static_key().public_bytes(),
+            V2EdgeSecrets::new(edge_key, 1),
+            now,
+        )
+        .unwrap();
+        let pool_b = GroupPoolV2::open(
+            store_b.clone(),
+            Arc::clone(&id_b),
+            &gid,
+            GroupPoolConfig::new(vec![Arc::new(DirectDialer::new())]),
+            None,
+        )
+        .unwrap();
+        let (init, _resp) = make_raw_v2_pair(&id_b, &id_a, edge_key, &gid, now).await;
+        let accepted = AcceptedV2 {
+            io: AcceptedV2Io::V2(init),
+            peer_id: id_a.device_id(),
+            peer_static: *id_a.static_key().public_bytes(),
+            peer_group_v2: Some(true),
+            peer_groups_v2: Some(vec![GroupSeqV2 {
+                group_id: gid.clone(),
+                seq: 1,
+                root_epoch: 1,
+                crl_epoch: None,
+                crl_seq: None,
+            }]),
+            peer_quorum_grant: Some(g1),
+            peer_v1_groups_present: false,
+            has_v1_grant: false,
+            exported: None,
+            matched: Some(Zeroizing::new(edge_key)),
+        };
+        let (link, kept) = pool_b
+            .inner
+            .install(
+                accepted,
+                id_b.device_id(),
+                true,
+                V2AdmitKind::WireV2EdgeBootstrap { rv_seq: 1 },
+                GroupSeqV2 {
+                    group_id: gid.clone(),
+                    seq: 1,
+                    root_epoch: 1,
+                    crl_epoch: None,
+                    crl_seq: None,
+                },
+                None,
+            )
+            .unwrap();
+        assert!(kept);
+        // Promote id_b directly in store_b without starting book watcher.
+        let m2 = build_m2(
+            &m1,
+            &id_a,
+            &gh,
+            rv,
+            vec![
+                member_of(
+                    &id_a,
+                    GroupMemberMode::Root,
+                    &gid,
+                    "direct:127.0.0.1:1".into(),
+                ),
+                member_of(
+                    &id_b,
+                    GroupMemberMode::Mesh,
+                    &gid,
+                    "direct:127.0.0.1:2".into(),
+                ),
+            ],
+            now + 1,
+        );
+        group_v2_ingest_manifest(
+            &store_b,
+            &m2,
+            &id_b.device_id(),
+            id_b.static_key().public_bytes(),
+            now + 1,
+            None,
+            None,
+        )
+        .unwrap();
+        // Calling handle_grant_bundle directly must refresh m2 BEFORE routing 0x04.
+        pool_b.inner.handle_grant_bundle(&link, &g2).await;
+        let mut rx = pool_b.inner.events_rx.lock().await;
+        let mut saw_manifest = false;
+        let mut saw_audit = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                GroupV2Event::ManifestUpdated {
+                    root_epoch: 1,
+                    seq: 2,
+                } => saw_manifest = true,
+                GroupV2Event::Audit(aev) if aev.cap == "group.quorum_grant" => {
+                    assert!(
+                        aev.reason.contains("inline member"),
+                        "unexpected audit reason: {}",
+                        aev.reason
+                    );
+                    saw_audit = true;
+                }
+                _ => {}
+            }
+        }
+        drop(rx);
+        assert!(
+            saw_manifest,
+            "handle_grant_bundle must refresh m2 before routing"
+        );
+        assert!(
+            saw_audit,
+            "promoted edge must emit group.quorum_grant denial audit"
+        );
+        assert_ne!(
+            store_b
+                .load_group_book()
+                .unwrap()
+                .local_grant_v2(&gid)
+                .map(|g| g.nonce.as_str()),
+            Some(g2.nonce.as_str())
+        );
+        pool_b.close();
+    }
+
+    #[tokio::test]
+    async fn refresh_sweeps_expired_hub_slot_and_edge_local_grants_with_constant_stamps() {
+        let now = now_secs();
+        let (_da, store_a, id_a) = make_node(51);
+        let (_db, store_b, id_b) = make_node(52);
+        let rv = [0x51; 32];
+        let (gh, gid, m1) = build_m1(
+            &id_a,
+            &[(&id_a, GroupMemberMode::Root, "direct:127.0.0.1:1".into())],
+            rv,
+            now,
+        );
+        let edge_key = *derive_edge_bootstrap(&rv, &gh, &gid).unwrap();
+        let g_short = build_grant(
+            &m1,
+            &id_a,
+            &id_b,
+            GroupMemberMode::Spoke,
+            [51; 16],
+            now,
+            now + 2,
+        );
+        group_v2_register_pinned_genesis(&store_a, gh, None).unwrap();
+        group_v2_ingest_manifest(
+            &store_a,
+            &m1,
+            &id_a.device_id(),
+            id_a.static_key().public_bytes(),
+            now,
+            None,
+            None,
+        )
+        .unwrap();
+        group_v2_install_secrets(
+            &store_a,
+            &gid,
+            &id_a.device_id(),
+            &id_a.device_id(),
+            id_a.static_key().public_bytes(),
+            V2GroupSecrets::new(rv, 1),
+            now,
+        )
+        .unwrap();
+        group_v2_register_pinned_genesis(&store_b, gh, None).unwrap();
+        let batch = tendril_core::group_v2::EpochBatch {
+            v: 2,
+            group_id: gid.clone(),
+            epoch_manifests: Vec::new(),
+            checkpoint_signing_pubs: None,
+            tip: Some(m1.clone()),
+            quorum_grant: Some(g_short.clone()),
+        };
+        group_v2_ingest_epoch_batch(
+            &store_b,
+            1,
+            &batch,
+            &id_b.device_id(),
+            id_b.static_key().public_bytes(),
+            now,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        group_v2_install_edge_secrets(
+            &store_b,
+            &gid,
+            &id_a.device_id(),
+            &id_b.device_id(),
+            id_b.static_key().public_bytes(),
+            V2EdgeSecrets::new(edge_key, 1),
+            now,
+        )
+        .unwrap();
+
+        let pool_a = GroupPoolV2::open(
+            store_a.clone(),
+            Arc::clone(&id_a),
+            &gid,
+            GroupPoolConfig::new(vec![Arc::new(DirectDialer::new())]),
+            None,
+        )
+        .unwrap();
+        let pool_b = GroupPoolV2::open(
+            store_b.clone(),
+            Arc::clone(&id_b),
+            &gid,
+            GroupPoolConfig::new(vec![Arc::new(DirectDialer::new())]),
+            None,
+        )
+        .unwrap();
+
+        let (init, resp) = make_raw_v2_pair(&id_b, &id_a, edge_key, &gid, now).await;
+        let seq1 = GroupSeqV2 {
+            group_id: gid.clone(),
+            seq: 1,
+            root_epoch: 1,
+            crl_epoch: None,
+            crl_seq: None,
+        };
+        let (link_a, kept_a) = pool_a
+            .inner
+            .install(
+                AcceptedV2 {
+                    io: AcceptedV2Io::V2(resp),
+                    peer_id: id_b.device_id(),
+                    peer_static: *id_b.static_key().public_bytes(),
+                    peer_group_v2: Some(true),
+                    peer_groups_v2: Some(vec![seq1.clone()]),
+                    peer_quorum_grant: Some(g_short.clone()),
+                    peer_v1_groups_present: false,
+                    has_v1_grant: false,
+                    exported: None,
+                    matched: Some(Zeroizing::new(edge_key)),
+                },
+                id_b.device_id(),
+                false,
+                V2AdmitKind::WireV2EdgeBootstrap { rv_seq: 1 },
+                seq1.clone(),
+                Some(g_short.clone()),
+            )
+            .unwrap();
+        assert!(kept_a);
+
+        let (link_b, kept_b) = pool_b
+            .inner
+            .install(
+                AcceptedV2 {
+                    io: AcceptedV2Io::V2(init),
+                    peer_id: id_a.device_id(),
+                    peer_static: *id_a.static_key().public_bytes(),
+                    peer_group_v2: Some(true),
+                    peer_groups_v2: Some(vec![seq1.clone()]),
+                    peer_quorum_grant: None,
+                    peer_v1_groups_present: false,
+                    has_v1_grant: false,
+                    exported: None,
+                    matched: Some(Zeroizing::new(edge_key)),
+                },
+                id_b.device_id(),
+                true,
+                V2AdmitKind::WireV2EdgeBootstrap { rv_seq: 1 },
+                seq1,
+                None,
+            )
+            .unwrap();
+        assert!(kept_b);
+
+        let (stamp_a, rstamp_a) = {
+            let st = pool_a.inner.lock_state();
+            (st.stamp.clone(), st.roster_stamp.clone())
+        };
+        let (stamp_b, rstamp_b) = {
+            let st = pool_b.inner.lock_state();
+            (st.stamp.clone(), st.roster_stamp.clone())
+        };
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while current_unix_secs() < now + 2 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(current_unix_secs() >= now + 2);
+        assert_eq!(store_a.groups_stamp().unwrap(), stamp_a);
+        assert_eq!(store_a.roster_stamp().unwrap(), rstamp_a);
+        assert_eq!(store_b.groups_stamp().unwrap(), stamp_b);
+        assert_eq!(store_b.roster_stamp().unwrap(), rstamp_b);
+
+        pool_a.inner.refresh_with_state(|_| Ok(())).unwrap();
+        pool_b.inner.refresh_with_state(|_| Ok(())).unwrap();
+
+        assert!(link_a.is_closed(), "expired hub slot grant must close");
+        assert!(pool_a.connected_peers().is_empty());
+        assert!(link_b.is_closed(), "expired edge local grant must close");
+        assert!(pool_b.connected_peers().is_empty());
+        pool_a.close();
+        pool_b.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn install_and_install_inbound_observe_roster_revocation_under_lock() {
+        let now = now_secs();
+        let (_da, store_a, id_a) = make_node(53);
+        let (_db, _store_b, id_b) = make_node(54);
+        let root_m = member_of(
+            &id_a,
+            GroupMemberMode::Root,
+            "pending",
+            "direct:127.0.0.1:1".into(),
+        );
+        let anchor = GenesisAnchor {
+            v: 2,
+            salt: b64url_encode(&[0xCD; 16]),
+            threshold: 1,
+            initial_roots: vec![GenesisRoot {
+                device_id: id_a.device_id(),
+                signing_pub_hash: b64url_encode(&id_a.signing_key().signing_pub_hash()),
+                votes: 1,
+            }],
+            recovery_commitment: None,
+        };
+        let gh = derive_genesis_hash(&anchor).unwrap();
+        let gid = group_id_from_genesis_hash(&gh);
+        let mut root_m = root_m;
+        root_m.caps = vec![format!("group.recv:{gid}"), format!("group.send:{gid}")];
+        let body = GroupManifestV2Unsigned {
+            v: 2,
+            group_id: gid.clone(),
+            genesis_hash: b64url_encode(&gh),
+            name: "g-v1".into(),
+            seq: 1,
+            root_epoch: 1,
+            rv_seq: 0,
+            min_wire_version: 1,
+            ts: rfc3339(now),
+            expires_at: rfc3339(now + 86_400),
+            sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+            threshold: 1,
+            roots: vec![GroupRootV2 {
+                device_id: id_a.device_id(),
+                votes: 1,
+            }],
+            genesis: Some(anchor),
+            prev_epoch_hash: None,
+            root_signing_pubs: Some(BTreeMap::from([(
+                id_a.device_id(),
+                id_a.signing_key().public_key().to_b64url(),
+            )])),
+            recovery_commitment: None,
+            recovery: None,
+            rendezvous_key_hash: None,
+            edge_bootstrap_hash: None,
+            members: vec![root_m],
+            revoked_members: Vec::new(),
+        };
+        let share = sign_manifest_share_deterministic(&body, &id_a.device_id(), id_a.signing_key())
+            .unwrap();
+        let m1 = assemble_quorum_manifest(body, vec![share]).unwrap();
+        let g1 = build_grant(
+            &m1,
+            &id_a,
+            &id_b,
+            GroupMemberMode::Spoke,
+            [53; 16],
+            now,
+            now + 3600,
+        );
+        let secret = [0x53; 32];
+        store_a
+            .update_roster(|r| {
+                r.insert_pinned_host(
+                    id_b.device_id(),
+                    "b".into(),
+                    *id_b.static_key().public_bytes(),
+                    Some(id_b.signing_key().public_key().clone()),
+                    0,
+                    Vec::new(),
+                )?;
+                r.upgrade_peer_to_v2(&id_b.device_id(), V2PeerSecrets::new(secret, [0x22; 32]))?;
+                Ok(())
+            })
+            .unwrap();
+        group_v2_register_pinned_genesis(&store_a, gh, None).unwrap();
+        group_v2_ingest_manifest(
+            &store_a,
+            &m1,
+            &id_a.device_id(),
+            id_a.static_key().public_bytes(),
+            now,
+            None,
+            None,
+        )
+        .unwrap();
+        let pool_a = GroupPoolV2::open(
+            store_a.clone(),
+            Arc::clone(&id_a),
+            &gid,
+            GroupPoolConfig::new(vec![Arc::new(DirectDialer::new())]),
+            None,
+        )
+        .unwrap();
+        let seq1 = GroupSeqV2 {
+            group_id: gid.clone(),
+            seq: 1,
+            root_epoch: 1,
+            crl_epoch: None,
+            crl_seq: None,
+        };
+        let kind = V2AdmitKind::WireV2OrdinaryRoster {
+            roster_key: id_b.device_id(),
+            peer_device_id: id_b.device_id(),
+        };
+
+        // 1. Revocation racing between entering install() and acquiring InnerV2::state.
+        let (_init1, resp1) = make_raw_v2_pair(&id_b, &id_a, secret, &gid, now).await;
+        let accepted1 = AcceptedV2 {
+            io: AcceptedV2Io::V2(resp1),
+            peer_id: id_b.device_id(),
+            peer_static: *id_b.static_key().public_bytes(),
+            peer_group_v2: Some(true),
+            peer_groups_v2: Some(vec![seq1.clone()]),
+            peer_quorum_grant: Some(g1.clone()),
+            peer_v1_groups_present: false,
+            has_v1_grant: false,
+            exported: None,
+            matched: Some(Zeroizing::new(secret)),
+        };
+        let pool_c = Arc::clone(&pool_a.inner);
+        let peer_c = id_b.device_id();
+        let kind_c = kind.clone();
+        let seq_c = seq1.clone();
+        let g_c = g1.clone();
+        let handle = tokio::runtime::Handle::current();
+        let guard = pool_a.inner.lock_state();
+        let install_task = tokio::task::spawn_blocking(move || {
+            let _entered = handle.enter();
+            pool_c.install(accepted1, peer_c, false, kind_c, seq_c, Some(g_c))
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        store_a
+            .update_roster(|r| {
+                r.revoke_peer(&id_b.device_id())?;
+                Ok(())
+            })
+            .unwrap();
+        drop(guard);
+        let err = install_task
+            .await
+            .unwrap()
+            .err()
+            .expect("revoked peer must fail");
+        assert!(
+            matches!(err, RuntimeError::Core(CoreError::GroupUnauthorized(_))),
+            "unexpected install error: {err}"
+        );
+
+        // 2. Re-activate in store, then race revocation into install_inbound() precheck.
+        store_a
+            .update_roster(|r| {
+                *r = Roster::new();
+                r.insert_pinned_host(
+                    id_b.device_id(),
+                    "b".into(),
+                    *id_b.static_key().public_bytes(),
+                    Some(id_b.signing_key().public_key().clone()),
+                    0,
+                    Vec::new(),
+                )?;
+                r.upgrade_peer_to_v2(&id_b.device_id(), V2PeerSecrets::new(secret, [0x22; 32]))?;
+                Ok(())
+            })
+            .unwrap();
+        pool_a.inner.refresh_with_state(|_| Ok(())).unwrap();
+        let (_init2, resp2) = make_raw_v2_pair(&id_b, &id_a, secret, &gid, now).await;
+        let accepted2 = AcceptedV2 {
+            io: AcceptedV2Io::V2(resp2),
+            peer_id: id_b.device_id(),
+            peer_static: *id_b.static_key().public_bytes(),
+            peer_group_v2: Some(true),
+            peer_groups_v2: Some(vec![seq1.clone()]),
+            peer_quorum_grant: Some(g1.clone()),
+            peer_v1_groups_present: false,
+            has_v1_grant: false,
+            exported: None,
+            matched: Some(Zeroizing::new(secret)),
+        };
+        let pool_c2 = Arc::clone(&pool_a.inner);
+        let guard2 = pool_a.inner.lock_state();
+        let inbound_task = tokio::spawn(async move {
+            pool_c2
+                .install_inbound(accepted2, kind, seq1, Some(g1))
+                .await
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        store_a
+            .update_roster(|r| {
+                r.revoke_peer(&id_b.device_id())?;
+                Ok(())
+            })
+            .unwrap();
+        drop(guard2);
+        let err2 = inbound_task
+            .await
+            .unwrap()
+            .err()
+            .expect("revoked inbound peer must fail");
+        assert!(
+            matches!(err2, RuntimeError::Core(CoreError::GroupUnauthorized(_))),
+            "unexpected install_inbound error: {err2}"
+        );
+        pool_a.close();
+    }
+
+    #[tokio::test]
+    async fn run_link_v2_closes_peer_on_incomplete_bundle_timeout() {
+        let now = now_secs();
+        let (_da, store_a, id_a) = make_node(55);
+        let (_db, _store_b, id_b) = make_node(56);
+        let rv = [0x55; 32];
+        let (gh, gid, m1) = build_m1(
+            &id_a,
+            &[
+                (&id_a, GroupMemberMode::Root, "direct:127.0.0.1:1".into()),
+                (&id_b, GroupMemberMode::Mesh, "direct:127.0.0.1:2".into()),
+            ],
+            rv,
+            now,
+        );
+        group_v2_register_pinned_genesis(&store_a, gh, None).unwrap();
+        group_v2_ingest_manifest(
+            &store_a,
+            &m1,
+            &id_a.device_id(),
+            id_a.static_key().public_bytes(),
+            now,
+            None,
+            None,
+        )
+        .unwrap();
+        group_v2_install_secrets(
+            &store_a,
+            &gid,
+            &id_a.device_id(),
+            &id_a.device_id(),
+            id_a.static_key().public_bytes(),
+            V2GroupSecrets::new(rv, 1),
+            now,
+        )
+        .unwrap();
+        let pool_a = GroupPoolV2::open(
+            store_a,
+            Arc::clone(&id_a),
+            &gid,
+            GroupPoolConfig::new(vec![Arc::new(DirectDialer::new())]),
+            None,
+        )
+        .unwrap();
+        let pair_secret = derive_pair_bootstrap(&rv, 1, &id_a.device_id(), &id_b.device_id());
+        let (mut init, resp) = make_raw_v2_pair(&id_b, &id_a, *pair_secret, &gid, now).await;
+        let seq1 = GroupSeqV2 {
+            group_id: gid.clone(),
+            seq: 1,
+            root_epoch: 1,
+            crl_epoch: None,
+            crl_seq: None,
+        };
+        let (link, kept) = pool_a
+            .inner
+            .install(
+                AcceptedV2 {
+                    io: AcceptedV2Io::V2(resp),
+                    peer_id: id_b.device_id(),
+                    peer_static: *id_b.static_key().public_bytes(),
+                    peer_group_v2: Some(true),
+                    peer_groups_v2: Some(vec![seq1.clone()]),
+                    peer_quorum_grant: None,
+                    peer_v1_groups_present: false,
+                    has_v1_grant: false,
+                    exported: None,
+                    matched: Some(pair_secret),
+                },
+                id_b.device_id(),
+                false,
+                V2AdmitKind::WireV2PairBootstrap {
+                    peer_device_id: id_b.device_id(),
+                    seq: 1,
+                },
+                seq1,
+                None,
+            )
+            .unwrap();
+        assert!(kept);
+
+        let chunks = tendril_core::group_v2::chunk_group_bundle(
+            1,
+            GroupBundleKind::ManifestV2,
+            &vec![b'a'; 2500],
+            Some(1500),
+        )
+        .unwrap();
+        assert!(chunks.len() >= 2);
+        let sent_at = Instant::now();
+        init.send_raw_bundle_chunk_for_test(&chunks[0])
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(
+            !link.is_closed(),
+            "incomplete bundle must stay open before 10s timeout"
+        );
+        let deadline = sent_at + Duration::from_secs(14);
+        while !link.is_closed() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            link.is_closed(),
+            "run_link_v2 ticker must close idle peer on incomplete bundle timeout"
+        );
+        assert!(
+            sent_at.elapsed() >= Duration::from_secs(9),
+            "closed too early: {:?}",
+            sent_at.elapsed()
+        );
+        let slot_deadline = Instant::now() + Duration::from_secs(1);
+        while !pool_a.connected_peers().is_empty() && Instant::now() < slot_deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(pool_a.connected_peers().is_empty());
+        pool_a.close();
+    }
+
+    #[tokio::test]
+    async fn sync_local_grant_across_links_tracks_hash_and_skips_duplicate_resend() {
+        let now = now_secs();
+        let (_da, _store_a, id_a) = make_node(57);
+        let (_db, store_b, id_b) = make_node(58);
+        let rv = [0x57; 32];
+        let (gh, gid, m1) = build_m1(
+            &id_a,
+            &[(&id_a, GroupMemberMode::Root, "direct:127.0.0.1:1".into())],
+            rv,
+            now,
+        );
+        let edge_key = *derive_edge_bootstrap(&rv, &gh, &gid).unwrap();
+        let g1 = build_grant(
+            &m1,
+            &id_a,
+            &id_b,
+            GroupMemberMode::Spoke,
+            [57; 16],
+            now,
+            now + 3600,
+        );
+        group_v2_register_pinned_genesis(&store_b, gh, None).unwrap();
+        let batch = tendril_core::group_v2::EpochBatch {
+            v: 2,
+            group_id: gid.clone(),
+            epoch_manifests: Vec::new(),
+            checkpoint_signing_pubs: None,
+            tip: Some(m1),
+            quorum_grant: Some(g1.clone()),
+        };
+        group_v2_ingest_epoch_batch(
+            &store_b,
+            1,
+            &batch,
+            &id_b.device_id(),
+            id_b.static_key().public_bytes(),
+            now,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        group_v2_install_edge_secrets(
+            &store_b,
+            &gid,
+            &id_a.device_id(),
+            &id_b.device_id(),
+            id_b.static_key().public_bytes(),
+            V2EdgeSecrets::new(edge_key, 1),
+            now,
+        )
+        .unwrap();
+        let pool_b = GroupPoolV2::open(
+            store_b,
+            Arc::clone(&id_b),
+            &gid,
+            GroupPoolConfig::new(vec![Arc::new(DirectDialer::new())]),
+            None,
+        )
+        .unwrap();
+        let (init, mut resp) = make_raw_v2_pair(&id_b, &id_a, edge_key, &gid, now).await;
+        resp.set_group_session_binding(
+            Some(gid.clone()),
+            Some(GroupMemberMode::Root),
+            Some(GroupMemberMode::Spoke),
+        );
+        let resp_io = resp.into_concurrent();
+        let hub_roster = Mutex::new(Roster::new());
+        let seq1 = GroupSeqV2 {
+            group_id: gid.clone(),
+            seq: 1,
+            root_epoch: 1,
+            crl_epoch: None,
+            crl_seq: None,
+        };
+        let (link, kept) = pool_b
+            .inner
+            .install(
+                AcceptedV2 {
+                    io: AcceptedV2Io::V2(init),
+                    peer_id: id_a.device_id(),
+                    peer_static: *id_a.static_key().public_bytes(),
+                    peer_group_v2: Some(true),
+                    peer_groups_v2: Some(vec![seq1.clone()]),
+                    peer_quorum_grant: None,
+                    peer_v1_groups_present: false,
+                    has_v1_grant: false,
+                    exported: None,
+                    matched: Some(Zeroizing::new(edge_key)),
+                },
+                id_b.device_id(),
+                true,
+                V2AdmitKind::WireV2EdgeBootstrap { rv_seq: 1 },
+                seq1,
+                None,
+            )
+            .unwrap();
+        assert!(kept);
+
+        pool_b
+            .inner
+            .sync_local_grant_across_links(&g1, None, now)
+            .await;
+        {
+            let meta = link.lock_meta();
+            assert!(
+                meta.session_grant.is_none(),
+                "edge must not overload session_grant with local grant"
+            );
+            assert!(meta.forwarded_local_grant_hash.is_some());
+        }
+        let first = timeout(
+            Duration::from_secs(2),
+            resp_io.next_event_locked_now(&hub_roster),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            first,
+            SessionEvent::GroupBundleReceived(b)
+                if matches!(b.as_ref(), GroupBundleArtifact::QuorumGrant(_))
+        ));
+
+        pool_b
+            .inner
+            .refresh_with_state(|st| {
+                let _ = pool_b.inner.sweep_locked(st);
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            link.lock_meta().forwarded_local_grant_hash.is_some(),
+            "sweep_locked must preserve forwarded_local_grant_hash"
+        );
+        // Bypass the 11s pacer so a regressed resend arrives promptly.
+        link.bundle_tx
+            .lock()
+            .await
+            .last_grant_at_for_test(Instant::now() - Duration::from_secs(12));
+        pool_b
+            .inner
+            .sync_local_grant_across_links(&g1, None, now)
+            .await;
+        let second = timeout(
+            Duration::from_millis(250),
+            resp_io.next_event_locked_now(&hub_roster),
+        )
+        .await;
+        assert!(
+            second.is_err(),
+            "identical local grant must not be re-sent on second sync"
+        );
+        pool_b.close();
+    }
+
+    #[tokio::test]
+    async fn root_auto_dial_to_lagging_inline_spoke_pushes_manifest_and_edge_bootstrap() {
+        let now = now_secs();
+        let (_da, store_a, id_a) = make_node(59);
+        let (_db, store_b, id_b) = make_node(60);
+        let mut listener_b = DirectListener::bind("127.0.0.1:0".parse().unwrap(), None)
+            .await
+            .unwrap();
+        let hint_b = format!("direct:{}", listener_b.local_addr());
+        let rv1 = [0x59; 32];
+        let rv2 = [0x60; 32];
+        let (gh, gid, m1) = build_m1(
+            &id_a,
+            &[
+                (&id_a, GroupMemberMode::Root, "direct:127.0.0.1:1".into()),
+                (&id_b, GroupMemberMode::Spoke, hint_b.clone()),
+            ],
+            rv1,
+            now,
+        );
+        let edge_key2 = *derive_edge_bootstrap(&rv2, &gh, &gid).unwrap();
+        let m2_body = GroupManifestV2Unsigned {
+            v: 2,
+            group_id: gid.clone(),
+            genesis_hash: b64url_encode(&gh),
+            name: "g".into(),
+            seq: 2,
+            root_epoch: 1,
+            rv_seq: 2,
+            min_wire_version: 2,
+            ts: rfc3339(now + 1),
+            expires_at: rfc3339(now + 86_400),
+            sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+            threshold: 1,
+            roots: m1.roots.clone(),
+            genesis: None,
+            prev_epoch_hash: None,
+            root_signing_pubs: None,
+            recovery_commitment: None,
+            recovery: None,
+            rendezvous_key_hash: Some(rendezvous_key_hash_b64url(&gid, &rv2).unwrap()),
+            edge_bootstrap_hash: Some(edge_bootstrap_hash_b64url(&gid, &edge_key2).unwrap()),
+            members: m1.members.clone(),
+            revoked_members: Vec::new(),
+        };
+        let m2_share =
+            sign_manifest_share_deterministic(&m2_body, &id_a.device_id(), id_a.signing_key())
+                .unwrap();
+        let m2 = assemble_quorum_manifest(m2_body, vec![m2_share]).unwrap();
+
+        group_v2_register_pinned_genesis(&store_a, gh, None).unwrap();
+        group_v2_ingest_manifest(
+            &store_a,
+            &m1,
+            &id_a.device_id(),
+            id_a.static_key().public_bytes(),
+            now,
+            None,
+            None,
+        )
+        .unwrap();
+        group_v2_ingest_manifest(
+            &store_a,
+            &m2,
+            &id_a.device_id(),
+            id_a.static_key().public_bytes(),
+            now + 1,
+            None,
+            None,
+        )
+        .unwrap();
+        group_v2_install_secrets(
+            &store_a,
+            &gid,
+            &id_a.device_id(),
+            &id_a.device_id(),
+            id_a.static_key().public_bytes(),
+            V2GroupSecrets::new(rv2, 2),
+            now + 1,
+        )
+        .unwrap();
+
+        group_v2_register_pinned_genesis(&store_b, gh, None).unwrap();
+        group_v2_ingest_manifest(
+            &store_b,
+            &m1,
+            &id_b.device_id(),
+            id_b.static_key().public_bytes(),
+            now,
+            None,
+            None,
+        )
+        .unwrap();
+        let pair_secret = [0x61; 32];
+        store_a
+            .update_group_book(|b| {
+                b.set_pairwise_secrets_v2(
+                    &gid,
+                    &id_b.device_id(),
+                    V2PeerSecrets::new(pair_secret, [0x71; 32]),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        store_b
+            .update_group_book(|b| {
+                b.set_pairwise_secrets_v2(
+                    &gid,
+                    &id_a.device_id(),
+                    V2PeerSecrets::new(pair_secret, [0x71; 32]),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let pool_a = GroupPoolV2::open(
+            store_a,
+            Arc::clone(&id_a),
+            &gid,
+            GroupPoolConfig::new(vec![Arc::new(DirectDialer::new())]),
+            None,
+        )
+        .unwrap();
+        let pool_b = GroupPoolV2::open(
+            store_b.clone(),
+            Arc::clone(&id_b),
+            &gid,
+            GroupPoolConfig::new(vec![Arc::new(DirectDialer::new())]),
+            None,
+        )
+        .unwrap();
+        let pool_b_acc = pool_b.clone();
+        let acc = tokio::spawn(async move {
+            let stream = listener_b.accept().await.unwrap();
+            pool_b_acc.accept(stream).await.unwrap();
+        });
+
+        let _ = pool_a
+            .inner
+            .dial(&id_b.device_id())
+            .await
+            .ok()
+            .expect("root auto-dial to inline spoke must succeed");
+        acc.await.unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let book = store_b.load_group_book().unwrap();
+            let seq = book.manifest_v2(&gid).map(|m| m.seq);
+            let rv_seq = book.edge_secrets_v2(&gid).map(V2EdgeSecrets::rv_seq);
+            if seq == Some(2) && rv_seq == Some(2) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "lagging inline spoke did not receive m2 and rv_seq=2 0x0F (seq={seq:?}, rv_seq={rv_seq:?})"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        pool_a.close();
+        pool_b.close();
+    }
+
+    #[tokio::test]
+    async fn group_hub_sync_v2_reopens_closed_pool() {
+        let now = now_secs();
+        let (_da, store_a, id_a) = make_node(61);
+        let rv = [0x62; 32];
+        let (gh, gid, m1) = build_m1(
+            &id_a,
+            &[(&id_a, GroupMemberMode::Root, "direct:127.0.0.1:1".into())],
+            rv,
+            now,
+        );
+        group_v2_register_pinned_genesis(&store_a, gh, None).unwrap();
+        group_v2_ingest_manifest(
+            &store_a,
+            &m1,
+            &id_a.device_id(),
+            id_a.static_key().public_bytes(),
+            now,
+            None,
+            None,
+        )
+        .unwrap();
+        let hub = super::super::GroupHub::new(
+            store_a,
+            id_a,
+            GroupPoolConfig::new(vec![Arc::new(DirectDialer::new())]),
+            None,
+        );
+        let first = hub.sync_v2().unwrap();
+        assert_eq!(first.len(), 1);
+        first[0].close();
+        assert!(first[0].is_closed());
+
+        let reopened = hub.sync_v2().unwrap();
+        assert_eq!(reopened.len(), 1);
+        assert!(!reopened[0].is_closed());
+        assert!(hub.pool_v2(&gid).is_some_and(|p| !p.is_closed()));
+        reopened[0].close();
+    }
+}

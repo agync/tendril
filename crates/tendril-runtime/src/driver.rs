@@ -14,6 +14,10 @@ use tendril_core::crypto::HybridSigningPublicKey;
 use tendril_core::error::CoreError;
 use tendril_core::grants::{AuditEvent, Grant, RevocationList};
 use tendril_core::group::{GroupManifest, GroupRendezvousFrame, GroupSeq, V2GroupSecrets};
+use tendril_core::group_v2::{
+    GroupBundleArtifact, GroupBundleKind, GroupEdgeBootstrapFrame, GroupMemberMode, GroupSeqV2,
+    QuorumGrant,
+};
 use tendril_core::identity::{EndpointIdentity, RotationRecord};
 use tendril_core::pairing::{
     EnrollmentPolicy, EnrollmentRouteReject, EnrollmentRoutes, PairAction, PairOutcome,
@@ -130,8 +134,12 @@ fn push_non_write_action(
             pending_events.push_back(SessionEvent::PathUpgrade(msg));
             (true, false)
         }
-        SessionAction::GroupBundleReceived(_) | SessionAction::GroupEdgeBootstrapReceived(_) => {
-            // Runtime groups-v2 routing lands in a later slice.
+        SessionAction::GroupBundleReceived(artifact) => {
+            pending_events.push_back(SessionEvent::GroupBundleReceived(artifact));
+            (true, false)
+        }
+        SessionAction::GroupEdgeBootstrapReceived(frame) => {
+            pending_events.push_back(SessionEvent::GroupEdgeBootstrapReceived(frame));
             (true, false)
         }
     }
@@ -210,6 +218,10 @@ pub enum SessionEvent {
     GroupManifestReceived(Box<GroupManifest>),
     /// Received `0x0B` rendezvous frame: neither authorized nor ingested.
     GroupRendezvousReceived(GroupRendezvousFrame),
+    /// Reassembled `0x0E GROUP_BUNDLE` artifact: neither verified nor ingested.
+    GroupBundleReceived(Box<GroupBundleArtifact>),
+    /// Received `0x0F GROUP_EDGE_BOOTSTRAP` frame: neither authorized nor ingested.
+    GroupEdgeBootstrapReceived(GroupEdgeBootstrapFrame),
     /// Received `0x0D PATH_UPGRADE` signaling message.
     PathUpgrade(PathUpgradeMsg),
     Closed {
@@ -226,7 +238,39 @@ pub(crate) const fn is_application_event(event: &SessionEvent) -> bool {
             | SessionEvent::RevocationUpdated { .. }
             | SessionEvent::GroupManifestReceived(_)
             | SessionEvent::GroupRendezvousReceived(_)
+            | SessionEvent::GroupBundleReceived(_)
+            | SessionEvent::GroupEdgeBootstrapReceived(_)
     )
+}
+
+/// Wire v1 initiator `groups-v2` `SessionHello` configuration.
+#[derive(Debug, Clone)]
+pub struct V1GroupV2Init {
+    pub group_v2_opt_in: bool,
+    pub group_seq: Option<GroupSeqV2>,
+    pub quorum_grant: Option<QuorumGrant>,
+}
+
+impl V1GroupV2Init {
+    /// Unbound ordinary `1:1` session opting into `group_v2: true`.
+    #[must_use]
+    pub const fn opt_in() -> Self {
+        Self {
+            group_v2_opt_in: true,
+            group_seq: None,
+            quorum_grant: None,
+        }
+    }
+
+    /// Single-group v2 session advertising `seq` and optional `quorum_grant`.
+    #[must_use]
+    pub const fn group(seq: GroupSeqV2, quorum_grant: Option<QuorumGrant>) -> Self {
+        Self {
+            group_v2_opt_in: true,
+            group_seq: Some(seq),
+            quorum_grant,
+        }
+    }
 }
 
 /// Completed outcome from an async pairing exchange.
@@ -1366,6 +1410,30 @@ impl SessionDriver {
         .await
     }
 
+    /// Initiates a Wire v1 session advertising `groups-v2` fields in `SessionHello`.
+    pub async fn connect_with_group_v2(
+        stream: Box<dyn PathStream>,
+        local_identity: &EndpointIdentity,
+        target_host_id: &str,
+        roster: &Mutex<Roster>,
+        group_v2: V1GroupV2Init,
+        now_unix: u64,
+    ) -> Result<Self, RuntimeError> {
+        Self::connect_with_source(
+            StreamSource::Stream(stream),
+            local_identity,
+            target_host_id,
+            None,
+            None,
+            RosterRef::Locked(roster),
+            now_unix,
+            Vec::new(),
+            Vec::new(),
+            Some(group_v2),
+        )
+        .await
+    }
+
     /// Initiates a session to a group sibling using a mutex-guarded roster, advertising `groups`
     /// in the initiator `SessionHello` so the sibling can gossip a newer manifest.
     pub async fn connect_group_member(
@@ -1496,6 +1564,7 @@ impl SessionDriver {
                     now_unix,
                     Vec::new(),
                     Vec::new(),
+                    None,
                 )
                 .await
             }
@@ -1525,6 +1594,7 @@ impl SessionDriver {
             now_unix,
             groups,
             upgrade_caps,
+            None,
         )
         .await
     }
@@ -1540,6 +1610,7 @@ impl SessionDriver {
         now_unix: u64,
         groups: Vec<GroupSeq>,
         upgrade_caps: Vec<String>,
+        group_v2: Option<V1GroupV2Init>,
     ) -> Result<Self, RuntimeError> {
         match &roster {
             RosterRef::Direct(r) => check_peer_allows_wire_v1(r, target_host_id)?,
@@ -1555,7 +1626,15 @@ impl SessionDriver {
             crl_seq,
             None,
         )?;
-        machine.set_local_groups(groups)?;
+        if let Some(init) = group_v2 {
+            if let Some(seq) = init.group_seq {
+                machine = machine.with_groups_v2(seq, init.quorum_grant)?;
+            } else if init.group_v2_opt_in {
+                machine = machine.with_group_v2_opt_in(true)?;
+            }
+        } else {
+            machine.set_local_groups(groups)?;
+        }
         let upgrade_caps = if source.provider_id() == ProviderId::P2p {
             Vec::new()
         } else {
@@ -1911,6 +1990,80 @@ impl SessionDriver {
     #[must_use]
     pub fn peer_groups(&self) -> Option<&[GroupSeq]> {
         self.machine.peer_groups()
+    }
+
+    /// Binds the group ID and endpoint modes enforced on `0x0B`, `0x0E`, and `0x0F`.
+    pub fn set_group_session_binding(
+        &mut self,
+        group_id: Option<String>,
+        local_mode: Option<GroupMemberMode>,
+        peer_mode: Option<GroupMemberMode>,
+    ) {
+        self.machine
+            .set_group_session_binding(group_id, local_mode, peer_mode);
+    }
+
+    /// Returns the `group_v2` flag advertised by the initiator in `SessionHello`, if any.
+    #[must_use]
+    pub const fn peer_group_v2(&self) -> Option<bool> {
+        self.machine.peer_group_v2()
+    }
+
+    /// Returns the `groups_v2` entry advertised by the initiator in `SessionHello`, if any.
+    #[must_use]
+    pub fn peer_groups_v2(&self) -> Option<&[GroupSeqV2]> {
+        self.machine.peer_groups_v2()
+    }
+
+    /// Returns the `quorum_grant` presented by the initiator in `SessionHello`, if any.
+    #[must_use]
+    pub const fn peer_quorum_grant(&self) -> Option<&QuorumGrant> {
+        self.machine.peer_quorum_grant()
+    }
+
+    /// Sends a `0x0E GROUP_BUNDLE` after evaluating `authority`.
+    pub async fn send_group_bundle_authorized(
+        &mut self,
+        kind: GroupBundleKind,
+        payload: &[u8],
+        authority: impl FnOnce() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        authority()?;
+        let now_ms = self.elapsed_ms();
+        let actions = self
+            .machine
+            .send_group_bundle(kind, payload, now_ms)
+            .map_err(|err| self.core_error(err))?;
+        self.apply_actions(actions).await?;
+        self.activity.touch();
+        Ok(())
+    }
+
+    /// Sends a `0x0F GROUP_EDGE_BOOTSTRAP` frame after evaluating `authority`.
+    pub async fn send_group_edge_bootstrap_authorized(
+        &mut self,
+        frame: &GroupEdgeBootstrapFrame,
+        authority: impl FnOnce() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        authority()?;
+        let now_ms = self.elapsed_ms();
+        let actions = self
+            .machine
+            .send_group_edge_bootstrap(frame, now_ms)
+            .map_err(|err| self.core_error(err))?;
+        self.apply_actions(actions).await?;
+        self.activity.touch();
+        Ok(())
+    }
+
+    /// Checks for expired incomplete `0x0E GROUP_BUNDLE` reassembly state.
+    pub async fn tick_group_v2(&mut self) -> Result<(), RuntimeError> {
+        let now_ms = self.elapsed_ms();
+        if let Err(err) = self.machine.check_bundle_timeout(now_ms) {
+            let _ = self.stream.close().await;
+            return Err(err.into());
+        }
+        Ok(())
     }
 
     /// Sends encrypted `0x04 REKEY`.
@@ -2701,6 +2854,93 @@ impl ConcurrentSession {
             .expect("session machine mutex poisoned")
             .peer_groups()
             .map(<[GroupSeq]>::to_vec)
+    }
+
+    /// Binds the group ID and endpoint modes enforced on `0x0B`, `0x0E`, and `0x0F`.
+    pub fn set_group_session_binding(
+        &self,
+        group_id: Option<String>,
+        local_mode: Option<GroupMemberMode>,
+        peer_mode: Option<GroupMemberMode>,
+    ) {
+        self.machine
+            .lock()
+            .expect("session machine mutex poisoned")
+            .set_group_session_binding(group_id, local_mode, peer_mode);
+    }
+
+    /// Returns the `group_v2` flag advertised by the initiator in `SessionHello`, if any.
+    #[must_use]
+    pub fn peer_group_v2(&self) -> Option<bool> {
+        self.machine
+            .lock()
+            .expect("session machine mutex poisoned")
+            .peer_group_v2()
+    }
+
+    /// Returns the `groups_v2` entry advertised by the initiator in `SessionHello`, if any.
+    #[must_use]
+    pub fn peer_groups_v2(&self) -> Option<Vec<GroupSeqV2>> {
+        self.machine
+            .lock()
+            .expect("session machine mutex poisoned")
+            .peer_groups_v2()
+            .map(<[GroupSeqV2]>::to_vec)
+    }
+
+    /// Returns the `quorum_grant` presented by the initiator in `SessionHello`, if any.
+    #[must_use]
+    pub fn peer_quorum_grant(&self) -> Option<QuorumGrant> {
+        self.machine
+            .lock()
+            .expect("session machine mutex poisoned")
+            .peer_quorum_grant()
+            .cloned()
+    }
+
+    /// Sends a `0x0E GROUP_BUNDLE` after evaluating `authority` under the writer lock.
+    pub async fn send_group_bundle_authorized(
+        &self,
+        kind: GroupBundleKind,
+        payload: &[u8],
+        authority: impl FnOnce() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        self.run_authorized_write_op(authority, |machine, now_ms| {
+            machine.send_group_bundle(kind, payload, now_ms)
+        })
+        .await?;
+        self.activity.touch();
+        Ok(())
+    }
+
+    /// Sends a `0x0F GROUP_EDGE_BOOTSTRAP` frame after evaluating `authority` under the writer lock.
+    pub async fn send_group_edge_bootstrap_authorized(
+        &self,
+        frame: &GroupEdgeBootstrapFrame,
+        authority: impl FnOnce() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        self.run_authorized_write_op(authority, |machine, now_ms| {
+            machine.send_group_edge_bootstrap(frame, now_ms)
+        })
+        .await?;
+        self.activity.touch();
+        Ok(())
+    }
+
+    /// Checks for expired incomplete `0x0E GROUP_BUNDLE` reassembly state.
+    pub async fn tick_group_v2(&self) -> Result<(), RuntimeError> {
+        let mut writer = self.writer.lock().await;
+        let res = {
+            let now_ms = self.elapsed_ms();
+            let mut machine = self.machine.lock().expect("session machine mutex poisoned");
+            machine.check_bundle_timeout(now_ms)
+        };
+        if let Err(err) = res {
+            let _ = writer.close().await;
+            self.event_notify.notify_waiters();
+            return Err(err.into());
+        }
+        Ok(())
     }
 
     /// Sends encrypted `0x04 REKEY` concurrently with inbound polling.

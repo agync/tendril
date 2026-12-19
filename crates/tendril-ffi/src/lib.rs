@@ -2040,6 +2040,16 @@ impl TendrilSession {
                 "group_id": frame.group_id,
                 "seq": frame.seq,
             })),
+            SessionEvent::GroupBundleReceived(artifact) => Ok(serde_json::json!({
+                "event": "group_bundle_unverified",
+                "group_id": artifact.group_id(),
+                "kind": artifact.kind() as u8,
+            })),
+            SessionEvent::GroupEdgeBootstrapReceived(frame) => Ok(serde_json::json!({
+                "event": "group_edge_bootstrap_unverified",
+                "group_id": frame.group_id(),
+                "rv_seq": frame.rv_seq(),
+            })),
             _ => Err("not a group frame event".to_owned()),
         }
     }
@@ -4890,7 +4900,9 @@ pub unsafe extern "C" fn tendril_session_poll_event(
                         "audit": audit,
                     }),
                     ev @ (SessionEvent::GroupManifestReceived(_)
-                    | SessionEvent::GroupRendezvousReceived(_)) => {
+                    | SessionEvent::GroupRendezvousReceived(_)
+                    | SessionEvent::GroupBundleReceived(_)
+                    | SessionEvent::GroupEdgeBootstrapReceived(_)) => {
                         match sess.group_frame_json(&ev) {
                             Ok(val) => val,
                             Err(msg) => {

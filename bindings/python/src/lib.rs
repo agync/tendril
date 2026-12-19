@@ -4089,7 +4089,9 @@ impl Session {
                                 "audit": audit,
                             }),
                             ev @ (SessionEvent::GroupManifestReceived(_)
-                            | SessionEvent::GroupRendezvousReceived(_)) => {
+                            | SessionEvent::GroupRendezvousReceived(_)
+                            | SessionEvent::GroupBundleReceived(_)
+                            | SessionEvent::GroupEdgeBootstrapReceived(_)) => {
                                 // The runtime reads the stored roster: commit held revocations.
                                 sync_roster_async(
                                     store.as_ref(),
@@ -4209,6 +4211,18 @@ async fn group_frame_json(
             "event": "group_rendezvous_unverified",
             "group_id": frame.group_id,
             "seq": frame.seq,
+        })),
+        SessionEvent::GroupBundleReceived(artifact) => Ok(serde_json::json!({
+            "status": "event",
+            "event": "group_bundle_unverified",
+            "group_id": artifact.group_id(),
+            "kind": artifact.kind() as u8,
+        })),
+        SessionEvent::GroupEdgeBootstrapReceived(frame) => Ok(serde_json::json!({
+            "status": "event",
+            "event": "group_edge_bootstrap_unverified",
+            "group_id": frame.group_id(),
+            "rv_seq": frame.rv_seq(),
         })),
         _ => Err(PyRuntimeError::new_err("not a group frame event")),
     }
