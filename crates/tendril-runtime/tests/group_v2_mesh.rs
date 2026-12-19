@@ -1,0 +1,1998 @@
+//! Hermetic integration tests for groups v2 mesh orchestration, `GroupHub` routing,
+//! fallback ordering, bootstrap commit cover, gossip/sync, and unbound admin push.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tempfile::TempDir;
+use tendril_core::crypto::{SigningKeypair, StaticKeypair, b64url_encode};
+use tendril_core::error::{CoreError, RefusalReason};
+use tendril_core::group::V2GroupSecrets;
+use tendril_core::group_v2::{
+    EpochBatch, EpochBatchOutcome, GenesisAnchor, GenesisRoot, GroupBundleKind, GroupManifestV2,
+    GroupManifestV2Unsigned, GroupMemberMode, GroupMemberV2, GroupRootV2, GroupSeqV2,
+    QuorumRevocationList, QuorumRevocationListUnsigned, SIG_SCHEME_HYBRID_V1, assemble_quorum_crl,
+    assemble_quorum_manifest, derive_edge_bootstrap, derive_genesis_hash,
+    edge_bootstrap_hash_b64url, epoch_hash_from_signed_bytes, group_id_from_genesis_hash,
+    manifest_v2_signed_bytes, rendezvous_key_hash_b64url, sign_manifest_share_deterministic,
+    sign_quorum_crl_deterministic,
+};
+use tendril_core::identity::EndpointIdentity;
+use tendril_core::roster::{Roster, V2PeerSecrets};
+use tendril_core::v2::PaddingPolicy;
+use tendril_runtime::{
+    DirectDialer, DirectListener, GroupHub, GroupPoolConfig, GroupPoolV2, GroupV2Event,
+    GroupV2FrameKind, InboundSession, PathDialer, PathListener, RuntimeError, SessionDriver,
+    SessionEvent, StateStore, V1GroupV2Init, V2GroupV2Init, V2ResponderState, V2SessionDriver,
+    group_v2_ingest_manifest, group_v2_install_secrets, handle_session_group_v2_frame,
+};
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn rfc3339(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    let ss = sod % 60;
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+struct Node {
+    _dir: TempDir,
+    store: StateStore,
+    identity: Arc<EndpointIdentity>,
+    listener: Option<DirectListener>,
+    addr: SocketAddr,
+    hint: String,
+}
+
+impl Node {
+    async fn new(seed: u8) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open_or_create(dir.path()).unwrap();
+        let mut scalar = [seed; 32];
+        scalar[31] = (scalar[31] & 0x7F) | 0x40;
+        let identity = Arc::new(EndpointIdentity::from_keys(
+            StaticKeypair::from_scalar(scalar),
+            SigningKeypair::from_seed([seed.wrapping_add(0x40); 32]),
+        ));
+        let listener = DirectListener::bind("127.0.0.1:0".parse().unwrap(), None)
+            .await
+            .unwrap();
+        let addr = listener.local_addr();
+        Self {
+            _dir: dir,
+            store,
+            identity,
+            listener: Some(listener),
+            addr,
+            hint: format!("direct:{addr}"),
+        }
+    }
+
+    fn id(&self) -> String {
+        self.identity.device_id()
+    }
+
+    fn static_pub(&self) -> [u8; 32] {
+        *self.identity.static_key().public_bytes()
+    }
+
+    fn member(&self, mode: GroupMemberMode, gid: &str, caps: Vec<String>) -> GroupMemberV2 {
+        let caps = if caps.is_empty() {
+            vec![format!("group.recv:{gid}"), format!("group.send:{gid}")]
+        } else {
+            caps
+        };
+        GroupMemberV2::new(
+            self.identity.static_key().public_bytes(),
+            "node",
+            mode,
+            self.identity.signing_key().public_key(),
+            vec![self.hint.clone()],
+            caps,
+        )
+    }
+
+    fn cfg(&self) -> GroupPoolConfig {
+        GroupPoolConfig::new(vec![Arc::new(DirectDialer::new())])
+    }
+}
+
+fn pair_ordinary(a: &Node, b: &Node, secrets: Option<V2PeerSecrets>) {
+    let apply = |host: &Node, peer: &Node, s: Option<V2PeerSecrets>| {
+        host.store
+            .update_roster(|r| {
+                r.record_pending_pair(
+                    peer.static_pub(),
+                    Some(peer.identity.signing_key().public_key().clone()),
+                    "peer".into(),
+                    "peer".into(),
+                    "1111".into(),
+                )?;
+                r.confirm_peer(&peer.id(), Some("1111"))?;
+                if let Some(sec) = s {
+                    r.upgrade_peer_to_v2(&peer.id(), sec)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    };
+    apply(a, b, secrets.clone());
+    apply(b, a, secrets);
+}
+
+fn pair_ordinary_floor1_with_v2_secrets(a: &Node, b: &Node, sec: V2PeerSecrets) {
+    let apply = |host: &Node, peer: &Node| {
+        host.store
+            .update_roster(|r| {
+                r.insert_pinned_host(
+                    peer.id(),
+                    "peer".into(),
+                    peer.static_pub(),
+                    Some(peer.identity.signing_key().public_key().clone()),
+                    0,
+                    vec![peer.hint.clone()],
+                )?;
+                r.add_rendezvous_alternate(&peer.id(), sec.clone())?;
+                Ok(())
+            })
+            .unwrap();
+        // Store v2_secrets while keeping min_wire_version == 1 via direct JSON edit.
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(host.store.dir().join("roster.json")).unwrap())
+                .unwrap();
+        let entry = &mut raw["entries"][peer.id()];
+        entry["min_wire_version"] = serde_json::json!(1);
+        entry["v2_secrets"] = serde_json::json!({
+            "reconnect_secret": b64url_encode(sec.reconnect_secret()),
+            "mailbox_secret": b64url_encode(sec.mailbox_secret()),
+        });
+        std::fs::write(
+            host.store.dir().join("roster.json"),
+            serde_json::to_vec(&raw).unwrap(),
+        )
+        .unwrap();
+    };
+    apply(a, b);
+    apply(b, a);
+}
+
+fn build_genesis(
+    roots: &[(&Node, u16)],
+    threshold: u16,
+    members: &[(&Node, GroupMemberMode)],
+    salt: [u8; 16],
+    rv_key: [u8; 32],
+    min_wire_version: u8,
+    now: u64,
+) -> ([u8; 32], String, GroupManifestV2) {
+    let mut initial_roots: Vec<GenesisRoot> = roots
+        .iter()
+        .map(|(n, votes)| GenesisRoot {
+            device_id: n.id(),
+            signing_pub_hash: b64url_encode(&n.identity.signing_key().signing_pub_hash()),
+            votes: *votes,
+        })
+        .collect();
+    initial_roots.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    let anchor = GenesisAnchor {
+        v: 2,
+        salt: b64url_encode(&salt),
+        threshold,
+        initial_roots,
+        recovery_commitment: None,
+    };
+    let gh = derive_genesis_hash(&anchor).unwrap();
+    let gid = group_id_from_genesis_hash(&gh);
+    let mut manifest_roots: Vec<GroupRootV2> = roots
+        .iter()
+        .map(|(n, votes)| GroupRootV2 {
+            device_id: n.id(),
+            votes: *votes,
+        })
+        .collect();
+    manifest_roots.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    let root_signing_pubs: BTreeMap<String, String> = roots
+        .iter()
+        .map(|(n, _)| (n.id(), n.identity.signing_key().public_key().to_b64url()))
+        .collect();
+    let mut member_list: Vec<GroupMemberV2> = members
+        .iter()
+        .map(|(n, mode)| n.member(*mode, &gid, Vec::new()))
+        .collect();
+    member_list.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    let (rv_seq, rv_hash, edge_hash) = if min_wire_version == 2 {
+        let edge_key = *derive_edge_bootstrap(&rv_key, &gh, &gid).unwrap();
+        (
+            1,
+            Some(rendezvous_key_hash_b64url(&gid, &rv_key).unwrap()),
+            Some(edge_bootstrap_hash_b64url(&gid, &edge_key).unwrap()),
+        )
+    } else {
+        (0, None, None)
+    };
+    let body = GroupManifestV2Unsigned {
+        v: 2,
+        group_id: gid.clone(),
+        genesis_hash: b64url_encode(&gh),
+        name: "mesh-v2".to_owned(),
+        seq: 1,
+        root_epoch: 1,
+        rv_seq,
+        min_wire_version,
+        ts: rfc3339(now),
+        expires_at: rfc3339(now + 86_400 * 30),
+        sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+        threshold,
+        roots: manifest_roots,
+        genesis: Some(anchor),
+        prev_epoch_hash: None,
+        root_signing_pubs: Some(root_signing_pubs),
+        recovery_commitment: None,
+        recovery: None,
+        rendezvous_key_hash: rv_hash,
+        edge_bootstrap_hash: edge_hash,
+        members: member_list,
+        revoked_members: Vec::new(),
+    };
+    let shares = roots
+        .iter()
+        .map(|(n, _)| {
+            sign_manifest_share_deterministic(&body, &n.id(), n.identity.signing_key()).unwrap()
+        })
+        .collect();
+    (gh, gid, assemble_quorum_manifest(body, shares).unwrap())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_same_epoch_update(
+    prev: &GroupManifestV2,
+    signers: &[&Node],
+    seq: u64,
+    rv_seq: u64,
+    rv_key: [u8; 32],
+    gh: &[u8; 32],
+    members: Vec<GroupMemberV2>,
+    revoked_members: Vec<String>,
+    now: u64,
+) -> GroupManifestV2 {
+    let mut members = members;
+    members.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    let mut revoked_members = revoked_members;
+    revoked_members.sort();
+    let (rv_hash, edge_hash) = if prev.min_wire_version == 2 {
+        let edge_key = *derive_edge_bootstrap(&rv_key, gh, &prev.group_id).unwrap();
+        (
+            Some(rendezvous_key_hash_b64url(&prev.group_id, &rv_key).unwrap()),
+            Some(edge_bootstrap_hash_b64url(&prev.group_id, &edge_key).unwrap()),
+        )
+    } else {
+        (None, None)
+    };
+    let body = GroupManifestV2Unsigned {
+        v: 2,
+        group_id: prev.group_id.clone(),
+        genesis_hash: prev.genesis_hash.clone(),
+        name: prev.name.clone(),
+        seq,
+        root_epoch: prev.root_epoch,
+        rv_seq,
+        min_wire_version: prev.min_wire_version,
+        ts: rfc3339(now),
+        expires_at: rfc3339(now + 86_400 * 30),
+        sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+        threshold: prev.threshold,
+        roots: prev.roots.clone(),
+        genesis: None,
+        prev_epoch_hash: None,
+        root_signing_pubs: None,
+        recovery_commitment: prev.recovery_commitment.clone(),
+        recovery: None,
+        rendezvous_key_hash: rv_hash,
+        edge_bootstrap_hash: edge_hash,
+        members,
+        revoked_members,
+    };
+    let shares = signers
+        .iter()
+        .map(|n| {
+            sign_manifest_share_deterministic(&body, &n.id(), n.identity.signing_key()).unwrap()
+        })
+        .collect();
+    assemble_quorum_manifest(body, shares).unwrap()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_epoch_transition(
+    prev_opening: &GroupManifestV2,
+    new_roots: &[(&Node, u16)],
+    new_threshold: u16,
+    members: &[(&Node, GroupMemberMode)],
+    signers: &[&Node],
+    seq: u64,
+    rv_seq: u64,
+    rv_key: [u8; 32],
+    gh: &[u8; 32],
+    revoked_members: Vec<String>,
+    now: u64,
+) -> GroupManifestV2 {
+    let prev_signed = manifest_v2_signed_bytes(&prev_opening.unsigned()).unwrap();
+    let prev_epoch_hash = b64url_encode(&epoch_hash_from_signed_bytes(&prev_signed));
+    let old_root_ids: BTreeSet<String> = prev_opening
+        .roots
+        .iter()
+        .map(|r| r.device_id.clone())
+        .collect();
+    let mut manifest_roots: Vec<GroupRootV2> = new_roots
+        .iter()
+        .map(|(n, votes)| GroupRootV2 {
+            device_id: n.id(),
+            votes: *votes,
+        })
+        .collect();
+    manifest_roots.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    let new_pubs: BTreeMap<String, String> = new_roots
+        .iter()
+        .filter(|(n, _)| !old_root_ids.contains(&n.id()))
+        .map(|(n, _)| (n.id(), n.identity.signing_key().public_key().to_b64url()))
+        .collect();
+    let mut member_list: Vec<GroupMemberV2> = members
+        .iter()
+        .map(|(n, mode)| n.member(*mode, &prev_opening.group_id, Vec::new()))
+        .collect();
+    member_list.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    let mut revoked_members = revoked_members;
+    revoked_members.sort();
+    let edge_key = *derive_edge_bootstrap(&rv_key, gh, &prev_opening.group_id).unwrap();
+    let body = GroupManifestV2Unsigned {
+        v: 2,
+        group_id: prev_opening.group_id.clone(),
+        genesis_hash: prev_opening.genesis_hash.clone(),
+        name: prev_opening.name.clone(),
+        seq,
+        root_epoch: prev_opening.root_epoch + 1,
+        rv_seq,
+        min_wire_version: prev_opening.min_wire_version,
+        ts: rfc3339(now),
+        expires_at: rfc3339(now + 86_400 * 30),
+        sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+        threshold: new_threshold,
+        roots: manifest_roots,
+        genesis: None,
+        prev_epoch_hash: Some(prev_epoch_hash),
+        root_signing_pubs: (!new_pubs.is_empty()).then_some(new_pubs),
+        recovery_commitment: None,
+        recovery: None,
+        rendezvous_key_hash: Some(
+            rendezvous_key_hash_b64url(&prev_opening.group_id, &rv_key).unwrap(),
+        ),
+        edge_bootstrap_hash: Some(
+            edge_bootstrap_hash_b64url(&prev_opening.group_id, &edge_key).unwrap(),
+        ),
+        members: member_list,
+        revoked_members,
+    };
+    let shares = signers
+        .iter()
+        .map(|n| {
+            sign_manifest_share_deterministic(&body, &n.id(), n.identity.signing_key()).unwrap()
+        })
+        .collect();
+    assemble_quorum_manifest(body, shares).unwrap()
+}
+
+fn build_crl(
+    manifest: &GroupManifestV2,
+    signers: &[&Node],
+    seq: u64,
+    revoked_devices: Vec<String>,
+    now: u64,
+) -> QuorumRevocationList {
+    let mut revoked_devices = revoked_devices;
+    revoked_devices.sort();
+    let body = QuorumRevocationListUnsigned {
+        v: 2,
+        group_id: manifest.group_id.clone(),
+        genesis_hash: manifest.genesis_hash.clone(),
+        root_epoch: manifest.root_epoch,
+        seq,
+        revoked_devices,
+        revoked_nonces: Vec::new(),
+        ts: rfc3339(now),
+    };
+    let shares = signers
+        .iter()
+        .map(|n| sign_quorum_crl_deterministic(&body, &n.id(), n.identity.signing_key()).unwrap())
+        .collect();
+    assemble_quorum_crl(body, shares).unwrap()
+}
+
+fn install_m_and_rv(node: &Node, m: &GroupManifestV2, rv_key: [u8; 32], now: u64) {
+    if node
+        .store
+        .load_group_book()
+        .unwrap()
+        .manifest_v2(&m.group_id)
+        .is_none()
+    {
+        tendril_runtime::group_v2_register_pinned_genesis(
+            &node.store,
+            tendril_core::crypto::b64url_decode_array::<32>(&m.genesis_hash).unwrap(),
+            None,
+        )
+        .unwrap();
+    }
+    group_v2_ingest_manifest(
+        &node.store,
+        m,
+        &node.id(),
+        &node.static_pub(),
+        now,
+        None,
+        None,
+    )
+    .unwrap();
+    if m.min_wire_version == 2 {
+        let sender = m.roots[0].device_id.clone();
+        group_v2_install_secrets(
+            &node.store,
+            &m.group_id,
+            &sender,
+            &node.id(),
+            &node.static_pub(),
+            V2GroupSecrets::new(rv_key, m.seq),
+            now,
+        )
+        .unwrap();
+    }
+}
+
+fn spawn_hub_accept_loop(
+    hub: Arc<GroupHub>,
+    mut listener: DirectListener,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let v2_state = V2ResponderState::new();
+        while let Ok(stream) = listener.accept().await {
+            let hub = Arc::clone(&hub);
+            let v2_state = v2_state.clone();
+            tokio::spawn(async move {
+                let _ = hub.accept(stream, &v2_state, None, None).await;
+            });
+        }
+    })
+}
+
+async fn wait_app_data(pool: &GroupPoolV2, wait: Duration) -> (String, Vec<u8>) {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !left.is_zero(),
+            "timed out waiting for GroupV2Event::AppData"
+        );
+        if let Some(GroupV2Event::AppData {
+            sender_device_id,
+            payload,
+        }) = pool.poll_event(left).await
+        {
+            return (sender_device_id, payload);
+        }
+    }
+}
+
+#[tokio::test]
+async fn two_of_three_mesh_hub_routing_and_silent_refusal() {
+    let now = now_secs();
+    let mut a = Node::new(1).await;
+    let mut b = Node::new(2).await;
+    let mut c = Node::new(3).await;
+    let outsider = Node::new(4).await;
+    let rv_key = [0x12u8; 32];
+
+    let (_, gid, m1) = build_genesis(
+        &[(&a, 1), (&b, 1), (&c, 1)],
+        2,
+        &[
+            (&a, GroupMemberMode::Root),
+            (&b, GroupMemberMode::Root),
+            (&c, GroupMemberMode::Root),
+        ],
+        [0xAA; 16],
+        rv_key,
+        2,
+        now,
+    );
+    for n in [&a, &b, &c] {
+        install_m_and_rv(n, &m1, rv_key, now);
+    }
+
+    let hub_a = Arc::new(GroupHub::new(
+        a.store.clone(),
+        Arc::clone(&a.identity),
+        a.cfg(),
+        None,
+    ));
+    let hub_b = Arc::new(GroupHub::new(
+        b.store.clone(),
+        Arc::clone(&b.identity),
+        b.cfg(),
+        None,
+    ));
+    let hub_c = Arc::new(GroupHub::new(
+        c.store.clone(),
+        Arc::clone(&c.identity),
+        c.cfg(),
+        None,
+    ));
+    let pool_a = hub_a.sync_v2().unwrap().pop().unwrap();
+    let pool_b = hub_b.sync_v2().unwrap().pop().unwrap();
+    let pool_c = hub_c.sync_v2().unwrap().pop().unwrap();
+
+    let la = spawn_hub_accept_loop(Arc::clone(&hub_a), a.listener.take().unwrap());
+    let lb = spawn_hub_accept_loop(Arc::clone(&hub_b), b.listener.take().unwrap());
+    let lc = spawn_hub_accept_loop(Arc::clone(&hub_c), c.listener.take().unwrap());
+
+    let report = pool_a.broadcast(None, b"hello mesh v2").await.unwrap();
+    assert_eq!(report.delivered.len(), 2);
+    assert_eq!(
+        wait_app_data(&pool_b, Duration::from_secs(5)).await.1,
+        b"hello mesh v2"
+    );
+    assert_eq!(
+        wait_app_data(&pool_c, Duration::from_secs(5)).await.1,
+        b"hello mesh v2"
+    );
+
+    // Unknown groups_v2 fails closed on GroupHub without falling through to admit_ordinary.
+    let sec = V2PeerSecrets::new([0x55; 32], [0x66; 32]);
+    pair_ordinary(&a, &outsider, Some(sec.clone()));
+    let stream = DirectDialer::new().dial(&a.addr.to_string()).await.unwrap();
+    let mut r = Roster::new();
+    r.insert_pinned_host(
+        a.id(),
+        "hub".into(),
+        a.static_pub(),
+        Some(a.identity.signing_key().public_key().clone()),
+        0,
+        vec![],
+    )
+    .unwrap();
+    r.upgrade_peer_to_v2(&a.id(), sec.clone()).unwrap();
+    let r_m = Mutex::new(r);
+    let unknown_gid = format!("grp_{}", "ff".repeat(8));
+    let mut out_drv = V2SessionDriver::connect_with_group_v2(
+        stream,
+        &outsider.identity,
+        &a.id(),
+        *sec.reconnect_secret(),
+        PaddingPolicy::v2_default(),
+        &r_m,
+        V2GroupV2Init::group(
+            GroupSeqV2 {
+                group_id: unknown_gid,
+                seq: 1,
+                root_epoch: 1,
+                crl_epoch: None,
+                crl_seq: None,
+            },
+            None,
+        ),
+        now,
+    )
+    .await
+    .unwrap();
+    // Hub closes the unknown groups_v2 session instead of treating it as ordinary.
+    let closed = tokio::time::timeout(Duration::from_secs(3), out_drv.next_event_locked_now(&r_m))
+        .await
+        .unwrap();
+    assert!(matches!(
+        closed,
+        Ok(None) | Ok(Some(SessionEvent::Closed { .. })) | Err(_)
+    ));
+
+    // Mixed GroupHub still emits msg2 sealed_refusal for a tombstoned ordinary Roster secret
+    // (SessionHello.groups_v2 is not yet known at msg1; spec/groups-v2.md line 545).
+    a.store
+        .update_roster(|r| {
+            r.revoke_peer_at(&outsider.id(), true, now)?;
+            Ok(())
+        })
+        .unwrap();
+    let stream = DirectDialer::new().dial(&a.addr.to_string()).await.unwrap();
+    let err = V2SessionDriver::connect_with_group_v2(
+        stream,
+        &outsider.identity,
+        &a.id(),
+        *sec.reconnect_secret(),
+        PaddingPolicy::v2_default(),
+        &r_m,
+        V2GroupV2Init::group(
+            GroupSeqV2 {
+                group_id: gid.clone(),
+                seq: 1,
+                root_epoch: 1,
+                crl_epoch: None,
+                crl_seq: None,
+            },
+            None,
+        ),
+        now,
+    )
+    .await;
+    let Err(err) = err else {
+        panic!("tombstoned ordinary secret on mixed GroupHub must refuse at msg2");
+    };
+    assert!(
+        matches!(
+            err,
+            RuntimeError::Core(CoreError::PeerRefused {
+                reason: RefusalReason::Revoked
+            })
+        ),
+        "expected msg2 PeerRefused(Revoked) on mixed GroupHub ordinary secret: {err:?}"
+    );
+
+    // Direct GroupPoolV2 listener never emits authenticated refusals even with a tombstone.
+    let pool_l = DirectListener::bind("127.0.0.1:0".parse().unwrap(), None)
+        .await
+        .unwrap();
+    let pool_l_addr = pool_l.local_addr();
+    pool_a.serve(Box::new(pool_l)).unwrap();
+    let stream = DirectDialer::new()
+        .dial(&pool_l_addr.to_string())
+        .await
+        .unwrap();
+    let pool_err = V2SessionDriver::connect_with_group_v2(
+        stream,
+        &outsider.identity,
+        &a.id(),
+        *sec.reconnect_secret(),
+        PaddingPolicy::v2_default(),
+        &r_m,
+        V2GroupV2Init::group(
+            GroupSeqV2 {
+                group_id: gid.clone(),
+                seq: 1,
+                root_epoch: 1,
+                crl_epoch: None,
+                crl_seq: None,
+            },
+            None,
+        ),
+        now,
+    )
+    .await;
+    let Err(pool_err) = pool_err else {
+        panic!("GroupPoolV2 listener must silently refuse tombstoned ordinary secret");
+    };
+    assert!(
+        pool_err.refusal().is_none(),
+        "GroupPoolV2 listener must never emit authenticated refusal: {pool_err:?}"
+    );
+
+    hub_a.close();
+    hub_b.close();
+    hub_c.close();
+    la.abort();
+    lb.abort();
+    lc.abort();
+}
+
+#[tokio::test]
+async fn min_wire_version_1_allows_v1_and_v2_while_floor_2_refuses_v1() {
+    let now = now_secs();
+    let mut a = Node::new(11).await;
+    let b = Node::new(12).await;
+    let e = Node::new(15).await;
+    pair_ordinary(&a, &e, Some(V2PeerSecrets::new([0x19; 32], [0x29; 32])));
+    let (_, gid1, m1_v1) = build_genesis(
+        &[(&a, 1)],
+        1,
+        &[
+            (&a, GroupMemberMode::Root),
+            (&b, GroupMemberMode::Mesh),
+            (&e, GroupMemberMode::Mesh),
+        ],
+        [0x11; 16],
+        [0x22; 32],
+        1,
+        now,
+    );
+    install_m_and_rv(&a, &m1_v1, [0; 32], now);
+    install_m_and_rv(&b, &m1_v1, [0; 32], now);
+    install_m_and_rv(&e, &m1_v1, [0; 32], now);
+
+    let pool_a = GroupPoolV2::open(
+        a.store.clone(),
+        Arc::clone(&a.identity),
+        &gid1,
+        a.cfg(),
+        None,
+    )
+    .unwrap();
+    let pool_b = GroupPoolV2::open(
+        b.store.clone(),
+        Arc::clone(&b.identity),
+        &gid1,
+        b.cfg(),
+        None,
+    )
+    .unwrap();
+    let pool_e = GroupPoolV2::open(
+        e.store.clone(),
+        Arc::clone(&e.identity),
+        &gid1,
+        e.cfg(),
+        None,
+    )
+    .unwrap();
+    pool_a.serve(Box::new(a.listener.take().unwrap())).unwrap();
+
+    // Wire v1 works on min_wire_version == 1.
+    pool_b.send_to(&a.id(), None, b"v1 frame").await.unwrap();
+    assert_eq!(
+        wait_app_data(&pool_a, Duration::from_secs(5)).await.1,
+        b"v1 frame"
+    );
+
+    // Wire v2 also works on min_wire_version == 1 when peer holds v2 secrets.
+    pool_e
+        .send_to(&a.id(), None, b"v2 on floor 1")
+        .await
+        .unwrap();
+    assert_eq!(
+        wait_app_data(&pool_a, Duration::from_secs(5)).await.1,
+        b"v2 on floor 1"
+    );
+    pool_e.close();
+
+    // min_wire_version == 2 refuses Wire v1 with GroupWireDowngrade.
+    let c = Node::new(13).await;
+    let d = Node::new(14).await;
+    let rv2 = [0x33; 32];
+    let (_, gid2, m1_v2) = build_genesis(
+        &[(&c, 1)],
+        1,
+        &[(&c, GroupMemberMode::Root), (&d, GroupMemberMode::Mesh)],
+        [0x44; 16],
+        rv2,
+        2,
+        now,
+    );
+    install_m_and_rv(&c, &m1_v2, rv2, now);
+    install_m_and_rv(&d, &m1_v2, rv2, now);
+    let pool_c = GroupPoolV2::open(
+        c.store.clone(),
+        Arc::clone(&c.identity),
+        &gid2,
+        c.cfg(),
+        None,
+    )
+    .unwrap();
+    let stream = DirectDialer::new().dial(&c.addr.to_string()).await.unwrap();
+    let err = pool_c.accept(stream).await;
+    assert!(err.is_err());
+    // Feed a genuine Wire v1 preamble to verify explicit GroupWireDowngrade error.
+    let mut l2 = DirectListener::bind("127.0.0.1:0".parse().unwrap(), None)
+        .await
+        .unwrap();
+    let l2_addr = l2.local_addr();
+    let pool_c_acc = pool_c.clone();
+    let acc_task = tokio::spawn(async move {
+        let s = l2.accept().await.unwrap();
+        pool_c_acc.accept(s).await
+    });
+    let mut r_d = Roster::new();
+    r_d.insert_pinned_host(
+        c.id(),
+        "c".into(),
+        c.static_pub(),
+        Some(c.identity.signing_key().public_key().clone()),
+        0,
+        vec![],
+    )
+    .unwrap();
+    let r_d_m = Mutex::new(r_d);
+    let d_stream = DirectDialer::new()
+        .dial(&l2_addr.to_string())
+        .await
+        .unwrap();
+    let _ = SessionDriver::connect_with_group_v2(
+        d_stream,
+        &d.identity,
+        &c.id(),
+        &r_d_m,
+        V1GroupV2Init::group(
+            GroupSeqV2 {
+                group_id: gid2,
+                seq: 1,
+                root_epoch: 1,
+                crl_epoch: None,
+                crl_seq: None,
+            },
+            None,
+        ),
+        now,
+    )
+    .await;
+    let res = acc_task.await.unwrap();
+    assert!(matches!(
+        res,
+        Err(RuntimeError::Core(CoreError::GroupWireDowngrade {
+            current: 2,
+            got: 1
+        }))
+    ));
+
+    pool_a.close();
+    pool_b.close();
+    pool_c.close();
+}
+
+#[tokio::test]
+async fn ordered_fallback_preserves_roster_secrets_and_upgrades_floor_post_commit() {
+    let now = now_secs();
+    let mut a = Node::new(21).await;
+    let b = Node::new(22).await;
+    let orig_secrets = V2PeerSecrets::new([0xA1; 32], [0xB2; 32]);
+    pair_ordinary_floor1_with_v2_secrets(&a, &b, orig_secrets.clone());
+
+    let rv = [0xC3; 32];
+    let (_, gid, m1) = build_genesis(
+        &[(&a, 1)],
+        1,
+        &[(&a, GroupMemberMode::Root), (&b, GroupMemberMode::Mesh)],
+        [0x55; 16],
+        rv,
+        2,
+        now,
+    );
+    // Intentionally install only the manifest on both (no 0x0B) so dial falls back to Roster!
+    for n in [&a, &b] {
+        tendril_runtime::group_v2_register_pinned_genesis(
+            &n.store,
+            tendril_core::crypto::b64url_decode_array::<32>(&m1.genesis_hash).unwrap(),
+            None,
+        )
+        .unwrap();
+    }
+    group_v2_ingest_manifest(&a.store, &m1, &a.id(), &a.static_pub(), now, None, None).unwrap();
+    group_v2_ingest_manifest(&b.store, &m1, &b.id(), &b.static_pub(), now, None, None).unwrap();
+
+    let hub_a = Arc::new(GroupHub::new(
+        a.store.clone(),
+        Arc::clone(&a.identity),
+        a.cfg(),
+        None,
+    ));
+    let pool_a = hub_a.sync_v2().unwrap().pop().unwrap();
+    let pool_b = GroupPoolV2::open(
+        b.store.clone(),
+        Arc::clone(&b.identity),
+        &gid,
+        b.cfg(),
+        None,
+    )
+    .unwrap();
+
+    let la = spawn_hub_accept_loop(Arc::clone(&hub_a), a.listener.take().unwrap());
+
+    // An uncommitted Roster-fallback dial dropped before commit MUST leave min_wire_version == 1.
+    {
+        let r_tmp = Mutex::new(b.store.load_roster().unwrap());
+        let s_tmp = DirectDialer::new().dial(&a.addr.to_string()).await.unwrap();
+        let drv_tmp = V2SessionDriver::connect_with_group_v2(
+            s_tmp,
+            &b.identity,
+            &a.id(),
+            *orig_secrets.reconnect_secret(),
+            PaddingPolicy::v2_default(),
+            &r_tmp,
+            V2GroupV2Init::group(
+                GroupSeqV2 {
+                    group_id: gid.clone(),
+                    seq: 1,
+                    root_epoch: 1,
+                    crl_epoch: None,
+                    crl_seq: None,
+                },
+                None,
+            ),
+            now,
+        )
+        .await
+        .unwrap();
+        drop(drv_tmp);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            a.store
+                .load_roster()
+                .unwrap()
+                .get(&b.id())
+                .unwrap()
+                .min_wire_version,
+            1
+        );
+    }
+
+    pool_b
+        .send_to(&a.id(), None, b"via roster fallback")
+        .await
+        .unwrap();
+    assert_eq!(
+        wait_app_data(&pool_a, Duration::from_secs(5)).await.1,
+        b"via roster fallback"
+    );
+
+    // Allow post-commit Roster floor update to finish.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let ra = a.store.load_roster().unwrap();
+    let rb = b.store.load_roster().unwrap();
+    let ea = ra.get(&b.id()).unwrap();
+    let eb = rb.get(&a.id()).unwrap();
+    assert_eq!(ea.v2_secrets.as_ref(), Some(&orig_secrets));
+    assert_eq!(eb.v2_secrets.as_ref(), Some(&orig_secrets));
+    assert_eq!(ea.min_wire_version, 2);
+    assert_eq!(eb.min_wire_version, 2);
+
+    let ba = a.store.load_group_book().unwrap();
+    let bb = b.store.load_group_book().unwrap();
+    assert!(ba.pairwise_secrets_v2(&gid, &b.id()).is_some());
+    assert!(bb.pairwise_secrets_v2(&gid, &a.id()).is_some());
+
+    hub_a.close();
+    pool_b.close();
+    la.abort();
+}
+
+#[tokio::test]
+async fn initiator_commit_cover_unblocks_observer_and_post_commit_push() {
+    let now = now_secs();
+    let mut a = Node::new(31).await;
+    let obs = Node::new(32).await;
+    let rv = [0xD4; 32];
+    let (_, gid, m1) = build_genesis(
+        &[(&a, 1)],
+        1,
+        &[
+            (&a, GroupMemberMode::Root),
+            (&obs, GroupMemberMode::Observer),
+        ],
+        [0x66; 16],
+        rv,
+        2,
+        now,
+    );
+    install_m_and_rv(&a, &m1, rv, now);
+    tendril_runtime::group_v2_register_pinned_genesis(
+        &obs.store,
+        tendril_core::crypto::b64url_decode_array::<32>(&m1.genesis_hash).unwrap(),
+        None,
+    )
+    .unwrap();
+    group_v2_ingest_manifest(
+        &obs.store,
+        &m1,
+        &obs.id(),
+        &obs.static_pub(),
+        now,
+        None,
+        None,
+    )
+    .unwrap();
+    let edge_key = *derive_edge_bootstrap(
+        &rv,
+        &derive_genesis_hash(&m1.genesis.clone().unwrap()).unwrap(),
+        &gid,
+    )
+    .unwrap();
+    tendril_runtime::group_v2_install_edge_secrets(
+        &obs.store,
+        &gid,
+        &a.id(),
+        &obs.id(),
+        &obs.static_pub(),
+        tendril_core::group_v2::V2EdgeSecrets::new(edge_key, 1),
+        now,
+    )
+    .unwrap();
+
+    // Advance root manifest to seq = 2 so responder pushes manifest seq = 2 post-commit.
+    let m2 = build_same_epoch_update(
+        &m1,
+        &[&a],
+        2,
+        1,
+        rv,
+        &derive_genesis_hash(&m1.genesis.clone().unwrap()).unwrap(),
+        m1.members.clone(),
+        Vec::new(),
+        now + 1,
+    );
+    install_m_and_rv(&a, &m2, rv, now + 1);
+
+    let pool_a = GroupPoolV2::open(
+        a.store.clone(),
+        Arc::clone(&a.identity),
+        &gid,
+        a.cfg(),
+        None,
+    )
+    .unwrap();
+    let pool_obs = GroupPoolV2::open(
+        obs.store.clone(),
+        Arc::clone(&obs.identity),
+        &gid,
+        obs.cfg(),
+        None,
+    )
+    .unwrap();
+    pool_a.serve(Box::new(a.listener.take().unwrap())).unwrap();
+
+    // Observer triggers dial via sync? No, observer sends no app data; dial directly via connect path
+    // by sending a dummy authorized check or calling a direct handshake with send_commit_cover.
+    let mut r = Roster::new();
+    r.insert_pinned_host(
+        a.id(),
+        "root".into(),
+        a.static_pub(),
+        Some(a.identity.signing_key().public_key().clone()),
+        0,
+        vec![],
+    )
+    .unwrap();
+    let r_m = Mutex::new(r);
+    let stream = DirectDialer::new().dial(&a.addr.to_string()).await.unwrap();
+    let mut obs_drv = V2SessionDriver::connect_with_group_v2(
+        stream,
+        &obs.identity,
+        &a.id(),
+        edge_key,
+        PaddingPolicy::v2_default(),
+        &r_m,
+        V2GroupV2Init::group(
+            GroupSeqV2 {
+                group_id: gid.clone(),
+                seq: 1,
+                root_epoch: 1,
+                crl_epoch: None,
+                crl_seq: None,
+            },
+            None,
+        ),
+        now + 1,
+    )
+    .await
+    .unwrap();
+    obs_drv.set_group_session_binding(
+        Some(gid.clone()),
+        Some(GroupMemberMode::Observer),
+        Some(GroupMemberMode::Root),
+    );
+    // Before commit frame arrives, responder MUST NOT push 0x0E manifest seq = 2.
+    let pre = tokio::time::timeout(
+        Duration::from_millis(250),
+        obs_drv.next_event_locked_now(&r_m),
+    )
+    .await;
+    assert!(
+        pre.is_err(),
+        "responder must withhold pushes before commit frame"
+    );
+
+    // Emit authenticated 0x08 PADDING commit frame (no 0x01 DATA!).
+    obs_drv.send_commit_cover().await.unwrap();
+
+    let ev = tokio::time::timeout(Duration::from_secs(5), obs_drv.next_event_locked_now(&r_m))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(ev, SessionEvent::GroupBundleReceived(_)));
+
+    pool_a.close();
+    pool_obs.close();
+}
+
+#[tokio::test]
+async fn sync_summary_multipage_epoch_batch_stale_crl_and_checkpoint_non_serving() {
+    let now = now_secs();
+    let mut a = Node::new(41).await;
+    let mut b = Node::new(42).await;
+    let rv1 = [0x11; 32];
+    let rv2 = [0x22; 32];
+    let rv3 = [0x33; 32];
+
+    let (gh, gid, m1) = build_genesis(
+        &[(&a, 1)],
+        1,
+        &[(&a, GroupMemberMode::Root), (&b, GroupMemberMode::Mesh)],
+        [0x77; 16],
+        rv1,
+        2,
+        now,
+    );
+    // Build 19-epoch chain (m1..=m19) so openings (m2..=m18, 17 items) span 2 EpochBatch pages.
+    let mut manifests = vec![m1.clone()];
+    for ep in 2..=19u64 {
+        let prev = manifests.last().unwrap();
+        let rv_ep = [ep as u8; 32];
+        let next = build_epoch_transition(
+            prev,
+            &[(&a, 1)],
+            1,
+            &[(&a, GroupMemberMode::Root), (&b, GroupMemberMode::Mesh)],
+            &[&a],
+            ep,
+            ep,
+            rv_ep,
+            &gh,
+            Vec::new(),
+            now + ep,
+        );
+        manifests.push(next);
+    }
+    let m2 = manifests[1].clone();
+    let m3 = manifests[2].clone();
+    let crl_e2 = build_crl(&m2, &[&a], 1, Vec::new(), now + 2);
+
+    // Node A has full history (m1..=m19) and carried-over stale crl_e2.
+    install_m_and_rv(&a, &m1, rv1, now);
+    install_m_and_rv(&a, &m2, [2; 32], now + 2);
+    tendril_runtime::group_v2_ingest_crl(&a.store, &crl_e2, &a.id(), now + 2).unwrap();
+    for (idx, m) in manifests.iter().enumerate().skip(2) {
+        let ep = (idx + 1) as u64;
+        install_m_and_rv(&a, m, [ep as u8; 32], now + ep);
+    }
+    assert!(
+        a.store
+            .load_group_book()
+            .unwrap()
+            .gossipable_crl_v2(&gid)
+            .is_none()
+    );
+    assert_eq!(
+        a.store
+            .load_group_book()
+            .unwrap()
+            .serve_epoch_openings_since(&gid, 1)
+            .len(),
+        18
+    );
+
+    // Node B starts at m1, receives 2-page EpochBatch catch-up from A (responder).
+    install_m_and_rv(&b, &m1, rv1, now);
+    pair_ordinary(&a, &b, Some(V2PeerSecrets::new([0x71; 32], [0x72; 32])));
+
+    let hub_a = Arc::new(GroupHub::new(
+        a.store.clone(),
+        Arc::clone(&a.identity),
+        a.cfg(),
+        None,
+    ));
+    let hub_b = Arc::new(GroupHub::new(
+        b.store.clone(),
+        Arc::clone(&b.identity),
+        b.cfg(),
+        None,
+    ));
+    let pool_a = hub_a.sync_v2().unwrap().pop().unwrap();
+    let pool_b = hub_b.sync_v2().unwrap().pop().unwrap();
+    let la = spawn_hub_accept_loop(Arc::clone(&hub_a), a.listener.take().unwrap());
+    let lb = spawn_hub_accept_loop(Arc::clone(&hub_b), b.listener.take().unwrap());
+
+    // B dials A at epoch 1; A (responder) sends 2-page EpochBatch advancing B to epoch 19, NOT stale crl_e2.
+    pool_b.send_to(&a.id(), None, b"catchup").await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if pool_b.manifest_v2().unwrap().root_epoch == 19 {
+            break;
+        }
+        while let Some(ev) = pool_b.poll_event(Duration::from_millis(20)).await {
+            if let GroupV2Event::Audit(aev) = ev {
+                panic!("unexpected audit on B: {aev:?}");
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!(
+                "B did not catch up to epoch 19 (at epoch {})",
+                pool_b.manifest_v2().unwrap().root_epoch
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        b.store
+            .load_group_book()
+            .unwrap()
+            .active_crl_v2(&gid)
+            .is_none()
+    );
+
+    // GroupSyncSummary (kind = 0x05) reverse direction: responder behind initiator triggers catch-up.
+    let mut d = Node::new(44).await;
+    let (gh2, gid2, n1) = build_genesis(
+        &[(&a, 1)],
+        1,
+        &[(&a, GroupMemberMode::Root), (&d, GroupMemberMode::Mesh)],
+        [0x78; 16],
+        rv2,
+        2,
+        now,
+    );
+    let n2 = build_epoch_transition(
+        &n1,
+        &[(&a, 1)],
+        1,
+        &[(&a, GroupMemberMode::Root), (&d, GroupMemberMode::Mesh)],
+        &[&a],
+        2,
+        2,
+        rv3,
+        &gh2,
+        Vec::new(),
+        now + 1,
+    );
+    install_m_and_rv(&a, &n1, rv2, now);
+    install_m_and_rv(&a, &n2, rv3, now + 1);
+    install_m_and_rv(&d, &n1, rv2, now);
+    pair_ordinary(&a, &d, Some(V2PeerSecrets::new([0x73; 32], [0x74; 32])));
+    let pool_a2 = GroupPoolV2::open(
+        a.store.clone(),
+        Arc::clone(&a.identity),
+        &gid2,
+        a.cfg(),
+        None,
+    )
+    .unwrap();
+    let pool_d2 = GroupPoolV2::open(
+        d.store.clone(),
+        Arc::clone(&d.identity),
+        &gid2,
+        d.cfg(),
+        None,
+    )
+    .unwrap();
+    pool_d2.serve(Box::new(d.listener.take().unwrap())).unwrap();
+    pool_a2
+        .send_to(&d.id(), None, b"initiator ahead")
+        .await
+        .unwrap();
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if pool_d2.manifest_v2().unwrap().root_epoch == 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline2,
+            "D did not catch up via GroupSyncSummary"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    pool_a2.close();
+    pool_d2.close();
+
+    // Now test checkpoint-seeded fresh store for B never serves M_cp (epoch 2) to peer_epoch = 1.
+    let c_dir = tempfile::tempdir().unwrap();
+    let c_store = StateStore::open_or_create(c_dir.path()).unwrap();
+    let m2_signed = manifest_v2_signed_bytes(&m2.unsigned()).unwrap();
+    let m2_hash = epoch_hash_from_signed_bytes(&m2_signed);
+    tendril_runtime::group_v2_register_pinned_genesis(&c_store, gh, Some((2, m2_hash))).unwrap();
+    let cp_batch = EpochBatch {
+        v: 2,
+        group_id: gid.clone(),
+        epoch_manifests: vec![m2.clone()],
+        checkpoint_signing_pubs: Some(BTreeMap::from([(
+            a.id(),
+            a.identity.signing_key().public_key().to_b64url(),
+        )])),
+        tip: Some(m3.clone()),
+        quorum_grant: None,
+    };
+    let res = tendril_runtime::group_v2_ingest_epoch_batch(
+        &c_store,
+        1,
+        &cp_batch,
+        &b.id(),
+        &b.static_pub(),
+        now + 2,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(res, EpochBatchOutcome::Committed(_)));
+    assert!(
+        c_store
+            .load_group_book()
+            .unwrap()
+            .serve_epoch_openings_since(&gid, 1)
+            .is_empty()
+    );
+
+    // Live GroupPoolV2 on checkpoint-seeded store must NOT serve M_cp (epoch 2) to peer_epoch = 1.
+    let mut cp_listener = DirectListener::bind("127.0.0.1:0".parse().unwrap(), None)
+        .await
+        .unwrap();
+    let cp_addr = cp_listener.local_addr();
+    let cp_pool_init = tendril_runtime::group_v2_install_secrets(
+        &c_store,
+        &gid,
+        &a.id(),
+        &b.id(),
+        &b.static_pub(),
+        V2GroupSecrets::new([3u8; 32], 3),
+        now + 2,
+    );
+    cp_pool_init.unwrap();
+    let pool_cp = GroupPoolV2::open(
+        c_store.clone(),
+        Arc::clone(&b.identity),
+        &gid,
+        b.cfg(),
+        None,
+    )
+    .unwrap();
+    let pool_cp_acc = pool_cp.clone();
+    let cp_acc = tokio::spawn(async move {
+        let s = cp_listener.accept().await.unwrap();
+        pool_cp_acc.accept(s).await
+    });
+    let mut cp_r = Roster::new();
+    cp_r.insert_pinned_host(
+        b.id(),
+        "b".into(),
+        b.static_pub(),
+        Some(b.identity.signing_key().public_key().clone()),
+        0,
+        vec![],
+    )
+    .unwrap();
+    let cp_r_m = Mutex::new(cp_r);
+    let rv3_key = [3u8; 32];
+    let pair_cp = tendril_core::group::derive_pair_bootstrap(&rv3_key, 3, &a.id(), &b.id());
+    let s_cp = DirectDialer::new()
+        .dial(&cp_addr.to_string())
+        .await
+        .unwrap();
+    let mut drv_cp = V2SessionDriver::connect_with_group_v2(
+        s_cp,
+        &a.identity,
+        &b.id(),
+        *pair_cp,
+        PaddingPolicy::v2_default(),
+        &cp_r_m,
+        V2GroupV2Init::group(
+            GroupSeqV2 {
+                group_id: gid.clone(),
+                seq: 1,
+                root_epoch: 1,
+                crl_epoch: None,
+                crl_seq: None,
+            },
+            None,
+        ),
+        now + 2,
+    )
+    .await
+    .unwrap();
+    drv_cp.send_commit_cover().await.unwrap();
+    let _ = cp_acc.await.unwrap();
+    let cp_ev = tokio::time::timeout(
+        Duration::from_millis(300),
+        drv_cp.next_event_locked_now(&cp_r_m),
+    )
+    .await;
+    if let Ok(Ok(Some(SessionEvent::GroupBundleReceived(art)))) = cp_ev {
+        assert!(
+            !matches!(
+                art.as_ref(),
+                tendril_core::group_v2::GroupBundleArtifact::EpochBatch(_)
+            ),
+            "checkpoint-seeded pool must not serve M_cp EpochBatch to peer_epoch = 1"
+        );
+    }
+    pool_cp.close();
+
+    hub_a.close();
+    hub_b.close();
+    let _ = (pool_a, pool_b);
+    la.abort();
+    lb.abort();
+}
+
+#[tokio::test]
+async fn concurrent_mutual_sibling_dial_tie_break() {
+    let now = now_secs();
+    let mut a = Node::new(51).await;
+    let mut b = Node::new(52).await;
+    let rv = [0x81; 32];
+    let (_, gid, m1) = build_genesis(
+        &[(&a, 1), (&b, 1)],
+        2,
+        &[(&a, GroupMemberMode::Root), (&b, GroupMemberMode::Root)],
+        [0x88; 16],
+        rv,
+        2,
+        now,
+    );
+    install_m_and_rv(&a, &m1, rv, now);
+    install_m_and_rv(&b, &m1, rv, now);
+
+    let pool_a = GroupPoolV2::open(
+        a.store.clone(),
+        Arc::clone(&a.identity),
+        &gid,
+        a.cfg(),
+        None,
+    )
+    .unwrap();
+    let pool_b = GroupPoolV2::open(
+        b.store.clone(),
+        Arc::clone(&b.identity),
+        &gid,
+        b.cfg(),
+        None,
+    )
+    .unwrap();
+    pool_a.serve(Box::new(a.listener.take().unwrap())).unwrap();
+    pool_b.serve(Box::new(b.listener.take().unwrap())).unwrap();
+
+    let bid = b.id();
+    let aid = a.id();
+    let (r1, r2) = tokio::join!(
+        pool_a.send_to(&bid, None, b"from a"),
+        pool_b.send_to(&aid, None, b"from b"),
+    );
+    assert!(r1.is_ok() || r2.is_ok());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(pool_a.connected_peers(), vec![b.id()]);
+    assert_eq!(pool_b.connected_peers(), vec![a.id()]);
+
+    let pw_a = a
+        .store
+        .load_group_book()
+        .unwrap()
+        .pairwise_secrets_v2(&gid, &b.id())
+        .cloned();
+    let pw_b = b
+        .store
+        .load_group_book()
+        .unwrap()
+        .pairwise_secrets_v2(&gid, &a.id())
+        .cloned();
+    assert!(pw_a.is_some());
+    assert_eq!(
+        pw_a, pw_b,
+        "surviving tie-break link must persist identical pairwise secrets on both ends"
+    );
+
+    pool_a.close();
+    pool_b.close();
+}
+
+#[tokio::test]
+async fn demotion_revocation_and_rekey_sweep() {
+    let now = now_secs();
+    let mut a = Node::new(61).await;
+    let b = Node::new(62).await;
+    let rv1 = [0x91; 32];
+    let rv2 = [0x92; 32];
+    let (gh, gid, m1) = build_genesis(
+        &[(&a, 1)],
+        1,
+        &[(&a, GroupMemberMode::Root), (&b, GroupMemberMode::Mesh)],
+        [0x99; 16],
+        rv1,
+        2,
+        now,
+    );
+    install_m_and_rv(&a, &m1, rv1, now);
+    install_m_and_rv(&b, &m1, rv1, now);
+
+    let pool_a = GroupPoolV2::open(
+        a.store.clone(),
+        Arc::clone(&a.identity),
+        &gid,
+        a.cfg(),
+        None,
+    )
+    .unwrap();
+    let pool_b = GroupPoolV2::open(
+        b.store.clone(),
+        Arc::clone(&b.identity),
+        &gid,
+        b.cfg(),
+        None,
+    )
+    .unwrap();
+    pool_a.serve(Box::new(a.listener.take().unwrap())).unwrap();
+
+    pool_b
+        .send_to(&a.id(), None, b"before revoke")
+        .await
+        .unwrap();
+    assert_eq!(
+        wait_app_data(&pool_a, Duration::from_secs(5)).await.1,
+        b"before revoke"
+    );
+
+    // Rotate rv_seq and revoke B.
+    let m2 = build_same_epoch_update(
+        &m1,
+        &[&a],
+        2,
+        2,
+        rv2,
+        &gh,
+        vec![a.member(GroupMemberMode::Root, &gid, Vec::new())],
+        vec![b.id()],
+        now + 1,
+    );
+    pool_a.ingest_manifest_v2(&m2).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(pool_a.connected_peers().is_empty());
+    assert!(
+        pool_a
+            .send_to(&b.id(), None, b"after revoke")
+            .await
+            .is_err()
+    );
+
+    pool_a.close();
+    pool_b.close();
+}
+
+#[tokio::test]
+async fn unbound_ordinary_group_v2_admin_push_via_handle_session_group_v2_frame() {
+    let now = now_secs();
+    let a = Node::new(71).await;
+    let mut b = Node::new(72).await;
+    let sec = V2PeerSecrets::new([0xE1; 32], [0xE2; 32]);
+    pair_ordinary(&a, &b, Some(sec.clone()));
+
+    let rv = [0xF1; 32];
+    let (gh, gid, m1) = build_genesis(
+        &[(&a, 1)],
+        1,
+        &[(&a, GroupMemberMode::Root), (&b, GroupMemberMode::Observer)],
+        [0xAB; 16],
+        rv,
+        2,
+        now,
+    );
+    install_m_and_rv(&a, &m1, rv, now);
+
+    let hub_b = Arc::new(GroupHub::new(
+        b.store.clone(),
+        Arc::clone(&b.identity),
+        b.cfg(),
+        None,
+    ));
+    let v2_state = V2ResponderState::new();
+    let mut listener = b.listener.take().unwrap();
+    let acc = tokio::spawn(async move {
+        let s = listener.accept().await.unwrap();
+        hub_b.accept(s, &v2_state, None, None).await.unwrap()
+    });
+
+    let stream = DirectDialer::new().dial(&b.addr.to_string()).await.unwrap();
+    let mut r_a = Roster::new();
+    r_a.insert_pinned_host(
+        b.id(),
+        "b".into(),
+        b.static_pub(),
+        Some(b.identity.signing_key().public_key().clone()),
+        0,
+        vec![],
+    )
+    .unwrap();
+    r_a.upgrade_peer_to_v2(&b.id(), sec.clone()).unwrap();
+    let r_a_m = Mutex::new(r_a);
+    let mut init = V2SessionDriver::connect_with_group_v2(
+        stream,
+        &a.identity,
+        &b.id(),
+        *sec.reconnect_secret(),
+        PaddingPolicy::v2_default(),
+        &r_a_m,
+        V2GroupV2Init::opt_in(),
+        now,
+    )
+    .await
+    .unwrap();
+
+    let InboundSession::OrdinaryV2 { mut session } = acc.await.unwrap() else {
+        panic!("expected OrdinaryV2 session for unbound group_v2 opt-in");
+    };
+    assert_eq!(session.peer_group_v2(), Some(true));
+    assert!(session.peer_groups_v2().is_none());
+
+    init.send_group_bundle_authorized(
+        GroupBundleKind::ManifestV2,
+        &m1.to_wire_bytes().unwrap(),
+        || Ok(()),
+    )
+    .await
+    .unwrap();
+    let edge_key = *derive_edge_bootstrap(&rv, &gh, &gid).unwrap();
+    let edge_frame =
+        tendril_core::group_v2::GroupEdgeBootstrapFrame::new(&gid, 1, edge_key).unwrap();
+    init.send_group_edge_bootstrap_authorized(&edge_frame, || Ok(()))
+        .await
+        .unwrap();
+
+    let r_b_m = Mutex::new(b.store.load_roster().unwrap());
+    let ev1 = session
+        .next_event_locked_now(&r_b_m)
+        .await
+        .unwrap()
+        .unwrap();
+    let out1 =
+        handle_session_group_v2_frame(&b.store, &b.id(), &b.static_pub(), &a.id(), &ev1).unwrap();
+    assert_eq!(out1.kind, GroupV2FrameKind::ManifestV2);
+    assert!(out1.ingested, "manifest push failed: {:?}", out1.error);
+
+    let ev2 = session
+        .next_event_locked_now(&r_b_m)
+        .await
+        .unwrap()
+        .unwrap();
+    let out2 =
+        handle_session_group_v2_frame(&b.store, &b.id(), &b.static_pub(), &a.id(), &ev2).unwrap();
+    assert_eq!(out2.kind, GroupV2FrameKind::EdgeBootstrap);
+    assert!(
+        out2.ingested,
+        "edge bootstrap push failed: {:?}",
+        out2.error
+    );
+    assert!(
+        b.store
+            .load_group_book()
+            .unwrap()
+            .edge_secrets_v2(&gid)
+            .is_some()
+    );
+
+    // Unbound session rejects GroupSyncSummary (kind = 0x05) on both TX and RX without closing.
+    let summary = tendril_core::group_v2::GroupSyncSummary {
+        v: 2,
+        group_id: gid.clone(),
+        root_epoch: 1,
+        seq: 1,
+        crl_epoch: None,
+        crl_seq: None,
+    };
+    let tx_err = init
+        .send_group_bundle_authorized(
+            GroupBundleKind::GroupSyncSummary,
+            &summary.to_wire_bytes().unwrap(),
+            || Ok(()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        tx_err,
+        RuntimeError::Core(CoreError::GroupModeDenied(_))
+    ));
+    let syn_ev = SessionEvent::GroupBundleReceived(Box::new(
+        tendril_core::group_v2::GroupBundleArtifact::GroupSyncSummary(summary),
+    ));
+    let out_sum =
+        handle_session_group_v2_frame(&b.store, &b.id(), &b.static_pub(), &a.id(), &syn_ev)
+            .unwrap();
+    assert_eq!(out_sum.kind, GroupV2FrameKind::GroupSyncSummary);
+    assert!(!out_sum.ingested);
+
+    // Unbound session remains open and still accepts ordinary app data.
+    init.send_data(b"still open").await.unwrap();
+    let ev3 = session
+        .next_event_locked_now(&r_b_m)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(ev3, SessionEvent::AppData(ref d) if d == b"still open"));
+}
+
+#[tokio::test]
+async fn non_revoking_demotion_and_rekey_sweep() {
+    let now = now_secs();
+    let a = Node::new(81).await;
+    let mut b = Node::new(82).await;
+    let c = Node::new(83).await;
+    let rv = [0xA5; 32];
+
+    // 1. Non-revoking demotion Mesh -> Spoke closes unrouted Mesh link without revoking C.
+    let (gh, gid, m1) = build_genesis(
+        &[(&a, 1)],
+        1,
+        &[
+            (&a, GroupMemberMode::Root),
+            (&b, GroupMemberMode::Mesh),
+            (&c, GroupMemberMode::Mesh),
+        ],
+        [0xA6; 16],
+        rv,
+        2,
+        now,
+    );
+    install_m_and_rv(&a, &m1, rv, now);
+    install_m_and_rv(&b, &m1, rv, now);
+    install_m_and_rv(&c, &m1, rv, now);
+
+    let pool_b = GroupPoolV2::open(
+        b.store.clone(),
+        Arc::clone(&b.identity),
+        &gid,
+        b.cfg(),
+        None,
+    )
+    .unwrap();
+    let pool_c = GroupPoolV2::open(
+        c.store.clone(),
+        Arc::clone(&c.identity),
+        &gid,
+        c.cfg(),
+        None,
+    )
+    .unwrap();
+    pool_b.serve(Box::new(b.listener.take().unwrap())).unwrap();
+
+    pool_c
+        .send_to(&b.id(), None, b"mesh link up")
+        .await
+        .unwrap();
+    assert_eq!(
+        wait_app_data(&pool_b, Duration::from_secs(5)).await.1,
+        b"mesh link up"
+    );
+    assert_eq!(pool_b.connected_peers(), vec![c.id()]);
+
+    let rv2 = [0xA9; 32];
+    let m2_demote = build_same_epoch_update(
+        &m1,
+        &[&a],
+        2,
+        2,
+        rv2,
+        &gh,
+        vec![
+            a.member(GroupMemberMode::Root, &gid, Vec::new()),
+            b.member(GroupMemberMode::Mesh, &gid, Vec::new()),
+            c.member(GroupMemberMode::Spoke, &gid, Vec::new()),
+        ],
+        Vec::new(),
+        now + 1,
+    );
+    pool_b.ingest_manifest_v2(&m2_demote).await.unwrap();
+    assert!(
+        pool_b.connected_peers().is_empty(),
+        "unrouted mesh must drop demoted Spoke without revocation"
+    );
+    pool_b.close();
+    pool_c.close();
+
+    // 2. 0x04 REKEY sweep closes a min_wire_version == 1 QuorumGrant session whose Roster entry is revoked.
+    let mut root_v1 = Node::new(84).await;
+    let edge_v1 = Node::new(85).await;
+    let sec = V2PeerSecrets::new([0xB5; 32], [0xB6; 32]);
+    pair_ordinary(&root_v1, &edge_v1, Some(sec.clone()));
+    let (_, gid_v1, mv1) = build_genesis(
+        &[(&root_v1, 1)],
+        1,
+        &[(&root_v1, GroupMemberMode::Root)],
+        [0xA7; 16],
+        [0; 32],
+        1,
+        now,
+    );
+    install_m_and_rv(&root_v1, &mv1, [0; 32], now);
+    let g_body = tendril_core::group_v2::QuorumGrantUnsigned {
+        v: 2,
+        group_id: gid_v1.clone(),
+        genesis_hash: mv1.genesis_hash.clone(),
+        root_epoch: 1,
+        subject: edge_v1.id(),
+        mode: GroupMemberMode::Spoke,
+        subject_static_pub: b64url_encode(&edge_v1.static_pub()),
+        caps: vec![
+            format!("group.recv:{gid_v1}"),
+            format!("group.send:{gid_v1}"),
+        ],
+        not_before: rfc3339(now),
+        not_after: rfc3339(now + 3600),
+        nonce: b64url_encode(&[77; 16]),
+    };
+    let g_sh = tendril_core::group_v2::sign_quorum_grant_deterministic(
+        &g_body,
+        &root_v1.id(),
+        root_v1.identity.signing_key(),
+    )
+    .unwrap();
+    let grant = tendril_core::group_v2::assemble_quorum_grant(g_body, vec![g_sh]).unwrap();
+    let pool_r1 = GroupPoolV2::open(
+        root_v1.store.clone(),
+        Arc::clone(&root_v1.identity),
+        &gid_v1,
+        root_v1.cfg(),
+        None,
+    )
+    .unwrap();
+    pool_r1
+        .serve(Box::new(root_v1.listener.take().unwrap()))
+        .unwrap();
+    let r_e = Mutex::new(edge_v1.store.load_roster().unwrap());
+    let s = DirectDialer::new()
+        .dial(&root_v1.addr.to_string())
+        .await
+        .unwrap();
+    let mut drv = V2SessionDriver::connect_with_group_v2(
+        s,
+        &edge_v1.identity,
+        &root_v1.id(),
+        *sec.reconnect_secret(),
+        PaddingPolicy::v2_default(),
+        &r_e,
+        V2GroupV2Init::group(
+            GroupSeqV2 {
+                group_id: gid_v1.clone(),
+                seq: 1,
+                root_epoch: 1,
+                crl_epoch: None,
+                crl_seq: None,
+            },
+            Some(grant),
+        ),
+        now,
+    )
+    .await
+    .unwrap();
+    drv.send_commit_cover().await.unwrap();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while pool_r1.connected_peers() != vec![edge_v1.id()] {
+        assert!(tokio::time::Instant::now() < dl, "edge_v1 did not connect");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    root_v1
+        .store
+        .update_roster(|r| {
+            r.revoke_peer_at(&edge_v1.id(), true, now)?;
+            Ok(())
+        })
+        .unwrap();
+    drv.send_rekey().await.unwrap();
+    let dl2 = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !pool_r1.connected_peers().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < dl2,
+            "REKEY sweep did not close Roster-revoked v1 grant peer"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    pool_r1.close();
+}
+
+#[tokio::test]
+async fn per_peer_uncommitted_bootstrap_commit_cap() {
+    let now = now_secs();
+    let mut root = Node::new(91).await;
+    let edge = Node::new(92).await;
+    let rv = [0xC5; 32];
+    let (gh, gid, m1) = build_genesis(
+        &[(&root, 1)],
+        1,
+        &[(&root, GroupMemberMode::Root)],
+        [0xC6; 16],
+        rv,
+        2,
+        now,
+    );
+    let edge_key = *derive_edge_bootstrap(&rv, &gh, &gid).unwrap();
+    install_m_and_rv(&root, &m1, rv, now);
+    let g_body = tendril_core::group_v2::QuorumGrantUnsigned {
+        v: 2,
+        group_id: gid.clone(),
+        genesis_hash: m1.genesis_hash.clone(),
+        root_epoch: 1,
+        subject: edge.id(),
+        mode: GroupMemberMode::Spoke,
+        subject_static_pub: b64url_encode(&edge.static_pub()),
+        caps: vec![format!("group.recv:{gid}"), format!("group.send:{gid}")],
+        not_before: rfc3339(now),
+        not_after: rfc3339(now + 3600),
+        nonce: b64url_encode(&[88; 16]),
+    };
+    let g_sh = tendril_core::group_v2::sign_quorum_grant_deterministic(
+        &g_body,
+        &root.id(),
+        root.identity.signing_key(),
+    )
+    .unwrap();
+    let grant = tendril_core::group_v2::assemble_quorum_grant(g_body, vec![g_sh]).unwrap();
+    let pool_root = GroupPoolV2::open(
+        root.store.clone(),
+        Arc::clone(&root.identity),
+        &gid,
+        root.cfg(),
+        None,
+    )
+    .unwrap();
+    let mut listener = root.listener.take().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok(s) = listener.accept().await {
+            let p = pool_root.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let _ = tx.send(p.accept(s).await);
+            });
+        }
+    });
+    let mut r_e = Roster::new();
+    r_e.insert_pinned_host(
+        root.id(),
+        "root".into(),
+        root.static_pub(),
+        Some(root.identity.signing_key().public_key().clone()),
+        0,
+        vec![],
+    )
+    .unwrap();
+    let r_e_m = Mutex::new(r_e);
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        let s = DirectDialer::new()
+            .dial(&root.addr.to_string())
+            .await
+            .unwrap();
+        let drv = V2SessionDriver::connect_with_group_v2(
+            s,
+            &edge.identity,
+            &root.id(),
+            edge_key,
+            PaddingPolicy::v2_default(),
+            &r_e_m,
+            V2GroupV2Init::group(
+                GroupSeqV2 {
+                    group_id: gid.clone(),
+                    seq: 1,
+                    root_epoch: 1,
+                    crl_epoch: None,
+                    crl_seq: None,
+                },
+                Some(grant.clone()),
+            ),
+            now,
+        )
+        .await
+        .unwrap();
+        held.push(drv);
+    }
+    let third = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("3rd uncommitted bootstrap session must be rejected immediately")
+        .unwrap();
+    assert!(matches!(third, Err(RuntimeError::RateLimited(_))));
+    drop(held);
+}

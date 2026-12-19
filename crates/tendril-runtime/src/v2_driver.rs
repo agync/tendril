@@ -13,6 +13,10 @@ use tendril_core::grants::{
     verify_grant_with_chain,
 };
 use tendril_core::group::{GroupManifest, GroupSeq, V2GroupSecrets, decode_group_rendezvous_frame};
+use tendril_core::group_v2::{
+    GroupBundleKind, GroupEdgeBootstrapFrame, GroupMemberMode, GroupSeqV2, GroupV2SessionState,
+    QuorumGrant, encode_group_edge_bootstrap_frame,
+};
 use tendril_core::identity::{EndpointIdentity, RotationRecord};
 use tendril_core::meeting::{
     MEETING_PREAMBLE, MeetingAction, MeetingBook, MeetingCode, MeetingId, MeetingMailbox,
@@ -30,9 +34,10 @@ use tendril_core::session::{
 };
 use tendril_core::v2::{
     MeetingPairAction, MeetingPairOutcome, PaddingPolicy, PakeArgon2Params, RekeyStatus,
-    RekeyThresholds, RendezvousReplayCache, ScheduleJitterPolicy, SealedSession, V2InnerFrame,
-    V2MeetingInitiator, V2PairAction, V2PairOutcome, V2PakePairInitiator, V2PakePairResponder,
-    V2PinnedHost, V2RefusalCaches, V2SessionAction, V2SessionInitiator, V2SessionResponder,
+    RekeyThresholds, RendezvousReplayCache, ScheduleJitterPolicy, SealedSession,
+    V2GroupMsg1Candidate, V2InnerFrame, V2MeetingInitiator, V2PairAction, V2PairOutcome,
+    V2PakePairInitiator, V2PakePairResponder, V2PinnedHost, V2RefusalCaches, V2SessionAction,
+    V2SessionInitiator, V2SessionResponder,
 };
 use tendril_core::wire::{
     FLAG_PAKE_PAIR, InnerFrameType, Intent, PREAMBLE_FLAG_NONE, PathUpgradeMsg, PathUpgradeState,
@@ -1239,6 +1244,10 @@ struct V2TransportCore {
     /// Initiator: the refusal close code the responder sent. Later operations then fail with
     /// [`CoreError::SessionClosed`] carrying it, so [`RuntimeError::refusal`] classifies them.
     remote_refusal: Option<u16>,
+    group_v2: Box<GroupV2SessionState>,
+    peer_group_v2: Option<bool>,
+    peer_groups_v2: Option<Vec<GroupSeqV2>>,
+    peer_quorum_grant: Option<Box<QuorumGrant>>,
 }
 
 /// Outcome of [`V2SessionDriver::stage_commit_frame`].
@@ -1515,6 +1524,94 @@ impl V2TransportCore {
         Ok((writes, rekeyed))
     }
 
+    fn seal_commit_cover(&mut self, now_ms: u64) -> Result<(Vec<Vec<u8>>, bool), CoreError> {
+        if self.closed {
+            return Err(self.closed_error());
+        }
+        if !self.sealed.padding().is_enabled() {
+            return Err(CoreError::InvalidInnerFramePayload(
+                "commit cover frame requires padding enabled",
+            ));
+        }
+        let bucket =
+            *self
+                .sealed
+                .padding()
+                .buckets()
+                .first()
+                .ok_or(CoreError::InvalidInnerFramePayload(
+                    "commit cover frame requires a padding bucket",
+                ))?;
+        let outcome = self.sealed.seal_dummy_cover(bucket, now_ms)?;
+        Ok((vec![encode_frame(&outcome.ciphertext)?], false))
+    }
+
+    fn seal_group_bundle(
+        &mut self,
+        kind: GroupBundleKind,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> Result<(Vec<Vec<u8>>, bool), CoreError> {
+        if self.closed {
+            return Err(self.closed_error());
+        }
+        if !self.sealed.padding().is_enabled() {
+            return Err(CoreError::UnknownInnerFrameType(
+                InnerFrameType::GroupBundle as u8,
+            ));
+        }
+        let max_bucket = self.sealed.padding().buckets().last().copied();
+        let chunks = self
+            .group_v2
+            .prepare_send_bundle(kind, payload, max_bucket, now_ms)?;
+        for chunk in &chunks {
+            self.sealed
+                .prepare_inner_plaintext(InnerFrameType::GroupBundle, chunk)?;
+        }
+        let mut writes = Vec::with_capacity(chunks.len());
+        let mut rekeyed = false;
+        for chunk in &chunks {
+            let (mut w, did_rekey) = self.seal_frame(InnerFrameType::GroupBundle, chunk, now_ms)?;
+            writes.append(&mut w);
+            rekeyed |= did_rekey;
+        }
+        self.group_v2.commit_send_bundle(kind, now_ms);
+        Ok((writes, rekeyed))
+    }
+
+    fn seal_group_edge_bootstrap(
+        &mut self,
+        frame: &GroupEdgeBootstrapFrame,
+        now_ms: u64,
+    ) -> Result<(Vec<Vec<u8>>, bool), CoreError> {
+        if self.closed {
+            return Err(self.closed_error());
+        }
+        if !self.group_v2.supports_group_v2() {
+            return Err(CoreError::NotReady("peer did not negotiate group_v2"));
+        }
+        self.group_v2
+            .check_bound_edge_bootstrap_group(&frame.group_id)?;
+        if !self.sealed.padding().is_enabled() {
+            return Err(CoreError::UnknownInnerFrameType(
+                InnerFrameType::GroupEdgeBootstrap as u8,
+            ));
+        }
+        let encoded = encode_group_edge_bootstrap_frame(frame)?;
+        self.seal_frame(InnerFrameType::GroupEdgeBootstrap, &encoded[..], now_ms)
+    }
+
+    fn tick_group_v2(&mut self, now_ms: u64) -> Result<(), CoreError> {
+        if self.closed {
+            return Ok(());
+        }
+        if let Err(err) = self.group_v2.check_timeout(now_ms) {
+            self.closed = true;
+            return Err(err);
+        }
+        Ok(())
+    }
+
     fn seal_rekey(&mut self, now_ms: u64) -> Result<Vec<u8>, CoreError> {
         if self.closed {
             return Err(self.closed_error());
@@ -1694,6 +1791,8 @@ impl V2TransportCore {
                 }
                 InnerFrameType::GroupRendezvous => {
                     let frame = decode_group_rendezvous_frame(&payload)?;
+                    self.group_v2
+                        .check_bound_rendezvous_group(&frame.group_id)?;
                     events.push(SessionEvent::GroupRendezvousReceived(frame));
                 }
                 InnerFrameType::RouteSet => match self.role {
@@ -1716,16 +1815,14 @@ impl V2TransportCore {
                     let msg = self.upgrade_state.receive(&payload)?;
                     events.push(SessionEvent::PathUpgrade(msg));
                 }
-                InnerFrameType::GroupBundle | InnerFrameType::GroupEdgeBootstrap => {
-                    match self.role {
-                        SessionRole::Responder { .. } => {
-                            return Err(CoreError::InvalidInnerFramePayload(
-                                "unsolicited groups-v2 frame",
-                            ));
-                        }
-                        SessionRole::Initiator { .. } => {
-                            // Unnegotiated initiator discards 0x0E/0x0F before parse.
-                        }
+                InnerFrameType::GroupBundle => {
+                    if let Some(artifact) = self.group_v2.receive_bundle_chunk(&payload, now_ms)? {
+                        events.push(SessionEvent::GroupBundleReceived(Box::new(artifact)));
+                    }
+                }
+                InnerFrameType::GroupEdgeBootstrap => {
+                    if let Some(frame) = self.group_v2.receive_edge_bootstrap(&payload)? {
+                        events.push(SessionEvent::GroupEdgeBootstrapReceived(frame));
                     }
                 }
                 InnerFrameType::Padding | InnerFrameType::Padded => {
@@ -1899,6 +1996,36 @@ fn persist_v2_session_secrets_post_establish(
     }
 }
 
+/// Wire v2 initiator `groups-v2` `SessionHello` configuration.
+#[derive(Debug, Clone)]
+pub struct V2GroupV2Init {
+    pub group_v2_opt_in: bool,
+    pub group_seq: Option<GroupSeqV2>,
+    pub quorum_grant: Option<QuorumGrant>,
+}
+
+impl V2GroupV2Init {
+    /// Unbound ordinary `1:1` session opting into `group_v2: true`.
+    #[must_use]
+    pub const fn opt_in() -> Self {
+        Self {
+            group_v2_opt_in: true,
+            group_seq: None,
+            quorum_grant: None,
+        }
+    }
+
+    /// Single-group v2 session advertising `seq` and optional `quorum_grant`.
+    #[must_use]
+    pub const fn group(seq: GroupSeqV2, quorum_grant: Option<QuorumGrant>) -> Self {
+        Self {
+            group_v2_opt_in: true,
+            group_seq: Some(seq),
+            quorum_grant,
+        }
+    }
+}
+
 /// Async transport driver owning one established Wire v2 (`0x02`) [`SealedSession`]
 /// and its [`PathStream`].
 pub struct V2SessionDriver {
@@ -1913,6 +2040,8 @@ pub struct V2SessionDriver {
     applied_rotation: Vec<RotationRecord>,
     exported_secrets: Option<V2PeerSecrets>,
     matched_rendezvous: Option<Zeroizing<[u8; 32]>>,
+    matched_via_group_v2: bool,
+    matched_group_v2_index: Option<usize>,
     jitter: ScheduleJitterPolicy,
     store: Option<StateStore>,
     _half_open: Option<HalfOpenGuard>,
@@ -2138,6 +2267,36 @@ impl V2SessionDriver {
         .await
     }
 
+    /// Initiates a Wire v2 session advertising `groups-v2` fields in `SessionHello`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_with_group_v2(
+        stream: Box<dyn PathStream>,
+        local_identity: &EndpointIdentity,
+        target_host_id: &str,
+        reconnect_secret: [u8; 32],
+        padding: PaddingPolicy,
+        roster: &Mutex<Roster>,
+        group_v2: V2GroupV2Init,
+        now_unix: u64,
+    ) -> Result<Self, RuntimeError> {
+        Self::connect_with_source(
+            StreamSource::Stream(stream),
+            local_identity,
+            target_host_id,
+            Zeroizing::new(reconnect_secret),
+            None,
+            None,
+            padding,
+            V2RosterRef::Locked(roster),
+            now_unix,
+            Vec::new(),
+            V2RouteInit::default(),
+            Vec::new(),
+            Some(group_v2),
+        )
+        .await
+    }
+
     /// Initiates and completes a Wire v2 session backed by [`StateStore`], persisting
     /// any applied rotations and exported v2 secrets ONLY after `Established`.
     pub async fn connect_with_store(
@@ -2288,6 +2447,7 @@ impl V2SessionDriver {
                     Vec::new(),
                     V2RouteInit::default(),
                     Vec::new(),
+                    None,
                 )
                 .await
             }
@@ -2323,6 +2483,7 @@ impl V2SessionDriver {
             groups,
             route,
             upgrade_caps,
+            None,
         )
         .await
     }
@@ -2341,6 +2502,7 @@ impl V2SessionDriver {
         groups: Vec<GroupSeq>,
         route: V2RouteInit,
         upgrade_caps: Vec<String>,
+        group_v2: Option<V2GroupV2Init>,
     ) -> Result<Self, RuntimeError> {
         let started_at = Instant::now();
         let mut machine = V2SessionInitiator::new(
@@ -2362,7 +2524,15 @@ impl V2SessionDriver {
         let mut machine = machine
             .with_route_seq(route.route_seq)?
             .with_upgrade_caps(upgrade_caps)?;
-        machine.set_local_groups(groups)?;
+        if let Some(init) = group_v2 {
+            if let Some(seq) = init.group_seq {
+                machine = machine.with_groups_v2(seq, init.quorum_grant)?;
+            } else if init.group_v2_opt_in {
+                machine = machine.with_group_v2_opt_in(true)?;
+            }
+        } else {
+            machine.set_local_groups(groups)?;
+        }
         let start_actions = machine.start(now_unix)?;
         let init_bytes = match start_actions.as_slice() {
             [V2SessionAction::WriteBytes(bytes)] if !bytes.is_empty() => Some(bytes.as_slice()),
@@ -2464,6 +2634,10 @@ impl V2SessionDriver {
         let peer_upgrade_caps = machine.peer_upgrade_caps().to_vec();
         let mut upgrade_state = PathUpgradeState::new(true);
         upgrade_state.set_negotiated(negotiated_upgrade_caps.clone());
+        let group_v2_state = machine.take_group_v2_state();
+        let peer_group_v2 = machine.peer_group_v2();
+        let peer_groups_v2 = machine.peer_groups_v2().map(<[GroupSeqV2]>::to_vec);
+        let peer_quorum_grant = machine.peer_quorum_grant().cloned();
         let sealed = machine.into_sealed_session()?;
         let peer_static = peer_static_pub.ok_or(RuntimeError::Protocol(
             "missing peer static key after v2 establish".to_owned(),
@@ -2487,6 +2661,10 @@ impl V2SessionDriver {
                 peer_upgrade_caps,
                 upgrade_state,
                 remote_refusal: None,
+                group_v2: Box::new(group_v2_state),
+                peer_group_v2,
+                peer_groups_v2,
+                peer_quorum_grant: peer_quorum_grant.map(Box::new),
             },
             frame_reader,
             pending_events: VecDeque::new(),
@@ -2497,6 +2675,8 @@ impl V2SessionDriver {
             applied_rotation,
             exported_secrets,
             matched_rendezvous: None,
+            matched_via_group_v2: false,
+            matched_group_v2_index: None,
             jitter: ScheduleJitterPolicy::default(),
             store: None,
             _half_open: None,
@@ -2554,6 +2734,7 @@ impl V2SessionDriver {
             existing_guard,
             handshake_timeout,
             Some(state.effective_refusal(rate_limiter).clone()),
+            Vec::new(),
         )
         .await
     }
@@ -2581,6 +2762,7 @@ impl V2SessionDriver {
             existing_guard,
             handshake_timeout,
             Some(state.effective_refusal(rate_limiter).clone()),
+            Vec::new(),
         )
         .await
     }
@@ -2619,6 +2801,37 @@ impl V2SessionDriver {
             existing_guard,
             handshake_timeout,
             refusal.cloned(),
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// Accepts an inbound Wire v2 session handshake scanning `group_v2_candidates` in constant time
+    /// alongside the mutex-guarded roster.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn accept_locked_with_group_v2(
+        stream: Box<dyn PathStream>,
+        local_identity: &EndpointIdentity,
+        roster: &Mutex<Roster>,
+        now_unix: u64,
+        state: &V2ResponderState,
+        rate_limiter: Option<&PreAuthRateLimiter>,
+        existing_guard: Option<HalfOpenGuard>,
+        handshake_timeout: Duration,
+        refusal: Option<&RefusalState>,
+        group_v2_candidates: Vec<V2GroupMsg1Candidate>,
+    ) -> Result<Self, RuntimeError> {
+        Self::accept_inner(
+            stream,
+            local_identity,
+            V2AcceptBackend::InMemory(V2RosterRef::Locked(roster)),
+            now_unix,
+            state,
+            rate_limiter,
+            existing_guard,
+            handshake_timeout,
+            refusal.cloned(),
+            group_v2_candidates,
         )
         .await
     }
@@ -2647,6 +2860,7 @@ impl V2SessionDriver {
             existing_guard,
             handshake_timeout,
             Some(state.effective_refusal(rate_limiter).clone()),
+            Vec::new(),
         )
         .await
     }
@@ -2662,6 +2876,7 @@ impl V2SessionDriver {
         existing_guard: Option<HalfOpenGuard>,
         handshake_timeout: Duration,
         refusal: Option<RefusalState>,
+        group_v2_candidates: Vec<V2GroupMsg1Candidate>,
     ) -> Result<Self, RuntimeError> {
         crate::store::ensure_valid_local_host_id(local_identity)?;
         let mut half_open = match existing_guard {
@@ -2705,7 +2920,8 @@ impl V2SessionDriver {
         };
         let mut machine = V2SessionResponder::new_with_refusal(local_identity, mode)?
             .with_padding_policy(state.config.padding.clone())
-            .with_upgrade_caps(upgrade_caps)?;
+            .with_upgrade_caps(upgrade_caps)?
+            .with_group_v2_candidates(group_v2_candidates);
         let mut frame_reader = ResumableFrameReader::with_preamble();
         let mut recv_buf = vec![0u8; MAX_OUTER_FRAME_LEN];
         let deadline = TokioInstant::now() + handshake_timeout;
@@ -2989,6 +3205,12 @@ impl V2SessionDriver {
         let peer_upgrade_caps = machine.peer_upgrade_caps().to_vec();
         let mut upgrade_state = PathUpgradeState::new(false);
         upgrade_state.set_negotiated(negotiated_upgrade_caps.clone());
+        let matched_via_group_v2 = machine.matched_via_group_v2();
+        let matched_group_v2_index = machine.matched_group_v2_index();
+        let group_v2_state = machine.take_group_v2_state();
+        let peer_group_v2 = machine.peer_group_v2();
+        let peer_groups_v2 = machine.peer_groups_v2().map(<[GroupSeqV2]>::to_vec);
+        let peer_quorum_grant = machine.peer_quorum_grant().cloned();
         let sealed = machine.into_sealed_session()?;
 
         Ok(Self {
@@ -3011,6 +3233,10 @@ impl V2SessionDriver {
                 peer_upgrade_caps,
                 upgrade_state,
                 remote_refusal: None,
+                group_v2: Box::new(group_v2_state),
+                peer_group_v2,
+                peer_groups_v2,
+                peer_quorum_grant: peer_quorum_grant.map(Box::new),
             },
             frame_reader,
             pending_events: VecDeque::new(),
@@ -3021,6 +3247,8 @@ impl V2SessionDriver {
             applied_rotation: Vec::new(),
             exported_secrets,
             matched_rendezvous,
+            matched_via_group_v2,
+            matched_group_v2_index,
             jitter: state.jitter(),
             store: disk_store,
             _half_open: half_open,
@@ -3303,6 +3531,129 @@ impl V2SessionDriver {
     #[must_use]
     pub fn matched_rendezvous_secret(&self) -> Option<&[u8; 32]> {
         self.matched_rendezvous.as_deref()
+    }
+
+    /// Reports whether the accepted `msg1` matched a group-v2 candidate secret.
+    #[must_use]
+    pub const fn matched_via_group_v2(&self) -> bool {
+        self.matched_via_group_v2
+    }
+
+    /// Returns the matched group-v2 candidate index, if `msg1` matched one.
+    #[must_use]
+    pub const fn matched_group_v2_index(&self) -> Option<usize> {
+        self.matched_group_v2_index
+    }
+
+    /// Binds the group ID and endpoint modes enforced on `0x0B`, `0x0E`, and `0x0F`.
+    pub fn set_group_session_binding(
+        &mut self,
+        group_id: Option<String>,
+        local_mode: Option<GroupMemberMode>,
+        peer_mode: Option<GroupMemberMode>,
+    ) {
+        self.core
+            .group_v2
+            .set_group_session_binding(group_id, local_mode, peer_mode);
+    }
+
+    /// Returns the `group_v2` flag advertised by the initiator in `SessionHello`, if any.
+    #[must_use]
+    pub const fn peer_group_v2(&self) -> Option<bool> {
+        self.core.peer_group_v2
+    }
+
+    /// Returns the `groups_v2` entry advertised by the initiator in `SessionHello`, if any.
+    #[must_use]
+    pub fn peer_groups_v2(&self) -> Option<&[GroupSeqV2]> {
+        self.core.peer_groups_v2.as_deref()
+    }
+
+    /// Returns the `quorum_grant` presented by the initiator in `SessionHello`, if any.
+    #[must_use]
+    pub const fn peer_quorum_grant(&self) -> Option<&QuorumGrant> {
+        match &self.core.peer_quorum_grant {
+            Some(grant) => Some(grant),
+            None => None,
+        }
+    }
+
+    /// Sends a `0x0E GROUP_BUNDLE` inside `0x09 PADDED` after evaluating `authority`.
+    pub async fn send_group_bundle_authorized(
+        &mut self,
+        kind: GroupBundleKind,
+        payload: &[u8],
+        authority: impl FnOnce() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        authority()?;
+        let now_ms = self.elapsed_ms();
+        let (writes, rekeyed) = self
+            .core
+            .seal_group_bundle(kind, payload, now_ms)
+            .map_err(|err| self.core.rt_err(err))?;
+        self.write_wire_frames(&writes).await?;
+        self.activity.touch();
+        if rekeyed {
+            self.pending_events.push_back(SessionEvent::Rekeyed {
+                direction: RekeyDirection::Outgoing,
+            });
+        }
+        Ok(())
+    }
+
+    /// Sends a `0x0F GROUP_EDGE_BOOTSTRAP` inside `0x09 PADDED` after evaluating `authority`.
+    pub async fn send_group_edge_bootstrap_authorized(
+        &mut self,
+        frame: &GroupEdgeBootstrapFrame,
+        authority: impl FnOnce() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        authority()?;
+        let now_ms = self.elapsed_ms();
+        let (writes, rekeyed) = self
+            .core
+            .seal_group_edge_bootstrap(frame, now_ms)
+            .map_err(|err| self.core.rt_err(err))?;
+        self.write_wire_frames(&writes).await?;
+        self.activity.touch();
+        if rekeyed {
+            self.pending_events.push_back(SessionEvent::Rekeyed {
+                direction: RekeyDirection::Outgoing,
+            });
+        }
+        Ok(())
+    }
+
+    /// Sends a smallest-bucket `0x08 PADDING` commit frame to release a responder's bootstrap hold.
+    pub async fn send_commit_cover(&mut self) -> Result<(), RuntimeError> {
+        let now_ms = self.elapsed_ms();
+        let (writes, _) = self
+            .core
+            .seal_commit_cover(now_ms)
+            .map_err(|err| self.core.rt_err(err))?;
+        self.write_wire_frames(&writes).await
+    }
+
+    /// Checks for expired incomplete `0x0E GROUP_BUNDLE` reassembly state.
+    pub async fn tick_group_v2(&mut self) -> Result<(), RuntimeError> {
+        let now_ms = self.elapsed_ms();
+        if let Err(err) = self.core.tick_group_v2(now_ms) {
+            let _ = self.stream.close().await;
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn send_raw_bundle_chunk_for_test(
+        &mut self,
+        chunk: &[u8],
+    ) -> Result<(), RuntimeError> {
+        let now_ms = self.elapsed_ms();
+        let (writes, _) = self
+            .core
+            .seal_frame(InnerFrameType::GroupBundle, chunk, now_ms)
+            .map_err(|err| self.core.rt_err(err))?;
+        self.write_wire_frames(&writes).await
     }
 
     /// Persists CRLs ingested during this session to `store`, as a store-backed accept does.
@@ -3634,6 +3985,8 @@ impl V2SessionDriver {
             peer_device_id,
             peer_groups: self.peer_groups,
             exported_secrets: self.exported_secrets,
+            matched_via_group_v2: self.matched_via_group_v2,
+            matched_group_v2_index: self.matched_group_v2_index,
             jitter: self.jitter,
             store: self.store,
             _half_open: self._half_open,
@@ -3716,6 +4069,8 @@ pub struct ConcurrentV2Session {
     peer_device_id: String,
     peer_groups: Option<Vec<GroupSeq>>,
     exported_secrets: Option<V2PeerSecrets>,
+    matched_via_group_v2: bool,
+    matched_group_v2_index: Option<usize>,
     jitter: ScheduleJitterPolicy,
     store: Option<StateStore>,
     _half_open: Option<HalfOpenGuard>,
@@ -3845,6 +4200,116 @@ impl ConcurrentV2Session {
     #[must_use]
     pub fn peer_groups(&self) -> Option<&[GroupSeq]> {
         self.peer_groups.as_deref()
+    }
+
+    /// Binds the group ID and endpoint modes enforced on `0x0B`, `0x0E`, and `0x0F`.
+    pub fn set_group_session_binding(
+        &self,
+        group_id: Option<String>,
+        local_mode: Option<GroupMemberMode>,
+        peer_mode: Option<GroupMemberMode>,
+    ) {
+        self.core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .group_v2
+            .set_group_session_binding(group_id, local_mode, peer_mode);
+    }
+
+    /// Returns the `group_v2` flag advertised by the initiator in `SessionHello`, if any.
+    #[must_use]
+    pub fn peer_group_v2(&self) -> Option<bool> {
+        self.core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .peer_group_v2
+    }
+
+    /// Returns the `groups_v2` entry advertised by the initiator in `SessionHello`, if any.
+    #[must_use]
+    pub fn peer_groups_v2(&self) -> Option<Vec<GroupSeqV2>> {
+        self.core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .peer_groups_v2
+            .clone()
+    }
+
+    /// Returns the `quorum_grant` presented by the initiator in `SessionHello`, if any.
+    #[must_use]
+    pub fn peer_quorum_grant(&self) -> Option<QuorumGrant> {
+        self.core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .peer_quorum_grant
+            .as_deref()
+            .cloned()
+    }
+
+    /// Reports whether the accepted `msg1` matched a group-v2 candidate secret.
+    #[must_use]
+    pub const fn matched_via_group_v2(&self) -> bool {
+        self.matched_via_group_v2
+    }
+
+    /// Returns the matched group-v2 candidate index, if `msg1` matched one.
+    #[must_use]
+    pub const fn matched_group_v2_index(&self) -> Option<usize> {
+        self.matched_group_v2_index
+    }
+
+    /// Sends a `0x0E GROUP_BUNDLE` inside `0x09 PADDED` after evaluating `authority` under writer lock.
+    pub async fn send_group_bundle_authorized(
+        &self,
+        kind: GroupBundleKind,
+        payload: &[u8],
+        authority: impl FnOnce() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        self.run_authorized_write_op(authority, |core, now_ms| {
+            core.seal_group_bundle(kind, payload, now_ms)
+        })
+        .await?;
+        self.activity.touch();
+        Ok(())
+    }
+
+    /// Sends a `0x0F GROUP_EDGE_BOOTSTRAP` inside `0x09 PADDED` after evaluating `authority` under writer lock.
+    pub async fn send_group_edge_bootstrap_authorized(
+        &self,
+        frame: &GroupEdgeBootstrapFrame,
+        authority: impl FnOnce() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        self.run_authorized_write_op(authority, |core, now_ms| {
+            core.seal_group_edge_bootstrap(frame, now_ms)
+        })
+        .await?;
+        self.activity.touch();
+        Ok(())
+    }
+
+    /// Sends a smallest-bucket `0x08 PADDING` commit frame to release a responder's bootstrap hold.
+    pub async fn send_commit_cover(&self) -> Result<(), RuntimeError> {
+        self.run_write_op(|core, now_ms| core.seal_commit_cover(now_ms))
+            .await
+    }
+
+    /// Checks for expired incomplete `0x0E GROUP_BUNDLE` reassembly state.
+    pub async fn tick_group_v2(&self) -> Result<(), RuntimeError> {
+        let mut writer = self.writer.lock().await;
+        let res = {
+            let now_ms = self.elapsed_ms();
+            let mut core = self
+                .core
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            core.tick_group_v2(now_ms)
+        };
+        if let Err(err) = res {
+            let _ = writer.close().await;
+            self.event_notify.notify_waiters();
+            return Err(err.into());
+        }
+        Ok(())
     }
 
     /// Samples the next CSPRNG-jittered keepalive delay from [`ScheduleJitterPolicy`].
@@ -4890,6 +5355,7 @@ impl V2SessionDriver {
                                 evidence: Some((Arc::clone(&ev), crl_seq)),
                             },
                             Vec::new(),
+                            None,
                         )
                         .await?;
                         Ok::<_, RuntimeError>(driver)

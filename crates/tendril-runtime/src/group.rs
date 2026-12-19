@@ -10,7 +10,7 @@
 //! `groups.json` or `roster.json` is read or written, one file at a time: store file locks are
 //! never nested, and the root CRL is read and released before the group book lock is taken.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::Duration;
@@ -31,7 +31,9 @@ use tendril_core::identity::EndpointIdentity;
 use tendril_core::pairing::is_v2_p2p_hint;
 use tendril_core::policy::{CandidateEndpoint, PathPolicyConfig, ProviderId};
 use tendril_core::roster::{PeerState, Roster, RosterEntry, V2PeerSecrets};
-use tendril_core::v2::{MAX_PADDED_PAYLOAD_LEN, PaddingPolicy, canonical_relay_host};
+use tendril_core::v2::{
+    MAX_PADDED_PAYLOAD_LEN, PaddingPolicy, V2GroupMsg1Candidate, canonical_relay_host,
+};
 use tendril_core::wire::{Intent, Preamble};
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc};
 use tokio::task::AbortHandle;
@@ -151,6 +153,9 @@ pub struct GroupPoolConfig {
     /// the platform/profile listener default (`false` under [`PowerProfile::LowPower`]).
     #[cfg(feature = "p2p-iroh")]
     pub p2p_listener_port_mapping: Option<bool>,
+    /// Allows a `mesh` node in a v2 group to accept and route edge (`spoke`/`observer`/`operator`)
+    /// sessions. Defaults to `false`.
+    pub mesh_routes_edges: bool,
 }
 
 impl GroupPoolConfig {
@@ -174,7 +179,15 @@ impl GroupPoolConfig {
             p2p_options: None,
             #[cfg(feature = "p2p-iroh")]
             p2p_listener_port_mapping: None,
+            mesh_routes_edges: false,
         }
+    }
+
+    /// Enables or disables edge routing when this node acts as a v2 group `mesh` hub.
+    #[must_use]
+    pub fn with_mesh_routes_edges(mut self, enabled: bool) -> Self {
+        self.mesh_routes_edges = enabled;
+        self
     }
 
     /// Sets the [`PowerProfile`] for this pool's mailbox listeners and store watcher.
@@ -624,6 +637,12 @@ struct Accepted {
     peer_id: String,
     peer_static: [u8; 32],
     peer_groups: Option<Vec<GroupSeq>>,
+    peer_group_v2: Option<bool>,
+    peer_groups_v2: Option<Vec<tendril_core::group_v2::GroupSeqV2>>,
+    peer_quorum_grant: Option<tendril_core::group_v2::QuorumGrant>,
+    has_v1_grant: bool,
+    matched_via_group_v2: bool,
+    matched_group_v2_index: Option<usize>,
     exported: Option<V2PeerSecrets>,
     matched: Option<Zeroizing<[u8; 32]>>,
 }
@@ -1698,12 +1717,15 @@ pub struct GroupHub {
     config: GroupPoolConfig,
     wake: Option<Arc<dyn WakeProvider>>,
     pools: Mutex<BTreeMap<String, GroupPool>>,
+    pools_v2: Mutex<BTreeMap<String, GroupPoolV2>>,
+    edge_cache: Arc<Mutex<EdgePeerSecretCache>>,
+    routed_mesh_groups: Mutex<BTreeSet<String>>,
     #[cfg(feature = "webrtc")]
     webrtc_upgrade: Option<crate::providers::webrtc::WebRtcUpgradeHandle>,
 }
 
 impl GroupHub {
-    /// Creates a hub; pools are opened by [`Self::sync`].
+    /// Creates a hub; pools are opened by [`Self::sync`] and [`Self::sync_v2`].
     #[must_use]
     pub fn new(
         store: StateStore,
@@ -1717,6 +1739,9 @@ impl GroupHub {
             config,
             wake,
             pools: Mutex::new(BTreeMap::new()),
+            pools_v2: Mutex::new(BTreeMap::new()),
+            edge_cache: Arc::new(Mutex::new(EdgePeerSecretCache::new())),
+            routed_mesh_groups: Mutex::new(BTreeSet::new()),
             #[cfg(feature = "webrtc")]
             webrtc_upgrade: None,
         }
@@ -1757,9 +1782,10 @@ impl GroupHub {
         }
         let mut opened = Vec::new();
         for id in wanted {
-            if pools.contains_key(&id) {
+            if pools.get(&id).is_some_and(|p| !p.is_closed()) {
                 continue;
             }
+            pools.remove(&id);
             match GroupPool::open(
                 self.store.clone(),
                 Arc::clone(&self.identity),
@@ -1798,6 +1824,112 @@ impl GroupHub {
             .cloned()
     }
 
+    /// Opens a [`GroupPoolV2`] for every v2 group the local device holds (sharing the shared
+    /// `MAX_LOCAL_GROUPS` cap across v1 and v2) and closes stale v2 pools.
+    pub fn sync_v2(&self) -> Result<Vec<GroupPoolV2>, RuntimeError> {
+        let book = self.store.load_group_book()?;
+        let local_id = self.identity.device_id();
+        let wanted = v2_gossip::local_v2_groups(
+            &book,
+            &local_id,
+            self.identity.static_key().public_bytes(),
+            current_unix_secs(),
+        );
+        let routed = self
+            .routed_mesh_groups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut pools = self
+            .pools_v2
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stale: Vec<String> = pools
+            .keys()
+            .filter(|id| !wanted.contains(id))
+            .cloned()
+            .collect();
+        for id in stale {
+            if let Some(pool) = pools.remove(&id) {
+                pool.close();
+            }
+        }
+        let mut opened = Vec::new();
+        for id in wanted {
+            if pools.get(&id).is_some_and(|p| !p.is_closed()) {
+                continue;
+            }
+            pools.remove(&id);
+            let mut cfg = self.config.clone();
+            if routed.contains(&id) {
+                cfg.mesh_routes_edges = true;
+            }
+            match GroupPoolV2::open_with_edge_cache(
+                self.store.clone(),
+                Arc::clone(&self.identity),
+                &id,
+                cfg,
+                self.wake.clone(),
+                Arc::clone(&self.edge_cache),
+            ) {
+                Ok(pool) => {
+                    opened.push(pool.clone());
+                    pools.insert(id, pool);
+                }
+                Err(err) => {
+                    tracing::debug!(group = %id, error = %err, "group v2 pool not opened");
+                }
+            }
+        }
+        Ok(opened)
+    }
+
+    /// Returns the open v2 pools.
+    #[must_use]
+    pub fn pools_v2(&self) -> Vec<GroupPoolV2> {
+        self.pools_v2
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Returns the open v2 pool for `group_id`.
+    #[must_use]
+    pub fn pool_v2(&self, group_id: &str) -> Option<GroupPoolV2> {
+        self.pools_v2
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(group_id)
+            .cloned()
+    }
+
+    /// Updates `mesh_routes_edges` for `group_id` on the hub and its open v2 pool, if any.
+    pub fn set_mesh_routes_edges(&self, group_id: &str, enabled: bool) -> Result<(), RuntimeError> {
+        {
+            let mut routed = self
+                .routed_mesh_groups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if enabled {
+                routed.insert(group_id.to_owned());
+            } else {
+                routed.remove(group_id);
+            }
+        }
+        if let Some(pool) = self.pool_v2(group_id) {
+            pool.set_mesh_routes_edges(enabled)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the shared endpoint-wide [`EdgePeerSecretCache`].
+    #[must_use]
+    pub fn edge_cache(&self) -> Arc<Mutex<EdgePeerSecretCache>> {
+        Arc::clone(&self.edge_cache)
+    }
+
     /// Authenticates one inbound session stream and routes it (see the type docs).
     ///
     /// `rate_limiter` and `guard` are the caller's pre-auth limiter and the half-open slot it
@@ -1827,10 +1959,17 @@ impl GroupHub {
         let store = self.store.clone();
         let (mut combined, book) =
             blocking(move || Ok((store.load_roster()?, store.load_group_book()?))).await?;
+        let persisted_roster = combined.clone();
         let local_id = self.identity.device_id();
+        let local_static = *self.identity.static_key().public_bytes();
         let mut index = PinIndex::default();
         let pools: Vec<GroupPool> = self
             .pools()
+            .into_iter()
+            .filter(|p| !p.is_closed())
+            .collect();
+        let pools_v2: Vec<GroupPoolV2> = self
+            .pools_v2()
             .into_iter()
             .filter(|p| !p.is_closed())
             .collect();
@@ -1880,6 +2019,116 @@ impl GroupHub {
                 }
             }
         }
+        let mut v2_v1_index: HashSet<(String, String)> = HashSet::new();
+        let (v2_candidates, v2_meta) = if wire >= 2 && !pools_v2.is_empty() {
+            let mut routed = BTreeSet::new();
+            let mut open_v2 = BTreeSet::new();
+            for pool in &pools_v2 {
+                open_v2.insert(pool.group_id().to_owned());
+                if pool.mesh_routes_edges() {
+                    routed.insert(pool.group_id().to_owned());
+                }
+            }
+            let cache = self
+                .edge_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (cands, meta) = v2_gossip::build_group_v2_msg1_candidates(
+                &book,
+                &cache,
+                &local_id,
+                &local_static,
+                &routed,
+                None,
+                now,
+            );
+            let mut filtered_cands = Vec::new();
+            let mut filtered_meta = Vec::new();
+            for (cand, m) in cands.into_iter().zip(meta) {
+                if open_v2.contains(&m.0) {
+                    filtered_cands.push(cand);
+                    filtered_meta.push(m);
+                }
+            }
+            (filtered_cands, filtered_meta)
+        } else {
+            if wire == 1 {
+                for pool in &pools_v2 {
+                    let gid = pool.group_id();
+                    let Some(manifest) = book.manifest_v2(gid) else {
+                        continue;
+                    };
+                    if manifest.min_wire_version != 1 {
+                        continue;
+                    }
+                    let Some((local_mode, true)) =
+                        v2_gossip::local_group_mode(&book, gid, &local_id, &local_static, now)
+                    else {
+                        continue;
+                    };
+                    let active_crl = book.active_crl_v2(gid);
+                    let mesh_routes = pool.mesh_routes_edges();
+                    for member in &manifest.members {
+                        if member.device_id == local_id
+                            || manifest
+                                .revoked_members
+                                .iter()
+                                .any(|r| r == &member.device_id)
+                            || active_crl.is_some_and(|c| {
+                                c.revoked_devices.iter().any(|r| r == &member.device_id)
+                            })
+                        {
+                            continue;
+                        }
+                        if v2_gossip::direction_allows_connect(
+                            local_mode,
+                            true,
+                            member.mode,
+                            true,
+                            false,
+                            mesh_routes,
+                        )
+                        .is_err()
+                        {
+                            continue;
+                        }
+                        let Ok(pk) = b64url_decode_array::<32>(&member.static_pub) else {
+                            continue;
+                        };
+                        if persisted_roster.pairing_floor(&pk) > 1 {
+                            continue;
+                        }
+                        let Ok(sh) = b64url_decode_array::<32>(&member.signing_pub_hash) else {
+                            continue;
+                        };
+                        if let Some(existing) = combined
+                            .entries()
+                            .find(|(_, e)| e.state == PeerState::Active && e.static_pub == pk)
+                            .map(|(k, _)| k.clone())
+                        {
+                            let _ = existing;
+                            v2_v1_index.insert((gid.to_owned(), member.device_id.clone()));
+                            continue;
+                        }
+                        if combined
+                            .insert_pinned_host(
+                                member.device_id.clone(),
+                                member.name.clone(),
+                                pk,
+                                None,
+                                0,
+                                Vec::new(),
+                            )
+                            .is_ok()
+                        {
+                            let _ = combined.pin_signing_hash(&member.device_id, sh);
+                            v2_v1_index.insert((gid.to_owned(), member.device_id.clone()));
+                        }
+                    }
+                }
+            }
+            (Vec::new(), Vec::new())
+        };
         drop(book);
         #[cfg(feature = "webrtc")]
         let v1_webrtc_handle = self
@@ -1889,8 +2138,8 @@ impl GroupHub {
             .cloned();
         #[cfg_attr(not(feature = "webrtc"), allow(unused_mut))]
         // The hub is the endpoint's ordinary listener: it may refuse a known ordinary peer.
-        // Group pins and rendezvous alternates are silent in core (`spec/wire-v1.md` 5.4.3).
-        let mut accepted = accept_handshake(
+        // Group pins, rendezvous alternates, and group-v2 candidates are silent in core.
+        let mut accepted = accept_handshake_with_group_v2(
             stream,
             &self.identity,
             combined,
@@ -1899,10 +2148,127 @@ impl GroupHub {
             rate_limiter,
             guard,
             Some(v2_state.effective_refusal(rate_limiter)),
+            v2_candidates,
             #[cfg(feature = "webrtc")]
             v1_webrtc_handle.as_ref(),
         )
         .await?;
+
+        if let Some(ref groups_v2) = accepted.peer_groups_v2 {
+            let [only] = groups_v2.as_slice() else {
+                accepted.close();
+                return Err(CoreError::GroupUnauthorized(
+                    "groups_v2 must contain exactly one entry".to_owned(),
+                )
+                .into());
+            };
+            let Some(pool) = pools_v2.iter().find(|p| p.group_id() == only.group_id) else {
+                let gid = only.group_id.clone();
+                accepted.close();
+                return Err(CoreError::GroupNotFound(gid).into());
+            };
+            if accepted.peer_group_v2 != Some(true)
+                || accepted.peer_groups.is_some()
+                || accepted.has_v1_grant
+            {
+                accepted.close();
+                return Err(CoreError::GroupUnauthorized(
+                    "group v2 session requires group_v2: true and no v1 grant/groups".to_owned(),
+                )
+                .into());
+            }
+            let admit_kind = if accepted.wire() >= 2 {
+                if accepted.matched_via_group_v2 {
+                    let Some(idx) = accepted.matched_group_v2_index else {
+                        accepted.close();
+                        return Err(CoreError::GroupUnauthorized(
+                            "missing matched group_v2 candidate index".to_owned(),
+                        )
+                        .into());
+                    };
+                    let Some((cand_gid, kind)) = v2_meta.get(idx) else {
+                        accepted.close();
+                        return Err(CoreError::GroupUnauthorized(
+                            "invalid matched group_v2 candidate index".to_owned(),
+                        )
+                        .into());
+                    };
+                    if cand_gid != &only.group_id {
+                        accepted.close();
+                        return Err(CoreError::GroupUnauthorized(
+                            "group_v2 candidate does not match requested group".to_owned(),
+                        )
+                        .into());
+                    }
+                    kind.clone()
+                } else {
+                    let Some(matched) = accepted.matched.as_deref() else {
+                        accepted.close();
+                        return Err(CoreError::HostKeyUnverified.into());
+                    };
+                    let Some(rkey) = v2_gossip::find_roster_v2_secret_match(
+                        &persisted_roster,
+                        &accepted.peer_static,
+                        matched,
+                    ) else {
+                        accepted.close();
+                        return Err(CoreError::HostKeyUnverified.into());
+                    };
+                    v2_gossip::V2AdmitKind::WireV2OrdinaryRoster {
+                        roster_key: rkey,
+                        peer_device_id: accepted.peer_id.clone(),
+                    }
+                }
+            } else if v2_v1_index.contains(&(only.group_id.clone(), accepted.peer_id.clone())) {
+                v2_gossip::V2AdmitKind::WireV1Inline
+            } else if v2_gossip::find_clean_roster_entry(
+                &persisted_roster,
+                &accepted.peer_static,
+                1,
+            )
+            .is_some()
+            {
+                v2_gossip::V2AdmitKind::WireV1Roster
+            } else {
+                accepted.close();
+                return Err(CoreError::HostKeyUnverified.into());
+            };
+            #[cfg(feature = "webrtc")]
+            if let AcceptedIo::V2(ref mut driver) = accepted.io {
+                driver.set_webrtc_upgrade_handle(None);
+            }
+            let peer = accepted.peer_id.clone();
+            let peer_grant = accepted.peer_quorum_grant.clone();
+            let only_seq = only.clone();
+            let accepted_v2 = v2_pool::AcceptedV2 {
+                io: match accepted.io {
+                    AcceptedIo::V1(d) => v2_pool::AcceptedV2Io::V1(d),
+                    AcceptedIo::V2(d) => v2_pool::AcceptedV2Io::V2(d),
+                },
+                peer_id: accepted.peer_id,
+                peer_static: accepted.peer_static,
+                peer_group_v2: accepted.peer_group_v2,
+                peer_groups_v2: accepted.peer_groups_v2,
+                peer_quorum_grant: accepted.peer_quorum_grant,
+                peer_v1_groups_present: accepted.peer_groups.is_some(),
+                has_v1_grant: accepted.has_v1_grant,
+                exported: accepted.exported,
+                matched: accepted.matched,
+            };
+            pool.install_routed_inbound(accepted_v2, admit_kind, only_seq, peer_grant)
+                .await?;
+            return Ok(InboundSession::Group {
+                group_id: pool.group_id().to_owned(),
+                peer_device_id: peer,
+            });
+        }
+        if accepted.matched_via_group_v2 {
+            accepted.close();
+            return Err(CoreError::GroupUnauthorized(
+                "group-v2 secret requires single-group groups_v2 hello".to_owned(),
+            )
+            .into());
+        }
 
         let routed = match accepted.peer_groups.as_deref() {
             Some([only]) => pools.iter().find(|p| p.group_id() == only.group_id),
@@ -1994,7 +2360,7 @@ impl GroupHub {
         }
     }
 
-    /// Closes every pool.
+    /// Closes every pool (v1 and v2).
     pub fn close(&self) {
         let pools = std::mem::take(
             &mut *self
@@ -2003,6 +2369,15 @@ impl GroupHub {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         for pool in pools.into_values() {
+            pool.close();
+        }
+        let pools_v2 = std::mem::take(
+            &mut *self
+                .pools_v2
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for pool in pools_v2.into_values() {
             pool.close();
         }
     }
@@ -2022,10 +2397,41 @@ async fn accept_handshake(
         &crate::providers::webrtc::WebRtcUpgradeHandle,
     >,
 ) -> Result<Accepted, RuntimeError> {
+    accept_handshake_with_group_v2(
+        stream,
+        identity,
+        roster,
+        version,
+        v2_state,
+        rate_limiter,
+        guard,
+        refusal,
+        Vec::new(),
+        #[cfg(feature = "webrtc")]
+        webrtc_upgrade,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn accept_handshake_with_group_v2(
+    stream: Box<dyn PathStream>,
+    identity: &EndpointIdentity,
+    roster: Roster,
+    version: u8,
+    v2_state: &V2ResponderState,
+    rate_limiter: Option<&PreAuthRateLimiter>,
+    guard: Option<HalfOpenGuard>,
+    refusal: Option<&RefusalState>,
+    group_v2_candidates: Vec<V2GroupMsg1Candidate>,
+    #[cfg(feature = "webrtc")] webrtc_upgrade: Option<
+        &crate::providers::webrtc::WebRtcUpgradeHandle,
+    >,
+) -> Result<Accepted, RuntimeError> {
     let now = current_unix_secs();
     let roster = Mutex::new(roster);
     if version >= 2 {
-        let driver = V2SessionDriver::accept_locked_with_refusal(
+        let driver = V2SessionDriver::accept_locked_with_group_v2(
             stream,
             identity,
             &roster,
@@ -2035,6 +2441,7 @@ async fn accept_handshake(
             guard,
             DEFAULT_PRE_AUTH_TIMEOUT,
             refusal,
+            group_v2_candidates,
         )
         .await?;
         let matched = driver
@@ -2045,6 +2452,14 @@ async fn accept_handshake(
             peer_id: driver.peer_device_id().to_owned(),
             peer_static: *driver.peer_static_pub(),
             peer_groups: driver.peer_groups().map(<[GroupSeq]>::to_vec),
+            peer_group_v2: driver.peer_group_v2(),
+            peer_groups_v2: driver
+                .peer_groups_v2()
+                .map(<[tendril_core::group_v2::GroupSeqV2]>::to_vec),
+            peer_quorum_grant: driver.peer_quorum_grant().cloned(),
+            has_v1_grant: driver.active_grant().is_some(),
+            matched_via_group_v2: driver.matched_via_group_v2(),
+            matched_group_v2_index: driver.matched_group_v2_index(),
             exported: driver.exported_v2_secrets().cloned(),
             matched: Some(matched),
             io: AcceptedIo::V2(driver),
@@ -2081,6 +2496,14 @@ async fn accept_handshake(
             peer_id,
             peer_static,
             peer_groups: driver.peer_groups().map(<[GroupSeq]>::to_vec),
+            peer_group_v2: driver.peer_group_v2(),
+            peer_groups_v2: driver
+                .peer_groups_v2()
+                .map(<[tendril_core::group_v2::GroupSeqV2]>::to_vec),
+            peer_quorum_grant: driver.peer_quorum_grant().cloned(),
+            has_v1_grant: driver.active_grant().is_some(),
+            matched_via_group_v2: false,
+            matched_group_v2_index: None,
             exported: None,
             matched: None,
             io: AcceptedIo::V1(driver),
@@ -3757,6 +4180,12 @@ impl Inner {
                                 peer_id: target,
                                 peer_static: *driver.peer_static_pub(),
                                 peer_groups: None,
+                                peer_group_v2: None,
+                                peer_groups_v2: None,
+                                peer_quorum_grant: None,
+                                has_v1_grant: false,
+                                matched_via_group_v2: false,
+                                matched_group_v2_index: None,
                                 exported: driver.exported_v2_secrets().cloned(),
                                 matched: Some(Zeroizing::new(secret)),
                                 io: AcceptedIo::V2(driver),
@@ -3773,6 +4202,12 @@ impl Inner {
                                 peer_id: target,
                                 peer_static,
                                 peer_groups: None,
+                                peer_group_v2: None,
+                                peer_groups_v2: None,
+                                peer_quorum_grant: None,
+                                has_v1_grant: false,
+                                matched_via_group_v2: false,
+                                matched_group_v2_index: None,
                                 exported: None,
                                 matched: None,
                                 io: AcceptedIo::V1(driver),
@@ -4414,6 +4849,8 @@ async fn run_link(weak: Weak<Inner>, link: Arc<Link>) {
 }
 
 mod admin;
+mod v2_gossip;
+mod v2_pool;
 mod v2_secrets;
 pub use admin::{
     GroupV2GrantSender, GroupV2InitResult, default_group_caps, format_rfc3339_utc,
@@ -4423,6 +4860,8 @@ pub use admin::{
     group_v2_install_secrets, group_v2_prepare_and_sign_manifest, group_v2_register_pinned_genesis,
     group_v2_validate_proposal, normalize_endpoint_hint,
 };
+pub use v2_gossip::{GroupV2FrameKind, GroupV2FrameOutcome, handle_session_group_v2_frame};
+pub use v2_pool::{GroupPoolV2, GroupV2Event};
 pub use v2_secrets::{
     EdgeCacheSweepReport, EdgePeerSecretCache, EdgePeerSecretEntry, EdgePromotionAction,
     Msg1CandidateSource, Msg1MidstateCandidate, Msg1MidstateTable,

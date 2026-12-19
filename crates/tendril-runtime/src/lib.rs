@@ -31,7 +31,7 @@ pub use driver::{
     AttemptError, CandidateFailure, ConcurrentSession, ConnectOpts, ConnectResult,
     DEFAULT_PRE_AUTH_TIMEOUT, EnrollRouteWarning, M2mEnrollOptions, M2mEnrollResult,
     PairDriveResult, PairPolicyOptions, PairPolicyResult, RecoveryRoutes, SessionDriver,
-    SessionEvent, dial_with_policy, dial_with_policy_verified,
+    SessionEvent, V1GroupV2Init, dial_with_policy, dial_with_policy_verified,
     drive_m2m_enroll_initiator_with_floor, drive_m2m_enroll_initiator_with_routes,
     drive_m2m_enroll_initiator_with_store, drive_pair_initiator_with_floor,
     drive_pair_initiator_with_policy, drive_pair_initiator_with_store, drive_pair_responder,
@@ -49,7 +49,8 @@ pub use group::{
     ADMIN_SESSION_IDLE_TIMEOUT, BOOTSTRAP_COMMIT_TIMEOUT, BroadcastReport,
     DEFAULT_GROUP_DIAL_BUDGET, EdgeCacheSweepReport, EdgePeerSecretCache, EdgePeerSecretEntry,
     EdgePromotionAction, GroupEvent, GroupFrameKind, GroupFrameOutcome, GroupHub, GroupPool,
-    GroupPoolConfig, GroupV2GrantSender, GroupV2InitResult, InboundSession, MAX_ADMIN_SESSIONS,
+    GroupPoolConfig, GroupPoolV2, GroupV2Event, GroupV2FrameKind, GroupV2FrameOutcome,
+    GroupV2GrantSender, GroupV2InitResult, InboundSession, MAX_ADMIN_SESSIONS,
     MAX_CONCURRENT_GROUP_DIALS, MAX_GROUPS_PER_SIGNER, MAX_LOCAL_GROUPS,
     MAX_PENDING_BOOTSTRAP_COMMITS, MAX_STORED_GROUPS, Msg1CandidateSource, Msg1MidstateCandidate,
     Msg1MidstateTable, check_group_capacity, default_group_caps, format_rfc3339_utc,
@@ -57,8 +58,8 @@ pub use group::{
     group_v2_forget, group_v2_ingest_crl, group_v2_ingest_epoch_batch, group_v2_ingest_local_grant,
     group_v2_ingest_manifest, group_v2_init_single, group_v2_install_edge_secrets,
     group_v2_install_secrets, group_v2_prepare_and_sign_manifest, group_v2_register_pinned_genesis,
-    group_v2_validate_proposal, handle_session_group_frame, ingest_pushed_manifest,
-    ingest_pushed_rendezvous, normalize_endpoint_hint,
+    group_v2_validate_proposal, handle_session_group_frame, handle_session_group_v2_frame,
+    ingest_pushed_manifest, ingest_pushed_rendezvous, normalize_endpoint_hint,
 };
 pub use meeting::{
     MeetingAdmission, MeetingBudget, MeetingEvent, MeetingHost, MeetingHostOptions, MeetingIssuer,
@@ -113,7 +114,7 @@ pub use store::{
 pub use v2_driver::{
     ConcurrentV2Session, DEFAULT_ARGON2_ACQUIRE_TIMEOUT, DEFAULT_ARGON2_CONCURRENCY,
     DEFAULT_INITIATOR_ARGON2_PERMITS, MeetingInitiatorFailure, MeetingInitiatorOutcome,
-    MeetingResponderEnv, V2_RUNG_BUDGET_FAR, V2_RUNG_BUDGET_NEAR, V2PairDriveResult,
+    MeetingResponderEnv, V2_RUNG_BUDGET_FAR, V2_RUNG_BUDGET_NEAR, V2GroupV2Init, V2PairDriveResult,
     V2ResponderConfig, V2ResponderState, V2SessionDriver, WakeDialOptions,
     drive_v2_meeting_initiator, drive_v2_meeting_responder, drive_v2_pair_initiator_with_policy,
     drive_v2_pake_pair_initiator, drive_v2_pake_pair_initiator_with_store,

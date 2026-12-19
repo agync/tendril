@@ -1489,6 +1489,9 @@ impl SessionMachine {
                     }
                 };
                 if let Some(silent) = silent {
+                    if hello.groups_v2.is_some() {
+                        return Err(silent);
+                    }
                     // Keyed on the canonical id so every alias of one key shares a window.
                     let canonical = device_id(&peer_static);
                     let Some(reason) = refusal_decision(

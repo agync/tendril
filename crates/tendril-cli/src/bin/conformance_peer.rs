@@ -2179,6 +2179,24 @@ async fn dispatch_cmd(state: &mut PeerState, cmd: PeerCmd) -> (serde_json::Value
                     }),
                     false,
                 ),
+                Ok(Ok(Some(SessionEvent::GroupBundleReceived(artifact)))) => (
+                    serde_json::json!({
+                        "ok": true,
+                        "event": "group_bundle_unverified",
+                        "group_id": artifact.group_id(),
+                        "kind": artifact.kind() as u8,
+                    }),
+                    false,
+                ),
+                Ok(Ok(Some(SessionEvent::GroupEdgeBootstrapReceived(frame)))) => (
+                    serde_json::json!({
+                        "ok": true,
+                        "event": "group_edge_bootstrap_unverified",
+                        "group_id": frame.group_id(),
+                        "rv_seq": frame.rv_seq(),
+                    }),
+                    false,
+                ),
                 Ok(Ok(Some(SessionEvent::PathUpgrade(msg)))) => (
                     serde_json::json!({
                         "ok": true,

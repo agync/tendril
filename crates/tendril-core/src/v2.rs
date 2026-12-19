@@ -1653,7 +1653,14 @@ impl SealedSession {
         self.transport.export_v2_secrets(host_static_pub)
     }
 
-    fn prepare_inner_plaintext(
+    /// Returns the active [`PaddingPolicy`] governing this session.
+    #[must_use]
+    pub const fn padding(&self) -> &PaddingPolicy {
+        &self.padding
+    }
+
+    /// Pre-validates and encodes (with padding when enabled) an inner frame without mutating TX state.
+    pub fn prepare_inner_plaintext(
         &self,
         kind: InnerFrameType,
         payload: &[u8],
@@ -2728,6 +2735,35 @@ impl V2SessionInitiator {
         Ok(self)
     }
 
+    /// Configures group-v2 `msg1` candidates (no-op on initiators).
+    #[must_use]
+    pub fn with_group_v2_candidates(self, _candidates: Vec<V2GroupMsg1Candidate>) -> Self {
+        self
+    }
+
+    /// Returns `false` on initiators (group-v2 `msg1` matching applies only to responders).
+    #[must_use]
+    pub const fn matched_via_group_v2(&self) -> bool {
+        false
+    }
+
+    /// Returns `None` on initiators (group-v2 `msg1` matching applies only to responders).
+    #[must_use]
+    pub const fn matched_group_v2_index(&self) -> Option<usize> {
+        None
+    }
+
+    /// Returns the session's [`GroupV2SessionState`].
+    #[must_use]
+    pub const fn group_v2_state(&self) -> &GroupV2SessionState {
+        &self.group_v2
+    }
+
+    /// Moves the session's [`GroupV2SessionState`] out, leaving a fresh initiator state behind.
+    pub fn take_group_v2_state(&mut self) -> GroupV2SessionState {
+        std::mem::replace(&mut self.group_v2, GroupV2SessionState::new(true))
+    }
+
     /// Binds the group ID and endpoint modes enforced on `0x0B`, `0x0E`, and `0x0F`.
     pub fn set_group_session_binding(
         &mut self,
@@ -3451,12 +3487,78 @@ impl V2SessionInitiator {
     }
 }
 
-/// The roster entry whose candidate secret authenticated a genuine `msg1`.
+/// Group-v2 `msg1` rendezvous candidate scanned in constant time alongside the roster.
+///
+/// Group-v2 candidates always classify as genuine and never trigger `Msg1Class::Refusal`.
+#[derive(Clone)]
+pub struct V2GroupMsg1Candidate {
+    secret: Zeroizing<[u8; 32]>,
+    midstate: RendezvousMacMidstate,
+    expected_static_pub: Option<[u8; 32]>,
+}
+
+impl V2GroupMsg1Candidate {
+    /// Builds a candidate from a precomputed [`RendezvousMacMidstate`] and optional pinned static key.
+    #[must_use]
+    pub fn new(
+        secret: Zeroizing<[u8; 32]>,
+        midstate: RendezvousMacMidstate,
+        expected_static_pub: Option<[u8; 32]>,
+    ) -> Self {
+        Self {
+            secret,
+            midstate,
+            expected_static_pub,
+        }
+    }
+
+    /// Builds a candidate and computes its HMAC midstate from `secret`.
+    #[must_use]
+    pub fn from_secret(secret: [u8; 32], expected_static_pub: Option<[u8; 32]>) -> Self {
+        let midstate = RendezvousMacMidstate::new(&secret);
+        Self {
+            secret: Zeroizing::new(secret),
+            midstate,
+            expected_static_pub,
+        }
+    }
+
+    /// Returns the candidate's 32-byte rendezvous secret.
+    #[must_use]
+    pub fn secret(&self) -> &[u8; 32] {
+        &self.secret
+    }
+
+    /// Returns the candidate's precomputed HMAC midstate.
+    #[must_use]
+    pub const fn midstate(&self) -> &RendezvousMacMidstate {
+        &self.midstate
+    }
+
+    /// Returns the expected initiator X25519 static key, or `None` for `edge_bootstrap`.
+    #[must_use]
+    pub const fn expected_static_pub(&self) -> Option<&[u8; 32]> {
+        self.expected_static_pub.as_ref()
+    }
+}
+
+impl fmt::Debug for V2GroupMsg1Candidate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("V2GroupMsg1Candidate")
+            .field("secret", &"<redacted>")
+            .field("midstate", &"<redacted>")
+            .field("expected_static_pub", &self.expected_static_pub.is_some())
+            .finish()
+    }
+}
+
+/// The roster entry or group-v2 candidate whose secret authenticated a genuine `msg1`.
 struct MatchedPeer {
     device_id: String,
-    static_pub: [u8; 32],
+    static_pub: Option<[u8; 32]>,
     roster_key: String,
     via_alternate: bool,
+    group_v2_index: Option<usize>,
 }
 
 /// Class of a verified `msg1` candidate (`spec/wire-v2.md` Section 3.1.3.1).
@@ -3527,6 +3629,9 @@ pub struct V2SessionResponder {
     active_grant: Option<Grant>,
     exported_secrets: Option<V2PeerSecrets>,
     matched_rendezvous_secret: Option<Zeroizing<[u8; 32]>>,
+    group_v2_candidates: Vec<V2GroupMsg1Candidate>,
+    matched_via_group_v2: bool,
+    matched_group_v2_index: Option<usize>,
     local_upgrade_caps: Vec<String>,
     peer_upgrade_caps: Vec<String>,
     upgrade_state: PathUpgradeState,
@@ -3586,6 +3691,9 @@ impl V2SessionResponder {
             active_grant: None,
             exported_secrets: None,
             matched_rendezvous_secret: None,
+            group_v2_candidates: Vec::new(),
+            matched_via_group_v2: false,
+            matched_group_v2_index: None,
             local_upgrade_caps: Vec::new(),
             peer_upgrade_caps: Vec::new(),
             upgrade_state: PathUpgradeState::new(false),
@@ -3722,6 +3830,36 @@ impl V2SessionResponder {
         };
         check_route_set_send(self.peer_route_seq, payload)?;
         seal_transport_action(sealed, InnerFrameType::RouteSet, payload, now_ms)
+    }
+
+    /// Installs group-v2 `msg1` candidates scanned in constant time alongside the roster.
+    #[must_use]
+    pub fn with_group_v2_candidates(mut self, candidates: Vec<V2GroupMsg1Candidate>) -> Self {
+        self.group_v2_candidates = candidates;
+        self
+    }
+
+    /// Reports whether the accepted `msg1` matched a [`V2GroupMsg1Candidate`].
+    #[must_use]
+    pub const fn matched_via_group_v2(&self) -> bool {
+        self.matched_via_group_v2
+    }
+
+    /// Returns the index into the configured group-v2 candidate slice that matched `msg1`.
+    #[must_use]
+    pub const fn matched_group_v2_index(&self) -> Option<usize> {
+        self.matched_group_v2_index
+    }
+
+    /// Returns the session's [`GroupV2SessionState`].
+    #[must_use]
+    pub const fn group_v2_state(&self) -> &GroupV2SessionState {
+        &self.group_v2
+    }
+
+    /// Moves the session's [`GroupV2SessionState`] out, leaving a fresh responder state behind.
+    pub fn take_group_v2_state(&mut self) -> GroupV2SessionState {
+        std::mem::replace(&mut self.group_v2, GroupV2SessionState::new(false))
     }
 
     /// Binds the group ID and endpoint modes enforced on `0x0B`, `0x0E`, and `0x0F`.
@@ -4013,24 +4151,41 @@ impl V2SessionResponder {
                     payload_valid_len && ts_unix.abs_diff(now_unix) <= V2_RENDEZVOUS_MAX_SKEW_SECS;
 
                 roster.prune_expired_refusal_notices(now_unix);
-                let verified = classify_msg1(
+                let mac_input =
+                    RendezvousMacInput::new(&preamble, &re_i, &ek_hash, &r_nonce, ts_unix);
+                let mut verified = classify_msg1(
                     roster,
                     self.refusal_mode.is_enabled() && refusal.is_some(),
                     now_unix,
                     |secret| {
                         gated_rendezvous_check(payload_valid_len, || {
-                            verify_rendezvous_mac(
-                                secret,
-                                &preamble,
-                                &re_i,
-                                &ek_hash,
-                                &r_nonce,
-                                ts_unix,
-                                &candidate_mac,
-                            )
+                            RendezvousMacMidstate::new(secret)
+                                .verify_input(&mac_input, &candidate_mac)
                         })
                     },
                 );
+                for (idx, cand) in self.group_v2_candidates.iter().enumerate() {
+                    let ok = gated_rendezvous_check(payload_valid_len, || {
+                        cand.midstate.verify_input(&mac_input, &candidate_mac)
+                    });
+                    if ok {
+                        verified.push(Msg1Candidate {
+                            class: Msg1Class::Genuine,
+                            revoked_entry: false,
+                            peer: MatchedPeer {
+                                device_id: cand
+                                    .expected_static_pub
+                                    .map(|pk| device_id(&pk))
+                                    .unwrap_or_default(),
+                                static_pub: cand.expected_static_pub,
+                                roster_key: String::new(),
+                                via_alternate: true,
+                                group_v2_index: Some(idx),
+                            },
+                            secret: cand.secret.clone(),
+                        });
+                    }
+                }
                 let route = match merge_msg1_candidates(verified) {
                     Some((Msg1Class::Genuine, c))
                         if ts_fresh
@@ -4044,16 +4199,19 @@ impl V2SessionResponder {
                     }
                     Some((Msg1Class::Refusal(reason), c))
                         if ts_fresh
-                            && admit_refusal(
-                                refusal.as_deref_mut(),
-                                replay_cache,
-                                &r_nonce,
-                                ts_unix,
-                                now_unix,
-                                &device_id(&c.peer.static_pub),
-                            ) =>
+                            && c.peer.static_pub.is_some_and(|pk| {
+                                admit_refusal(
+                                    refusal.as_deref_mut(),
+                                    replay_cache,
+                                    &r_nonce,
+                                    ts_unix,
+                                    now_unix,
+                                    &device_id(&pk),
+                                )
+                            }) =>
                     {
-                        Msg1Route::Refusal(reason, device_id(&c.peer.static_pub), c.secret)
+                        let peer_id = device_id(&c.peer.static_pub.expect("checked above"));
+                        Msg1Route::Refusal(reason, peer_id, c.secret)
                     }
                     _ => Msg1Route::Decoy,
                 };
@@ -4085,6 +4243,10 @@ impl V2SessionResponder {
                         let msg2 = hs.write_msg2_with_hash(|h_pre| {
                             seal_v2_hello_envelope(&secret, &r_nonce, h_pre, &hello_json)
                         })?;
+                        if let Some(idx) = peer.group_v2_index {
+                            self.matched_via_group_v2 = true;
+                            self.matched_group_v2_index = Some(idx);
+                        }
                         self.matched_rendezvous_secret = Some(secret);
                         (msg2, Some(peer))
                     }
@@ -4124,13 +4286,17 @@ impl V2SessionResponder {
                 let Some(matched) = authenticated_peer else {
                     return Err(CoreError::HostKeyUnverified);
                 };
-                let expected_static = matched.static_pub;
                 let peer_static: [u8; 32] = *hs.get_remote_static().ok_or(
                     CoreError::ProtocolViolation("missing initiator static key in msg3"),
                 )?;
-                if !is_valid_x25519_public_key(&peer_static)
-                    || !bool::from(peer_static.ct_eq(&expected_static))
-                {
+                let static_ok = match matched.static_pub {
+                    Some(expected) => {
+                        is_valid_x25519_public_key(&peer_static)
+                            && bool::from(peer_static.ct_eq(&expected))
+                    }
+                    None => is_valid_x25519_public_key(&peer_static),
+                };
+                if !static_ok {
                     return Err(CoreError::HostKeyUnverified);
                 }
                 let json_bytes = unpad_msg3_payload(&pt)?;
@@ -4156,6 +4322,68 @@ impl V2SessionResponder {
                         "groups_v2 requires padding enabled",
                     ));
                 }
+                if hello.group_v2.is_some()
+                    || hello.groups_v2.is_some()
+                    || hello.quorum_grant.is_some()
+                {
+                    hello.validate()?;
+                }
+
+                if self.matched_via_group_v2 {
+                    if !self.padding.is_enabled()
+                        || hello.group_v2 != Some(true)
+                        || !hello.groups_v2.as_ref().is_some_and(|g| g.len() == 1)
+                        || hello.grant.is_some()
+                        || hello.groups.is_some()
+                    {
+                        return Err(CoreError::GroupUnauthorized(
+                            "group-v2 rendezvous requires single-group groups_v2 hello".to_owned(),
+                        ));
+                    }
+                    let canonical_peer_id = device_id(&peer_static);
+                    let final_hash = *hs.get_handshake_hash();
+                    let transport = hs.into_transport_mode()?;
+                    let (next_reconnect, next_mailbox) =
+                        transport.export_v2_secrets(&self.local_static_pub);
+                    self.exported_secrets =
+                        Some(V2PeerSecrets::new(*next_reconnect, *next_mailbox));
+                    let thresholds = self.jitter.sample_rekey_thresholds()?;
+                    let sealed = SealedSession::with_v2_policies(
+                        transport,
+                        self.padding.clone(),
+                        thresholds,
+                        Some(self.jitter),
+                        now_ms,
+                    );
+                    self.peer_crl_seq = hello.crl_seq;
+                    self.peer_groups = None;
+                    self.peer_route_seq = hello.route_seq;
+                    self.peer_upgrade_caps = hello.upgrade.clone();
+                    self.upgrade_state.set_negotiated(hello.upgrade);
+                    self.group_v2.set_group_v2_supported(true);
+                    self.peer_group_v2 = hello.group_v2;
+                    self.peer_groups_v2 = hello.groups_v2;
+                    self.peer_quorum_grant = hello.quorum_grant;
+                    if self.group_v2.bound_group_id().is_none()
+                        && let Some([entry]) = self.peer_groups_v2.as_deref()
+                    {
+                        self.group_v2.set_group_session_binding(
+                            Some(entry.group_id.clone()),
+                            None,
+                            None,
+                        );
+                    }
+                    self.peer_device_id = Some(canonical_peer_id.clone());
+                    self.peer_static_pub = Some(peer_static);
+                    self.phase = V2RespPhase::Transport(Box::new(sealed));
+
+                    actions.push(V2SessionAction::Established {
+                        peer_device_id: canonical_peer_id,
+                        peer_static_pub: peer_static,
+                        final_handshake_hash: final_hash,
+                    });
+                    return Ok(());
+                }
 
                 roster.prune_expired_refusal_notices(now_unix);
                 let silent = match roster.resolve_static(&peer_static) {
@@ -4169,7 +4397,8 @@ impl V2SessionResponder {
                 };
                 if let Some(silent) = silent {
                     // The entry changed state after `msg1` (`spec/wire-v2.md` Section 3.1.4).
-                    let eligible = !matched.via_alternate
+                    let eligible = hello.groups_v2.is_none()
+                        && !matched.via_alternate
                         && !roster.is_manifest_pinned(&matched.roster_key)
                         && roster
                             .get(&matched.roster_key)
@@ -4233,7 +4462,9 @@ impl V2SessionResponder {
                     )?;
                     self.active_grant = Some(grant.clone());
                 }
-                roster.set_peer_min_wire_version(&canonical_peer_id, WIRE_VERSION_V2)?;
+                if hello.groups_v2.is_none() {
+                    roster.set_peer_min_wire_version(&canonical_peer_id, WIRE_VERSION_V2)?;
+                }
 
                 let final_hash = *hs.get_handshake_hash();
                 let transport = hs.into_transport_mode()?;
@@ -4769,9 +5000,10 @@ fn gated_rendezvous_check(payload_valid_len: bool, verify: impl FnOnce() -> bool
 fn matched_peer(key: &str, entry: &RosterEntry, via_alternate: bool) -> MatchedPeer {
     MatchedPeer {
         device_id: entry.device_id.clone(),
-        static_pub: entry.static_pub,
+        static_pub: Some(entry.static_pub),
         roster_key: key.to_string(),
         via_alternate,
+        group_v2_index: None,
     }
 }
 
@@ -7515,5 +7747,301 @@ mod rendezvous_midstate_tests {
         let dbg = format!("{midstate:?}");
         assert!(dbg.contains("<redacted>"));
         assert!(!dbg.contains(&hex::encode(secret)));
+    }
+}
+
+#[cfg(test)]
+mod group_v2_candidate_tests {
+    use super::*;
+    use crate::crypto::{SigningKeypair, StaticKeypair};
+    use crate::identity::EndpointIdentity;
+    use crate::session::SessionMachine;
+
+    fn make_identity(seed: u8) -> EndpointIdentity {
+        let mut scalar = [seed; 32];
+        scalar[31] = (scalar[31] & 0x7F) | 0x40;
+        EndpointIdentity::from_keys(
+            StaticKeypair::from_scalar(scalar),
+            SigningKeypair::from_seed([seed.wrapping_add(0x30); 32]),
+        )
+    }
+
+    fn group_seq(tag: u8) -> GroupSeqV2 {
+        GroupSeqV2 {
+            group_id: format!("grp_{}", format!("{tag:02x}").repeat(8)),
+            seq: 1,
+            root_epoch: 1,
+            crl_epoch: None,
+            crl_seq: None,
+        }
+    }
+
+    fn write_bytes_of(actions: Vec<V2SessionAction>) -> Vec<u8> {
+        let mut out = Vec::new();
+        for action in actions {
+            if let V2SessionAction::WriteBytes(bytes) = action {
+                out.extend_from_slice(&bytes);
+            }
+        }
+        out
+    }
+
+    fn make_roster_for_host(host: &EndpointIdentity, secret: [u8; 32]) -> Roster {
+        let mut roster = Roster::new();
+        roster
+            .insert_pinned_host(
+                host.host_id().to_owned(),
+                "hub".to_owned(),
+                *host.static_key().public_bytes(),
+                Some(host.signing_key().public_key().clone()),
+                0,
+                Vec::new(),
+            )
+            .unwrap();
+        roster
+            .upgrade_peer_to_v2(host.host_id(), V2PeerSecrets::new(secret, [0x55; 32]))
+            .unwrap();
+        roster
+    }
+
+    #[test]
+    fn edge_bootstrap_candidate_accepts_unrostered_peer() {
+        let host = make_identity(1);
+        let edge = make_identity(2);
+        let secret = [0x42u8; 32];
+        let now = 1_795_564_800;
+
+        let mut init_roster = make_roster_for_host(&host, secret);
+        let mut resp_roster = Roster::new();
+        let mut init = V2SessionInitiator::new(&edge, host.host_id(), secret, None, None)
+            .unwrap()
+            .with_groups_v2(group_seq(0x11), None)
+            .unwrap();
+        let cand = V2GroupMsg1Candidate::from_secret(secret, None);
+        assert!(format!("{cand:?}").contains("<redacted>"));
+        let mut resp = V2SessionResponder::new(&host)
+            .unwrap()
+            .with_group_v2_candidates(vec![cand]);
+
+        let m1 = write_bytes_of(init.start(now).unwrap());
+        let m2 = write_bytes_of(resp.feed_bytes(&m1, now, 0, &mut resp_roster).unwrap());
+        let m3 = write_bytes_of(init.feed_bytes(&m2, now, 0, &mut init_roster).unwrap());
+        let actions = resp.feed_bytes(&m3, now, 0, &mut resp_roster).unwrap();
+
+        assert!(matches!(
+            actions.as_slice(),
+            [V2SessionAction::Established { .. }]
+        ));
+        assert!(resp.is_established());
+        assert!(resp.matched_via_group_v2());
+        assert_eq!(resp.matched_group_v2_index(), Some(0));
+        assert_eq!(resp.peer_device_id(), Some(edge.device_id().as_str()));
+        assert!(resp.supports_group_v2());
+        assert_eq!(resp.peer_group_v2(), Some(true));
+        assert_eq!(resp.peer_groups_v2().map(<[GroupSeqV2]>::len), Some(1));
+        assert!(resp.exported_v2_secrets().is_some());
+        let state = resp.take_group_v2_state();
+        assert!(state.supports_group_v2());
+        assert_eq!(
+            state.bound_group_id(),
+            Some(group_seq(0x11).group_id.as_str())
+        );
+    }
+
+    #[test]
+    fn edge_cache_candidate_checks_expected_static_pub() {
+        let host = make_identity(3);
+        let edge = make_identity(4);
+        let other = make_identity(5);
+        let secret = [0x61u8; 32];
+        let now = 1_795_564_800;
+
+        let mut init_roster = make_roster_for_host(&host, secret);
+        let mut resp_roster = Roster::new();
+        let mut init = V2SessionInitiator::new(&edge, host.host_id(), secret, None, None)
+            .unwrap()
+            .with_groups_v2(group_seq(0x22), None)
+            .unwrap();
+        let mut resp = V2SessionResponder::new(&host)
+            .unwrap()
+            .with_group_v2_candidates(vec![V2GroupMsg1Candidate::from_secret(
+                secret,
+                Some(*edge.static_key().public_bytes()),
+            )]);
+        let m1 = write_bytes_of(init.start(now).unwrap());
+        let m2 = write_bytes_of(resp.feed_bytes(&m1, now, 0, &mut resp_roster).unwrap());
+        let m3 = write_bytes_of(init.feed_bytes(&m2, now, 0, &mut init_roster).unwrap());
+        resp.feed_bytes(&m3, now, 0, &mut resp_roster).unwrap();
+        assert!(resp.is_established());
+        assert!(resp.matched_via_group_v2());
+        assert_eq!(resp.matched_group_v2_index(), Some(0));
+
+        let mut init_roster2 = make_roster_for_host(&host, secret);
+        let mut resp_roster2 = Roster::new();
+        let mut init2 = V2SessionInitiator::new(&other, host.host_id(), secret, None, None)
+            .unwrap()
+            .with_groups_v2(group_seq(0x22), None)
+            .unwrap();
+        let mut resp2 = V2SessionResponder::new(&host)
+            .unwrap()
+            .with_group_v2_candidates(vec![V2GroupMsg1Candidate::from_secret(
+                secret,
+                Some(*edge.static_key().public_bytes()),
+            )]);
+        let m1 = write_bytes_of(init2.start(now).unwrap());
+        let m2 = write_bytes_of(resp2.feed_bytes(&m1, now, 0, &mut resp_roster2).unwrap());
+        let m3 = write_bytes_of(init2.feed_bytes(&m2, now, 0, &mut init_roster2).unwrap());
+        let err = resp2
+            .feed_bytes(&m3, now, 0, &mut resp_roster2)
+            .unwrap_err();
+        assert!(matches!(err, CoreError::HostKeyUnverified));
+    }
+
+    #[test]
+    fn group_v2_candidate_rejects_missing_groups_v2_hello() {
+        let host = make_identity(6);
+        let peer = make_identity(7);
+        let secret = [0x77u8; 32];
+        let now = 1_795_564_800;
+
+        let mut init_roster = make_roster_for_host(&host, secret);
+        let mut resp_roster = Roster::new();
+        let mut init = V2SessionInitiator::new(&peer, host.host_id(), secret, None, None).unwrap();
+        let mut resp = V2SessionResponder::new(&host)
+            .unwrap()
+            .with_group_v2_candidates(vec![V2GroupMsg1Candidate::from_secret(
+                secret,
+                Some(*peer.static_key().public_bytes()),
+            )]);
+
+        let m1 = write_bytes_of(init.start(now).unwrap());
+        let m2 = write_bytes_of(resp.feed_bytes(&m1, now, 0, &mut resp_roster).unwrap());
+        let m3 = write_bytes_of(init.feed_bytes(&m2, now, 0, &mut init_roster).unwrap());
+        let err = resp.feed_bytes(&m3, now, 0, &mut resp_roster).unwrap_err();
+        assert!(matches!(err, CoreError::GroupUnauthorized(_)));
+    }
+
+    #[test]
+    fn groups_v2_msg3_suppresses_authenticated_refusal_on_v1_and_v2() {
+        let host = make_identity(8);
+        let peer = make_identity(9);
+        let secret = [0x88u8; 32];
+        let now = 1_795_564_800;
+
+        // Wire v2: peer active at msg1, revoked before msg3, groups_v2 set -> silent refusal.
+        let mut init_roster = make_roster_for_host(&host, secret);
+        let mut resp_roster = Roster::new();
+        resp_roster
+            .insert_pinned_host(
+                peer.device_id(),
+                "peer".to_owned(),
+                *peer.static_key().public_bytes(),
+                Some(peer.signing_key().public_key().clone()),
+                0,
+                Vec::new(),
+            )
+            .unwrap();
+        resp_roster
+            .upgrade_peer_to_v2(&peer.device_id(), V2PeerSecrets::new(secret, [0x99; 32]))
+            .unwrap();
+        let mut init = V2SessionInitiator::new(&peer, host.host_id(), secret, None, None)
+            .unwrap()
+            .with_groups_v2(group_seq(0x33), None)
+            .unwrap();
+        let mut resp = V2SessionResponder::new_with_refusal(&host, RefusalMode::Enabled).unwrap();
+        let mut replay = RendezvousReplayCache::new();
+        let mut ref_replay = crate::v2::RefusalReplayCache::new();
+        let mut ref_lim = crate::RefusalLimiter::new();
+        let m1 = write_bytes_of(init.start(now).unwrap());
+        let m2 = write_bytes_of(
+            resp.feed_bytes_with_caches(
+                &m1,
+                now,
+                0,
+                &mut resp_roster,
+                &mut replay,
+                V2RefusalCaches {
+                    replay: &mut ref_replay,
+                    limiter: &mut ref_lim,
+                },
+            )
+            .unwrap(),
+        );
+        resp_roster
+            .revoke_peer_at(&peer.device_id(), true, now)
+            .unwrap();
+        let m3 = write_bytes_of(init.feed_bytes(&m2, now, 0, &mut init_roster).unwrap());
+        let err = resp
+            .feed_bytes_with_caches(
+                &m3,
+                now,
+                0,
+                &mut resp_roster,
+                &mut replay,
+                V2RefusalCaches {
+                    replay: &mut ref_replay,
+                    limiter: &mut ref_lim,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, CoreError::PeerRevoked(_)));
+
+        // Wire v1: revoked peer with groups_v2 set -> silent refusal (no 0x07 CLOSE emitted).
+        let mut v1_init_roster = Roster::new();
+        v1_init_roster
+            .insert_pinned_host(
+                host.host_id().to_owned(),
+                "hub".to_owned(),
+                *host.static_key().public_bytes(),
+                Some(host.signing_key().public_key().clone()),
+                0,
+                Vec::new(),
+            )
+            .unwrap();
+        let mut v1_resp_roster = Roster::new();
+        v1_resp_roster
+            .insert_pinned_host(
+                peer.device_id(),
+                "peer".to_owned(),
+                *peer.static_key().public_bytes(),
+                Some(peer.signing_key().public_key().clone()),
+                0,
+                Vec::new(),
+            )
+            .unwrap();
+        v1_resp_roster
+            .revoke_peer_at(&peer.device_id(), true, now)
+            .unwrap();
+        let mut v1_init = SessionMachine::new_initiator(&peer, host.host_id(), None, None, None)
+            .unwrap()
+            .with_groups_v2(group_seq(0x33), None)
+            .unwrap();
+        let mut v1_resp =
+            SessionMachine::new_responder_with_refusal(&host, None, RefusalMode::Enabled).unwrap();
+        let mut v1_lim = crate::RefusalLimiter::new();
+        let collect_v1 = |actions: Vec<crate::session::SessionAction>| -> Vec<u8> {
+            let mut out = Vec::new();
+            for a in actions {
+                if let crate::session::SessionAction::WriteBytes(b) = a {
+                    out.extend_from_slice(&b);
+                }
+            }
+            out
+        };
+        let m1 = collect_v1(v1_init.start().unwrap());
+        let m2 = collect_v1(
+            v1_resp
+                .feed_bytes_with_limiter(&m1, now, 0, &mut v1_resp_roster, &mut v1_lim)
+                .unwrap(),
+        );
+        let m3 = collect_v1(
+            v1_init
+                .feed_bytes(&m2, now, 0, &mut v1_init_roster)
+                .unwrap(),
+        );
+        let err = v1_resp
+            .feed_bytes_with_limiter(&m3, now, 0, &mut v1_resp_roster, &mut v1_lim)
+            .unwrap_err();
+        assert!(matches!(err, CoreError::PeerRevoked(_)));
     }
 }
