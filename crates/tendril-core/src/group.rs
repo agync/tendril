@@ -83,12 +83,12 @@ pub const GROUP_RENDEZVOUS_FRAME_LEN: usize = 60;
 /// Maximum characters in a group or member name.
 pub const MAX_GROUP_NAME_CHARS: usize = 64;
 
-const GROUP_ID_LEN: usize = 20;
-const DEVICE_ID_LEN: usize = 20;
+pub(crate) const GROUP_ID_LEN: usize = 20;
+pub(crate) const DEVICE_ID_LEN: usize = 20;
 const PAIR_BOOTSTRAP_INFO: &[u8] = b"tendril-group-v2-rendezvous\0";
 const GROUP_MAILBOX_INFO: &[u8] = b"tendril-group-v2-mailbox";
-const ADMIN_NAMESPACE: &str = "group";
-const ADMIN_VERB: &str = "admin";
+pub(crate) const ADMIN_NAMESPACE: &str = "group";
+pub(crate) const ADMIN_VERB: &str = "admin";
 
 /// Derives `group_id = "grp_" || hex_lower(SHA-256(root_signing_pub)[0..8])`.
 #[must_use]
@@ -105,7 +105,7 @@ pub fn is_valid_group_id(s: &str) -> bool {
             .is_some_and(|rest| rest.bytes().all(is_lower_hex))
 }
 
-fn is_valid_device_id_format(s: &str) -> bool {
+pub(crate) fn is_valid_device_id_format(s: &str) -> bool {
     s.len() == DEVICE_ID_LEN
         && s.strip_prefix("dev_")
             .is_some_and(|rest| rest.bytes().all(is_lower_hex))
@@ -119,7 +119,7 @@ fn invalid(msg: impl Into<String>) -> CoreError {
     CoreError::InvalidGroupManifest(msg.into())
 }
 
-fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(crate) fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -129,7 +129,7 @@ where
         .map(Some)
 }
 
-fn check_seq(seq: u64) -> Result<(), CoreError> {
+pub(crate) fn check_seq(seq: u64) -> Result<(), CoreError> {
     if (1..=MAX_GROUP_SEQ).contains(&seq) {
         Ok(())
     } else {
@@ -415,7 +415,7 @@ impl VerifiedGroupManifest {
     }
 }
 
-fn validate_name(name: &str, what: &str) -> Result<(), CoreError> {
+pub(crate) fn validate_name(name: &str, what: &str) -> Result<(), CoreError> {
     let chars = name.chars().count();
     if chars == 0 || chars > MAX_GROUP_NAME_CHARS || name.chars().any(char::is_control) {
         return Err(invalid(format!("{what} must be 1..=64 printable chars")));
@@ -423,7 +423,7 @@ fn validate_name(name: &str, what: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn validate_endpoint_hints(endpoints: &[String]) -> Result<(), CoreError> {
+pub(crate) fn validate_endpoint_hints(endpoints: &[String]) -> Result<(), CoreError> {
     if endpoints.len() > MAX_MEMBER_ENDPOINTS {
         return Err(invalid("too many member endpoints"));
     }
@@ -439,7 +439,7 @@ fn validate_endpoint_hints(endpoints: &[String]) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn check_group_scope(cap: &Capability, group_id: &str) -> Result<(), CoreError> {
+pub(crate) fn check_group_scope(cap: &Capability, group_id: &str) -> Result<(), CoreError> {
     let Some(resource) = cap.resource.as_deref() else {
         return Err(CoreError::InvalidGroupCapabilityScope(format!(
             "unscoped capability {cap}"
@@ -470,7 +470,7 @@ fn check_group_scope(cap: &Capability, group_id: &str) -> Result<(), CoreError> 
     Ok(())
 }
 
-fn validate_member_caps(caps: &[String], group_id: &str) -> Result<(), CoreError> {
+pub(crate) fn validate_member_caps(caps: &[String], group_id: &str) -> Result<(), CoreError> {
     if caps.len() > MAX_MEMBER_CAPS {
         return Err(invalid("too many member capabilities"));
     }
