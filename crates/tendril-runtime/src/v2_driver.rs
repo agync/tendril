@@ -1716,6 +1716,18 @@ impl V2TransportCore {
                     let msg = self.upgrade_state.receive(&payload)?;
                     events.push(SessionEvent::PathUpgrade(msg));
                 }
+                InnerFrameType::GroupBundle | InnerFrameType::GroupEdgeBootstrap => {
+                    match self.role {
+                        SessionRole::Responder { .. } => {
+                            return Err(CoreError::InvalidInnerFramePayload(
+                                "unsolicited groups-v2 frame",
+                            ));
+                        }
+                        SessionRole::Initiator { .. } => {
+                            // Unnegotiated initiator discards 0x0E/0x0F before parse.
+                        }
+                    }
+                }
                 InnerFrameType::Padding | InnerFrameType::Padded => {
                     return Err(CoreError::UnknownInnerFrameType(kind as u8));
                 }

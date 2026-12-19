@@ -130,6 +130,10 @@ fn push_non_write_action(
             pending_events.push_back(SessionEvent::PathUpgrade(msg));
             (true, false)
         }
+        SessionAction::GroupBundleReceived(_) | SessionAction::GroupEdgeBootstrapReceived(_) => {
+            // Runtime groups-v2 routing lands in a later slice.
+            (true, false)
+        }
     }
 }
 

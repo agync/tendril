@@ -291,6 +291,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         groups: None,
         route_seq: Some(42),
         upgrade: Vec::new(),
+        group_v2: None,
+        groups_v2: None,
+        quorum_grant: None,
     };
 
     let doc = json!({

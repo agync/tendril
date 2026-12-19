@@ -3848,7 +3848,7 @@ mod group_mesh {
             }
         }
         assert!(decode_inner_frame(&[0x0D, 0, 0]).is_err());
-        assert!(decode_inner_frame(&[0x0E, 0, 0]).is_err());
+        assert!(decode_inner_frame(&[0x10, 0, 0]).is_err());
     }
 
     #[test]

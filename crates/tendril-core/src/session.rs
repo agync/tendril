@@ -16,6 +16,10 @@ use crate::group::{
     GroupManifest, GroupRendezvousFrame, GroupSeq, decode_group_rendezvous_frame,
     validate_group_seqs,
 };
+use crate::group_v2::{
+    GroupBundleArtifact, GroupBundleKind, GroupEdgeBootstrapFrame, GroupMemberMode, GroupSeqV2,
+    GroupV2SessionState, QuorumGrant, encode_group_edge_bootstrap_frame,
+};
 use crate::identity::{EndpointIdentity, RotationRecord};
 use crate::noise::{NoiseHfsHandshake, NoiseHfsHandshakeBuilder, NoiseTransport};
 use crate::pairing::{PairingUri, RouteCheck, VerifiedRouteStatement};
@@ -93,6 +97,10 @@ pub enum SessionAction {
     GroupRendezvousReceived(GroupRendezvousFrame),
     /// Received `0x0D PATH_UPGRADE` signaling frame after directional and capability checks.
     PathUpgradeReceived(PathUpgradeMsg),
+    /// Received reassembled `0x0E GROUP_BUNDLE` artifact, not yet verified or ingested.
+    GroupBundleReceived(Box<GroupBundleArtifact>),
+    /// Received `0x0F GROUP_EDGE_BOOTSTRAP` frame, not yet authorized or ingested.
+    GroupEdgeBootstrapReceived(GroupEdgeBootstrapFrame),
     Rekeyed {
         direction: RekeyDirection,
     },
@@ -395,6 +403,30 @@ enum SessionPhase {
     Closed,
 }
 
+struct SessionGroupV2 {
+    local_group_v2: Option<bool>,
+    local_groups_v2: Option<Vec<GroupSeqV2>>,
+    local_quorum_grant: Option<QuorumGrant>,
+    peer_group_v2: Option<bool>,
+    peer_groups_v2: Option<Vec<GroupSeqV2>>,
+    peer_quorum_grant: Option<QuorumGrant>,
+    state: GroupV2SessionState,
+}
+
+impl SessionGroupV2 {
+    const fn new(is_initiator: bool) -> Self {
+        Self {
+            local_group_v2: None,
+            local_groups_v2: None,
+            local_quorum_grant: None,
+            peer_group_v2: None,
+            peer_groups_v2: None,
+            peer_quorum_grant: None,
+            state: GroupV2SessionState::new(is_initiator),
+        }
+    }
+}
+
 /// Pure Sans-I/O `intent = session` protocol driver (`Noise_XXhfs_25519+MLKEM768_ChaChaPoly_SHA256`).
 pub struct SessionMachine {
     role: SessionRole,
@@ -427,6 +459,7 @@ pub struct SessionMachine {
     local_upgrade_caps: Vec<String>,
     peer_upgrade_caps: Vec<String>,
     upgrade_state: PathUpgradeState,
+    group_v2: Box<SessionGroupV2>,
     refusal_mode: RefusalMode,
     remote_refusal: Option<u16>,
 }
@@ -483,6 +516,7 @@ impl SessionMachine {
             local_upgrade_caps: Vec::new(),
             peer_upgrade_caps: Vec::new(),
             upgrade_state: PathUpgradeState::new(true),
+            group_v2: Box::new(SessionGroupV2::new(true)),
             refusal_mode: RefusalMode::Off,
             remote_refusal: None,
         })
@@ -562,6 +596,7 @@ impl SessionMachine {
             local_upgrade_caps: Vec::new(),
             peer_upgrade_caps: Vec::new(),
             upgrade_state: PathUpgradeState::new(false),
+            group_v2: Box::new(SessionGroupV2::new(false)),
             refusal_mode,
             remote_refusal: None,
         })
@@ -684,6 +719,14 @@ impl SessionMachine {
 
     /// Sets the gossip summary advertised in the initiator `SessionHello` (before `msg3`).
     pub fn set_local_groups(&mut self, groups: Vec<GroupSeq>) -> Result<(), CoreError> {
+        if !groups.is_empty()
+            && (self.group_v2.local_groups_v2.is_some()
+                || self.group_v2.local_quorum_grant.is_some())
+        {
+            return Err(CoreError::InvalidInnerFramePayload(
+                "groups_v2 cannot coexist with v1 groups",
+            ));
+        }
         validate_group_seqs(&groups)?;
         self.initial_groups = (!groups.is_empty()).then_some(groups);
         Ok(())
@@ -737,6 +780,148 @@ impl SessionMachine {
         &self.applied_rotation
     }
 
+    /// Configures `SessionHello.group_v2` opt-in (initiator, before [`Self::start`]).
+    pub fn with_group_v2_opt_in(mut self, enabled: bool) -> Result<Self, CoreError> {
+        self.require_unstarted_initiator()?;
+        if enabled {
+            self.group_v2.local_group_v2 = Some(true);
+        } else {
+            self.group_v2.local_group_v2 = None;
+            self.group_v2.local_groups_v2 = None;
+            self.group_v2.local_quorum_grant = None;
+        }
+        Ok(self)
+    }
+
+    /// Configures a single-group v2 dial in `SessionHello` (initiator, before [`Self::start`]).
+    pub fn with_groups_v2(
+        mut self,
+        seq: GroupSeqV2,
+        quorum_grant: Option<QuorumGrant>,
+    ) -> Result<Self, CoreError> {
+        self.require_unstarted_initiator()?;
+        let hello = SessionHello {
+            device_id: self.local_device_id.clone(),
+            grant: self.initial_grant.clone(),
+            crl_seq: self.initial_crl_seq,
+            groups: self.initial_groups.clone(),
+            route_seq: self.local_route_seq,
+            upgrade: self.local_upgrade_caps.clone(),
+            group_v2: Some(true),
+            groups_v2: Some(vec![seq]),
+            quorum_grant,
+        };
+        hello.validate()?;
+        self.group_v2.local_group_v2 = hello.group_v2;
+        self.group_v2.local_groups_v2 = hello.groups_v2;
+        self.group_v2.local_quorum_grant = hello.quorum_grant;
+        Ok(self)
+    }
+
+    /// Binds the group ID and endpoint modes enforced on `0x0B`, `0x0E`, and `0x0F`.
+    pub fn set_group_session_binding(
+        &mut self,
+        group_id: Option<String>,
+        local_mode: Option<GroupMemberMode>,
+        peer_mode: Option<GroupMemberMode>,
+    ) {
+        self.group_v2
+            .state
+            .set_group_session_binding(group_id, local_mode, peer_mode);
+    }
+
+    /// Overrides whether groups-v2 framing is considered negotiated on this session.
+    pub fn set_group_v2_supported(&mut self, supported: bool) {
+        self.group_v2.state.set_group_v2_supported(supported);
+    }
+
+    /// Reports whether groups-v2 framing is negotiated on this session.
+    #[must_use]
+    pub const fn supports_group_v2(&self) -> bool {
+        self.group_v2.state.supports_group_v2()
+    }
+
+    /// Returns the `group_v2` flag advertised by the initiator in `SessionHello`, if any.
+    #[must_use]
+    pub const fn peer_group_v2(&self) -> Option<bool> {
+        self.group_v2.peer_group_v2
+    }
+
+    /// Returns the `groups_v2` state advertised by the initiator in `SessionHello`, if any.
+    #[must_use]
+    pub fn peer_groups_v2(&self) -> Option<&[GroupSeqV2]> {
+        self.group_v2.peer_groups_v2.as_deref()
+    }
+
+    /// Returns the `quorum_grant` presented by the initiator in `SessionHello`, if any.
+    #[must_use]
+    pub const fn peer_quorum_grant(&self) -> Option<&QuorumGrant> {
+        self.group_v2.peer_quorum_grant.as_ref()
+    }
+
+    /// Closes the session with [`CoreError::GroupBundleTimeout`] if an incomplete `0x0E` bundle expired.
+    pub fn check_bundle_timeout(&mut self, now_ms: u64) -> Result<(), CoreError> {
+        if let Err(err) = self.group_v2.state.check_timeout(now_ms) {
+            self.phase = SessionPhase::Closed;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Chunks and sends a `0x0E GROUP_BUNDLE`, pre-validating every chunk before sealing chunk 0.
+    pub fn send_group_bundle(
+        &mut self,
+        kind: GroupBundleKind,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> Result<Vec<SessionAction>, CoreError> {
+        self.check_not_refused()?;
+        if !self.is_established() {
+            return Err(CoreError::NotReady("session not in transport mode"));
+        }
+        let chunks = self
+            .group_v2
+            .state
+            .prepare_send_bundle(kind, payload, None, now_ms)?;
+        for chunk in &chunks {
+            encode_inner_frame(InnerFrameType::GroupBundle, chunk)?;
+        }
+        let mut actions = Vec::new();
+        for chunk in &chunks {
+            match self.send_inner(InnerFrameType::GroupBundle, chunk, now_ms) {
+                Ok(mut chunk_actions) => actions.append(&mut chunk_actions),
+                Err(err) => {
+                    if !actions.is_empty() {
+                        self.phase = SessionPhase::Closed;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        self.group_v2.state.commit_send_bundle(kind, now_ms);
+        Ok(actions)
+    }
+
+    /// Sends a 60-byte `0x0F GROUP_EDGE_BOOTSTRAP` frame on a groups-v2-negotiated session.
+    pub fn send_group_edge_bootstrap(
+        &mut self,
+        frame: &GroupEdgeBootstrapFrame,
+        now_ms: u64,
+    ) -> Result<Vec<SessionAction>, CoreError> {
+        self.check_not_refused()?;
+        if !self.is_established() {
+            return Err(CoreError::NotReady("session not in transport mode"));
+        }
+        if !self.group_v2.state.supports_group_v2() {
+            return Err(CoreError::NotReady("peer did not negotiate group_v2"));
+        }
+        self.group_v2
+            .state
+            .check_bound_edge_bootstrap_group(&frame.group_id)?;
+        let encoded = encode_group_edge_bootstrap_frame(frame)?;
+        self.send_inner(InnerFrameType::GroupEdgeBootstrap, &encoded[..], now_ms)
+    }
+
     /// Emits the initial 6-byte `Intent::Session` preamble + empty Noise `msg1` (initiator only).
     pub fn start(&mut self) -> Result<Vec<SessionAction>, CoreError> {
         if self.role != SessionRole::Initiator {
@@ -752,6 +937,16 @@ impl SessionMachine {
         let mut wire_bytes = Vec::with_capacity(preamble.len() + frame.len());
         wire_bytes.extend_from_slice(&preamble);
         wire_bytes.extend_from_slice(&frame);
+        self.group_v2.state.set_group_v2_supported(
+            self.group_v2.local_group_v2 == Some(true) || self.group_v2.local_groups_v2.is_some(),
+        );
+        if self.group_v2.state.bound_group_id().is_none()
+            && let Some([entry]) = self.group_v2.local_groups_v2.as_deref()
+        {
+            self.group_v2
+                .state
+                .set_group_session_binding(Some(entry.group_id.clone()), None, None);
+        }
         self.phase = SessionPhase::AwaitMsg2(hs);
         Ok(vec![SessionAction::WriteBytes(wire_bytes)])
     }
@@ -981,6 +1176,7 @@ impl SessionMachine {
             self.phase = SessionPhase::Closed;
             return Err(err);
         }
+        self.check_bundle_timeout(now_ms)?;
         if now_ms.saturating_sub(self.last_rekey_outgoing_ms) >= self.rekey_max_age_ms {
             return self.send_rekey(now_ms);
         }
@@ -1191,7 +1387,14 @@ impl SessionMachine {
                     groups: self.initial_groups.clone(),
                     route_seq: self.local_route_seq,
                     upgrade: negotiated_upgrade,
+                    group_v2: self.group_v2.local_group_v2,
+                    groups_v2: self.group_v2.local_groups_v2.clone(),
+                    quorum_grant: self.group_v2.local_quorum_grant.clone(),
                 };
+                hello.validate()?;
+                self.group_v2.state.set_group_v2_supported(
+                    hello.group_v2 == Some(true) || hello.groups_v2.is_some(),
+                );
                 let hello_json = Zeroizing::new(
                     serde_json::to_vec(&hello).map_err(|err| CoreError::Json(err.to_string()))?,
                 );
@@ -1336,6 +1539,21 @@ impl SessionMachine {
                 self.peer_route_seq = hello.route_seq;
                 self.peer_upgrade_caps = hello.upgrade.clone();
                 self.upgrade_state.set_negotiated(hello.upgrade);
+                self.group_v2.state.set_group_v2_supported(
+                    hello.group_v2 == Some(true) || hello.groups_v2.is_some(),
+                );
+                self.group_v2.peer_group_v2 = hello.group_v2;
+                self.group_v2.peer_groups_v2 = hello.groups_v2;
+                self.group_v2.peer_quorum_grant = hello.quorum_grant;
+                if self.group_v2.state.bound_group_id().is_none()
+                    && let Some([entry]) = self.group_v2.peer_groups_v2.as_deref()
+                {
+                    self.group_v2.state.set_group_session_binding(
+                        Some(entry.group_id.clone()),
+                        None,
+                        None,
+                    );
+                }
                 self.peer_device_id = Some(canonical_peer_id.clone());
                 self.peer_static_pub = Some(peer_static);
                 self.last_rekey_outgoing_ms = now_ms;
@@ -1392,7 +1610,22 @@ impl SessionMachine {
                     }
                     InnerFrameType::GroupRendezvous => {
                         let frame = decode_group_rendezvous_frame(payload)?;
+                        self.group_v2
+                            .state
+                            .check_bound_rendezvous_group(&frame.group_id)?;
                         actions.push(SessionAction::GroupRendezvousReceived(frame));
+                    }
+                    InnerFrameType::GroupBundle => {
+                        if let Some(artifact) =
+                            self.group_v2.state.receive_bundle_chunk(payload, now_ms)?
+                        {
+                            actions.push(SessionAction::GroupBundleReceived(Box::new(artifact)));
+                        }
+                    }
+                    InnerFrameType::GroupEdgeBootstrap => {
+                        if let Some(frame) = self.group_v2.state.receive_edge_bootstrap(payload)? {
+                            actions.push(SessionAction::GroupEdgeBootstrapReceived(frame));
+                        }
                     }
                     InnerFrameType::Rekey => {
                         if let SessionPhase::Transport(ref mut tx_mut) = self.phase {
