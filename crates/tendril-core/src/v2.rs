@@ -35,6 +35,10 @@ use crate::group::{
     GroupManifest, GroupRendezvousFrame, GroupSeq, decode_group_rendezvous_frame,
     validate_group_seqs,
 };
+use crate::group_v2::{
+    GroupBundleArtifact, GroupBundleKind, GroupEdgeBootstrapFrame, GroupMemberMode, GroupSeqV2,
+    GroupV2SessionState, QuorumGrant, encode_group_edge_bootstrap_frame,
+};
 use crate::identity::{
     EndpointIdentity, RotationRecord, SigningKeyPin, is_valid_host_id, verify_rotation_chain_pin,
 };
@@ -1107,7 +1111,7 @@ impl PaddingPolicy {
     }
 }
 
-/// Pads an inner `0x01..=0x07` or `0x0A..=0x0C` frame into a `0x09 PADDED` envelope aligned to
+/// Pads an inner `0x01..=0x07` or `0x0A..=0x0F` frame into a `0x09 PADDED` envelope aligned to
 /// `policy.buckets()`, failing with `FrameTooLarge` when no bucket holds `4 + payload.len()`.
 pub fn pad_inner_frame(
     kind: InnerFrameType,
@@ -1234,11 +1238,17 @@ pub enum V2InnerFrame {
 impl fmt::Debug for V2InnerFrame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Frame { kind, .. } if *kind == InnerFrameType::GroupRendezvous => f
-                .debug_struct("Frame")
-                .field("kind", kind)
-                .field("payload", &"<redacted>")
-                .finish(),
+            Self::Frame { kind, .. }
+                if matches!(
+                    *kind,
+                    InnerFrameType::GroupRendezvous | InnerFrameType::GroupEdgeBootstrap
+                ) =>
+            {
+                f.debug_struct("Frame")
+                    .field("kind", kind)
+                    .field("payload", &"<redacted>")
+                    .finish()
+            }
             Self::Frame { kind, payload } => f
                 .debug_struct("Frame")
                 .field("kind", kind)
@@ -1260,6 +1270,8 @@ const fn is_padded_only_frame(kind: InnerFrameType) -> bool {
             | InnerFrameType::GroupRendezvous
             | InnerFrameType::RouteSet
             | InnerFrameType::PathUpgrade
+            | InnerFrameType::GroupBundle
+            | InnerFrameType::GroupEdgeBootstrap
     )
 }
 
@@ -1700,11 +1712,11 @@ impl SealedSession {
         })
     }
 
-    /// Seals one inner frame (`0x01..=0x03`, `0x05..=0x07`, or `0x0A..=0x0D` when padding is
+    /// Seals one inner frame (`0x01..=0x03`, `0x05..=0x07`, or `0x0A..=0x0F` when padding is
     /// enabled), applying `PaddingPolicy` when enabled.
     ///
     /// Rejects `Rekey`, `Padding`, and `Padded` (use [`Self::seal_rekey`] and
-    /// [`Self::seal_dummy_cover`]), the padded-only `0x0A..=0x0D` without padding, and a frame no
+    /// [`Self::seal_dummy_cover`]), the padded-only `0x0A..=0x0F` without padding, and a frame no
     /// bucket fits (`FrameTooLarge`); every failure leaves TX nonce and frame counters unchanged.
     pub fn seal(
         &mut self,
@@ -1794,7 +1806,7 @@ impl SealedSession {
     /// Decrypts and decodes an incoming transport frame.
     ///
     /// In v1 mode (`!padding.is_enabled()`), rejects `0x08`, `0x09`, and the padded-only frames
-    /// `0x0A..=0x0C` (`UnknownInnerFrameType`), which travel only inside `0x09 PADDED`.
+    /// `0x0A..=0x0F` (`UnknownInnerFrameType`), which travel only inside `0x09 PADDED`.
     ///
     /// A returned `0x0B GROUP_RENDEZVOUS` payload carries the group rendezvous key. Callers MUST
     /// treat it as secret and wipe it (for example by moving it into `Zeroizing`) after decoding.
@@ -2235,6 +2247,10 @@ pub enum V2SessionAction {
     GroupRendezvousReceived(GroupRendezvousFrame),
     /// Received `0x0D PATH_UPGRADE` signaling frame after directional and capability checks.
     PathUpgradeReceived(PathUpgradeMsg),
+    /// Received reassembled `0x0E GROUP_BUNDLE` artifact, not yet verified or ingested.
+    GroupBundleReceived(Box<GroupBundleArtifact>),
+    /// Received `0x0F GROUP_EDGE_BOOTSTRAP` frame, not yet authorized or ingested.
+    GroupEdgeBootstrapReceived(GroupEdgeBootstrapFrame),
     Rekeyed {
         direction: RekeyDirection,
     },
@@ -2304,6 +2320,10 @@ pub struct V2SessionInitiator {
     local_upgrade_caps: Vec<String>,
     peer_upgrade_caps: Vec<String>,
     upgrade_state: PathUpgradeState,
+    local_group_v2: Option<bool>,
+    local_groups_v2: Option<Vec<GroupSeqV2>>,
+    local_quorum_grant: Option<QuorumGrant>,
+    group_v2: GroupV2SessionState,
     remote_refusal: Option<u16>,
     #[cfg(any(test, feature = "test-utils"))]
     fixed_rendezvous_nonce: Option<[u8; 16]>,
@@ -2358,6 +2378,10 @@ impl V2SessionInitiator {
             local_upgrade_caps: Vec::new(),
             peer_upgrade_caps: Vec::new(),
             upgrade_state: PathUpgradeState::new(true),
+            local_group_v2: None,
+            local_groups_v2: None,
+            local_quorum_grant: None,
+            group_v2: GroupV2SessionState::new(true),
             remote_refusal: None,
             #[cfg(any(test, feature = "test-utils"))]
             fixed_rendezvous_nonce: None,
@@ -2385,6 +2409,13 @@ impl V2SessionInitiator {
 
     /// Sets the gossip summary advertised in the initiator `SessionHello` (before `msg3`).
     pub fn set_local_groups(&mut self, groups: Vec<GroupSeq>) -> Result<(), CoreError> {
+        if !groups.is_empty()
+            && (self.local_groups_v2.is_some() || self.local_quorum_grant.is_some())
+        {
+            return Err(CoreError::InvalidInnerFramePayload(
+                "groups_v2 cannot coexist with v1 groups",
+            ));
+        }
         validate_group_seqs(&groups)?;
         self.initial_groups = (!groups.is_empty()).then_some(groups);
         Ok(())
@@ -2535,12 +2566,178 @@ impl V2SessionInitiator {
         self.exported_secrets.as_ref()
     }
 
+    /// Configures `SessionHello.group_v2` opt-in before [`Self::start`].
+    pub fn with_group_v2_opt_in(mut self, enabled: bool) -> Result<Self, CoreError> {
+        self.require_unstarted()?;
+        if enabled {
+            self.local_group_v2 = Some(true);
+        } else {
+            self.local_group_v2 = None;
+            self.local_groups_v2 = None;
+            self.local_quorum_grant = None;
+        }
+        Ok(self)
+    }
+
+    /// Configures a single-group v2 dial in `SessionHello` before [`Self::start`].
+    pub fn with_groups_v2(
+        mut self,
+        seq: GroupSeqV2,
+        quorum_grant: Option<QuorumGrant>,
+    ) -> Result<Self, CoreError> {
+        self.require_unstarted()?;
+        let hello = SessionHello {
+            device_id: self.local_device_id.clone(),
+            grant: self.initial_grant.clone(),
+            crl_seq: self.initial_crl_seq,
+            groups: self.initial_groups.clone(),
+            route_seq: self.local_route_seq,
+            upgrade: self.local_upgrade_caps.clone(),
+            group_v2: Some(true),
+            groups_v2: Some(vec![seq]),
+            quorum_grant,
+        };
+        hello.validate()?;
+        self.local_group_v2 = hello.group_v2;
+        self.local_groups_v2 = hello.groups_v2;
+        self.local_quorum_grant = hello.quorum_grant;
+        Ok(self)
+    }
+
+    /// Binds the group ID and endpoint modes enforced on `0x0B`, `0x0E`, and `0x0F`.
+    pub fn set_group_session_binding(
+        &mut self,
+        group_id: Option<String>,
+        local_mode: Option<GroupMemberMode>,
+        peer_mode: Option<GroupMemberMode>,
+    ) {
+        self.group_v2
+            .set_group_session_binding(group_id, local_mode, peer_mode);
+    }
+
+    /// Overrides whether groups-v2 framing is considered negotiated on this session.
+    pub fn set_group_v2_supported(&mut self, supported: bool) {
+        self.group_v2.set_group_v2_supported(supported);
+    }
+
+    /// Reports whether groups-v2 framing is negotiated on this session.
+    #[must_use]
+    pub const fn supports_group_v2(&self) -> bool {
+        self.group_v2.supports_group_v2()
+    }
+
+    /// Returns `None` on initiators (only responders receive peer `SessionHello`).
+    #[must_use]
+    pub const fn peer_group_v2(&self) -> Option<bool> {
+        None
+    }
+
+    /// Returns `None` on initiators (only responders receive peer `SessionHello`).
+    #[must_use]
+    pub const fn peer_groups_v2(&self) -> Option<&[GroupSeqV2]> {
+        None
+    }
+
+    /// Returns `None` on initiators (only responders receive peer `SessionHello`).
+    #[must_use]
+    pub const fn peer_quorum_grant(&self) -> Option<&QuorumGrant> {
+        None
+    }
+
+    /// Closes the session with [`CoreError::GroupBundleTimeout`] if an incomplete `0x0E` bundle expired.
+    pub fn check_bundle_timeout(&mut self, now_ms: u64) -> Result<(), CoreError> {
+        if let Err(err) = self.group_v2.check_timeout(now_ms) {
+            self.phase = V2InitPhase::Closed;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Chunks and seals a `0x0E GROUP_BUNDLE` inside `0x09 PADDED`, pre-validating before sealing chunk 0.
+    pub fn seal_group_bundle(
+        &mut self,
+        kind: GroupBundleKind,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> Result<Vec<V2SessionAction>, CoreError> {
+        if self.remote_refusal.is_some() && matches!(self.phase, V2InitPhase::Closed) {
+            return Err(self.closed_error());
+        }
+        let V2InitPhase::Transport(ref mut sealed) = self.phase else {
+            return Err(CoreError::NotReady("v2 session not established"));
+        };
+        if !sealed.padding.is_enabled() {
+            return Err(CoreError::UnknownInnerFrameType(
+                InnerFrameType::GroupBundle as u8,
+            ));
+        }
+        let max_bucket = sealed.padding.buckets().last().copied();
+        let chunks = self
+            .group_v2
+            .prepare_send_bundle(kind, payload, max_bucket, now_ms)?;
+        for chunk in &chunks {
+            sealed.prepare_inner_plaintext(InnerFrameType::GroupBundle, chunk)?;
+        }
+        let mut actions = Vec::new();
+        for chunk in &chunks {
+            match seal_transport_action(sealed, InnerFrameType::GroupBundle, chunk, now_ms) {
+                Ok(mut chunk_actions) => actions.append(&mut chunk_actions),
+                Err(err) => {
+                    if !actions.is_empty() {
+                        self.phase = V2InitPhase::Closed;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        self.group_v2.commit_send_bundle(kind, now_ms);
+        Ok(actions)
+    }
+
+    /// Seals a 60-byte `0x0F GROUP_EDGE_BOOTSTRAP` frame inside `0x09 PADDED`.
+    pub fn seal_group_edge_bootstrap(
+        &mut self,
+        frame: &GroupEdgeBootstrapFrame,
+        now_ms: u64,
+    ) -> Result<Vec<V2SessionAction>, CoreError> {
+        if self.remote_refusal.is_some() && matches!(self.phase, V2InitPhase::Closed) {
+            return Err(self.closed_error());
+        }
+        let V2InitPhase::Transport(ref mut sealed) = self.phase else {
+            return Err(CoreError::NotReady("v2 session not established"));
+        };
+        if !self.group_v2.supports_group_v2() {
+            return Err(CoreError::NotReady("peer did not negotiate group_v2"));
+        }
+        self.group_v2
+            .check_bound_edge_bootstrap_group(&frame.group_id)?;
+        if !sealed.padding.is_enabled() {
+            return Err(CoreError::UnknownInnerFrameType(
+                InnerFrameType::GroupEdgeBootstrap as u8,
+            ));
+        }
+        let encoded = encode_group_edge_bootstrap_frame(frame)?;
+        seal_transport_action(
+            sealed,
+            InnerFrameType::GroupEdgeBootstrap,
+            &encoded[..],
+            now_ms,
+        )
+    }
+
     /// Emits the 6-byte v2 preamble + `msg1` carrying the 56-byte timestamped rendezvous proof.
     pub fn start(&mut self, now_unix: u64) -> Result<Vec<V2SessionAction>, CoreError> {
         let prev = std::mem::replace(&mut self.phase, V2InitPhase::Closed);
         let V2InitPhase::Init(mut hs) = prev else {
             return Err(CoreError::NotReady("v2 initiator already started"));
         };
+        if !self.padding.is_enabled()
+            && (self.local_groups_v2.is_some() || self.local_quorum_grant.is_some())
+        {
+            return Err(CoreError::ProtocolViolation(
+                "groups_v2 requires padding enabled",
+            ));
+        }
         let preamble = Preamble::v2(Intent::Session, PREAMBLE_FLAG_NONE).encode();
         #[cfg(any(test, feature = "test-utils"))]
         let rendezvous_nonce = match self.fixed_rendezvous_nonce {
@@ -2570,6 +2767,16 @@ impl V2SessionInitiator {
         let mut wire = Vec::with_capacity(preamble.len() + frame.len());
         wire.extend_from_slice(&preamble);
         wire.extend_from_slice(&frame);
+        self.group_v2.set_group_v2_supported(
+            self.padding.is_enabled()
+                && (self.local_group_v2 == Some(true) || self.local_groups_v2.is_some()),
+        );
+        if self.group_v2.bound_group_id().is_none()
+            && let Some([entry]) = self.local_groups_v2.as_deref()
+        {
+            self.group_v2
+                .set_group_session_binding(Some(entry.group_id.clone()), None, None);
+        }
         self.phase = V2InitPhase::AwaitMsg2 {
             hs,
             rendezvous_nonce,
@@ -2686,6 +2893,10 @@ impl V2SessionInitiator {
                 if !self.padding.is_enabled() {
                     self.local_route_seq = None;
                     self.local_upgrade_caps.clear();
+                    self.local_group_v2 = None;
+                    self.local_groups_v2 = None;
+                    self.local_quorum_grant = None;
+                    self.group_v2.set_group_v2_supported(false);
                 }
                 let negotiated_upgrade: Vec<String> = self
                     .local_upgrade_caps
@@ -2703,7 +2914,15 @@ impl V2SessionInitiator {
                     groups: self.initial_groups.clone(),
                     route_seq: self.local_route_seq,
                     upgrade: negotiated_upgrade,
+                    group_v2: self.local_group_v2,
+                    groups_v2: self.local_groups_v2.clone(),
+                    quorum_grant: self.local_quorum_grant.clone(),
                 };
+                hello.validate()?;
+                self.group_v2.set_group_v2_supported(
+                    self.padding.is_enabled()
+                        && (hello.group_v2 == Some(true) || hello.groups_v2.is_some()),
+                );
                 let hello_bytes = Zeroizing::new(
                     serde_json::to_vec(&hello).map_err(|err| CoreError::Json(err.to_string()))?,
                 );
@@ -2752,99 +2971,111 @@ impl V2SessionInitiator {
     ) -> Result<(), CoreError> {
         match decoded {
             V2InnerFrame::DummyCover { .. } => {}
-            V2InnerFrame::Frame { kind, mut payload } => {
-                match kind {
-                    InnerFrameType::Data => {
-                        actions.push(V2SessionAction::AppData(std::mem::take(&mut *payload)));
-                    }
-                    InnerFrameType::Grant => {
-                        let grant: Grant = serde_json::from_slice(&payload)
-                            .map_err(|err| CoreError::Json(err.to_string()))?;
-                        let root_id = self.target_host_id.clone();
-                        let subject = self.local_device_id.clone();
-                        verify_grant_with_chain(
-                            &grant,
-                            &subject,
-                            &root_id,
-                            now_unix,
-                            roster.crl(&root_id),
-                            |issuer| roster.lookup_active_signing_key(issuer),
-                        )?;
-                        self.active_grant = Some(grant.clone());
-                        actions.push(V2SessionAction::GrantUpdated(grant));
-                    }
-                    InnerFrameType::Revocation => {
-                        let crl: RevocationList = serde_json::from_slice(&payload)
-                            .map_err(|err| CoreError::Json(err.to_string()))?;
-                        let root_id = self.target_host_id.clone();
-                        let root_pub = roster
-                            .lookup_active_signing_key(&root_id)
-                            .ok_or_else(|| CoreError::IncompletePin(root_id.clone()))?;
-                        let seq = crl.seq;
-                        roster.ingest_crl(crl, &root_id, &root_pub)?;
-                        actions.push(V2SessionAction::RevocationUpdated {
-                            issuer: root_id,
-                            seq,
-                        });
-                        self.verify_peer_and_active_grant(now_unix, roster)?;
-                    }
-                    InnerFrameType::GroupManifest => {
-                        let manifest = GroupManifest::from_wire_bytes(&payload)?;
-                        actions.push(V2SessionAction::GroupManifestReceived(Box::new(manifest)));
-                    }
-                    InnerFrameType::GroupRendezvous => {
-                        let frame = decode_group_rendezvous_frame(&payload)?;
-                        actions.push(V2SessionAction::GroupRendezvousReceived(frame));
-                    }
-                    InnerFrameType::Rekey => {
-                        self.verify_peer_and_active_grant(now_unix, roster)?;
-                        actions.push(V2SessionAction::Rekeyed {
-                            direction: RekeyDirection::Incoming,
-                        });
-                    }
-                    InnerFrameType::Ping => {
-                        let cookie: [u8; 8] = payload.as_slice().try_into().map_err(|_| {
-                            CoreError::InvalidInnerFramePayload("PING must be 8 bytes")
-                        })?;
-                        let V2InitPhase::Transport(ref mut sealed) = self.phase else {
-                            return Err(CoreError::NotReady("v2 session not established"));
-                        };
-                        let mut reply =
-                            seal_transport_action(sealed, InnerFrameType::Pong, &cookie, now_ms)?;
-                        actions.append(&mut reply);
-                    }
-                    InnerFrameType::Pong => {
-                        let cookie: [u8; 8] = payload.as_slice().try_into().map_err(|_| {
-                            CoreError::InvalidInnerFramePayload("PONG must be 8 bytes")
-                        })?;
-                        actions.push(V2SessionAction::PongReceived(u64::from_be_bytes(cookie)));
-                    }
-                    InnerFrameType::Close => {
-                        let code = u16::from_be_bytes([payload[0], payload[1]]);
-                        let reason = String::from_utf8(payload[2..].to_vec()).map_err(|_| {
-                            CoreError::InvalidInnerFramePayload("CLOSE reason must be UTF-8")
-                        })?;
-                        self.phase = V2InitPhase::Closed;
-                        if RefusalReason::from_close_code(code).is_some() {
-                            self.remote_refusal = Some(code);
-                        }
-                        actions.push(V2SessionAction::CloseTransport { code, reason });
-                    }
-                    InnerFrameType::RouteSet => receive_route_set(
-                        SessionRole::Initiator,
-                        self.local_route_seq.is_some(),
-                        &payload,
-                        &mut self.route_sets,
-                    )?,
-                    InnerFrameType::PathUpgrade => {
-                        let msg = self.upgrade_state.receive(&payload)?;
-                        actions.push(V2SessionAction::PathUpgradeReceived(msg));
-                    }
-                    InnerFrameType::Padding | InnerFrameType::Padded => {
-                        return Err(CoreError::UnknownInnerFrameType(kind as u8));
+            V2InnerFrame::Frame { kind, mut payload } => match kind {
+                InnerFrameType::Data => {
+                    actions.push(V2SessionAction::AppData(std::mem::take(&mut *payload)));
+                }
+                InnerFrameType::Grant => {
+                    let grant: Grant = serde_json::from_slice(&payload)
+                        .map_err(|err| CoreError::Json(err.to_string()))?;
+                    let root_id = self.target_host_id.clone();
+                    let subject = self.local_device_id.clone();
+                    verify_grant_with_chain(
+                        &grant,
+                        &subject,
+                        &root_id,
+                        now_unix,
+                        roster.crl(&root_id),
+                        |issuer| roster.lookup_active_signing_key(issuer),
+                    )?;
+                    self.active_grant = Some(grant.clone());
+                    actions.push(V2SessionAction::GrantUpdated(grant));
+                }
+                InnerFrameType::Revocation => {
+                    let crl: RevocationList = serde_json::from_slice(&payload)
+                        .map_err(|err| CoreError::Json(err.to_string()))?;
+                    let root_id = self.target_host_id.clone();
+                    let root_pub = roster
+                        .lookup_active_signing_key(&root_id)
+                        .ok_or_else(|| CoreError::IncompletePin(root_id.clone()))?;
+                    let seq = crl.seq;
+                    roster.ingest_crl(crl, &root_id, &root_pub)?;
+                    actions.push(V2SessionAction::RevocationUpdated {
+                        issuer: root_id,
+                        seq,
+                    });
+                    self.verify_peer_and_active_grant(now_unix, roster)?;
+                }
+                InnerFrameType::GroupManifest => {
+                    let manifest = GroupManifest::from_wire_bytes(&payload)?;
+                    actions.push(V2SessionAction::GroupManifestReceived(Box::new(manifest)));
+                }
+                InnerFrameType::GroupRendezvous => {
+                    let frame = decode_group_rendezvous_frame(&payload)?;
+                    self.group_v2
+                        .check_bound_rendezvous_group(&frame.group_id)?;
+                    actions.push(V2SessionAction::GroupRendezvousReceived(frame));
+                }
+                InnerFrameType::GroupBundle => {
+                    if let Some(artifact) = self.group_v2.receive_bundle_chunk(&payload, now_ms)? {
+                        actions.push(V2SessionAction::GroupBundleReceived(Box::new(artifact)));
                     }
                 }
-            }
+                InnerFrameType::GroupEdgeBootstrap => {
+                    if let Some(frame) = self.group_v2.receive_edge_bootstrap(&payload)? {
+                        actions.push(V2SessionAction::GroupEdgeBootstrapReceived(frame));
+                    }
+                }
+                InnerFrameType::Rekey => {
+                    self.verify_peer_and_active_grant(now_unix, roster)?;
+                    actions.push(V2SessionAction::Rekeyed {
+                        direction: RekeyDirection::Incoming,
+                    });
+                }
+                InnerFrameType::Ping => {
+                    let cookie: [u8; 8] = payload
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| CoreError::InvalidInnerFramePayload("PING must be 8 bytes"))?;
+                    let V2InitPhase::Transport(ref mut sealed) = self.phase else {
+                        return Err(CoreError::NotReady("v2 session not established"));
+                    };
+                    let mut reply =
+                        seal_transport_action(sealed, InnerFrameType::Pong, &cookie, now_ms)?;
+                    actions.append(&mut reply);
+                }
+                InnerFrameType::Pong => {
+                    let cookie: [u8; 8] = payload
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| CoreError::InvalidInnerFramePayload("PONG must be 8 bytes"))?;
+                    actions.push(V2SessionAction::PongReceived(u64::from_be_bytes(cookie)));
+                }
+                InnerFrameType::Close => {
+                    let code = u16::from_be_bytes([payload[0], payload[1]]);
+                    let reason = String::from_utf8(payload[2..].to_vec()).map_err(|_| {
+                        CoreError::InvalidInnerFramePayload("CLOSE reason must be UTF-8")
+                    })?;
+                    self.phase = V2InitPhase::Closed;
+                    if RefusalReason::from_close_code(code).is_some() {
+                        self.remote_refusal = Some(code);
+                    }
+                    actions.push(V2SessionAction::CloseTransport { code, reason });
+                }
+                InnerFrameType::RouteSet => receive_route_set(
+                    SessionRole::Initiator,
+                    self.local_route_seq.is_some(),
+                    &payload,
+                    &mut self.route_sets,
+                )?,
+                InnerFrameType::PathUpgrade => {
+                    let msg = self.upgrade_state.receive(&payload)?;
+                    actions.push(V2SessionAction::PathUpgradeReceived(msg));
+                }
+                InnerFrameType::Padding | InnerFrameType::Padded => {
+                    return Err(CoreError::UnknownInnerFrameType(kind as u8));
+                }
+            },
         }
         Ok(())
     }
@@ -3076,6 +3307,7 @@ impl V2SessionInitiator {
             self.phase = V2InitPhase::Closed;
             return Err(err);
         }
+        self.check_bundle_timeout(now_ms)?;
         let V2InitPhase::Transport(ref mut sealed) = self.phase else {
             return Ok(Vec::new());
         };
@@ -3174,6 +3406,10 @@ pub struct V2SessionResponder {
     local_upgrade_caps: Vec<String>,
     peer_upgrade_caps: Vec<String>,
     upgrade_state: PathUpgradeState,
+    peer_group_v2: Option<bool>,
+    peer_groups_v2: Option<Vec<GroupSeqV2>>,
+    peer_quorum_grant: Option<QuorumGrant>,
+    group_v2: GroupV2SessionState,
     refusal_mode: RefusalMode,
     #[cfg(any(test, feature = "test-utils"))]
     fixed_ephemeral: Option<[u8; 32]>,
@@ -3229,6 +3465,10 @@ impl V2SessionResponder {
             local_upgrade_caps: Vec::new(),
             peer_upgrade_caps: Vec::new(),
             upgrade_state: PathUpgradeState::new(false),
+            peer_group_v2: None,
+            peer_groups_v2: None,
+            peer_quorum_grant: None,
+            group_v2: GroupV2SessionState::new(false),
             refusal_mode,
             #[cfg(any(test, feature = "test-utils"))]
             fixed_ephemeral: None,
@@ -3358,6 +3598,121 @@ impl V2SessionResponder {
         };
         check_route_set_send(self.peer_route_seq, payload)?;
         seal_transport_action(sealed, InnerFrameType::RouteSet, payload, now_ms)
+    }
+
+    /// Binds the group ID and endpoint modes enforced on `0x0B`, `0x0E`, and `0x0F`.
+    pub fn set_group_session_binding(
+        &mut self,
+        group_id: Option<String>,
+        local_mode: Option<GroupMemberMode>,
+        peer_mode: Option<GroupMemberMode>,
+    ) {
+        self.group_v2
+            .set_group_session_binding(group_id, local_mode, peer_mode);
+    }
+
+    /// Overrides whether groups-v2 framing is considered negotiated on this session.
+    pub fn set_group_v2_supported(&mut self, supported: bool) {
+        self.group_v2.set_group_v2_supported(supported);
+    }
+
+    /// Reports whether groups-v2 framing is negotiated on this session.
+    #[must_use]
+    pub const fn supports_group_v2(&self) -> bool {
+        self.group_v2.supports_group_v2()
+    }
+
+    /// Returns the `group_v2` flag advertised by the initiator in `SessionHello`, if any.
+    #[must_use]
+    pub const fn peer_group_v2(&self) -> Option<bool> {
+        self.peer_group_v2
+    }
+
+    /// Returns the `groups_v2` state advertised by the initiator in `SessionHello`, if any.
+    #[must_use]
+    pub fn peer_groups_v2(&self) -> Option<&[GroupSeqV2]> {
+        self.peer_groups_v2.as_deref()
+    }
+
+    /// Returns the `quorum_grant` presented by the initiator in `SessionHello`, if any.
+    #[must_use]
+    pub const fn peer_quorum_grant(&self) -> Option<&QuorumGrant> {
+        self.peer_quorum_grant.as_ref()
+    }
+
+    /// Closes the session with [`CoreError::GroupBundleTimeout`] if an incomplete `0x0E` bundle expired.
+    pub fn check_bundle_timeout(&mut self, now_ms: u64) -> Result<(), CoreError> {
+        if let Err(err) = self.group_v2.check_timeout(now_ms) {
+            self.phase = V2RespPhase::Closed;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Chunks and seals a `0x0E GROUP_BUNDLE` inside `0x09 PADDED`, pre-validating before sealing chunk 0.
+    pub fn seal_group_bundle(
+        &mut self,
+        kind: GroupBundleKind,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> Result<Vec<V2SessionAction>, CoreError> {
+        let V2RespPhase::Transport(ref mut sealed) = self.phase else {
+            return Err(CoreError::NotReady("v2 session not established"));
+        };
+        if !sealed.padding.is_enabled() {
+            return Err(CoreError::UnknownInnerFrameType(
+                InnerFrameType::GroupBundle as u8,
+            ));
+        }
+        let max_bucket = sealed.padding.buckets().last().copied();
+        let chunks = self
+            .group_v2
+            .prepare_send_bundle(kind, payload, max_bucket, now_ms)?;
+        for chunk in &chunks {
+            sealed.prepare_inner_plaintext(InnerFrameType::GroupBundle, chunk)?;
+        }
+        let mut actions = Vec::new();
+        for chunk in &chunks {
+            match seal_transport_action(sealed, InnerFrameType::GroupBundle, chunk, now_ms) {
+                Ok(mut chunk_actions) => actions.append(&mut chunk_actions),
+                Err(err) => {
+                    if !actions.is_empty() {
+                        self.phase = V2RespPhase::Closed;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        self.group_v2.commit_send_bundle(kind, now_ms);
+        Ok(actions)
+    }
+
+    /// Seals a 60-byte `0x0F GROUP_EDGE_BOOTSTRAP` frame inside `0x09 PADDED`.
+    pub fn seal_group_edge_bootstrap(
+        &mut self,
+        frame: &GroupEdgeBootstrapFrame,
+        now_ms: u64,
+    ) -> Result<Vec<V2SessionAction>, CoreError> {
+        let V2RespPhase::Transport(ref mut sealed) = self.phase else {
+            return Err(CoreError::NotReady("v2 session not established"));
+        };
+        if !self.group_v2.supports_group_v2() {
+            return Err(CoreError::NotReady("peer did not negotiate group_v2"));
+        }
+        self.group_v2
+            .check_bound_edge_bootstrap_group(&frame.group_id)?;
+        if !sealed.padding.is_enabled() {
+            return Err(CoreError::UnknownInnerFrameType(
+                InnerFrameType::GroupEdgeBootstrap as u8,
+            ));
+        }
+        let encoded = encode_group_edge_bootstrap_frame(frame)?;
+        seal_transport_action(
+            sealed,
+            InnerFrameType::GroupEdgeBootstrap,
+            &encoded[..],
+            now_ms,
+        )
     }
 
     /// Returns the currently verified capability grant associated with this session, if any.
@@ -3668,6 +4023,15 @@ impl V2SessionResponder {
                         "unoffered upgrade capability in session hello",
                     ));
                 }
+                if !self.padding.is_enabled()
+                    && (hello.group_v2.is_some()
+                        || hello.groups_v2.is_some()
+                        || hello.quorum_grant.is_some())
+                {
+                    return Err(CoreError::ProtocolViolation(
+                        "groups_v2 requires padding enabled",
+                    ));
+                }
 
                 roster.prune_expired_refusal_notices(now_unix);
                 let silent = match roster.resolve_static(&peer_static) {
@@ -3765,6 +4129,22 @@ impl V2SessionResponder {
                 self.peer_route_seq = hello.route_seq;
                 self.peer_upgrade_caps = hello.upgrade.clone();
                 self.upgrade_state.set_negotiated(hello.upgrade);
+                self.group_v2.set_group_v2_supported(
+                    self.padding.is_enabled()
+                        && (hello.group_v2 == Some(true) || hello.groups_v2.is_some()),
+                );
+                self.peer_group_v2 = hello.group_v2;
+                self.peer_groups_v2 = hello.groups_v2;
+                self.peer_quorum_grant = hello.quorum_grant;
+                if self.group_v2.bound_group_id().is_none()
+                    && let Some([entry]) = self.peer_groups_v2.as_deref()
+                {
+                    self.group_v2.set_group_session_binding(
+                        Some(entry.group_id.clone()),
+                        None,
+                        None,
+                    );
+                }
                 self.peer_device_id = Some(canonical_peer_id.clone());
                 self.peer_static_pub = Some(peer_static);
                 self.phase = V2RespPhase::Transport(Box::new(sealed));
@@ -3799,97 +4179,109 @@ impl V2SessionResponder {
     ) -> Result<(), CoreError> {
         match decoded {
             V2InnerFrame::DummyCover { .. } => {}
-            V2InnerFrame::Frame { kind, mut payload } => {
-                match kind {
-                    InnerFrameType::Data => {
-                        actions.push(V2SessionAction::AppData(std::mem::take(&mut *payload)));
-                    }
-                    InnerFrameType::Grant => {
-                        let grant: Grant = serde_json::from_slice(&payload)
-                            .map_err(|err| CoreError::Json(err.to_string()))?;
-                        let root_id = self.local_host_id.clone();
-                        let subject = self
-                            .peer_device_id
-                            .as_deref()
-                            .ok_or(CoreError::NotReady("missing peer device_id"))?
-                            .to_string();
-                        verify_grant_with_chain(
-                            &grant,
-                            &subject,
-                            &root_id,
-                            now_unix,
-                            roster.crl(&root_id),
-                            |issuer| self.lookup_issuer_key(roster, issuer),
-                        )?;
-                        self.active_grant = Some(grant.clone());
-                        actions.push(V2SessionAction::GrantUpdated(grant));
-                    }
-                    InnerFrameType::Revocation => {
-                        let crl: RevocationList = serde_json::from_slice(&payload)
-                            .map_err(|err| CoreError::Json(err.to_string()))?;
-                        let root_id = self.local_host_id.clone();
-                        let root_pub = self.local_signing_pub.clone();
-                        let seq = crl.seq;
-                        roster.ingest_crl(crl, &root_id, &root_pub)?;
-                        actions.push(V2SessionAction::RevocationUpdated {
-                            issuer: root_id,
-                            seq,
-                        });
-                        self.verify_peer_and_active_grant(now_unix, roster)?;
-                    }
-                    InnerFrameType::GroupManifest => {
-                        let manifest = GroupManifest::from_wire_bytes(&payload)?;
-                        actions.push(V2SessionAction::GroupManifestReceived(Box::new(manifest)));
-                    }
-                    InnerFrameType::GroupRendezvous => {
-                        let frame = decode_group_rendezvous_frame(&payload)?;
-                        actions.push(V2SessionAction::GroupRendezvousReceived(frame));
-                    }
-                    InnerFrameType::Rekey => {
-                        self.verify_peer_and_active_grant(now_unix, roster)?;
-                        actions.push(V2SessionAction::Rekeyed {
-                            direction: RekeyDirection::Incoming,
-                        });
-                    }
-                    InnerFrameType::Ping => {
-                        let cookie: [u8; 8] = payload.as_slice().try_into().map_err(|_| {
-                            CoreError::InvalidInnerFramePayload("PING must be 8 bytes")
-                        })?;
-                        let V2RespPhase::Transport(ref mut sealed) = self.phase else {
-                            return Err(CoreError::NotReady("v2 session not established"));
-                        };
-                        let mut reply =
-                            seal_transport_action(sealed, InnerFrameType::Pong, &cookie, now_ms)?;
-                        actions.append(&mut reply);
-                    }
-                    InnerFrameType::Pong => {
-                        let cookie: [u8; 8] = payload.as_slice().try_into().map_err(|_| {
-                            CoreError::InvalidInnerFramePayload("PONG must be 8 bytes")
-                        })?;
-                        actions.push(V2SessionAction::PongReceived(u64::from_be_bytes(cookie)));
-                    }
-                    InnerFrameType::Close => {
-                        let code = u16::from_be_bytes([payload[0], payload[1]]);
-                        let reason = String::from_utf8(payload[2..].to_vec()).map_err(|_| {
-                            CoreError::InvalidInnerFramePayload("CLOSE reason must be UTF-8")
-                        })?;
-                        self.phase = V2RespPhase::Closed;
-                        actions.push(V2SessionAction::CloseTransport { code, reason });
-                    }
-                    InnerFrameType::RouteSet => {
-                        return Err(CoreError::InvalidInnerFramePayload(
-                            "route set from initiator",
-                        ));
-                    }
-                    InnerFrameType::PathUpgrade => {
-                        let msg = self.upgrade_state.receive(&payload)?;
-                        actions.push(V2SessionAction::PathUpgradeReceived(msg));
-                    }
-                    InnerFrameType::Padding | InnerFrameType::Padded => {
-                        return Err(CoreError::UnknownInnerFrameType(kind as u8));
+            V2InnerFrame::Frame { kind, mut payload } => match kind {
+                InnerFrameType::Data => {
+                    actions.push(V2SessionAction::AppData(std::mem::take(&mut *payload)));
+                }
+                InnerFrameType::Grant => {
+                    let grant: Grant = serde_json::from_slice(&payload)
+                        .map_err(|err| CoreError::Json(err.to_string()))?;
+                    let root_id = self.local_host_id.clone();
+                    let subject = self
+                        .peer_device_id
+                        .as_deref()
+                        .ok_or(CoreError::NotReady("missing peer device_id"))?
+                        .to_string();
+                    verify_grant_with_chain(
+                        &grant,
+                        &subject,
+                        &root_id,
+                        now_unix,
+                        roster.crl(&root_id),
+                        |issuer| self.lookup_issuer_key(roster, issuer),
+                    )?;
+                    self.active_grant = Some(grant.clone());
+                    actions.push(V2SessionAction::GrantUpdated(grant));
+                }
+                InnerFrameType::Revocation => {
+                    let crl: RevocationList = serde_json::from_slice(&payload)
+                        .map_err(|err| CoreError::Json(err.to_string()))?;
+                    let root_id = self.local_host_id.clone();
+                    let root_pub = self.local_signing_pub.clone();
+                    let seq = crl.seq;
+                    roster.ingest_crl(crl, &root_id, &root_pub)?;
+                    actions.push(V2SessionAction::RevocationUpdated {
+                        issuer: root_id,
+                        seq,
+                    });
+                    self.verify_peer_and_active_grant(now_unix, roster)?;
+                }
+                InnerFrameType::GroupManifest => {
+                    let manifest = GroupManifest::from_wire_bytes(&payload)?;
+                    actions.push(V2SessionAction::GroupManifestReceived(Box::new(manifest)));
+                }
+                InnerFrameType::GroupRendezvous => {
+                    let frame = decode_group_rendezvous_frame(&payload)?;
+                    self.group_v2
+                        .check_bound_rendezvous_group(&frame.group_id)?;
+                    actions.push(V2SessionAction::GroupRendezvousReceived(frame));
+                }
+                InnerFrameType::GroupBundle => {
+                    if let Some(artifact) = self.group_v2.receive_bundle_chunk(&payload, now_ms)? {
+                        actions.push(V2SessionAction::GroupBundleReceived(Box::new(artifact)));
                     }
                 }
-            }
+                InnerFrameType::GroupEdgeBootstrap => {
+                    if let Some(frame) = self.group_v2.receive_edge_bootstrap(&payload)? {
+                        actions.push(V2SessionAction::GroupEdgeBootstrapReceived(frame));
+                    }
+                }
+                InnerFrameType::Rekey => {
+                    self.verify_peer_and_active_grant(now_unix, roster)?;
+                    actions.push(V2SessionAction::Rekeyed {
+                        direction: RekeyDirection::Incoming,
+                    });
+                }
+                InnerFrameType::Ping => {
+                    let cookie: [u8; 8] = payload
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| CoreError::InvalidInnerFramePayload("PING must be 8 bytes"))?;
+                    let V2RespPhase::Transport(ref mut sealed) = self.phase else {
+                        return Err(CoreError::NotReady("v2 session not established"));
+                    };
+                    let mut reply =
+                        seal_transport_action(sealed, InnerFrameType::Pong, &cookie, now_ms)?;
+                    actions.append(&mut reply);
+                }
+                InnerFrameType::Pong => {
+                    let cookie: [u8; 8] = payload
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| CoreError::InvalidInnerFramePayload("PONG must be 8 bytes"))?;
+                    actions.push(V2SessionAction::PongReceived(u64::from_be_bytes(cookie)));
+                }
+                InnerFrameType::Close => {
+                    let code = u16::from_be_bytes([payload[0], payload[1]]);
+                    let reason = String::from_utf8(payload[2..].to_vec()).map_err(|_| {
+                        CoreError::InvalidInnerFramePayload("CLOSE reason must be UTF-8")
+                    })?;
+                    self.phase = V2RespPhase::Closed;
+                    actions.push(V2SessionAction::CloseTransport { code, reason });
+                }
+                InnerFrameType::RouteSet => {
+                    return Err(CoreError::InvalidInnerFramePayload(
+                        "route set from initiator",
+                    ));
+                }
+                InnerFrameType::PathUpgrade => {
+                    let msg = self.upgrade_state.receive(&payload)?;
+                    actions.push(V2SessionAction::PathUpgradeReceived(msg));
+                }
+                InnerFrameType::Padding | InnerFrameType::Padded => {
+                    return Err(CoreError::UnknownInnerFrameType(kind as u8));
+                }
+            },
         }
         Ok(())
     }
@@ -4145,6 +4537,7 @@ impl V2SessionResponder {
             self.phase = V2RespPhase::Closed;
             return Err(err);
         }
+        self.check_bundle_timeout(now_ms)?;
         let V2RespPhase::Transport(ref mut sealed) = self.phase else {
             return Ok(Vec::new());
         };

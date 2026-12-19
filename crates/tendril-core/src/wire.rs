@@ -8,6 +8,7 @@ use crate::grants::Grant;
 use crate::group::{
     GROUP_RENDEZVOUS_FRAME_LEN, GroupSeq, MAX_GROUP_MANIFEST_LEN, validate_group_seqs,
 };
+use crate::group_v2::{GroupSeqV2, QuorumGrant};
 use crate::identity::RotationRecord;
 use crate::pairing::MAX_ENROLLMENT_ROUTE_SET_B64_LEN;
 use crate::routes::MAX_ROUTE_SEQ;
@@ -248,7 +249,7 @@ pub enum InnerFrameType {
     Close = 0x07,
     /// Wire v2 pure cover traffic frame (`0x08`), zero-filled and silently discarded after AEAD decrypt.
     Padding = 0x08,
-    /// Wire v2 bucketed padded envelope (`0x09`) wrapping one `0x01..=0x07`, `0x0A` or `0x0B` inner frame.
+    /// Wire v2 bucketed padded envelope (`0x09`) wrapping one `0x01..=0x07` or `0x0A..=0x0F` inner frame.
     Padded = 0x09,
     /// Signed `GroupManifest` push or gossip (`0x0A`), compact JSON of at most 32768 bytes.
     GroupManifest = 0x0A,
@@ -258,6 +259,10 @@ pub enum InnerFrameType {
     RouteSet = 0x0C,
     /// In-band direct path upgrade signaling (`0x0D`); `0x09 PADDED`-only on Wire v2.
     PathUpgrade = 0x0D,
+    /// Chunked groups-v2 bundle transfer (`0x0E`); `0x09 PADDED`-only on Wire v2.
+    GroupBundle = 0x0E,
+    /// Groups-v2 edge bootstrap secret delivery (`0x0F`), 60 bytes; `0x09 PADDED`-only on Wire v2.
+    GroupEdgeBootstrap = 0x0F,
 }
 
 impl TryFrom<u8> for InnerFrameType {
@@ -278,6 +283,8 @@ impl TryFrom<u8> for InnerFrameType {
             0x0B => Ok(Self::GroupRendezvous),
             0x0C => Ok(Self::RouteSet),
             0x0D => Ok(Self::PathUpgrade),
+            0x0E => Ok(Self::GroupBundle),
+            0x0F => Ok(Self::GroupEdgeBootstrap),
             other => Err(CoreError::UnknownInnerFrameType(other)),
         }
     }
@@ -321,7 +328,9 @@ pub(crate) fn validate_inner_payload(
         InnerFrameType::Data
         | InnerFrameType::Grant
         | InnerFrameType::Revocation
-        | InnerFrameType::RouteSet => {
+        | InnerFrameType::RouteSet
+        | InnerFrameType::GroupBundle
+        | InnerFrameType::GroupEdgeBootstrap => {
             if payload.len() > MAX_APP_DATA_LEN {
                 return Err(CoreError::FrameTooLarge {
                     len: 1 + payload.len(),
@@ -429,32 +438,150 @@ pub struct HostHello {
 
 /// Encrypted `msg3` payload for `intent = session` (`initiator -> responder`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "SessionHelloRepr")]
 pub struct SessionHello {
     pub device_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<Grant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crl_seq: Option<u64>,
-    #[serde(
-        default,
-        skip_serializing_if = "groups_is_unset",
-        deserialize_with = "deserialize_groups"
-    )]
+    #[serde(default, skip_serializing_if = "groups_is_unset")]
     pub groups: Option<Vec<GroupSeq>>,
     /// Initiator opt-in to `0x0C ROUTE_SET`: the last host route sequence it applied (`0..=2^53-1`).
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_route_seq"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_seq: Option<u64>,
-    #[serde(
-        default,
-        skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "deserialize_upgrade_caps"
-    )]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub upgrade: Vec<String>,
+    /// Opt-in flag for groups-v2 frames (`true` only; omitted when unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_v2: Option<bool>,
+    /// Single advertised v2 group state (`len == 1` when present; omitted otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups_v2: Option<Vec<GroupSeqV2>>,
+    /// Quorum grant authenticating an un-membered edge peer on a bound v2 group dial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quorum_grant: Option<QuorumGrant>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionHelloRepr {
+    device_id: String,
+    #[serde(default)]
+    grant: Option<Grant>,
+    #[serde(default)]
+    crl_seq: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_groups")]
+    groups: Option<Vec<GroupSeq>>,
+    #[serde(default, deserialize_with = "deserialize_route_seq")]
+    route_seq: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_upgrade_caps")]
+    upgrade: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_group_v2_flag")]
+    group_v2: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_groups_v2")]
+    groups_v2: Option<Vec<GroupSeqV2>>,
+    #[serde(default, deserialize_with = "crate::group::deserialize_some")]
+    quorum_grant: Option<QuorumGrant>,
+}
+
+impl TryFrom<SessionHelloRepr> for SessionHello {
+    type Error = CoreError;
+
+    fn try_from(repr: SessionHelloRepr) -> Result<Self, Self::Error> {
+        let hello = Self {
+            device_id: repr.device_id,
+            grant: repr.grant,
+            crl_seq: repr.crl_seq,
+            groups: repr.groups,
+            route_seq: repr.route_seq,
+            upgrade: repr.upgrade,
+            group_v2: repr.group_v2,
+            groups_v2: repr.groups_v2,
+            quorum_grant: repr.quorum_grant,
+        };
+        hello.validate()?;
+        Ok(hello)
+    }
+}
+
+impl SessionHello {
+    /// Enforces `spec/groups-v2.md` Section 7.1 field and cross-field rules on `SessionHello`.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.group_v2 == Some(false) {
+            return Err(CoreError::InvalidInnerFramePayload(
+                "group_v2: false must be omitted",
+            ));
+        }
+        if let Some(ref groups_v2) = self.groups_v2 {
+            if groups_v2.len() != 1 {
+                return Err(CoreError::InvalidInnerFramePayload(
+                    "groups_v2 must contain exactly one entry",
+                ));
+            }
+            groups_v2[0].validate()?;
+            if self.group_v2 != Some(true) {
+                return Err(CoreError::InvalidInnerFramePayload(
+                    "groups_v2 requires group_v2: true",
+                ));
+            }
+            if self.grant.is_some() || self.groups.is_some() {
+                return Err(CoreError::InvalidInnerFramePayload(
+                    "groups_v2 cannot coexist with v1 grant or groups",
+                ));
+            }
+        }
+        if let Some(ref qg) = self.quorum_grant {
+            if self.group_v2 != Some(true) {
+                return Err(CoreError::InvalidInnerFramePayload(
+                    "quorum_grant requires group_v2: true",
+                ));
+            }
+            let matches_group = self
+                .groups_v2
+                .as_ref()
+                .is_some_and(|g| g.len() == 1 && g[0].group_id == qg.group_id);
+            if !matches_group {
+                return Err(CoreError::InvalidInnerFramePayload(
+                    "quorum_grant requires matching groups_v2 entry",
+                ));
+            }
+            if self.grant.is_some() || self.groups.is_some() {
+                return Err(CoreError::InvalidInnerFramePayload(
+                    "quorum_grant cannot coexist with v1 grant or groups",
+                ));
+            }
+            qg.to_wire_bytes()?;
+        }
+        Ok(())
+    }
+}
+
+fn deserialize_group_v2_flag<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<bool>::deserialize(deserializer)?
+        .ok_or_else(|| serde::de::Error::custom("null group_v2 must be omitted"))?;
+    if !val {
+        return Err(serde::de::Error::custom("group_v2: false must be omitted"));
+    }
+    Ok(Some(true))
+}
+
+fn deserialize_groups_v2<'de, D>(deserializer: D) -> Result<Option<Vec<GroupSeqV2>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let items = Option::<Vec<GroupSeqV2>>::deserialize(deserializer)?
+        .ok_or_else(|| serde::de::Error::custom("null groups_v2 must be omitted"))?;
+    if items.len() != 1 {
+        return Err(serde::de::Error::custom(
+            "groups_v2 must contain exactly one entry",
+        ));
+    }
+    items[0].validate().map_err(serde::de::Error::custom)?;
+    Ok(Some(items))
 }
 
 fn validate_single_upgrade_cap(cap: &str) -> Result<(), CoreError> {
@@ -1382,8 +1509,16 @@ mod tests {
             InnerFrameType::PathUpgrade
         );
         assert_eq!(
-            InnerFrameType::try_from(0x0E),
-            Err(CoreError::UnknownInnerFrameType(0x0E))
+            InnerFrameType::try_from(0x0E).unwrap(),
+            InnerFrameType::GroupBundle
+        );
+        assert_eq!(
+            InnerFrameType::try_from(0x0F).unwrap(),
+            InnerFrameType::GroupEdgeBootstrap
+        );
+        assert_eq!(
+            InnerFrameType::try_from(0x10),
+            Err(CoreError::UnknownInnerFrameType(0x10))
         );
         for len in [0usize, 1, 3_454, 5_004, MAX_APP_DATA_LEN] {
             let payload = vec![0xA5; len];
@@ -1410,6 +1545,9 @@ mod tests {
             groups: None,
             route_seq: None,
             upgrade: Vec::new(),
+            group_v2: None,
+            groups_v2: None,
+            quorum_grant: None,
         };
         let json = serde_json::to_string(&base).unwrap();
         assert!(!json.contains("route_seq"));

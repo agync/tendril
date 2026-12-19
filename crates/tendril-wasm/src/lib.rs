@@ -3252,6 +3252,8 @@ impl WasmSessionClient {
                 SessionAction::PathUpgradeReceived(msg) => {
                     events.push(path_upgrade_event_json(&msg)?);
                 }
+                SessionAction::GroupBundleReceived(_)
+                | SessionAction::GroupEdgeBootstrapReceived(_) => {}
                 SessionAction::CloseTransport { code, reason } => {
                     events.push(closed_event_json(code, &reason));
                 }
@@ -4365,6 +4367,8 @@ impl WasmV2SessionInitiator {
             V2SessionAction::PathUpgradeReceived(msg) => {
                 self.pending_events.push(path_upgrade_event_json(&msg)?);
             }
+            V2SessionAction::GroupBundleReceived(_)
+            | V2SessionAction::GroupEdgeBootstrapReceived(_) => {}
             V2SessionAction::CloseTransport { code, reason } => {
                 self.pending_events.push(closed_event_json(code, &reason));
             }

@@ -1329,6 +1329,9 @@ fn session_hello_groups_field_rules() {
         groups: None,
         route_seq: None,
         upgrade: Vec::new(),
+        group_v2: None,
+        groups_v2: None,
+        quorum_grant: None,
     };
     let json = serde_json::to_string(&base).unwrap();
     assert!(!json.contains("groups"));
@@ -1396,8 +1399,16 @@ fn inner_frame_codec_enforces_size_bounds() {
         InnerFrameType::PathUpgrade
     );
     assert_eq!(
-        InnerFrameType::try_from(0x0E),
-        Err(CoreError::UnknownInnerFrameType(0x0E))
+        InnerFrameType::try_from(0x0E).unwrap(),
+        InnerFrameType::GroupBundle
+    );
+    assert_eq!(
+        InnerFrameType::try_from(0x0F).unwrap(),
+        InnerFrameType::GroupEdgeBootstrap
+    );
+    assert_eq!(
+        InnerFrameType::try_from(0x10),
+        Err(CoreError::UnknownInnerFrameType(0x10))
     );
 
     let ok = vec![b'{'; MAX_GROUP_MANIFEST_LEN];

@@ -441,6 +441,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ]),
         route_seq: None,
         upgrade: Vec::new(),
+        group_v2: None,
+        groups_v2: None,
+        quorum_grant: None,
     };
 
     let admin_unsigned = grant.unsigned();
