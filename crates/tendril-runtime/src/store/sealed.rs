@@ -1062,4 +1062,464 @@ mod tests {
         assert!(persisted);
         assert!(!StateStore::sealed_state_exists(&empty_dir).unwrap());
     }
+
+    fn v2_member(
+        id: &EndpointIdentity,
+        mode: tendril_core::group_v2::GroupMemberMode,
+        gid: &str,
+    ) -> tendril_core::group_v2::GroupMemberV2 {
+        tendril_core::group_v2::GroupMemberV2::new(
+            id.static_key().public_bytes(),
+            "m",
+            mode,
+            id.signing_key().public_key(),
+            Vec::new(),
+            vec![format!("group.recv:{gid}"), format!("group.send:{gid}")],
+        )
+    }
+
+    fn v2_unsigned_with_group(
+        root: &EndpointIdentity,
+        salt: [u8; 16],
+        rv_key: [u8; 32],
+        seq: u64,
+        members_for_gid: impl FnOnce(&str) -> Vec<tendril_core::group_v2::GroupMemberV2>,
+    ) -> (
+        [u8; 32],
+        [u8; 32],
+        tendril_core::group_v2::GroupManifestV2Unsigned,
+    ) {
+        use std::collections::BTreeMap;
+        use tendril_core::crypto::b64url_encode;
+        use tendril_core::group_v2::{
+            GenesisAnchor, GenesisRoot, GroupManifestV2Unsigned, GroupRootV2, SIG_SCHEME_HYBRID_V1,
+            derive_edge_bootstrap, derive_genesis_hash, edge_bootstrap_hash_b64url,
+            group_id_from_genesis_hash, rendezvous_key_hash_b64url,
+        };
+
+        let root_id = root.device_id();
+        let root_pub = root.signing_key().public_key();
+        let anchor = GenesisAnchor {
+            v: 2,
+            salt: b64url_encode(&salt),
+            threshold: 1,
+            initial_roots: vec![GenesisRoot {
+                device_id: root_id.clone(),
+                signing_pub_hash: b64url_encode(&root_pub.sha256_hash()),
+                votes: 1,
+            }],
+            recovery_commitment: None,
+        };
+        let genesis_hash = derive_genesis_hash(&anchor).unwrap();
+        let group_id = group_id_from_genesis_hash(&genesis_hash);
+        let edge_key = *derive_edge_bootstrap(&rv_key, &genesis_hash, &group_id).unwrap();
+        let unsigned = GroupManifestV2Unsigned {
+            v: 2,
+            group_id: group_id.clone(),
+            genesis_hash: b64url_encode(&genesis_hash),
+            name: "sealed-v2".to_owned(),
+            seq,
+            root_epoch: 1,
+            rv_seq: 1,
+            min_wire_version: 2,
+            ts: "2026-11-25T00:00:00Z".to_owned(),
+            expires_at: "2026-12-25T00:00:00Z".to_owned(),
+            sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+            threshold: 1,
+            roots: vec![GroupRootV2 {
+                device_id: root_id.clone(),
+                votes: 1,
+            }],
+            genesis: (seq == 1).then_some(anchor),
+            prev_epoch_hash: None,
+            root_signing_pubs: (seq == 1)
+                .then(|| BTreeMap::from([(root_id, root_pub.to_b64url())])),
+            recovery_commitment: None,
+            recovery: None,
+            rendezvous_key_hash: Some(rendezvous_key_hash_b64url(&group_id, &rv_key).unwrap()),
+            edge_bootstrap_hash: Some(edge_bootstrap_hash_b64url(&group_id, &edge_key).unwrap()),
+            members: members_for_gid(&group_id),
+            revoked_members: Vec::new(),
+        };
+        (genesis_hash, edge_key, unsigned)
+    }
+
+    #[test]
+    fn sealed_store_v2_custody_hides_secrets_and_survives_rekey_crashes() {
+        use tendril_core::crypto::b64url_encode;
+        use tendril_core::group_v2::{
+            EpochBatch, GroupMemberMode, QuorumGrantUnsigned, QuorumRevocationListUnsigned,
+            V2EdgeSecrets, assemble_quorum_crl, assemble_quorum_grant, assemble_quorum_manifest,
+            group_id_from_genesis_hash, sign_manifest_share_deterministic,
+            sign_quorum_crl_deterministic, sign_quorum_grant_deterministic,
+        };
+
+        let now = 1_795_564_800u64;
+        let (_tmp, dir) = state_dir();
+        let me = ident(11);
+        let new_id = ident(12);
+        let wrong_id = ident(19);
+        let remote_root = ident(13);
+        let sibling = ident(14);
+        let revoked_peer = ident(15);
+
+        let rv_key_hub = [0xA1u8; 32];
+        let rv_key_edge = [0xB2u8; 32];
+        let rv_key_promoted = [0xC3u8; 32];
+        let pairwise = V2PeerSecrets::new([0xD4u8; 32], [0xD5u8; 32]);
+
+        // Group 1 (hub): me is Root, holds 0x0B, inline pairwise, active CRL, and R12 signing guard.
+        let (hub_gh, _hub_edge, hub_u1) =
+            v2_unsigned_with_group(&me, [0x11; 16], rv_key_hub, 1, |gid| {
+                vec![
+                    v2_member(&me, GroupMemberMode::Root, gid),
+                    v2_member(&sibling, GroupMemberMode::Spoke, gid),
+                ]
+            });
+        let hub_gid = group_id_from_genesis_hash(&hub_gh);
+        let hub_share =
+            sign_manifest_share_deterministic(&hub_u1, &me.device_id(), me.signing_key()).unwrap();
+        let hub_m1 = assemble_quorum_manifest(hub_u1.clone(), vec![hub_share]).unwrap();
+        let hub_crl_unsigned = QuorumRevocationListUnsigned {
+            v: 2,
+            group_id: hub_gid.clone(),
+            genesis_hash: b64url_encode(&hub_gh),
+            root_epoch: 1,
+            seq: 1,
+            revoked_devices: vec![revoked_peer.device_id()],
+            revoked_nonces: vec![b64url_encode(&[0x55; 16])],
+            ts: "2026-11-25T00:00:00Z".to_owned(),
+        };
+        let hub_crl_sig =
+            sign_quorum_crl_deterministic(&hub_crl_unsigned, &me.device_id(), me.signing_key())
+                .unwrap();
+        let hub_crl = assemble_quorum_crl(hub_crl_unsigned, vec![hub_crl_sig]).unwrap();
+
+        // Group 2 (edge): me holds QuorumGrant + 0x0F (not outbound-only).
+        let (edge_gh, edge_key_e, edge_u1) =
+            v2_unsigned_with_group(&remote_root, [0x22; 16], rv_key_edge, 1, |gid| {
+                vec![v2_member(&remote_root, GroupMemberMode::Root, gid)]
+            });
+        let edge_gid = group_id_from_genesis_hash(&edge_gh);
+        let edge_m1 = assemble_quorum_manifest(
+            edge_u1.clone(),
+            vec![
+                sign_manifest_share_deterministic(
+                    &edge_u1,
+                    &remote_root.device_id(),
+                    remote_root.signing_key(),
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let grant_u = QuorumGrantUnsigned {
+            v: 2,
+            group_id: edge_gid.clone(),
+            genesis_hash: b64url_encode(&edge_gh),
+            root_epoch: 1,
+            subject: me.device_id(),
+            mode: GroupMemberMode::Spoke,
+            subject_static_pub: b64url_encode(me.static_key().public_bytes()),
+            caps: vec![format!("group.recv:{edge_gid}")],
+            not_before: "2026-11-25T00:00:00Z".to_owned(),
+            not_after: "2026-12-20T00:00:00Z".to_owned(),
+            nonce: b64url_encode(&[0x66; 16]),
+        };
+        let grant = assemble_quorum_grant(
+            grant_u.clone(),
+            vec![
+                sign_quorum_grant_deterministic(
+                    &grant_u,
+                    &remote_root.device_id(),
+                    remote_root.signing_key(),
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+
+        // Group 3 (promoted): me starts as Spoke with 0x0F, then promotes to Mesh (same rv_seq).
+        let (prom_gh, prom_edge_key, prom_u1) =
+            v2_unsigned_with_group(&remote_root, [0x33; 16], rv_key_promoted, 1, |gid| {
+                vec![
+                    v2_member(&remote_root, GroupMemberMode::Root, gid),
+                    v2_member(&me, GroupMemberMode::Spoke, gid),
+                ]
+            });
+        let prom_gid = group_id_from_genesis_hash(&prom_gh);
+        let prom_m1 = assemble_quorum_manifest(
+            prom_u1.clone(),
+            vec![
+                sign_manifest_share_deterministic(
+                    &prom_u1,
+                    &remote_root.device_id(),
+                    remote_root.signing_key(),
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let mut prom_u2 = prom_u1.clone();
+        prom_u2.seq = 2;
+        prom_u2.genesis = None;
+        prom_u2.root_signing_pubs = None;
+        prom_u2
+            .members
+            .iter_mut()
+            .find(|m| m.device_id == me.device_id())
+            .unwrap()
+            .mode = GroupMemberMode::Mesh;
+        let prom_m2 = assemble_quorum_manifest(
+            prom_u2.clone(),
+            vec![
+                sign_manifest_share_deterministic(
+                    &prom_u2,
+                    &remote_root.device_id(),
+                    remote_root.signing_key(),
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+
+        // Separate reserved pin (not yet onboarded) to confirm pinned_genesis_hashes persists.
+        let (reserved_gh, _reserved_edge, _reserved_u) =
+            v2_unsigned_with_group(&remote_root, [0x44; 16], [0xE4; 32], 1, |_| Vec::new());
+        let reserved_gid = group_id_from_genesis_hash(&reserved_gh);
+
+        let mut hub_u2 = hub_u1.clone();
+        hub_u2.seq = 2;
+        hub_u2.genesis = None;
+        hub_u2.root_signing_pubs = None;
+        hub_u2.name = "sealed-v2-seq2".to_owned();
+
+        let store = StateStore::open_sealed(&dir, &me).unwrap();
+        store.update_roster(|r| pin(r, &sibling)).unwrap();
+        store
+            .prepare_and_sign_manifest_v2(&hub_u1, &me, &[], now)
+            .unwrap();
+        store
+            .update_group_book(|book| {
+                // Hub group
+                book.register_pinned_genesis_hash(hub_gh, None)?;
+                book.ingest_group_manifest_v2(
+                    &hub_m1,
+                    &me.device_id(),
+                    me.static_key().public_bytes(),
+                    now,
+                    None,
+                    None,
+                )?;
+                book.install_secrets_v2(
+                    &hub_gid,
+                    &me.device_id(),
+                    &me.device_id(),
+                    me.static_key().public_bytes(),
+                    V2GroupSecrets::new(rv_key_hub, 1),
+                    now,
+                )?;
+                book.set_pairwise_secrets_v2(&hub_gid, &sibling.device_id(), pairwise.clone())?;
+                book.ingest_quorum_crl(&hub_crl, &me.device_id(), now)?;
+
+                // Edge group with QuorumGrant + 0x0F
+                book.register_pinned_genesis_hash(edge_gh, None)?;
+                let batch = EpochBatch {
+                    v: 2,
+                    group_id: edge_gid.clone(),
+                    epoch_manifests: Vec::new(),
+                    checkpoint_signing_pubs: None,
+                    tip: Some(edge_m1.clone()),
+                    quorum_grant: Some(grant.clone()),
+                };
+                book.ingest_epoch_batch(
+                    1,
+                    &batch,
+                    &me.device_id(),
+                    me.static_key().public_bytes(),
+                    now,
+                    None,
+                    None,
+                    None,
+                )?;
+                book.install_edge_secrets_v2(
+                    &edge_gid,
+                    &remote_root.device_id(),
+                    &me.device_id(),
+                    me.static_key().public_bytes(),
+                    V2EdgeSecrets::new(edge_key_e, 1),
+                    now,
+                )?;
+
+                // Promoted group with 0x0F marked outbound-only
+                book.register_pinned_genesis_hash(prom_gh, None)?;
+                book.ingest_group_manifest_v2(
+                    &prom_m1,
+                    &me.device_id(),
+                    me.static_key().public_bytes(),
+                    now,
+                    None,
+                    None,
+                )?;
+                book.install_edge_secrets_v2(
+                    &prom_gid,
+                    &remote_root.device_id(),
+                    &me.device_id(),
+                    me.static_key().public_bytes(),
+                    V2EdgeSecrets::new(prom_edge_key, 1),
+                    now,
+                )?;
+                let out = book.ingest_group_manifest_v2(
+                    &prom_m2,
+                    &me.device_id(),
+                    me.static_key().public_bytes(),
+                    now,
+                    None,
+                    None,
+                )?;
+                assert!(out.promoted_to_hub);
+
+                // Standalone pinned genesis reservation
+                book.register_pinned_genesis_hash(reserved_gh, None)?;
+                Ok(())
+            })
+            .unwrap();
+        // Record an uncommitted seq=2 guard so R12 equivocation is checked directly after reload.
+        store
+            .prepare_and_sign_manifest_v2(&hub_u2, &me, &[], now)
+            .unwrap();
+
+        // Sealed file on disk hides plaintext group ids, genesis hashes, 0x0B, and 0x0F bytes.
+        let raw = fs::read(dir.join("rt-groups.sealed")).unwrap();
+        let forbidden: Vec<Vec<u8>> = vec![
+            hub_gid.as_bytes().to_vec(),
+            edge_gid.as_bytes().to_vec(),
+            prom_gid.as_bytes().to_vec(),
+            reserved_gid.as_bytes().to_vec(),
+            hub_gh.to_vec(),
+            b64url_encode(&hub_gh).into_bytes(),
+            rv_key_hub.to_vec(),
+            b64url_encode(&rv_key_hub).into_bytes(),
+            edge_key_e.to_vec(),
+            b64url_encode(&edge_key_e).into_bytes(),
+            prom_edge_key.to_vec(),
+            b64url_encode(&prom_edge_key).into_bytes(),
+        ];
+        for needle in forbidden {
+            assert!(
+                !raw.windows(needle.len()).any(|w| w == needle.as_slice()),
+                "ciphertext leaked plaintext bytes of length {}",
+                needle.len()
+            );
+        }
+
+        // Wrong identity fails closed.
+        storage_err(StateStore::open_sealed(&dir, &wrong_id), "cannot be opened");
+
+        let verify_book = |s: &StateStore| {
+            let book = s.load_group_book().unwrap();
+            assert_eq!(
+                book.secrets_v2(&hub_gid),
+                Some(&V2GroupSecrets::new(rv_key_hub, 1))
+            );
+            assert_eq!(
+                book.pairwise_secrets_v2(&hub_gid, &sibling.device_id()),
+                Some(&pairwise)
+            );
+            assert_eq!(book.active_crl_v2(&hub_gid), Some(&hub_crl));
+
+            assert_eq!(
+                book.edge_secrets_v2(&edge_gid),
+                Some(&V2EdgeSecrets::new(edge_key_e, 1))
+            );
+            assert!(!book.edge_secrets_outbound_only(&edge_gid));
+            assert_eq!(book.local_grant_v2(&edge_gid), Some(&grant));
+            let vg = book
+                .verified_local_grant_v2(&edge_gid)
+                .expect("verified_local_grant must be recomputed on reload");
+            assert!(vg.verified_signers().contains(&remote_root.device_id()));
+
+            assert_eq!(
+                book.edge_secrets_v2(&prom_gid),
+                Some(&V2EdgeSecrets::new(prom_edge_key, 1))
+            );
+            assert!(book.edge_secrets_outbound_only(&prom_gid));
+
+            // Confirm pinned_genesis_hashes survived reload by checking serialization and
+            // rejecting a colliding genesis_hash for reserved_gid.
+            let json = serde_json::to_value(&book).unwrap();
+            assert!(
+                json["pinned_genesis_hashes"].get(&reserved_gid).is_some(),
+                "reserved pin missing"
+            );
+            let mut book_clone = book.clone();
+            let mut colliding_u = hub_u1.clone();
+            colliding_u.group_id = reserved_gid.clone();
+            let colliding_m = assemble_quorum_manifest(
+                colliding_u.clone(),
+                vec![
+                    sign_manifest_share_deterministic(
+                        &colliding_u,
+                        &me.device_id(),
+                        me.signing_key(),
+                    )
+                    .unwrap(),
+                ],
+            )
+            .unwrap();
+            assert!(matches!(
+                book_clone.ingest_group_manifest_v2(
+                    &colliding_m,
+                    &me.device_id(),
+                    me.static_key().public_bytes(),
+                    now,
+                    None,
+                    None,
+                ),
+                Err(CoreError::GroupUnauthorized(ref msg)) if msg.contains("pinned_genesis_hashes")
+            ));
+
+            // Confirm R12 signing_guards_v2 survived reload by rejecting conflicting seq 2.
+            let mut conflicting = hub_u2.clone();
+            conflicting.name = "equivocate".to_owned();
+            assert!(matches!(
+                s.validate_manifest_proposal_v2(&conflicting, &me.device_id(), &[], now),
+                Err(RuntimeError::Core(CoreError::GroupEquivocation(_)))
+            ));
+        };
+
+        verify_book(&StateStore::open_sealed(&dir, &me).unwrap());
+
+        // Mid-rekey crash at RekeyApplyGroups recovers cleanly under new_id.
+        reset_faults();
+        fault::FAIL_AT.with(|f| f.set(Some(fault::Step::RekeyApplyGroups)));
+        storage_err(
+            store.rekey_sealed_with(&new_id, || Ok(())),
+            "injected fault",
+        );
+        reset_faults();
+        assert!(dir.join("rt-rekey.sealed").exists());
+        assert!(StateStore::open_sealed(&dir, &me).is_err());
+        assert!(dir.join("rt-rekey.sealed").exists());
+        assert!(StateStore::open_sealed(&dir, &wrong_id).is_err());
+        assert!(dir.join("rt-rekey.sealed").exists());
+        let recovered = StateStore::open_sealed(&dir, &new_id).unwrap();
+        assert!(!dir.join("rt-rekey.sealed").exists());
+        verify_book(&recovered);
+
+        // Second rekey crashing at RekeyRemoveJournal recovers idempotently under final_id.
+        let final_id = ident(16);
+        reset_faults();
+        fault::FAIL_AT.with(|f| f.set(Some(fault::Step::RekeyRemoveJournal)));
+        storage_err(
+            recovered.rekey_sealed_with(&final_id, || Ok(())),
+            "injected fault",
+        );
+        reset_faults();
+        assert!(dir.join("rt-rekey.sealed").exists());
+        let final_store = StateStore::open_sealed(&dir, &final_id).unwrap();
+        assert!(!dir.join("rt-rekey.sealed").exists());
+        verify_book(&final_store);
+        storage_err(StateStore::open_sealed(&dir, &new_id), "cannot be opened");
+    }
 }

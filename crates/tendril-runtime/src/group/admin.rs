@@ -5,16 +5,27 @@
 //! [`StateStore::update_group_book`] transaction. All signing and verification stays in
 //! `tendril-core`; this module only checks roster and root authority, then persists the result.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
-use tendril_core::crypto::device_id;
+use tendril_core::crypto::{b64url_encode, device_id, random_bytes};
 use tendril_core::error::CoreError;
 use tendril_core::group::{
     GroupBook, GroupBuildParams, GroupIngestOutcome, GroupManifest, GroupMember, GroupSigner,
-    V2GroupSecrets, add_member, create_group, group_id_from_root, remove_member,
-    resolve_group_peer,
+    MAX_ENDPOINT_HINT_LEN, MAX_GROUP_NAME_CHARS, MAX_MEMBER_ENDPOINTS, V2GroupSecrets, add_member,
+    create_group, group_id_from_root, remove_member, resolve_group_peer,
+};
+use tendril_core::group_v2::{
+    EdgeGrantSender, EpochBatch, EpochBatchOutcome, EvictedSquatV2, GROUP_V2_VERSION,
+    GenesisAnchor, GenesisRoot, GrantIngestOutcome, GroupManifestV2, GroupManifestV2Unsigned,
+    GroupMemberMode, GroupMemberV2, GroupRootV2, GroupV2IngestOutcome,
+    MAX_MANIFEST_V2_VALIDITY_SECS, ProposalValidation, QuorumGrant, QuorumRevocationList,
+    QuorumSignature, SIG_SCHEME_HYBRID_V1, V2EdgeSecrets, VerifiedQuorumCrl,
+    assemble_quorum_manifest, derive_edge_bootstrap, derive_genesis_hash,
+    edge_bootstrap_hash_b64url, group_id_from_genesis_hash, rendezvous_key_hash_b64url,
 };
 use tendril_core::identity::EndpointIdentity;
+use tendril_core::pairing::is_valid_pairing_endpoint_hint;
 
 use super::{
     check_group_capacity, current_unix_secs, ingest_pushed_manifest, require_group_identity,
@@ -24,6 +35,222 @@ use crate::error::RuntimeError;
 use crate::store::StateStore;
 
 const ROOT_MEMBER_NAME: &str = "root";
+const MAX_RFC3339_UNIX_SECS: u64 = 253_402_300_799;
+
+/// Formats post-1970 Unix seconds as `YYYY-MM-DDTHH:MM:SSZ`.
+#[must_use]
+pub fn format_rfc3339_utc(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let sod = unix_secs % 86_400;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        sod / 3600,
+        (sod % 3600) / 60,
+        sod % 60
+    )
+}
+
+/// Result returned by [`group_v2_init_single`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupV2InitResult {
+    pub group_id: String,
+    pub genesis_hash: [u8; 32],
+    pub manifest: GroupManifestV2,
+    pub manifest_wire_bytes: Vec<u8>,
+}
+
+fn validate_group_name(name: &str) -> Result<(), CoreError> {
+    let chars = name.chars().count();
+    if chars == 0 || chars > MAX_GROUP_NAME_CHARS || name.chars().any(char::is_control) {
+        return Err(CoreError::InvalidGroupManifest(
+            "group name must be 1..=64 printable chars".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_member_endpoints(endpoints: &[String]) -> Result<(), CoreError> {
+    if endpoints.len() > MAX_MEMBER_ENDPOINTS {
+        return Err(CoreError::InvalidGroupManifest(
+            "too many member endpoints".to_owned(),
+        ));
+    }
+    for ep in endpoints {
+        if ep.len() > MAX_ENDPOINT_HINT_LEN
+            || ep.starts_with("local:")
+            || ep.starts_with("unix://")
+            || !is_valid_pairing_endpoint_hint(ep)
+        {
+            return Err(CoreError::InvalidGroupManifest(
+                "invalid member endpoint hint".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn commit_group_v2_init_single(
+    store: &StateStore,
+    genesis_hash: [u8; 32],
+    manifest: &GroupManifestV2,
+    local_id: &str,
+    local_static: &[u8; 32],
+    rv_secrets: Option<V2GroupSecrets>,
+    now_unix: u64,
+) -> Result<(), RuntimeError> {
+    store.update_group_book(|book| {
+        book.register_pinned_genesis_hash(genesis_hash, None)?;
+        book.ingest_group_manifest_v2(manifest, local_id, local_static, now_unix, None, None)?;
+        if let Some(secrets) = rv_secrets {
+            book.install_secrets_v2(
+                &manifest.group_id,
+                local_id,
+                local_id,
+                local_static,
+                secrets,
+                now_unix,
+            )?;
+        }
+        Ok(())
+    })
+}
+
+/// Initializes a 1-of-1 v2 quorum group rooted at `identity`.
+///
+/// Validates parameters, persists the R12 signing guard via
+/// [`StateStore::prepare_and_sign_manifest_v2`] before signing, then registers the genesis pin,
+/// ingests the signed manifest, and installs rendezvous secrets (when `min_wire_version == 2`,
+/// with `rv_seq = 1`; `min_wire_version == 1` uses `rv_seq = 0` with no secrets) inside one atomic
+/// [`StateStore::update_group_book`] transaction.
+#[allow(clippy::too_many_arguments)]
+pub fn group_v2_init_single(
+    store: &StateStore,
+    identity: &EndpointIdentity,
+    name: &str,
+    min_wire_version: u8,
+    endpoints: Vec<String>,
+    ttl_secs: u64,
+    now_unix: u64,
+) -> Result<GroupV2InitResult, RuntimeError> {
+    if !matches!(min_wire_version, 1 | 2) {
+        return Err(
+            CoreError::InvalidGroupManifest("min_wire_version must be 1 or 2".to_owned()).into(),
+        );
+    }
+    if ttl_secs == 0 || ttl_secs > MAX_MANIFEST_V2_VALIDITY_SECS {
+        return Err(CoreError::InvalidGroupManifest(format!(
+            "ttl_secs must be in 1..={MAX_MANIFEST_V2_VALIDITY_SECS}"
+        ))
+        .into());
+    }
+    let expires_at = now_unix.checked_add(ttl_secs).ok_or_else(|| {
+        CoreError::InvalidTimestamp("ttl_secs overflows unix timestamp".to_owned())
+    })?;
+    if expires_at > MAX_RFC3339_UNIX_SECS {
+        return Err(CoreError::InvalidTimestamp(
+            "expires_at exceeds RFC 3339 year 9999".to_owned(),
+        )
+        .into());
+    }
+    validate_group_name(name)?;
+    let normalized_endpoints = normalize_hints(endpoints);
+    validate_member_endpoints(&normalized_endpoints)?;
+
+    let local_id = identity.device_id();
+    let local_static = *identity.static_key().public_bytes();
+    let salt = random_bytes::<16>()?;
+    let anchor = GenesisAnchor {
+        v: GROUP_V2_VERSION,
+        salt: b64url_encode(&salt),
+        threshold: 1,
+        initial_roots: vec![GenesisRoot {
+            device_id: local_id.clone(),
+            signing_pub_hash: b64url_encode(&identity.signing_key().signing_pub_hash()),
+            votes: 1,
+        }],
+        recovery_commitment: None,
+    };
+    let genesis_hash = derive_genesis_hash(&anchor)?;
+    let group_id = group_id_from_genesis_hash(&genesis_hash);
+    let (rv_seq, rv_secrets, rv_hash, edge_hash) = if min_wire_version == 2 {
+        let secrets = V2GroupSecrets::generate(1)?;
+        let edge_key =
+            derive_edge_bootstrap(secrets.group_rendezvous_key(), &genesis_hash, &group_id)?;
+        let rv_hash = rendezvous_key_hash_b64url(&group_id, secrets.group_rendezvous_key())?;
+        let edge_hash = edge_bootstrap_hash_b64url(&group_id, &edge_key)?;
+        (1, Some(secrets), Some(rv_hash), Some(edge_hash))
+    } else {
+        (0, None, None, None)
+    };
+    let root_member = GroupMemberV2::new(
+        &local_static,
+        ROOT_MEMBER_NAME,
+        GroupMemberMode::Root,
+        identity.signing_key().public_key(),
+        normalized_endpoints,
+        default_group_caps(&group_id),
+    );
+    let unsigned = GroupManifestV2Unsigned {
+        v: GROUP_V2_VERSION,
+        group_id: group_id.clone(),
+        genesis_hash: b64url_encode(&genesis_hash),
+        name: name.to_owned(),
+        seq: 1,
+        root_epoch: 1,
+        rv_seq,
+        min_wire_version,
+        ts: format_rfc3339_utc(now_unix),
+        expires_at: format_rfc3339_utc(expires_at),
+        sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+        threshold: 1,
+        roots: vec![GroupRootV2 {
+            device_id: local_id.clone(),
+            votes: 1,
+        }],
+        genesis: Some(anchor),
+        prev_epoch_hash: None,
+        root_signing_pubs: Some(BTreeMap::from([(
+            local_id.clone(),
+            identity.signing_key().public_key().to_b64url(),
+        )])),
+        recovery_commitment: None,
+        recovery: None,
+        rendezvous_key_hash: rv_hash,
+        edge_bootstrap_hash: edge_hash,
+        members: vec![root_member],
+        revoked_members: Vec::new(),
+    };
+
+    let share = store.prepare_and_sign_manifest_v2(&unsigned, identity, &[], now_unix)?;
+    let manifest = assemble_quorum_manifest(unsigned, vec![share])?;
+    let manifest_wire_bytes = manifest.to_wire_bytes()?;
+    commit_group_v2_init_single(
+        store,
+        genesis_hash,
+        &manifest,
+        &local_id,
+        &local_static,
+        rv_secrets,
+        now_unix,
+    )?;
+
+    Ok(GroupV2InitResult {
+        group_id,
+        genesis_hash,
+        manifest,
+        manifest_wire_bytes,
+    })
+}
 
 /// Capabilities granted to a member when none are requested: send and receive in `group_id`.
 #[must_use]
@@ -237,4 +464,372 @@ pub fn group_forget(
         book.forget_group(group_id);
         Ok(())
     })
+}
+
+/// Sender authentication context for [`group_v2_ingest_local_grant`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupV2GrantSender<'a> {
+    /// Received over a group-bound session from an active root or routed mesh hub.
+    GroupBound {
+        sender_device_id: &'a str,
+        sender_is_routed_mesh: bool,
+    },
+    /// Received over an unbound ordinary paired session from a root in the local roster.
+    UnboundPaired { sender_device_id: &'a str },
+}
+
+/// Read-only R12 proposal validation against the stored group book under a shared lock.
+pub fn group_v2_validate_proposal(
+    store: &StateStore,
+    manifest_body: &GroupManifestV2Unsigned,
+    own_device_id: &str,
+    pre_signed_new_shares: &[QuorumSignature],
+    now_unix: u64,
+) -> Result<ProposalValidation, RuntimeError> {
+    store.validate_manifest_proposal_v2(
+        manifest_body,
+        own_device_id,
+        pre_signed_new_shares,
+        now_unix,
+    )
+}
+
+/// Persists R12 signing guards under exclusive `.groups.lock` + `fsync` before signing.
+pub fn group_v2_prepare_and_sign_manifest(
+    store: &StateStore,
+    manifest_body: &GroupManifestV2Unsigned,
+    identity: &EndpointIdentity,
+    pre_signed_new_shares: &[QuorumSignature],
+    now_unix: u64,
+) -> Result<QuorumSignature, RuntimeError> {
+    store.prepare_and_sign_manifest_v2(manifest_body, identity, pre_signed_new_shares, now_unix)
+}
+
+/// Registers an out-of-band `pinned_genesis_hash` reservation, evicting unpinned squats.
+pub fn group_v2_register_pinned_genesis(
+    store: &StateStore,
+    genesis_hash: [u8; 32],
+    checkpoint: Option<(u64, [u8; 32])>,
+) -> Result<Option<EvictedSquatV2>, RuntimeError> {
+    store.update_group_book(|book| Ok(book.register_pinned_genesis_hash(genesis_hash, checkpoint)?))
+}
+
+/// Ingests a `GroupManifestV2`, loading the roster before locking the group book when paired.
+pub fn group_v2_ingest_manifest(
+    store: &StateStore,
+    manifest: &GroupManifestV2,
+    local_device_id: &str,
+    local_static_pub: &[u8; 32],
+    now_unix: u64,
+    bound_group_id: Option<&str>,
+    paired_sender_device_id: Option<&str>,
+) -> Result<GroupV2IngestOutcome, RuntimeError> {
+    let roster = match paired_sender_device_id {
+        Some(_) => Some(store.load_roster()?),
+        None => None,
+    };
+    store.update_group_book(|book| {
+        let paired = paired_sender_device_id.zip(roster.as_ref());
+        Ok(book.ingest_group_manifest_v2(
+            manifest,
+            local_device_id,
+            local_static_pub,
+            now_unix,
+            bound_group_id,
+            paired,
+        )?)
+    })
+}
+
+/// Ingests a single-page `EpochBatch` (requiring `tip`), loading the roster before locking the
+/// group book when paired.
+///
+/// Multi-page catch-up staging (`GroupBook::pending_epoch_catchups`) is in-memory only and is not
+/// persisted across disk transactions, so batches with `tip == None` are rejected without writing.
+#[allow(clippy::too_many_arguments)]
+pub fn group_v2_ingest_epoch_batch(
+    store: &StateStore,
+    peer_session_id: u64,
+    batch: &EpochBatch,
+    local_device_id: &str,
+    local_static_pub: &[u8; 32],
+    now_unix: u64,
+    bound_group_id: Option<&str>,
+    paired_sender_device_id: Option<&str>,
+    bound_sender: Option<(&str, bool)>,
+) -> Result<EpochBatchOutcome, RuntimeError> {
+    if batch.tip.is_none() {
+        return Err(CoreError::InvalidGroupManifest(
+            "group_v2_ingest_epoch_batch requires tip; use GroupBook::ingest_epoch_batch for multi-page catch-up"
+                .to_owned(),
+        )
+        .into());
+    }
+    let roster = match paired_sender_device_id {
+        Some(_) => Some(store.load_roster()?),
+        None => None,
+    };
+    store.update_group_book(|book| {
+        let paired = paired_sender_device_id.zip(roster.as_ref());
+        Ok(book.ingest_epoch_batch(
+            peer_session_id,
+            batch,
+            local_device_id,
+            local_static_pub,
+            now_unix,
+            bound_group_id,
+            paired,
+            bound_sender,
+        )?)
+    })
+}
+
+/// Verifies and stores a v2 `QuorumRevocationList`, running the core Section 6.3 sweep.
+pub fn group_v2_ingest_crl(
+    store: &StateStore,
+    crl: &QuorumRevocationList,
+    local_device_id: &str,
+    now_unix: u64,
+) -> Result<VerifiedQuorumCrl, RuntimeError> {
+    store.update_group_book(|book| Ok(book.ingest_quorum_crl(crl, local_device_id, now_unix)?))
+}
+
+/// Verifies and persists a local `QuorumGrant`, loading the roster before locking the group book
+/// when `sender` is [`GroupV2GrantSender::UnboundPaired`].
+pub fn group_v2_ingest_local_grant(
+    store: &StateStore,
+    grant: &QuorumGrant,
+    local_device_id: &str,
+    local_static_pub: &[u8; 32],
+    sender: GroupV2GrantSender<'_>,
+    now_unix: u64,
+) -> Result<GrantIngestOutcome, RuntimeError> {
+    let roster = match sender {
+        GroupV2GrantSender::UnboundPaired { .. } => Some(store.load_roster()?),
+        GroupV2GrantSender::GroupBound { .. } => None,
+    };
+    store.update_group_book(|book| {
+        let core_sender = match sender {
+            GroupV2GrantSender::GroupBound {
+                sender_device_id,
+                sender_is_routed_mesh,
+            } => EdgeGrantSender::GroupBound {
+                sender_device_id,
+                sender_is_routed_mesh,
+            },
+            GroupV2GrantSender::UnboundPaired { sender_device_id } => {
+                let Some(roster) = roster.as_ref() else {
+                    return Err(RuntimeError::Storage(
+                        "missing roster for unbound paired sender".to_owned(),
+                    ));
+                };
+                EdgeGrantSender::UnboundPaired {
+                    sender_device_id,
+                    roster,
+                }
+            }
+        };
+        Ok(book.ingest_local_quorum_grant(
+            grant,
+            local_device_id,
+            local_static_pub,
+            core_sender,
+            now_unix,
+        )?)
+    })
+}
+
+/// Installs `0x0B` group rendezvous secrets for a v2 group after core R11 verification.
+pub fn group_v2_install_secrets(
+    store: &StateStore,
+    group_id: &str,
+    sender_device_id: &str,
+    local_device_id: &str,
+    local_static_pub: &[u8; 32],
+    secrets: V2GroupSecrets,
+    now_unix: u64,
+) -> Result<(), RuntimeError> {
+    store.update_group_book(|book| {
+        Ok(book.install_secrets_v2(
+            group_id,
+            sender_device_id,
+            local_device_id,
+            local_static_pub,
+            secrets,
+            now_unix,
+        )?)
+    })
+}
+
+/// Installs `0x0F` edge bootstrap secrets for a v2 group after core R11 verification.
+pub fn group_v2_install_edge_secrets(
+    store: &StateStore,
+    group_id: &str,
+    sender_device_id: &str,
+    local_device_id: &str,
+    local_static_pub: &[u8; 32],
+    secrets: V2EdgeSecrets,
+    now_unix: u64,
+) -> Result<(), RuntimeError> {
+    store.update_group_book(|book| {
+        Ok(book.install_edge_secrets_v2(
+            group_id,
+            sender_device_id,
+            local_device_id,
+            local_static_pub,
+            secrets,
+            now_unix,
+        )?)
+    })
+}
+
+/// Removes a stored v2 group record while preserving durable R12 `signing_guards_v2`.
+///
+/// Refuses active unrevoked `root`s with [`CoreError::GroupUnauthorized`].
+pub fn group_v2_forget(
+    store: &StateStore,
+    local_device_id: &str,
+    group_id: &str,
+) -> Result<(), RuntimeError> {
+    store.update_group_book(|book| {
+        let manifest = book
+            .manifest_v2(group_id)
+            .ok_or_else(|| CoreError::GroupNotFound(group_id.to_owned()))?;
+        let is_active_root = manifest
+            .roots
+            .iter()
+            .any(|r| r.device_id == local_device_id)
+            && !manifest
+                .revoked_members
+                .iter()
+                .any(|r| r == local_device_id)
+            && !book
+                .active_crl_v2(group_id)
+                .is_some_and(|crl| crl.revoked_devices.iter().any(|r| r == local_device_id))
+            && manifest
+                .members
+                .iter()
+                .any(|m| m.device_id == local_device_id && m.mode == GroupMemberMode::Root);
+        if is_active_root {
+            return Err(CoreError::GroupUnauthorized(format!(
+                "an active root cannot forget {group_id}"
+            ))
+            .into());
+        }
+        book.forget_group_v2(group_id);
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tendril_core::crypto::{SigningKeypair, StaticKeypair};
+
+    #[test]
+    fn commit_group_v2_init_single_rolls_back_on_secret_install_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open_or_create(dir.path()).unwrap();
+        let identity = EndpointIdentity::from_keys(
+            StaticKeypair::from_scalar([0x41; 32]),
+            SigningKeypair::from_seed([0x81; 32]),
+        );
+        let now = 1_795_564_800;
+        let local_id = identity.device_id();
+        let local_static = *identity.static_key().public_bytes();
+        let anchor = GenesisAnchor {
+            v: GROUP_V2_VERSION,
+            salt: b64url_encode(&[0x55; 16]),
+            threshold: 1,
+            initial_roots: vec![GenesisRoot {
+                device_id: local_id.clone(),
+                signing_pub_hash: b64url_encode(&identity.signing_key().signing_pub_hash()),
+                votes: 1,
+            }],
+            recovery_commitment: None,
+        };
+        let genesis_hash = derive_genesis_hash(&anchor).unwrap();
+        let group_id = group_id_from_genesis_hash(&genesis_hash);
+        let valid_secrets = V2GroupSecrets::generate(1).unwrap();
+        let edge_key = derive_edge_bootstrap(
+            valid_secrets.group_rendezvous_key(),
+            &genesis_hash,
+            &group_id,
+        )
+        .unwrap();
+        let rv_hash =
+            rendezvous_key_hash_b64url(&group_id, valid_secrets.group_rendezvous_key()).unwrap();
+        let edge_hash = edge_bootstrap_hash_b64url(&group_id, &edge_key).unwrap();
+        let unsigned = GroupManifestV2Unsigned {
+            v: GROUP_V2_VERSION,
+            group_id: group_id.clone(),
+            genesis_hash: b64url_encode(&genesis_hash),
+            name: "atomic-test".to_owned(),
+            seq: 1,
+            root_epoch: 1,
+            rv_seq: 1,
+            min_wire_version: 2,
+            ts: format_rfc3339_utc(now),
+            expires_at: format_rfc3339_utc(now + 3600),
+            sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+            threshold: 1,
+            roots: vec![GroupRootV2 {
+                device_id: local_id.clone(),
+                votes: 1,
+            }],
+            genesis: Some(anchor),
+            prev_epoch_hash: None,
+            root_signing_pubs: Some(BTreeMap::from([(
+                local_id.clone(),
+                identity.signing_key().public_key().to_b64url(),
+            )])),
+            recovery_commitment: None,
+            recovery: None,
+            rendezvous_key_hash: Some(rv_hash),
+            edge_bootstrap_hash: Some(edge_hash),
+            members: vec![GroupMemberV2::new(
+                &local_static,
+                ROOT_MEMBER_NAME,
+                GroupMemberMode::Root,
+                identity.signing_key().public_key(),
+                Vec::new(),
+                default_group_caps(&group_id),
+            )],
+            revoked_members: Vec::new(),
+        };
+        let share = store
+            .prepare_and_sign_manifest_v2(&unsigned, &identity, &[], now)
+            .unwrap();
+        let manifest = assemble_quorum_manifest(unsigned, vec![share]).unwrap();
+
+        let wrong_secrets = V2GroupSecrets::generate(1).unwrap();
+        let err = commit_group_v2_init_single(
+            &store,
+            genesis_hash,
+            &manifest,
+            &local_id,
+            &local_static,
+            Some(wrong_secrets),
+            now,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            RuntimeError::Core(CoreError::GroupRendezvousMismatch(_))
+        ));
+
+        let reloaded = store.load_group_book().unwrap();
+        assert!(reloaded.manifest_v2(&group_id).is_none());
+        assert!(reloaded.secrets_v2(&group_id).is_none());
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("groups.json")).unwrap())
+                .unwrap();
+        assert!(raw.get("pinned_genesis_hashes").is_none());
+        assert!(raw.get("groups_v2").is_none());
+        assert!(
+            raw.get("signing_guards_v2")
+                .and_then(|v| v.get(b64url_encode(&genesis_hash)))
+                .is_some()
+        );
+    }
 }

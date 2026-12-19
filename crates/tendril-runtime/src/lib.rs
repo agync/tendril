@@ -47,11 +47,17 @@ pub use driver::{
 pub use error::{RelayOffline, RuntimeError};
 pub use group::{
     ADMIN_SESSION_IDLE_TIMEOUT, BOOTSTRAP_COMMIT_TIMEOUT, BroadcastReport,
-    DEFAULT_GROUP_DIAL_BUDGET, GroupEvent, GroupFrameKind, GroupFrameOutcome, GroupHub, GroupPool,
-    GroupPoolConfig, InboundSession, MAX_ADMIN_SESSIONS, MAX_CONCURRENT_GROUP_DIALS,
-    MAX_GROUPS_PER_SIGNER, MAX_LOCAL_GROUPS, MAX_PENDING_BOOTSTRAP_COMMITS, MAX_STORED_GROUPS,
-    check_group_capacity, default_group_caps, group_add_member, group_create, group_forget,
-    group_ingest_manifest, group_remove_member, handle_session_group_frame, ingest_pushed_manifest,
+    DEFAULT_GROUP_DIAL_BUDGET, EdgeCacheSweepReport, EdgePeerSecretCache, EdgePeerSecretEntry,
+    EdgePromotionAction, GroupEvent, GroupFrameKind, GroupFrameOutcome, GroupHub, GroupPool,
+    GroupPoolConfig, GroupV2GrantSender, GroupV2InitResult, InboundSession, MAX_ADMIN_SESSIONS,
+    MAX_CONCURRENT_GROUP_DIALS, MAX_GROUPS_PER_SIGNER, MAX_LOCAL_GROUPS,
+    MAX_PENDING_BOOTSTRAP_COMMITS, MAX_STORED_GROUPS, Msg1CandidateSource, Msg1MidstateCandidate,
+    Msg1MidstateTable, check_group_capacity, default_group_caps, format_rfc3339_utc,
+    group_add_member, group_create, group_forget, group_ingest_manifest, group_remove_member,
+    group_v2_forget, group_v2_ingest_crl, group_v2_ingest_epoch_batch, group_v2_ingest_local_grant,
+    group_v2_ingest_manifest, group_v2_init_single, group_v2_install_edge_secrets,
+    group_v2_install_secrets, group_v2_prepare_and_sign_manifest, group_v2_register_pinned_genesis,
+    group_v2_validate_proposal, handle_session_group_frame, ingest_pushed_manifest,
     ingest_pushed_rendezvous, normalize_endpoint_hint,
 };
 pub use meeting::{

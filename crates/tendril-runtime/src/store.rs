@@ -15,6 +15,7 @@ use tendril_core::crypto::{
 };
 use tendril_core::error::CoreError;
 use tendril_core::group::GroupBook;
+use tendril_core::group_v2::{GroupManifestV2Unsigned, ProposalValidation, QuorumSignature};
 use tendril_core::identity::{EndpointIdentity, RotationRecord, is_valid_host_id};
 use tendril_core::roster::Roster;
 use tendril_core::state_seal::{StateKey, StateKind};
@@ -850,6 +851,46 @@ impl StateStore {
         Ok(out)
     }
 
+    /// Read-only R12 proposal validation under a shared `.groups.lock`; never writes to disk.
+    pub fn validate_manifest_proposal_v2(
+        &self,
+        manifest_body: &GroupManifestV2Unsigned,
+        own_device_id: &str,
+        pre_signed_new_shares: &[QuorumSignature],
+        now_unix: u64,
+    ) -> Result<ProposalValidation, RuntimeError> {
+        let _lock = self.lock_groups_file(false)?;
+        let book = self.load_group_book_unlocked()?;
+        Ok(book.validate_manifest_proposal(
+            manifest_body,
+            own_device_id,
+            pre_signed_new_shares,
+            now_unix,
+        )?)
+    }
+
+    /// Atomically persists updated R12 signing guards under exclusive `.groups.lock` + `fsync`
+    /// before releasing the lock and invoking `PreparedShare::sign`.
+    pub fn prepare_and_sign_manifest_v2(
+        &self,
+        manifest_body: &GroupManifestV2Unsigned,
+        identity: &EndpointIdentity,
+        pre_signed_new_shares: &[QuorumSignature],
+        now_unix: u64,
+    ) -> Result<QuorumSignature, RuntimeError> {
+        let lock = self.lock_groups_file(true)?;
+        let mut book = self.load_group_book_unlocked()?;
+        let prepared = book.prepare_manifest_share(
+            manifest_body,
+            &identity.device_id(),
+            pre_signed_new_shares,
+            now_unix,
+        )?;
+        self.save_group_book_unlocked(&book)?;
+        drop(lock);
+        Ok(prepared.sign(identity.signing_key())?)
+    }
+
     fn lock_groups_file(&self, exclusive: bool) -> Result<File, RuntimeError> {
         let file = open_lock_0600(&self.groups_lock_path())?;
         flock(&file, exclusive)?;
@@ -868,8 +909,12 @@ impl StateStore {
         match &self.codec {
             Codec::Plain => {
                 let raw = Zeroizing::new(fs::read_to_string(&path)?);
-                serde_json::from_str(&raw)
-                    .map_err(|err| RuntimeError::Storage(format!("invalid groups json: {err}")))
+                serde_json::from_str(&raw).map_err(|err| {
+                    RuntimeError::Storage(format!(
+                        "invalid groups json: {}",
+                        redact_json_error(&err)
+                    ))
+                })
             }
             Codec::Sealed(key) => sealed::load(key, StateKind::Groups, &path),
         }
@@ -1691,5 +1736,292 @@ mod tests {
                 .state,
             tendril_core::roster::PeerState::Revoked
         );
+    }
+
+    struct CountingExternalMlDsaSigner {
+        inner: SigningKeypair,
+        pub_bytes: [u8; MLDSA65_PUBLIC_LEN],
+        sign_called: std::sync::atomic::AtomicBool,
+        fail_sign: std::sync::atomic::AtomicBool,
+    }
+
+    impl CountingExternalMlDsaSigner {
+        fn new(mldsa_seed: [u8; 32]) -> Self {
+            let inner = SigningKeypair::from_seeds([0x19; 32], mldsa_seed);
+            let pub_bytes = *inner.public_key().mldsa65_bytes();
+            Self {
+                inner,
+                pub_bytes,
+                sign_called: std::sync::atomic::AtomicBool::new(false),
+                fail_sign: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl ExternalMlDsaSigner for CountingExternalMlDsaSigner {
+        fn public_bytes(&self) -> &[u8; MLDSA65_PUBLIC_LEN] {
+            &self.pub_bytes
+        }
+
+        fn sign(&self, message: &[u8], context: &[u8]) -> Result<[u8; MLDSA65_SIG_LEN], CoreError> {
+            assert_eq!(context, HYBRID_MLDSA_CTX);
+            self.sign_called.store(true, Ordering::Release);
+            if self.fail_sign.load(Ordering::Acquire) {
+                return Err(CoreError::InvalidSignature);
+            }
+            let full = self.inner.sign(message)?;
+            full[ED25519_SIG_LEN..]
+                .try_into()
+                .map_err(|_| CoreError::InvalidSignature)
+        }
+    }
+
+    fn v2_genesis_unsigned(
+        identity: &EndpointIdentity,
+        name: &str,
+        now_unix: u64,
+    ) -> GroupManifestV2Unsigned {
+        use std::collections::BTreeMap;
+        use tendril_core::group_v2::{
+            GenesisAnchor, GenesisRoot, GroupMemberMode, GroupMemberV2, GroupRootV2,
+            SIG_SCHEME_HYBRID_V1, derive_edge_bootstrap, derive_genesis_hash,
+            edge_bootstrap_hash_b64url, group_id_from_genesis_hash, rendezvous_key_hash_b64url,
+        };
+
+        let dev_id = identity.device_id();
+        let signing_pub = identity.signing_key().public_key();
+        let anchor = GenesisAnchor {
+            v: 2,
+            salt: b64url_encode(&[0x31; 16]),
+            threshold: 1,
+            initial_roots: vec![GenesisRoot {
+                device_id: dev_id.clone(),
+                signing_pub_hash: b64url_encode(&signing_pub.sha256_hash()),
+                votes: 1,
+            }],
+            recovery_commitment: None,
+        };
+        let genesis_hash = derive_genesis_hash(&anchor).unwrap();
+        let group_id = group_id_from_genesis_hash(&genesis_hash);
+        let rv_key = [0x44u8; 32];
+        let edge_key = derive_edge_bootstrap(&rv_key, &genesis_hash, &group_id).unwrap();
+        let _ = now_unix;
+        GroupManifestV2Unsigned {
+            v: 2,
+            group_id: group_id.clone(),
+            genesis_hash: b64url_encode(&genesis_hash),
+            name: name.to_owned(),
+            seq: 1,
+            root_epoch: 1,
+            rv_seq: 1,
+            min_wire_version: 2,
+            ts: "2026-11-25T00:00:00Z".to_owned(),
+            expires_at: "2026-12-25T00:00:00Z".to_owned(),
+            sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+            threshold: 1,
+            roots: vec![GroupRootV2 {
+                device_id: dev_id.clone(),
+                votes: 1,
+            }],
+            genesis: Some(anchor),
+            prev_epoch_hash: None,
+            root_signing_pubs: Some(BTreeMap::from([(dev_id, signing_pub.to_b64url())])),
+            recovery_commitment: None,
+            recovery: None,
+            rendezvous_key_hash: Some(rendezvous_key_hash_b64url(&group_id, &rv_key).unwrap()),
+            edge_bootstrap_hash: Some(edge_bootstrap_hash_b64url(&group_id, &edge_key).unwrap()),
+            members: vec![GroupMemberV2::new(
+                identity.static_key().public_bytes(),
+                "root",
+                GroupMemberMode::Root,
+                signing_pub,
+                Vec::new(),
+                vec![
+                    format!("group.send:{group_id}"),
+                    format!("group.recv:{group_id}"),
+                ],
+            )],
+            revoked_members: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn prepare_and_sign_never_calls_signer_when_persist_or_fsync_fails() {
+        let now = 1_795_564_800u64;
+        for sealed in [false, true] {
+            for step in [
+                fault::Step::WriteTemp,
+                fault::Step::Rename,
+                fault::Step::SyncDir,
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let signer = Arc::new(CountingExternalMlDsaSigner::new([0x77; 32]));
+                let kp = SigningKeypair::from_ed25519_and_external(
+                    [0x71; 32],
+                    Arc::clone(&signer) as Arc<dyn ExternalMlDsaSigner>,
+                )
+                .unwrap();
+                let identity =
+                    EndpointIdentity::from_keys(StaticKeypair::from_scalar([0x72; 32]), kp);
+                let store = if sealed {
+                    StateStore::open_sealed(dir.path(), &identity).unwrap()
+                } else {
+                    StateStore::open_or_create(dir.path()).unwrap()
+                };
+                let body = v2_genesis_unsigned(&identity, "barrier", now);
+
+                // Read-only validate never writes disk.
+                let pv = store
+                    .validate_manifest_proposal_v2(&body, &identity.device_id(), &[], now)
+                    .unwrap();
+                assert_eq!(pv.required_pre_signed_new_weight, 0);
+                assert!(
+                    !store.groups_path().exists(),
+                    "sealed={sealed} step={step:?}"
+                );
+
+                fault::FAIL_AT.with(|f| f.set(Some(step)));
+                let err = store
+                    .prepare_and_sign_manifest_v2(&body, &identity, &[], now)
+                    .expect_err("injected persist failure must abort signing");
+                fault::FAIL_AT.with(|f| f.set(None));
+
+                assert!(
+                    !signer.sign_called.load(Ordering::Acquire),
+                    "signer called despite {step:?} failure (sealed={sealed})"
+                );
+                let msg = err.to_string();
+                if step == fault::Step::SyncDir {
+                    assert!(msg.contains("state commit not durable"), "{msg}");
+                    assert!(store.groups_path().exists(), "renamed file remains visible");
+                } else {
+                    assert!(msg.contains("injected fault"), "{msg}");
+                    assert!(!store.groups_path().exists(), "no guard file on {step:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_and_sign_keeps_guard_durable_when_signer_fails_post_persist() {
+        let now = 1_795_564_800u64;
+        for sealed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let signer = Arc::new(CountingExternalMlDsaSigner::new([0x88; 32]));
+            signer.fail_sign.store(true, Ordering::Release);
+            let kp = SigningKeypair::from_ed25519_and_external(
+                [0x81; 32],
+                Arc::clone(&signer) as Arc<dyn ExternalMlDsaSigner>,
+            )
+            .unwrap();
+            let identity = EndpointIdentity::from_keys(StaticKeypair::from_scalar([0x82; 32]), kp);
+            let store = if sealed {
+                StateStore::open_sealed(dir.path(), &identity).unwrap()
+            } else {
+                StateStore::open_or_create(dir.path()).unwrap()
+            };
+            let body = v2_genesis_unsigned(&identity, "post-persist", now);
+            let err = store
+                .prepare_and_sign_manifest_v2(&body, &identity, &[], now)
+                .expect_err("external signer error must propagate");
+            assert!(matches!(
+                err,
+                RuntimeError::Core(CoreError::InvalidSignature)
+            ));
+            assert!(signer.sign_called.load(Ordering::Acquire));
+            assert!(store.groups_path().exists());
+
+            // Conflicting proposal at the same seq must fail with GroupEquivocation.
+            let mut conflicting = body.clone();
+            conflicting.name = "forked".to_owned();
+            let conflict_err = store
+                .prepare_and_sign_manifest_v2(&conflicting, &identity, &[], now)
+                .expect_err("conflicting seq must fail closed");
+            assert!(
+                matches!(
+                    conflict_err,
+                    RuntimeError::Core(CoreError::GroupEquivocation(_))
+                ),
+                "sealed={sealed}: {conflict_err:?}"
+            );
+
+            // Idempotent retry of the exact same (seq, hash) succeeds once signer recovers.
+            signer.fail_sign.store(false, Ordering::Release);
+            signer.sign_called.store(false, Ordering::Release);
+            let share = store
+                .prepare_and_sign_manifest_v2(&body, &identity, &[], now)
+                .unwrap();
+            assert!(signer.sign_called.load(Ordering::Acquire));
+            assert_eq!(share.device_id, identity.device_id());
+        }
+    }
+
+    #[test]
+    fn prepare_and_sign_failure_leaves_disk_untouched_and_skips_signer() {
+        let now = 1_795_564_800u64;
+        for sealed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let signer = Arc::new(CountingExternalMlDsaSigner::new([0x99; 32]));
+            let kp = SigningKeypair::from_ed25519_and_external(
+                [0x91; 32],
+                Arc::clone(&signer) as Arc<dyn ExternalMlDsaSigner>,
+            )
+            .unwrap();
+            let identity = EndpointIdentity::from_keys(StaticKeypair::from_scalar([0x92; 32]), kp);
+            let store = if sealed {
+                StateStore::open_sealed(dir.path(), &identity).unwrap()
+            } else {
+                StateStore::open_or_create(dir.path()).unwrap()
+            };
+            let body = v2_genesis_unsigned(&identity, "orig", now);
+            store
+                .prepare_and_sign_manifest_v2(&body, &identity, &[], now)
+                .unwrap();
+
+            let before_stamp = store.groups_stamp().unwrap();
+            let before_bytes = fs::read(store.groups_path()).unwrap();
+            signer.sign_called.store(false, Ordering::Release);
+
+            let mut conflicting = body.clone();
+            conflicting.name = "forked".to_owned();
+            let err = store
+                .prepare_and_sign_manifest_v2(&conflicting, &identity, &[], now)
+                .expect_err("prepare_manifest_share must reject conflicting seq");
+            assert!(
+                matches!(err, RuntimeError::Core(CoreError::GroupEquivocation(_))),
+                "sealed={sealed}: {err:?}"
+            );
+            assert!(
+                !signer.sign_called.load(Ordering::Acquire),
+                "signer must not be called when prepare_manifest_share fails"
+            );
+            assert_eq!(store.groups_stamp().unwrap(), before_stamp);
+            assert_eq!(fs::read(store.groups_path()).unwrap(), before_bytes);
+        }
+    }
+
+    #[test]
+    fn corrupt_plain_groups_json_redacts_error_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open_or_create(dir.path()).unwrap();
+        let secret_sentinel = "SUPER_SECRET_0X0B_KEY_MATERIAL_SHOULD_NOT_LEAK";
+        let path = store.groups_path();
+        fs::write(
+            &path,
+            format!(r#"{{"groups": {{}}, "groups_v2": {{"bad": "{secret_sentinel}"}}}}"#),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let err = store.load_group_book().expect_err("corrupt json must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("storage error: invalid groups json:"),
+            "{msg}"
+        );
+        assert!(!msg.contains(secret_sentinel), "error leaked secret: {msg}");
     }
 }
