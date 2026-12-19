@@ -22,9 +22,10 @@ use super::crypto::{
 };
 use super::types::{
     GROUP_V2_VERSION, GenesisAnchor, GenesisRoot, GroupManifestV2, GroupMemberMode, GroupMemberV2,
-    GroupRootV2, MAX_GROUP_V2_MEMBERS, MAX_GROUP_V2_REVOKED, MAX_GROUP_V2_ROOTS, MAX_GROUP_V2_SEQ,
-    MAX_GROUP_V2_SEQ_JUMP, MAX_MANIFEST_V2_VALIDITY_SECS, MAX_ROOT_WEIGHT, MAX_SIGS_PER_MANIFEST,
-    PriorManifestContextV2, RecoveryAnchor, SIG_SCHEME_HYBRID_V1, VerifiedGroupManifestV2,
+    GroupRecoveryV2, GroupRootV2, MAX_GROUP_V2_MEMBERS, MAX_GROUP_V2_REVOKED, MAX_GROUP_V2_ROOTS,
+    MAX_GROUP_V2_SEQ, MAX_GROUP_V2_SEQ_JUMP, MAX_MANIFEST_V2_VALIDITY_SECS, MAX_ROOT_WEIGHT,
+    MAX_SIGS_PER_MANIFEST, PriorManifestContextV2, RecoveryAnchor, SIG_SCHEME_HYBRID_V1,
+    VerifiedGroupManifestV2,
 };
 
 fn invalid(msg: impl Into<String>) -> CoreError {
@@ -208,16 +209,12 @@ fn validate_members(manifest: &GroupManifestV2) -> Result<BTreeMap<String, Membe
     Ok(out)
 }
 
-fn validate_revoked(
-    manifest: &GroupManifestV2,
-    members: &BTreeMap<String, MemberData>,
-) -> Result<BTreeSet<String>, CoreError> {
-    if manifest.revoked_members.len() > MAX_GROUP_V2_REVOKED {
+pub(crate) fn validate_sorted_revoked_members(list: &[String]) -> Result<(), CoreError> {
+    if list.len() > MAX_GROUP_V2_REVOKED {
         return Err(invalid("too many revoked members"));
     }
-    let mut set = BTreeSet::new();
     let mut prev: Option<&str> = None;
-    for id in &manifest.revoked_members {
+    for id in list {
         if !is_valid_device_id_format(id) {
             return Err(invalid("malformed revoked member id"));
         }
@@ -229,12 +226,63 @@ fn validate_revoked(
             ));
         }
         prev = Some(id.as_str());
+    }
+    Ok(())
+}
+
+fn validate_revoked(
+    manifest: &GroupManifestV2,
+    members: &BTreeMap<String, MemberData>,
+) -> Result<BTreeSet<String>, CoreError> {
+    validate_sorted_revoked_members(&manifest.revoked_members)?;
+    let mut set = BTreeSet::new();
+    for id in &manifest.revoked_members {
         if members.contains_key(id) {
             return Err(CoreError::GroupMemberRevoked(id.clone()));
         }
         set.insert(id.clone());
     }
     Ok(set)
+}
+
+fn validate_recovery_proposal_keys(recovery: &GroupRecoveryV2) -> Result<(), CoreError> {
+    if recovery.signing_pubs.is_empty() || recovery.signing_pubs.len() > MAX_GROUP_V2_ROOTS {
+        return Err(CoreError::GroupRecoveryInvalid(
+            "recovery.signing_pubs must contain 1..=9 entries".to_string(),
+        ));
+    }
+    let anchor_roots: BTreeMap<&str, &GenesisRoot> = recovery
+        .anchor
+        .recovery_roots
+        .iter()
+        .map(|root| (root.device_id.as_str(), root))
+        .collect();
+    for (id, encoded) in &recovery.signing_pubs {
+        if !is_valid_device_id_format(id) {
+            return Err(CoreError::GroupRecoveryInvalid(
+                "malformed recovery signing_pubs device_id".to_string(),
+            ));
+        }
+        let key = HybridSigningPublicKey::from_b64url(encoded).map_err(|_| {
+            CoreError::GroupRecoveryInvalid(
+                "recovery.signing_pubs contains an invalid key".to_string(),
+            )
+        })?;
+        let anchor_root = anchor_roots.get(id.as_str()).ok_or_else(|| {
+            CoreError::GroupRecoveryInvalid(
+                "recovery signer is not in the recovery anchor".to_string(),
+            )
+        })?;
+        let expected_hash =
+            decode_hash32(&anchor_root.signing_pub_hash, "recovery signing_pub_hash")
+                .map_err(|err| CoreError::GroupRecoveryInvalid(err.to_string()))?;
+        if !bool::from(key.sha256_hash().ct_eq(&expected_hash)) {
+            return Err(CoreError::GroupRecoveryInvalid(
+                "recovery signing_pubs key does not match recovery anchor hash".to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn check_key_matches_member(
@@ -341,24 +389,23 @@ pub(crate) struct ValidatedManifestV2 {
     pub(crate) checks: Vec<SignatureCheck>,
 }
 
-/// Validates Section 5.1 Steps 1-7 for a manifest, returning resolved signature checks.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn validate_manifest_body_for_signing(
+struct ManifestBase {
+    genesis_hash: [u8; 32],
+    expires: u64,
+    recovery_commitment: Option<[u8; 32]>,
+    member_data: BTreeMap<String, MemberData>,
+    new_revoked: BTreeSet<String>,
+    rv_hash: Option<[u8; 32]>,
+    edge_hash: Option<[u8; 32]>,
+}
+
+fn validate_manifest_steps_1_to_5(
     manifest: &GroupManifestV2,
     now_unix: u64,
     allow_intermediate_expiry: bool,
-    ignore_seq_jump: bool,
-    expected_genesis_hash: Option<&[u8; 32]>,
-    prior_context: Option<&PriorManifestContextV2>,
-) -> Result<ValidatedManifestV2, CoreError> {
+) -> Result<ManifestBase, CoreError> {
     manifest.to_wire_bytes()?;
     if manifest.v != GROUP_V2_VERSION {
-        if manifest.v == 1 && prior_context.is_some() {
-            return Err(CoreError::GroupVersionDowngrade {
-                current: GROUP_V2_VERSION,
-                got: manifest.v,
-            });
-        }
         return Err(invalid("unsupported manifest version"));
     }
     if !is_valid_group_id(&manifest.group_id) {
@@ -372,13 +419,6 @@ pub(crate) fn validate_manifest_body_for_signing(
         return Err(invalid("root_signing_pubs must be omitted when empty"));
     }
     let genesis_hash = decode_hash32(&manifest.genesis_hash, "genesis_hash")?;
-    if let Some(expected) = expected_genesis_hash
-        && &genesis_hash != expected
-    {
-        return Err(CoreError::GroupUnauthorized(
-            "genesis_hash does not match pinned genesis".to_string(),
-        ));
-    }
     check_seq(manifest.seq)?;
     if !(1..=MAX_GROUP_V2_SEQ).contains(&manifest.root_epoch) {
         return Err(invalid("root_epoch must be in 1..=2^53-1"));
@@ -393,11 +433,10 @@ pub(crate) fn validate_manifest_body_for_signing(
     if manifest.sig_scheme != SIG_SCHEME_HYBRID_V1 {
         return Err(invalid("unsupported sig_scheme"));
     }
-    let current_recovery_commitment = decode_optional_hash32(
+    let recovery_commitment = decode_optional_hash32(
         manifest.recovery_commitment.as_deref(),
         "recovery_commitment",
     )?;
-
     let ts = parse_rfc3339_utc(&manifest.ts).map_err(|_| invalid("malformed ts"))?;
     let expires =
         parse_rfc3339_utc(&manifest.expires_at).map_err(|_| invalid("malformed expires_at"))?;
@@ -412,12 +451,10 @@ pub(crate) fn validate_manifest_body_for_signing(
             return Err(invalid("manifest ts is in the future"));
         }
     }
-
     validate_weighted_quorum(&manifest.roots, manifest.threshold)?;
     let member_data = validate_members(manifest)?;
     let new_revoked = validate_revoked(manifest, &member_data)?;
-
-    let (current_rv_hash, current_edge_hash) = if manifest.min_wire_version == 1 {
+    let (rv_hash, edge_hash) = if manifest.min_wire_version == 1 {
         if manifest.rv_seq != 0
             || manifest.rendezvous_key_hash.is_some()
             || manifest.edge_bootstrap_hash.is_some()
@@ -444,6 +481,101 @@ pub(crate) fn validate_manifest_body_for_signing(
             Some(decode_hash32(edge_hash, "edge_bootstrap_hash")?),
         )
     };
+    Ok(ManifestBase {
+        genesis_hash,
+        expires,
+        recovery_commitment,
+        member_data,
+        new_revoked,
+        rv_hash,
+        edge_hash,
+    })
+}
+
+/// Validates Section 5.1 Steps 1-5 for checkpoint onboarding verification.
+pub(crate) fn validate_manifest_steps_1_to_5_for_checkpoint(
+    manifest: &GroupManifestV2,
+    now_unix: u64,
+    allow_intermediate_expiry: bool,
+) -> Result<(), CoreError> {
+    validate_manifest_steps_1_to_5(manifest, now_unix, allow_intermediate_expiry).map(|_| ())
+}
+
+/// Validates Section 5.1 Steps 1-7 for a manifest, returning resolved signature checks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_manifest_body_for_signing(
+    manifest: &GroupManifestV2,
+    now_unix: u64,
+    allow_intermediate_expiry: bool,
+    ignore_seq_jump: bool,
+    expected_genesis_hash: Option<&[u8; 32]>,
+    prior_context: Option<&PriorManifestContextV2>,
+) -> Result<ValidatedManifestV2, CoreError> {
+    validate_manifest_body_impl(
+        manifest,
+        now_unix,
+        allow_intermediate_expiry,
+        ignore_seq_jump,
+        expected_genesis_hash,
+        prior_context,
+        false,
+    )
+}
+
+/// Validates a proposal body (Steps 1-6 and recovery structure, skipping top-level `sigs`).
+pub(crate) fn validate_manifest_body_for_proposal(
+    manifest: &GroupManifestV2,
+    now_unix: u64,
+    allow_intermediate_expiry: bool,
+    ignore_seq_jump: bool,
+    expected_genesis_hash: Option<&[u8; 32]>,
+    prior_context: Option<&PriorManifestContextV2>,
+) -> Result<ValidatedManifestV2, CoreError> {
+    validate_manifest_body_impl(
+        manifest,
+        now_unix,
+        allow_intermediate_expiry,
+        ignore_seq_jump,
+        expected_genesis_hash,
+        prior_context,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_manifest_body_impl(
+    manifest: &GroupManifestV2,
+    now_unix: u64,
+    allow_intermediate_expiry: bool,
+    ignore_seq_jump: bool,
+    expected_genesis_hash: Option<&[u8; 32]>,
+    prior_context: Option<&PriorManifestContextV2>,
+    skip_top_level_sigs: bool,
+) -> Result<ValidatedManifestV2, CoreError> {
+    if manifest.v != GROUP_V2_VERSION {
+        if manifest.v == 1 && prior_context.is_some() {
+            return Err(CoreError::GroupVersionDowngrade {
+                current: GROUP_V2_VERSION,
+                got: manifest.v,
+            });
+        }
+        return Err(invalid("unsupported manifest version"));
+    }
+    let base = validate_manifest_steps_1_to_5(manifest, now_unix, allow_intermediate_expiry)?;
+    let genesis_hash = base.genesis_hash;
+    let expires = base.expires;
+    if let Some(expected) = expected_genesis_hash
+        && &genesis_hash != expected
+    {
+        return Err(CoreError::GroupUnauthorized(
+            "genesis_hash does not match pinned genesis".to_string(),
+        ));
+    }
+    let current_recovery_commitment = base.recovery_commitment;
+    let member_data = base.member_data;
+    let new_revoked = base.new_revoked;
+    let current_rv_hash = base.rv_hash;
+    let current_edge_hash = base.edge_hash;
 
     let current_roots_weights = weights_from_roots(&manifest.roots);
     let mut root_keys = BTreeMap::new();
@@ -729,6 +861,9 @@ pub(crate) fn validate_manifest_body_for_signing(
                         "spent recovery_commitment must not be reused".to_string(),
                     ));
                 }
+                if skip_top_level_sigs {
+                    validate_recovery_proposal_keys(recovery)?;
+                }
             } else {
                 dual_quorum = Some((weights_from_roots(&local.roots), local.threshold));
             }
@@ -843,6 +978,22 @@ pub(crate) fn validate_manifest_body_for_signing(
             expires_at_unix: expires,
             root_signing_pubs: root_keys,
             idempotent_replay: true,
+            epoch_transition,
+            checks: Vec::new(),
+        });
+    }
+
+    if skip_top_level_sigs {
+        let signed_bytes = manifest_v2_signed_bytes(&manifest.unsigned())?;
+        let epoch_hash = epoch_hash_from_signed_bytes(&signed_bytes);
+        return Ok(ValidatedManifestV2 {
+            manifest: manifest.clone(),
+            genesis_hash,
+            signed_bytes,
+            epoch_hash,
+            expires_at_unix: expires,
+            root_signing_pubs: root_keys,
+            idempotent_replay,
             epoch_transition,
             checks: Vec::new(),
         });

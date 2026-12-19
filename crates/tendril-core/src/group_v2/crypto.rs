@@ -12,9 +12,13 @@ use crate::error::CoreError;
 use crate::grants::canonical_json;
 use crate::group::{check_seq, is_valid_device_id_format, is_valid_group_id};
 
+use super::crl::QuorumRevocationListUnsigned;
+use super::grant::QuorumGrantUnsigned;
 use super::types::{GenesisAnchor, GroupManifestV2Unsigned, RecoveryAnchor};
 
 pub const GENESIS_DOMAIN: &[u8] = b"tendril-group-v2-genesis\0";
+pub const QUORUM_GRANT_DOMAIN: &[u8] = b"tendril-grant-v2\0";
+pub const QUORUM_CRL_DOMAIN: &[u8] = b"tendril-crl-v2\0";
 pub const RECOVERY_COMMITMENT_DOMAIN: &[u8] = b"tendril-group-v2-recovery\0";
 pub const GROUP_V2_MANIFEST_DOMAIN: &[u8] = b"tendril-group-v2\0";
 pub const RECOVERY_EXEC_DOMAIN: &[u8] = b"tendril-group-v2-recovery-exec\0";
@@ -24,6 +28,8 @@ pub const EDGE_BOOTSTRAP_INFO_PREFIX: &[u8] = b"tendril-group-v2-edge-bootstrap\
 pub const GROUP_EDGE_MAILBOX_INFO_PREFIX: &[u8] = b"tendril-group-v2-edge-mailbox\0";
 
 const _: () = assert!(GENESIS_DOMAIN.len() == 25);
+const _: () = assert!(QUORUM_GRANT_DOMAIN.len() == 17);
+const _: () = assert!(QUORUM_CRL_DOMAIN.len() == 15);
 const _: () = assert!(RECOVERY_COMMITMENT_DOMAIN.len() == 26);
 const _: () = assert!(GROUP_V2_MANIFEST_DOMAIN.len() == 17);
 const _: () = assert!(RECOVERY_EXEC_DOMAIN.len() == 31);
@@ -65,6 +71,26 @@ pub fn manifest_v2_signed_bytes(unsigned: &GroupManifestV2Unsigned) -> Result<Ve
     let jcs = canonical_json(unsigned)?;
     let mut out = Vec::with_capacity(GROUP_V2_MANIFEST_DOMAIN.len() + jcs.len());
     out.extend_from_slice(GROUP_V2_MANIFEST_DOMAIN);
+    out.extend_from_slice(jcs.as_bytes());
+    Ok(out)
+}
+
+/// Builds `"tendril-grant-v2\0" || UTF-8(RFC8785_JCS(QuorumGrant without sigs))`.
+pub fn quorum_grant_signed_bytes(unsigned: &QuorumGrantUnsigned) -> Result<Vec<u8>, CoreError> {
+    let jcs = canonical_json(unsigned)?;
+    let mut out = Vec::with_capacity(QUORUM_GRANT_DOMAIN.len() + jcs.len());
+    out.extend_from_slice(QUORUM_GRANT_DOMAIN);
+    out.extend_from_slice(jcs.as_bytes());
+    Ok(out)
+}
+
+/// Builds `"tendril-crl-v2\0" || UTF-8(RFC8785_JCS(QuorumRevocationList without sigs))`.
+pub fn quorum_crl_signed_bytes(
+    unsigned: &QuorumRevocationListUnsigned,
+) -> Result<Vec<u8>, CoreError> {
+    let jcs = canonical_json(unsigned)?;
+    let mut out = Vec::with_capacity(QUORUM_CRL_DOMAIN.len() + jcs.len());
+    out.extend_from_slice(QUORUM_CRL_DOMAIN);
     out.extend_from_slice(jcs.as_bytes());
     Ok(out)
 }
