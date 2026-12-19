@@ -4414,9 +4414,18 @@ async fn run_link(weak: Weak<Inner>, link: Arc<Link>) {
 }
 
 mod admin;
+mod v2_secrets;
 pub use admin::{
-    default_group_caps, group_add_member, group_create, group_forget, group_ingest_manifest,
-    group_remove_member, normalize_endpoint_hint,
+    GroupV2GrantSender, GroupV2InitResult, default_group_caps, format_rfc3339_utc,
+    group_add_member, group_create, group_forget, group_ingest_manifest, group_remove_member,
+    group_v2_forget, group_v2_ingest_crl, group_v2_ingest_epoch_batch, group_v2_ingest_local_grant,
+    group_v2_ingest_manifest, group_v2_init_single, group_v2_install_edge_secrets,
+    group_v2_install_secrets, group_v2_prepare_and_sign_manifest, group_v2_register_pinned_genesis,
+    group_v2_validate_proposal, normalize_endpoint_hint,
+};
+pub use v2_secrets::{
+    EdgeCacheSweepReport, EdgePeerSecretCache, EdgePeerSecretEntry, EdgePromotionAction,
+    Msg1CandidateSource, Msg1MidstateCandidate, Msg1MidstateTable,
 };
 
 #[cfg(test)]

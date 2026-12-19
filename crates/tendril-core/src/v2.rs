@@ -1896,6 +1896,130 @@ pub fn verify_rendezvous_mac(
     bool::from(expected.ct_eq(candidate_mac))
 }
 
+/// Length in bytes of [`RendezvousMacInput`]:
+/// `preamble (6) || e_i_pub (32) || ekem_i_hash (32) || rendezvous_nonce (16) || ts_be (8)`.
+const RENDEZVOUS_MAC_INPUT_LEN: usize = PREAMBLE_LEN + 32 + 32 + 16 + 8;
+const _: () = assert!(RENDEZVOUS_MAC_INPUT_LEN == 94);
+
+/// Packed `msg1` input bytes fed to [`RendezvousMacMidstate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RendezvousMacInput([u8; 94]);
+
+impl RendezvousMacInput {
+    /// Packs `preamble || e_i_pub || ekem_i_hash || rendezvous_nonce || ts_unix.to_be_bytes()`.
+    #[must_use]
+    pub fn new(
+        preamble: &[u8; PREAMBLE_LEN],
+        e_i_pub: &[u8; 32],
+        ekem_i_hash: &[u8; 32],
+        rendezvous_nonce: &[u8; 16],
+        ts_unix: u64,
+    ) -> Self {
+        let mut buf = [0u8; 94];
+        buf[..6].copy_from_slice(preamble);
+        buf[6..38].copy_from_slice(e_i_pub);
+        buf[38..70].copy_from_slice(ekem_i_hash);
+        buf[70..86].copy_from_slice(rendezvous_nonce);
+        buf[86..94].copy_from_slice(&ts_unix.to_be_bytes());
+        Self(buf)
+    }
+}
+
+/// Precomputed SHA-256 `ipad`/`opad` HMAC midstate for v2 `msg1` rendezvous scanning.
+#[derive(Clone)]
+pub struct RendezvousMacMidstate {
+    ipad: Sha256,
+    opad: Sha256,
+}
+
+impl RendezvousMacMidstate {
+    /// Precomputes `ipad` (including `RENDEZVOUS_DOMAIN`) and `opad` blocks for `reconnect_secret`.
+    #[must_use]
+    pub fn new(reconnect_secret: &[u8; 32]) -> Self {
+        let mut ipad_block = Zeroizing::new([0x36u8; 64]);
+        let mut opad_block = Zeroizing::new([0x5cu8; 64]);
+        for i in 0..32 {
+            ipad_block[i] ^= reconnect_secret[i];
+            opad_block[i] ^= reconnect_secret[i];
+        }
+        let mut ipad = Sha256::new();
+        ipad.update(ipad_block.as_slice());
+        ipad.update(RENDEZVOUS_DOMAIN);
+        let mut opad = Sha256::new();
+        opad.update(opad_block.as_slice());
+        Self { ipad, opad }
+    }
+
+    /// Computes the 32-byte rendezvous MAC for a pre-packed [`RendezvousMacInput`].
+    #[must_use]
+    pub fn compute_input(&self, input: &RendezvousMacInput) -> [u8; 32] {
+        let mut inner_hasher = self.ipad.clone();
+        inner_hasher.update(input.0);
+        let inner: Zeroizing<[u8; 32]> = Zeroizing::new(inner_hasher.finalize().into());
+        let mut outer_hasher = self.opad.clone();
+        outer_hasher.update(inner.as_slice());
+        outer_hasher.finalize().into()
+    }
+
+    /// Verifies `candidate_mac` against `input` in constant time.
+    #[must_use]
+    pub fn verify_input(&self, input: &RendezvousMacInput, candidate_mac: &[u8; 32]) -> bool {
+        bool::from(self.compute_input(input).ct_eq(candidate_mac))
+    }
+
+    /// Computes the 32-byte rendezvous MAC from unpacked `msg1` fields.
+    #[must_use]
+    pub fn compute(
+        &self,
+        preamble: &[u8; PREAMBLE_LEN],
+        e_i_pub: &[u8; 32],
+        ekem_i_hash: &[u8; 32],
+        rendezvous_nonce: &[u8; 16],
+        ts_unix: u64,
+    ) -> [u8; 32] {
+        self.compute_input(&RendezvousMacInput::new(
+            preamble,
+            e_i_pub,
+            ekem_i_hash,
+            rendezvous_nonce,
+            ts_unix,
+        ))
+    }
+
+    /// Verifies `candidate_mac` from unpacked `msg1` fields in constant time.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn verify(
+        &self,
+        preamble: &[u8; PREAMBLE_LEN],
+        e_i_pub: &[u8; 32],
+        ekem_i_hash: &[u8; 32],
+        rendezvous_nonce: &[u8; 16],
+        ts_unix: u64,
+        candidate_mac: &[u8; 32],
+    ) -> bool {
+        self.verify_input(
+            &RendezvousMacInput::new(preamble, e_i_pub, ekem_i_hash, rendezvous_nonce, ts_unix),
+            candidate_mac,
+        )
+    }
+}
+
+impl fmt::Debug for RendezvousMacMidstate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RendezvousMacMidstate")
+            .field("ipad", &"<redacted>")
+            .field("opad", &"<redacted>")
+            .finish()
+    }
+}
+
+impl ZeroizeOnDrop for RendezvousMacMidstate {}
+
+const _: fn(&Sha256) = |v| {
+    let _: &dyn ZeroizeOnDrop = v;
+};
+
 /// Bounded replay cache rejecting repeated `rendezvous_nonce` values within the skew window.
 #[derive(Debug, Default)]
 pub struct RendezvousReplayCache {
@@ -7333,5 +7457,63 @@ mod refusal_classification_tests {
             assert!(verified.is_empty());
             assert_eq!(calls, 4, "own + alternate, one dummy, one tombstone");
         }
+    }
+}
+
+#[cfg(test)]
+mod rendezvous_midstate_tests {
+    use super::*;
+
+    #[test]
+    fn midstate_matches_compute_and_verify_rendezvous_mac() {
+        let secrets = [
+            [0x00u8; 32],
+            [0xFFu8; 32],
+            core::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(11)),
+        ];
+        let timestamps = [0u64, 1_795_564_800, u64::MAX];
+        let preamble = [0x54, 0x44, 0x02, 0x01, 0x00, 0x00];
+        let e_i_pub = [0x21u8; 32];
+        let ekem_i_hash = [0x32u8; 32];
+        let nonce = [0x43u8; 16];
+
+        for secret in secrets {
+            let midstate = RendezvousMacMidstate::new(&secret);
+            for ts in timestamps {
+                let expected =
+                    compute_rendezvous_mac(&secret, &preamble, &e_i_pub, &ekem_i_hash, &nonce, ts);
+                let input = RendezvousMacInput::new(&preamble, &e_i_pub, &ekem_i_hash, &nonce, ts);
+                assert_eq!(midstate.compute_input(&input), expected);
+                assert_eq!(
+                    midstate.compute(&preamble, &e_i_pub, &ekem_i_hash, &nonce, ts),
+                    expected
+                );
+                assert!(verify_rendezvous_mac(
+                    &secret,
+                    &preamble,
+                    &e_i_pub,
+                    &ekem_i_hash,
+                    &nonce,
+                    ts,
+                    &expected
+                ));
+                assert!(midstate.verify_input(&input, &expected));
+                assert!(midstate.verify(&preamble, &e_i_pub, &ekem_i_hash, &nonce, ts, &expected));
+
+                let mut tampered = expected;
+                tampered[0] ^= 0x01;
+                assert!(!midstate.verify_input(&input, &tampered));
+                assert!(!midstate.verify(&preamble, &e_i_pub, &ekem_i_hash, &nonce, ts, &tampered));
+            }
+        }
+    }
+
+    #[test]
+    fn midstate_debug_is_redacted() {
+        let secret = core::array::from_fn(|i| 0xA0u8.wrapping_add(i as u8));
+        let midstate = RendezvousMacMidstate::new(&secret);
+        let dbg = format!("{midstate:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains(&hex::encode(secret)));
     }
 }
