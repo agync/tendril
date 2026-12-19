@@ -9,6 +9,7 @@ pub mod crypto;
 pub mod error;
 pub mod grants;
 pub mod group;
+pub mod group_v2;
 pub mod identity;
 pub mod meeting;
 pub mod net;

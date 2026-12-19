@@ -209,8 +209,8 @@ impl HybridSigningPublicKey {
         Sha256::digest(&self.0[..]).into()
     }
 
-    /// Verifies a `3373`-byte `Ed25519 || ML-DSA-65` hybrid signature; BOTH components must pass.
-    pub fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), CoreError> {
+    /// Verifies only the Ed25519 prefix of a `3373`-byte hybrid signature.
+    pub fn verify_ed25519(&self, message: &[u8], signature: &[u8]) -> Result<(), CoreError> {
         if signature.len() != HYBRID_SIG_LEN {
             return Err(CoreError::InvalidSignature);
         }
@@ -221,7 +221,14 @@ impl HybridSigningPublicKey {
         ed_vk
             .verify_strict(message, &ed_sig)
             .map_err(|_| CoreError::InvalidSignature)?;
+        Ok(())
+    }
 
+    /// Verifies only the ML-DSA-65 suffix of a `3373`-byte hybrid signature.
+    pub fn verify_mldsa65(&self, message: &[u8], signature: &[u8]) -> Result<(), CoreError> {
+        if signature.len() != HYBRID_SIG_LEN {
+            return Err(CoreError::InvalidSignature);
+        }
         let mldsa_pk = ml_dsa_65::PublicKey::try_from_bytes(*self.mldsa65_bytes())
             .map_err(|_| CoreError::InvalidSignature)?;
         let mldsa_sig: [u8; MLDSA65_SIG_LEN] = signature[ED25519_SIG_LEN..]
@@ -231,6 +238,12 @@ impl HybridSigningPublicKey {
             return Err(CoreError::InvalidSignature);
         }
         Ok(())
+    }
+
+    /// Verifies a `3373`-byte `Ed25519 || ML-DSA-65` hybrid signature; BOTH components must pass.
+    pub fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), CoreError> {
+        self.verify_ed25519(message, signature)?;
+        self.verify_mldsa65(message, signature)
     }
 }
 

@@ -292,6 +292,36 @@ pub enum CoreError {
     #[error("group wire version downgrade rejected: stored floor v{current}, got v{got}")]
     GroupWireDowngrade { current: u8, got: u8 },
 
+    #[error("group version downgrade rejected: pinned v{current}, got v{got}")]
+    GroupVersionDowngrade { current: u8, got: u8 },
+
+    #[error("group quorum insufficient: required {required}, got {got}")]
+    GroupQuorumInsufficient { required: u32, got: u32 },
+
+    #[error("group epoch mismatch: expected {expected}, got {got}")]
+    GroupEpochMismatch { expected: u64, got: u64 },
+
+    #[error("group epoch chain invalid: {0}")]
+    GroupEpochChainInvalid(String),
+
+    #[error("group signing equivocation: {0}")]
+    GroupEquivocation(String),
+
+    #[error("group mode denied: {0}")]
+    GroupModeDenied(String),
+
+    #[error("group rendezvous mismatch: {0}")]
+    GroupRendezvousMismatch(String),
+
+    #[error("group recovery invalid: {0}")]
+    GroupRecoveryInvalid(String),
+
+    #[error("group bundle too large: {len} > {max}")]
+    GroupBundleTooLarge { len: usize, max: usize },
+
+    #[error("group bundle reassembly timeout")]
+    GroupBundleTimeout,
+
     /// A meeting ended or could not start (`spec/pairing-v1.md` Section 8).
     #[error("meeting failed: {0}")]
     Meeting(MeetingFailure),
@@ -376,6 +406,16 @@ impl CoreError {
             Self::GroupUnauthorized(_) => "group_unauthorized",
             Self::GroupManifestTooLarge { .. } => "group_manifest_too_large",
             Self::GroupWireDowngrade { .. } => "group_wire_downgrade",
+            Self::GroupVersionDowngrade { .. } => "group_version_downgrade",
+            Self::GroupQuorumInsufficient { .. } => "group_quorum_insufficient",
+            Self::GroupEpochMismatch { .. } => "group_epoch_mismatch",
+            Self::GroupEpochChainInvalid(_) => "group_epoch_chain_invalid",
+            Self::GroupEquivocation(_) => "group_equivocation",
+            Self::GroupModeDenied(_) => "group_mode_denied",
+            Self::GroupRendezvousMismatch(_) => "group_rendezvous_mismatch",
+            Self::GroupRecoveryInvalid(_) => "group_recovery_invalid",
+            Self::GroupBundleTooLarge { .. } => "group_bundle_too_large",
+            Self::GroupBundleTimeout => "group_bundle_timeout",
             Self::Meeting(failure) => failure.code(),
             Self::MeetingNotFound => "meeting_not_found",
             Self::MeetingExpired => "meeting_expired",
@@ -746,6 +786,49 @@ mod tests {
                 "group_wire_downgrade",
             ),
             (
+                CoreError::GroupVersionDowngrade { current: 0, got: 0 },
+                "group_version_downgrade",
+            ),
+            (
+                CoreError::GroupQuorumInsufficient {
+                    required: 0,
+                    got: 0,
+                },
+                "group_quorum_insufficient",
+            ),
+            (
+                CoreError::GroupEpochMismatch {
+                    expected: 0,
+                    got: 0,
+                },
+                "group_epoch_mismatch",
+            ),
+            (
+                CoreError::GroupEpochChainInvalid(String::new()),
+                "group_epoch_chain_invalid",
+            ),
+            (
+                CoreError::GroupEquivocation(String::new()),
+                "group_equivocation",
+            ),
+            (
+                CoreError::GroupModeDenied(String::new()),
+                "group_mode_denied",
+            ),
+            (
+                CoreError::GroupRendezvousMismatch(String::new()),
+                "group_rendezvous_mismatch",
+            ),
+            (
+                CoreError::GroupRecoveryInvalid(String::new()),
+                "group_recovery_invalid",
+            ),
+            (
+                CoreError::GroupBundleTooLarge { len: 0, max: 0 },
+                "group_bundle_too_large",
+            ),
+            (CoreError::GroupBundleTimeout, "group_bundle_timeout"),
+            (
                 CoreError::Meeting(MeetingFailure::RelayUnsupported),
                 "meeting_relay_unsupported",
             ),
@@ -780,7 +863,7 @@ mod tests {
             (CoreError::MeetingNotFound, "meeting_not_found"),
             (CoreError::MeetingExpired, "meeting_expired"),
         ];
-        assert_eq!(table.len(), 75);
+        assert_eq!(table.len(), 85);
         for (err, expected) in &table {
             assert_eq!(err.code(), *expected, "{err:?}");
         }
