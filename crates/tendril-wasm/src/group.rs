@@ -100,13 +100,24 @@ fn outcome_json(outcome: &GroupIngestOutcome) -> Value {
 #[wasm_bindgen]
 pub struct WasmGroupBook {
     local_device_id: String,
+    local_static_pub: [u8; 32],
     pub(crate) inner: GroupBook,
 }
 
 impl WasmGroupBook {
+    #[cfg(test)]
     pub(crate) fn from_parts(local_device_id: String, inner: GroupBook) -> Self {
+        Self::from_parts_with_key(local_device_id, [0u8; 32], inner)
+    }
+
+    pub(crate) fn from_parts_with_key(
+        local_device_id: String,
+        local_static_pub: [u8; 32],
+        inner: GroupBook,
+    ) -> Self {
         Self {
             local_device_id,
+            local_static_pub,
             inner,
         }
     }
@@ -324,6 +335,9 @@ impl WasmGroupBook {
         frame: &GroupRendezvousFrame,
         now_unix: u64,
     ) -> Result<(), String> {
+        if self.inner.manifest_v2(&frame.group_id).is_some() {
+            return Err(v2::observer_no_0x0b_error());
+        }
         check_rendezvous_local_membership(&self.inner, &self.local_device_id, &frame.group_id)
             .map_err(|e| e.to_string())?;
         let crl = match (
@@ -476,14 +490,22 @@ impl WasmGroupBook {
     #[wasm_bindgen(constructor)]
     #[must_use]
     pub fn new(identity: &WasmIdentity) -> Self {
-        Self::from_parts(identity.inner.device_id(), GroupBook::new())
+        Self::from_parts_with_key(
+            identity.inner.device_id(),
+            *identity.inner.static_key().public_bytes(),
+            GroupBook::new(),
+        )
     }
 
     /// Restores a book from its vault export.
     #[wasm_bindgen]
     pub fn from_json(identity: &WasmIdentity, json: &str) -> Result<WasmGroupBook, JsValue> {
         let inner: GroupBook = serde_json::from_str(json).map_err(to_js_err)?;
-        Ok(Self::from_parts(identity.inner.device_id(), inner))
+        Ok(Self::from_parts_with_key(
+            identity.inner.device_id(),
+            *identity.inner.static_key().public_bytes(),
+            inner,
+        ))
     }
 
     /// Restores a book from vault bytes, zeroizing the input.
@@ -494,7 +516,11 @@ impl WasmGroupBook {
     ) -> Result<WasmGroupBook, JsValue> {
         let res = serde_json::from_slice::<GroupBook>(json_bytes).map_err(to_js_err);
         json_bytes.zeroize();
-        Ok(Self::from_parts(identity.inner.device_id(), res?))
+        Ok(Self::from_parts_with_key(
+            identity.inner.device_id(),
+            *identity.inner.static_key().public_bytes(),
+            res?,
+        ))
     }
 
     /// Vault-bound state export. Contains local rendezvous secrets; never log or transmit it.
@@ -659,6 +685,8 @@ impl WasmGroupBook {
             .map_err(to_js_err)
     }
 }
+
+pub(crate) mod v2;
 
 #[cfg(test)]
 mod tests;

@@ -1170,3 +1170,923 @@ fn group_v2_p2p_derivation_and_v1_sibling_suppression() {
         .unwrap();
     assert_eq!(edge["endpoint_ids"].as_array().unwrap().len(), 2);
 }
+
+mod groups_v2_observer_tests {
+    use std::collections::BTreeMap;
+
+    use tendril_core::crypto::b64url_encode;
+    use tendril_core::group_v2::{
+        EpochBatch, GROUP_V2_VERSION, GenesisAnchor, GenesisRoot, GroupBundleArtifact,
+        GroupEdgeBootstrapFrame, GroupManifestV2, GroupManifestV2Unsigned, GroupMemberMode,
+        GroupMemberV2, GroupRootV2, GroupSyncSummary, QuorumGrant, QuorumGrantUnsigned,
+        QuorumRevocationList, QuorumRevocationListUnsigned, SIG_SCHEME_HYBRID_V1,
+        assemble_quorum_crl, assemble_quorum_grant, assemble_quorum_manifest,
+        derive_edge_bootstrap, derive_genesis_hash, edge_bootstrap_hash_b64url,
+        epoch_hash_from_signed_bytes, group_id_from_genesis_hash, manifest_v2_signed_bytes,
+        rendezvous_key_hash_b64url, sign_manifest_share_deterministic,
+        sign_quorum_crl_deterministic, sign_quorum_grant_deterministic,
+    };
+    fn format_rfc3339_utc(secs: u64) -> String {
+        let days = (secs / 86_400) as i64;
+        let sod = secs % 86_400;
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = if m <= 2 { y + 1 } else { y };
+        format!(
+            "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+            sod / 3600,
+            (sod % 3600) / 60,
+            sod % 60
+        )
+    }
+
+    use super::*;
+
+    struct V2Fixture {
+        r1: Actor,
+        r2: Actor,
+        r3: Actor,
+        local: Actor,
+        peer_mesh: Actor,
+        gid: String,
+        gh: [u8; 32],
+        anchor: GenesisAnchor,
+        rk: [u8; 32],
+        eb: [u8; 32],
+    }
+
+    fn v2_fixture() -> V2Fixture {
+        let r1 = Actor::new("r1");
+        let r2 = Actor::new("r2");
+        let r3 = Actor::new("r3");
+        let local = Actor::new("web-obs");
+        let peer_mesh = Actor::new("mesh-1");
+        let mut roots = vec![
+            GenesisRoot {
+                device_id: r1.device_id(),
+                signing_pub_hash: b64url_encode(&r1.id.signing_key().signing_pub_hash()),
+                votes: 1,
+            },
+            GenesisRoot {
+                device_id: r2.device_id(),
+                signing_pub_hash: b64url_encode(&r2.id.signing_key().signing_pub_hash()),
+                votes: 1,
+            },
+        ];
+        roots.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+        let anchor = GenesisAnchor {
+            v: GROUP_V2_VERSION,
+            salt: b64url_encode(&[0x11; 16]),
+            threshold: 2,
+            initial_roots: roots,
+            recovery_commitment: None,
+        };
+        let gh = derive_genesis_hash(&anchor).unwrap();
+        let gid = group_id_from_genesis_hash(&gh);
+        let rk = [0x5Au8; 32];
+        let eb = derive_edge_bootstrap(&rk, &gh, &gid).unwrap();
+        V2Fixture {
+            r1,
+            r2,
+            r3,
+            local,
+            peer_mesh,
+            gid,
+            gh,
+            anchor,
+            rk,
+            eb: *eb,
+        }
+    }
+
+    fn member_v2(actor: &Actor, mode: GroupMemberMode, caps: Vec<String>) -> GroupMemberV2 {
+        GroupMemberV2::new(
+            actor.id.static_key().public_bytes(),
+            actor.id.host_id(),
+            mode,
+            actor.id.signing_key().public_key(),
+            Vec::new(),
+            caps,
+        )
+    }
+
+    fn root_pubs_map(actors: &[&Actor]) -> BTreeMap<String, String> {
+        actors
+            .iter()
+            .map(|a| (a.device_id(), a.id.signing_key().public_key().to_b64url()))
+            .collect()
+    }
+
+    fn root_entries(actors: &[&Actor]) -> Vec<GroupRootV2> {
+        let mut out: Vec<GroupRootV2> = actors
+            .iter()
+            .map(|a| GroupRootV2 {
+                device_id: a.device_id(),
+                votes: 1,
+            })
+            .collect();
+        out.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+        out
+    }
+
+    fn sign_manifest(
+        unsigned: GroupManifestV2Unsigned,
+        signers: &[&Actor],
+    ) -> (GroupManifestV2, [u8; 32]) {
+        let signed_bytes = manifest_v2_signed_bytes(&unsigned).unwrap();
+        let eh = epoch_hash_from_signed_bytes(&signed_bytes);
+        let shares = signers
+            .iter()
+            .map(|a| {
+                sign_manifest_share_deterministic(&unsigned, &a.device_id(), a.id.signing_key())
+                    .unwrap()
+            })
+            .collect();
+        (assemble_quorum_manifest(unsigned, shares).unwrap(), eh)
+    }
+
+    fn build_genesis(
+        fx: &V2Fixture,
+        members: Vec<GroupMemberV2>,
+        expires_offset: u64,
+    ) -> (GroupManifestV2, [u8; 32]) {
+        let unsigned = GroupManifestV2Unsigned {
+            v: GROUP_V2_VERSION,
+            group_id: fx.gid.clone(),
+            genesis_hash: b64url_encode(&fx.gh),
+            name: "quorum-test".to_owned(),
+            seq: 1,
+            root_epoch: 1,
+            rv_seq: 1,
+            min_wire_version: 2,
+            ts: format_rfc3339_utc(NOW),
+            expires_at: format_rfc3339_utc(NOW + expires_offset),
+            sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+            threshold: 2,
+            roots: root_entries(&[&fx.r1, &fx.r2]),
+            genesis: Some(fx.anchor.clone()),
+            prev_epoch_hash: None,
+            root_signing_pubs: Some(root_pubs_map(&[&fx.r1, &fx.r2])),
+            recovery_commitment: None,
+            recovery: None,
+            rendezvous_key_hash: Some(rendezvous_key_hash_b64url(&fx.gid, &fx.rk).unwrap()),
+            edge_bootstrap_hash: Some(edge_bootstrap_hash_b64url(&fx.gid, &fx.eb).unwrap()),
+            members,
+            revoked_members: Vec::new(),
+        };
+        sign_manifest(unsigned, &[&fx.r1, &fx.r2])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_epoch(
+        fx: &V2Fixture,
+        root_epoch: u64,
+        seq: u64,
+        rv_seq: u64,
+        rk: [u8; 32],
+        prev_eh: [u8; 32],
+        threshold: u16,
+        roots: &[&Actor],
+        new_root_pubs: Option<BTreeMap<String, String>>,
+        signers: &[&Actor],
+        members: Vec<GroupMemberV2>,
+        revoked_members: Vec<String>,
+    ) -> (GroupManifestV2, [u8; 32]) {
+        let eb = *derive_edge_bootstrap(&rk, &fx.gh, &fx.gid).unwrap();
+        let unsigned = GroupManifestV2Unsigned {
+            v: GROUP_V2_VERSION,
+            group_id: fx.gid.clone(),
+            genesis_hash: b64url_encode(&fx.gh),
+            name: "quorum-test".to_owned(),
+            seq,
+            root_epoch,
+            rv_seq,
+            min_wire_version: 2,
+            ts: format_rfc3339_utc(NOW + seq),
+            expires_at: format_rfc3339_utc(NOW + 30 * 86_400),
+            sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+            threshold,
+            roots: root_entries(roots),
+            genesis: None,
+            prev_epoch_hash: Some(b64url_encode(&prev_eh)),
+            root_signing_pubs: new_root_pubs,
+            recovery_commitment: None,
+            recovery: None,
+            rendezvous_key_hash: Some(rendezvous_key_hash_b64url(&fx.gid, &rk).unwrap()),
+            edge_bootstrap_hash: Some(edge_bootstrap_hash_b64url(&fx.gid, &eb).unwrap()),
+            members,
+            revoked_members,
+        };
+        sign_manifest(unsigned, signers)
+    }
+
+    fn build_grant(
+        fx: &V2Fixture,
+        root_epoch: u64,
+        subject: &Actor,
+        mode: GroupMemberMode,
+        nonce_byte: u8,
+        signers: &[&Actor],
+    ) -> QuorumGrant {
+        let unsigned = QuorumGrantUnsigned {
+            v: GROUP_V2_VERSION,
+            group_id: fx.gid.clone(),
+            genesis_hash: b64url_encode(&fx.gh),
+            root_epoch,
+            subject: subject.device_id(),
+            mode,
+            subject_static_pub: b64url_encode(subject.id.static_key().public_bytes()),
+            caps: vec![format!("group.recv:{}", fx.gid)],
+            not_before: format_rfc3339_utc(NOW),
+            not_after: format_rfc3339_utc(NOW + 7 * 86_400),
+            nonce: b64url_encode(&[nonce_byte; 16]),
+        };
+        let shares = signers
+            .iter()
+            .map(|a| {
+                sign_quorum_grant_deterministic(&unsigned, &a.device_id(), a.id.signing_key())
+                    .unwrap()
+            })
+            .collect();
+        assemble_quorum_grant(unsigned, shares).unwrap()
+    }
+
+    fn build_crl(
+        fx: &V2Fixture,
+        root_epoch: u64,
+        seq: u64,
+        revoked_devices: Vec<String>,
+        revoked_nonces: Vec<String>,
+        signers: &[&Actor],
+    ) -> QuorumRevocationList {
+        let mut rd = revoked_devices;
+        rd.sort();
+        let mut rn = revoked_nonces;
+        rn.sort();
+        let unsigned = QuorumRevocationListUnsigned {
+            v: GROUP_V2_VERSION,
+            group_id: fx.gid.clone(),
+            genesis_hash: b64url_encode(&fx.gh),
+            root_epoch,
+            seq,
+            revoked_devices: rd,
+            revoked_nonces: rn,
+            ts: format_rfc3339_utc(NOW + seq),
+        };
+        let shares = signers
+            .iter()
+            .map(|a| {
+                sign_quorum_crl_deterministic(&unsigned, &a.device_id(), a.id.signing_key())
+                    .unwrap()
+            })
+            .collect();
+        assemble_quorum_crl(unsigned, shares).unwrap()
+    }
+
+    fn obs_book(actor: &Actor) -> WasmGroupBook {
+        WasmGroupBook::from_parts_with_key(
+            actor.device_id(),
+            *actor.id.static_key().public_bytes(),
+            GroupBook::new(),
+        )
+    }
+
+    fn roster_with(actors: &[&Actor]) -> Roster {
+        let mut roster = Roster::new();
+        for a in actors {
+            pin(&mut roster, a);
+        }
+        roster
+    }
+
+    #[test]
+    fn v2_inline_observer_lifecycle_pins_auth_crl_expiry_and_vault_roundtrip() {
+        let fx = v2_fixture();
+        let send_cap = format!("group.send:{}", fx.gid);
+        let members = vec![
+            member_v2(&fx.r1, GroupMemberMode::Root, vec![send_cap.clone()]),
+            member_v2(&fx.r2, GroupMemberMode::Root, vec![send_cap.clone()]),
+            member_v2(
+                &fx.local,
+                GroupMemberMode::Observer,
+                vec![format!("group.recv:{}", fx.gid)],
+            ),
+        ];
+        let (m1, _) = build_genesis(&fx, members, 3600);
+        let roster = roster_with(&[&fx.r1]);
+        let mut book = obs_book(&fx.local);
+
+        assert!(
+            book.register_pinned_genesis_v2_inner(&b64url_encode(&fx.gh), Some(2), None)
+                .is_err()
+        );
+        assert!(
+            book.register_pinned_genesis_v2_inner(
+                &b64url_encode(&fx.gh),
+                Some(1),
+                Some(&b64url_encode(&[1; 32])),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            book.register_pinned_genesis_v2_inner(&b64url_encode(&fx.gh), None, None)
+                .unwrap(),
+            Value::Null
+        );
+
+        let out = book
+            .ingest_manifest_v2_inner(&roster, &m1, None, Some(&fx.r1.device_id()), NOW)
+            .unwrap();
+        assert_eq!(out["status"], "created");
+        assert_eq!(book.inner.group_v2_ids(), vec![fx.gid.clone()]);
+
+        let info = book.group_v2_info_inner(&fx.gid, NOW).unwrap();
+        assert_eq!(info["local_mode"], "observer");
+        assert_eq!(info["active_crl"], Value::Null);
+        assert!(!info.to_string().contains(&b64url_encode(&fx.rk)));
+        assert!(!info.to_string().contains(&b64url_encode(&fx.eb)));
+
+        book.check_local_observer_v2_inner(&fx.gid, NOW).unwrap();
+        let pins = book.verified_member_pins_v2_inner(&fx.gid, NOW).unwrap();
+        assert_eq!(pins.as_array().unwrap().len(), 3);
+        book.authorize_peer_v2_inner(&fx.gid, &fx.r1.device_id(), &send_cap, NOW)
+            .unwrap();
+        book.authorize_inbound_v2_inner(&fx.gid, &fx.r1.device_id(), &send_cap, NOW)
+            .unwrap();
+
+        // 0x0B rendezvous is strictly forbidden on v2 groups in browser WASM.
+        let rv = book.apply_rendezvous_inner(
+            &roster,
+            Some(&fx.r1.device_id()),
+            &[frame(&fx.gid, 1, 7)],
+            NOW,
+        );
+        assert_eq!(rv["applied"].as_array().unwrap().len(), 0);
+        assert!(
+            rv["rejected"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("0x0B"),
+            "{rv}"
+        );
+
+        // Apply 0x0F edge bootstrap and verify zero secret bytes in output JSON.
+        let edge_frame = GroupEdgeBootstrapFrame::new(&fx.gid, 1, fx.eb).unwrap();
+        let edge_out = book.apply_v2_frames_inner(
+            &roster,
+            Some(&fx.r1.device_id()),
+            1,
+            &[],
+            &[(7, edge_frame)],
+            NOW,
+        );
+        assert_eq!(edge_out["applied"].as_array().unwrap().len(), 1);
+        assert_eq!(edge_out["edge_outcomes"][0]["frame_seq"], 7);
+        assert!(!edge_out.to_string().contains(&b64url_encode(&fx.eb)));
+
+        // Vault round-trip preserves v2 state.
+        let bytes = serde_json::to_vec(&book.inner).unwrap();
+        let restored: GroupBook = serde_json::from_slice(&bytes).unwrap();
+        let restored_book = WasmGroupBook::from_parts_with_key(
+            fx.local.device_id(),
+            *fx.local.id.static_key().public_bytes(),
+            restored,
+        );
+        restored_book
+            .check_local_observer_v2_inner(&fx.gid, NOW)
+            .unwrap();
+        assert!(restored_book.inner.edge_secrets_v2(&fx.gid).is_some());
+
+        // Manifest expiry fails closed.
+        assert!(
+            restored_book
+                .check_local_observer_v2_inner(&fx.gid, NOW + 3600)
+                .is_err()
+        );
+        assert!(
+            restored_book
+                .authorize_peer_v2_inner(&fx.gid, &fx.r1.device_id(), &send_cap, NOW + 3600)
+                .is_err()
+        );
+        assert_eq!(
+            restored_book
+                .group_v2_info_inner(&fx.gid, NOW + 3600)
+                .unwrap()["local_mode"],
+            Value::Null
+        );
+
+        // 64-bit device_id collision (wrong static_pub) fails closed.
+        let wrong_key_book = WasmGroupBook::from_parts_with_key(
+            fx.local.device_id(),
+            [0x99; 32],
+            book.inner.clone(),
+        );
+        let err = wrong_key_book
+            .check_local_observer_v2_inner(&fx.gid, NOW)
+            .unwrap_err();
+        assert_eq!(err.code, "group_unauthorized");
+
+        // CRL revoking local fails closed; idempotent replay stays harmless.
+        let crl = build_crl(
+            &fx,
+            1,
+            1,
+            vec![fx.local.device_id()],
+            Vec::new(),
+            &[&fx.r1, &fx.r2],
+        );
+        let crl_out = book.ingest_crl_v2_inner(&crl, NOW).unwrap();
+        assert_eq!(crl_out["idempotent_replay"], false);
+        let replay = book.ingest_crl_v2_inner(&crl, NOW).unwrap();
+        assert_eq!(replay["idempotent_replay"], true);
+        assert_eq!(
+            book.check_local_observer_v2_inner(&fx.gid, NOW)
+                .unwrap_err()
+                .code,
+            "group_member_revoked"
+        );
+        assert!(book.verified_member_pins_v2_inner(&fx.gid, NOW).is_err());
+        assert_eq!(
+            book.group_v2_info_inner(&fx.gid, NOW).unwrap()["local_mode"],
+            Value::Null
+        );
+
+        assert!(book.forget_group_v2(&fx.gid));
+        assert!(book.inner.group_v2_ids().is_empty());
+    }
+
+    #[test]
+    fn v2_non_observer_inline_roles_and_grants_are_denied() {
+        let fx = v2_fixture();
+        let roster = roster_with(&[&fx.r1]);
+
+        for mode in [
+            GroupMemberMode::Root,
+            GroupMemberMode::Mesh,
+            GroupMemberMode::Spoke,
+        ] {
+            let (m1, gh_local) = if mode == GroupMemberMode::Root {
+                let mut init_roots = vec![
+                    GenesisRoot {
+                        device_id: fx.r1.device_id(),
+                        signing_pub_hash: b64url_encode(&fx.r1.id.signing_key().signing_pub_hash()),
+                        votes: 1,
+                    },
+                    GenesisRoot {
+                        device_id: fx.local.device_id(),
+                        signing_pub_hash: b64url_encode(
+                            &fx.local.id.signing_key().signing_pub_hash(),
+                        ),
+                        votes: 1,
+                    },
+                ];
+                init_roots.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+                let anchor = GenesisAnchor {
+                    v: GROUP_V2_VERSION,
+                    salt: b64url_encode(&[0x12; 16]),
+                    threshold: 2,
+                    initial_roots: init_roots,
+                    recovery_commitment: None,
+                };
+                let gh = derive_genesis_hash(&anchor).unwrap();
+                let gid = group_id_from_genesis_hash(&gh);
+                let eb = *derive_edge_bootstrap(&fx.rk, &gh, &gid).unwrap();
+                let unsigned = GroupManifestV2Unsigned {
+                    v: GROUP_V2_VERSION,
+                    group_id: gid.clone(),
+                    genesis_hash: b64url_encode(&gh),
+                    name: "root-local".to_owned(),
+                    seq: 1,
+                    root_epoch: 1,
+                    rv_seq: 1,
+                    min_wire_version: 2,
+                    ts: format_rfc3339_utc(NOW),
+                    expires_at: format_rfc3339_utc(NOW + 3600),
+                    sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+                    threshold: 2,
+                    roots: root_entries(&[&fx.r1, &fx.local]),
+                    genesis: Some(anchor),
+                    prev_epoch_hash: None,
+                    root_signing_pubs: Some(root_pubs_map(&[&fx.r1, &fx.local])),
+                    recovery_commitment: None,
+                    recovery: None,
+                    rendezvous_key_hash: Some(rendezvous_key_hash_b64url(&gid, &fx.rk).unwrap()),
+                    edge_bootstrap_hash: Some(edge_bootstrap_hash_b64url(&gid, &eb).unwrap()),
+                    members: vec![
+                        member_v2(&fx.r1, GroupMemberMode::Root, Vec::new()),
+                        member_v2(
+                            &fx.local,
+                            GroupMemberMode::Root,
+                            vec![format!("group.recv:{gid}")],
+                        ),
+                    ],
+                    revoked_members: Vec::new(),
+                };
+                (sign_manifest(unsigned, &[&fx.r1, &fx.local]).0, gh)
+            } else {
+                let members = vec![
+                    member_v2(&fx.r1, GroupMemberMode::Root, Vec::new()),
+                    member_v2(&fx.r2, GroupMemberMode::Root, Vec::new()),
+                    member_v2(&fx.local, mode, vec![format!("group.recv:{}", fx.gid)]),
+                ];
+                (build_genesis(&fx, members, 3600).0, fx.gh)
+            };
+            let gid = m1.group_id.clone();
+            let mut book = obs_book(&fx.local);
+            book.register_pinned_genesis_v2_inner(&b64url_encode(&gh_local), None, None)
+                .unwrap();
+            book.ingest_manifest_v2_inner(&roster, &m1, None, Some(&fx.r1.device_id()), NOW)
+                .unwrap();
+            assert_eq!(
+                book.check_local_observer_v2_inner(&gid, NOW)
+                    .unwrap_err()
+                    .code,
+                "group_mode_denied"
+            );
+            assert_eq!(
+                book.verified_member_pins_v2_inner(&gid, NOW)
+                    .unwrap_err()
+                    .code,
+                "group_mode_denied"
+            );
+            let edge_frame = GroupEdgeBootstrapFrame::new(&gid, 1, fx.eb).unwrap();
+            let edge_out = book.apply_v2_frames_inner(
+                &roster,
+                Some(&fx.r1.device_id()),
+                1,
+                &[],
+                &[(11, edge_frame)],
+                NOW,
+            );
+            assert_eq!(edge_out["rejected"][0]["code"], "group_mode_denied");
+            assert_eq!(edge_out["edge_outcomes"][0]["frame_seq"], 11);
+        }
+
+        // Non-observer QuorumGrants fail closed BEFORE mutation (both direct and via EpochBatch).
+        let (m_base, _) = build_genesis(
+            &fx,
+            vec![
+                member_v2(&fx.r1, GroupMemberMode::Root, Vec::new()),
+                member_v2(&fx.r2, GroupMemberMode::Root, Vec::new()),
+            ],
+            3600,
+        );
+        let init_obs_grant = build_grant(
+            &fx,
+            1,
+            &fx.local,
+            GroupMemberMode::Observer,
+            0x10,
+            &[&fx.r1, &fx.r2],
+        );
+        let mut book = obs_book(&fx.local);
+        book.register_pinned_genesis_v2_inner(&b64url_encode(&fx.gh), None, None)
+            .unwrap();
+        let onboard = EpochBatch {
+            v: GROUP_V2_VERSION,
+            group_id: fx.gid.clone(),
+            epoch_manifests: vec![m_base.clone()],
+            checkpoint_signing_pubs: None,
+            tip: Some(m_base.clone()),
+            quorum_grant: Some(init_obs_grant.clone()),
+        };
+        book.ingest_epoch_batch_v2_inner(&roster, 1, &onboard, None, Some(&fx.r1.device_id()), NOW)
+            .unwrap();
+        let mut fresh_batch_book = obs_book(&fx.local);
+        fresh_batch_book
+            .register_pinned_genesis_v2_inner(&b64url_encode(&fx.gh), None, None)
+            .unwrap();
+        for (i, mode) in [
+            GroupMemberMode::Root,
+            GroupMemberMode::Mesh,
+            GroupMemberMode::Spoke,
+            GroupMemberMode::Operator,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bad = build_grant(&fx, 1, &fx.local, mode, 0x20 + i as u8, &[&fx.r1, &fx.r2]);
+            let err = book
+                .ingest_local_grant_v2_inner(&roster, &bad, &fx.r1.device_id(), 2, NOW)
+                .unwrap_err();
+            assert_eq!(err.code, "group_mode_denied", "{mode:?}");
+            assert_eq!(
+                book.inner.local_grant_v2(&fx.gid).unwrap().nonce,
+                init_obs_grant.nonce
+            );
+
+            let batch = EpochBatch {
+                v: GROUP_V2_VERSION,
+                group_id: fx.gid.clone(),
+                epoch_manifests: vec![m_base.clone()],
+                checkpoint_signing_pubs: None,
+                tip: Some(m_base.clone()),
+                quorum_grant: Some(bad),
+            };
+            let err = fresh_batch_book
+                .ingest_epoch_batch_v2_inner(
+                    &roster,
+                    7,
+                    &batch,
+                    None,
+                    Some(&fx.r1.device_id()),
+                    NOW,
+                )
+                .unwrap_err();
+            assert_eq!(err.code, "group_mode_denied", "{mode:?}");
+            assert!(fresh_batch_book.inner.manifest_v2(&fx.gid).is_none());
+            assert!(
+                fresh_batch_book
+                    .inner
+                    .verified_local_grant_v2(&fx.gid)
+                    .is_none()
+            );
+        }
+
+        // Invalid sender_kind is rejected.
+        let good = build_grant(
+            &fx,
+            1,
+            &fx.local,
+            GroupMemberMode::Observer,
+            0x30,
+            &[&fx.r1, &fx.r2],
+        );
+        assert!(
+            book.ingest_local_grant_v2_inner(&roster, &good, &fx.r1.device_id(), 9, NOW)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn v2_grant_continuity_across_routine_rotation_and_cutoff_on_quorum_break() {
+        let fx = v2_fixture();
+        let send_cap = format!("group.send:{}", fx.gid);
+        let base_members = vec![
+            member_v2(&fx.r1, GroupMemberMode::Root, vec![send_cap.clone()]),
+            member_v2(&fx.r2, GroupMemberMode::Root, vec![send_cap.clone()]),
+        ];
+        let (m1, eh1) = build_genesis(&fx, base_members, 30 * 86_400);
+        let roster = roster_with(&[&fx.r1]);
+        let mut book = obs_book(&fx.local);
+        book.register_pinned_genesis_v2_inner(&b64url_encode(&fx.gh), None, None)
+            .unwrap();
+        let grant = build_grant(
+            &fx,
+            1,
+            &fx.local,
+            GroupMemberMode::Observer,
+            0x44,
+            &[&fx.r1, &fx.r2],
+        );
+        let onboard = EpochBatch {
+            v: GROUP_V2_VERSION,
+            group_id: fx.gid.clone(),
+            epoch_manifests: vec![m1.clone()],
+            checkpoint_signing_pubs: None,
+            tip: Some(m1),
+            quorum_grant: Some(grant.clone()),
+        };
+        let o_out = book
+            .ingest_epoch_batch_v2_inner(&roster, 1, &onboard, None, Some(&fx.r1.device_id()), NOW)
+            .unwrap();
+        assert_eq!(o_out["status"], "created");
+        assert_eq!(o_out["grant_updated"], true);
+
+        let g_out = book
+            .ingest_local_grant_v2_inner(&roster, &grant, &fx.r1.device_id(), 2, NOW)
+            .unwrap();
+        assert_eq!(g_out["mode"], "observer");
+        assert_eq!(g_out["action"], "idempotent_sync");
+        book.check_local_observer_v2_inner(&fx.gid, NOW).unwrap();
+        book.authorize_peer_v2_inner(&fx.gid, &fx.r1.device_id(), &send_cap, NOW)
+            .unwrap();
+
+        // Routine rotation to epoch 2 keeps r1 + r2 as roots (threshold 2): grant stays live.
+        let e2_members = vec![
+            member_v2(&fx.r1, GroupMemberMode::Root, vec![send_cap.clone()]),
+            member_v2(&fx.r2, GroupMemberMode::Root, vec![send_cap.clone()]),
+            member_v2(&fx.r3, GroupMemberMode::Root, vec![send_cap.clone()]),
+        ];
+        let (m2, eh2) = build_epoch(
+            &fx,
+            2,
+            2,
+            1,
+            fx.rk,
+            eh1,
+            2,
+            &[&fx.r1, &fx.r2, &fx.r3],
+            Some(root_pubs_map(&[&fx.r3])),
+            &[&fx.r1, &fx.r2],
+            e2_members,
+            Vec::new(),
+        );
+        book.ingest_manifest_v2_inner(&roster, &m2, None, Some(&fx.r1.device_id()), NOW + 2)
+            .unwrap();
+        book.check_local_observer_v2_inner(&fx.gid, NOW + 2)
+            .unwrap();
+        assert_eq!(
+            book.group_v2_info_inner(&fx.gid, NOW + 2).unwrap()["local_mode"],
+            "observer"
+        );
+        // Grant expires at NOW + 7d while manifest stays valid until NOW + 30d.
+        assert_eq!(
+            book.group_v2_info_inner(&fx.gid, NOW + 8 * 86_400).unwrap()["local_mode"],
+            Value::Null
+        );
+
+        // Quorum-breaking rotation to epoch 3 replaces r2 with r3 so only r1 survives (< threshold 2).
+        let e3_members = vec![
+            member_v2(&fx.r1, GroupMemberMode::Root, vec![send_cap.clone()]),
+            member_v2(&fx.r3, GroupMemberMode::Root, vec![send_cap.clone()]),
+            member_v2(&fx.peer_mesh, GroupMemberMode::Mesh, vec![send_cap.clone()]),
+        ];
+        let (m3, _) = build_epoch(
+            &fx,
+            3,
+            3,
+            2,
+            [0x7Cu8; 32],
+            eh2,
+            2,
+            &[&fx.r1, &fx.r3],
+            None,
+            &[&fx.r1, &fx.r3],
+            e3_members,
+            vec![fx.r2.device_id()],
+        );
+        book.ingest_manifest_v2_inner(&roster, &m3, None, Some(&fx.r1.device_id()), NOW + 3)
+            .unwrap();
+        assert!(
+            book.check_local_observer_v2_inner(&fx.gid, NOW + 3)
+                .is_err()
+        );
+        assert_eq!(
+            book.group_v2_info_inner(&fx.gid, NOW + 3).unwrap()["local_mode"],
+            Value::Null
+        );
+        assert!(
+            book.authorize_peer_v2_inner(&fx.gid, &fx.r1.device_id(), &send_cap, NOW + 3)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn v2_epoch_batch_single_and_multipage_and_sync_summary_rejection() {
+        let fx = v2_fixture();
+        let roster = roster_with(&[&fx.r1]);
+        let members = vec![
+            member_v2(&fx.r1, GroupMemberMode::Root, Vec::new()),
+            member_v2(&fx.r2, GroupMemberMode::Root, Vec::new()),
+            member_v2(
+                &fx.local,
+                GroupMemberMode::Observer,
+                vec![format!("group.recv:{}", fx.gid)],
+            ),
+        ];
+        let (m1, eh1) = build_genesis(&fx, members.clone(), 30 * 86_400);
+        let (m2, eh2) = build_epoch(
+            &fx,
+            2,
+            2,
+            1,
+            fx.rk,
+            eh1,
+            2,
+            &[&fx.r1, &fx.r2],
+            None,
+            &[&fx.r1, &fx.r2],
+            members.clone(),
+            Vec::new(),
+        );
+        let (m3, _) = build_epoch(
+            &fx,
+            3,
+            3,
+            1,
+            fx.rk,
+            eh2,
+            2,
+            &[&fx.r1, &fx.r2],
+            None,
+            &[&fx.r1, &fx.r2],
+            members,
+            Vec::new(),
+        );
+
+        // Single-page batch commits directly.
+        let mut single_book = obs_book(&fx.local);
+        single_book
+            .register_pinned_genesis_v2_inner(&b64url_encode(&fx.gh), None, None)
+            .unwrap();
+        let single_batch = EpochBatch {
+            v: GROUP_V2_VERSION,
+            group_id: fx.gid.clone(),
+            epoch_manifests: vec![m1.clone()],
+            checkpoint_signing_pubs: None,
+            tip: Some(m1.clone()),
+            quorum_grant: None,
+        };
+        let out = single_book
+            .ingest_epoch_batch_v2_inner(
+                &roster,
+                1,
+                &single_batch,
+                None,
+                Some(&fx.r1.device_id()),
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(out["status"], "created");
+
+        // Multi-page batch stages CatchupPending then commits on page 2.
+        let mut multi_book = obs_book(&fx.local);
+        multi_book
+            .register_pinned_genesis_v2_inner(&b64url_encode(&fx.gh), None, None)
+            .unwrap();
+        let page1 = EpochBatch {
+            v: GROUP_V2_VERSION,
+            group_id: fx.gid.clone(),
+            epoch_manifests: vec![m1.clone(), m2.clone()],
+            checkpoint_signing_pubs: None,
+            tip: None,
+            quorum_grant: None,
+        };
+        let p1 = multi_book
+            .ingest_epoch_batch_v2_inner(&roster, 99, &page1, None, Some(&fx.r1.device_id()), NOW)
+            .unwrap();
+        assert_eq!(p1["status"], "catchup_pending");
+        assert_eq!(
+            multi_book
+                .inner
+                .drop_pending_epoch_catchups_for_session(100),
+            0
+        );
+        let page2 = EpochBatch {
+            v: GROUP_V2_VERSION,
+            group_id: fx.gid.clone(),
+            epoch_manifests: vec![m3.clone()],
+            checkpoint_signing_pubs: None,
+            tip: Some(m3.clone()),
+            quorum_grant: None,
+        };
+        let p2 = multi_book
+            .ingest_epoch_batch_v2_inner(
+                &roster,
+                99,
+                &page2,
+                None,
+                Some(&fx.r1.device_id()),
+                NOW + 3,
+            )
+            .unwrap();
+        assert_eq!(p2["status"], "created");
+        assert_eq!(p2["root_epoch"], 3);
+
+        // Drop pending catch-up works.
+        let mut drop_book = obs_book(&fx.local);
+        drop_book
+            .register_pinned_genesis_v2_inner(&b64url_encode(&fx.gh), None, None)
+            .unwrap();
+        drop_book
+            .ingest_epoch_batch_v2_inner(&roster, 55, &page1, None, Some(&fx.r1.device_id()), NOW)
+            .unwrap();
+        assert_eq!(
+            drop_book.inner.drop_pending_epoch_catchups_for_session(55),
+            1
+        );
+
+        // GroupSyncSummary is rejected on unbound sessions.
+        let summary = GroupSyncSummary {
+            v: GROUP_V2_VERSION,
+            group_id: fx.gid.clone(),
+            root_epoch: 1,
+            seq: 1,
+            crl_epoch: None,
+            crl_seq: None,
+        };
+        let res = single_book.apply_v2_frames_inner(
+            &roster,
+            Some(&fx.r1.device_id()),
+            1,
+            &[(42, GroupBundleArtifact::GroupSyncSummary(summary))],
+            &[],
+            NOW,
+        );
+        assert_eq!(res["applied"].as_array().unwrap().len(), 0);
+        assert_eq!(res["rejected"][0]["kind"], "group_sync_summary");
+        assert_eq!(res["rejected"][0]["code"], "group_unauthorized");
+        assert_eq!(res["bundle_outcomes"].as_array().unwrap().len(), 1);
+        assert_eq!(res["bundle_outcomes"][0]["frame_seq"], 42);
+        assert_eq!(res["bundle_outcomes"][0]["status"], "rejected");
+        assert_eq!(res["edge_outcomes"].as_array().unwrap().len(), 0);
+    }
+}

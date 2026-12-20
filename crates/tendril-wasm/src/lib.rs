@@ -69,6 +69,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 
 use group::{MAX_PENDING_RENDEZVOUS, WasmGroupBook};
 use tendril_core::group::GroupRendezvousFrame;
+use tendril_core::group_v2::{GroupBundleArtifact, GroupEdgeBootstrapFrame};
 
 /// Generic code of an error that is not a [`CoreError`](tendril_core::error::CoreError).
 const GENERIC_ERROR_CODE: &str = "error";
@@ -3066,6 +3067,14 @@ fn path_upgrade_event_json(msg: &PathUpgradeMsg) -> Result<serde_json::Value, Wa
     }))
 }
 
+fn alloc_v2_frame_seq(counter: &mut u64) -> Result<u64, WasmError> {
+    let seq = *counter;
+    *counter = counter
+        .checked_add(1)
+        .ok_or_else(|| WasmError::generic("v2 frame sequence exhausted"))?;
+    Ok(seq)
+}
+
 /// Sans-I/O authenticated `Intent::Session` client state machine.
 #[wasm_bindgen]
 pub struct WasmSessionClient {
@@ -3073,6 +3082,9 @@ pub struct WasmSessionClient {
     target_host_id: String,
     peer_device_id: Option<String>,
     pending_rendezvous: Vec<GroupRendezvousFrame>,
+    pending_v2_bundles: Vec<(u64, GroupBundleArtifact)>,
+    pending_edge_bootstrap: Vec<(u64, GroupEdgeBootstrapFrame)>,
+    next_v2_frame_seq: u64,
     evidence: SessionEvidence,
     started: bool,
 }
@@ -3105,6 +3117,9 @@ impl WasmSessionClient {
             target_host_id: target_host_id.to_owned(),
             peer_device_id: None,
             pending_rendezvous: Vec::new(),
+            pending_v2_bundles: Vec::new(),
+            pending_edge_bootstrap: Vec::new(),
+            next_v2_frame_seq: 1,
             evidence: SessionEvidence::default(),
             started: false,
         })
@@ -3173,6 +3188,39 @@ impl WasmSessionClient {
             .ok_or_else(|| WasmError::from("session unavailable"))?;
         self.inner = Some(machine.with_upgrade_caps(caps).map_err(WasmError::from)?);
         Ok(())
+    }
+
+    fn with_group_v2_opt_in_inner(&mut self) -> Result<(), WasmError> {
+        require_unstarted(self.started)?;
+        let machine = self
+            .inner
+            .take()
+            .ok_or_else(|| WasmError::from("session unavailable"))?;
+        self.inner = Some(
+            machine
+                .with_group_v2_opt_in(true)
+                .map_err(WasmError::from)?,
+        );
+        Ok(())
+    }
+
+    fn apply_group_v2_frames_inner(
+        &mut self,
+        book: &mut WasmGroupBook,
+        roster: &WasmRoster,
+        peer_session_id: u64,
+        now_unix: u64,
+    ) -> serde_json::Value {
+        let bundles = std::mem::take(&mut self.pending_v2_bundles);
+        let edge_frames = std::mem::take(&mut self.pending_edge_bootstrap);
+        book.apply_v2_frames_inner(
+            &roster.inner,
+            self.peer_device_id.as_deref(),
+            peer_session_id,
+            &bundles,
+            &edge_frames,
+            now_unix,
+        )
     }
 
     fn take_route_sets_json(&mut self) -> Result<String, WasmError> {
@@ -3252,8 +3300,32 @@ impl WasmSessionClient {
                 SessionAction::PathUpgradeReceived(msg) => {
                     events.push(path_upgrade_event_json(&msg)?);
                 }
-                SessionAction::GroupBundleReceived(_)
-                | SessionAction::GroupEdgeBootstrapReceived(_) => {}
+                SessionAction::GroupBundleReceived(bundle) => {
+                    let frame_seq = alloc_v2_frame_seq(&mut self.next_v2_frame_seq)?;
+                    events.push(json!({
+                        "event": "group_v2_bundle_unverified",
+                        "frame_seq": frame_seq,
+                        "group_id": bundle.group_id(),
+                        "kind": group::v2::bundle_kind_str(bundle.kind()),
+                    }));
+                    if self.pending_v2_bundles.len() >= MAX_PENDING_RENDEZVOUS {
+                        self.pending_v2_bundles.remove(0);
+                    }
+                    self.pending_v2_bundles.push((frame_seq, *bundle));
+                }
+                SessionAction::GroupEdgeBootstrapReceived(frame) => {
+                    let frame_seq = alloc_v2_frame_seq(&mut self.next_v2_frame_seq)?;
+                    events.push(json!({
+                        "event": "group_v2_edge_bootstrap_unverified",
+                        "frame_seq": frame_seq,
+                        "group_id": frame.group_id(),
+                        "rv_seq": frame.rv_seq(),
+                    }));
+                    if self.pending_edge_bootstrap.len() >= MAX_PENDING_RENDEZVOUS {
+                        self.pending_edge_bootstrap.remove(0);
+                    }
+                    self.pending_edge_bootstrap.push((frame_seq, frame));
+                }
                 SessionAction::CloseTransport { code, reason } => {
                     events.push(closed_event_json(code, &reason));
                 }
@@ -3420,6 +3492,30 @@ impl WasmSessionClient {
         Ok(book
             .apply_rendezvous_inner(&roster.inner, self.peer_device_id.as_deref(), &frames, now)
             .to_string())
+    }
+
+    /// Applies buffered `0x0E` bundles and `0x0F` edge bootstrap frames to `book` as delivered by
+    /// this authenticated peer, enforcing the observer-only gate and returning redacted metadata.
+    #[wasm_bindgen]
+    pub fn apply_group_v2_frames(
+        &mut self,
+        book: &mut WasmGroupBook,
+        roster: &WasmRoster,
+        peer_session_id: f64,
+        now_unix: f64,
+    ) -> Result<String, JsValue> {
+        let sid = f64_to_u64(peer_session_id, "peer_session_id").map_err(to_js_err)?;
+        let now = f64_to_u64(now_unix, "now_unix").map_err(to_js_err)?;
+        Ok(self
+            .apply_group_v2_frames_inner(book, roster, sid, now)
+            .to_string())
+    }
+
+    /// Opts this session into `groups-v2` negotiation (`SessionHello.group_v2 = true`).
+    /// Valid only before `start()`.
+    #[wasm_bindgen]
+    pub fn with_group_v2_opt_in(&mut self) -> Result<(), JsValue> {
+        self.with_group_v2_opt_in_inner().map_err(to_js_err)
     }
 
     #[wasm_bindgen]
@@ -4175,6 +4271,9 @@ pub struct WasmV2SessionInitiator {
     target_host_id: String,
     peer_device_id: Option<String>,
     pending_rendezvous: Vec<GroupRendezvousFrame>,
+    pending_v2_bundles: Vec<(u64, GroupBundleArtifact)>,
+    pending_edge_bootstrap: Vec<(u64, GroupEdgeBootstrapFrame)>,
+    next_v2_frame_seq: u64,
     pending_writes: Vec<u8>,
     pending_events: Vec<serde_json::Value>,
     evidence: SessionEvidence,
@@ -4214,6 +4313,9 @@ impl WasmV2SessionInitiator {
             target_host_id: target_host_id.to_owned(),
             peer_device_id: None,
             pending_rendezvous: Vec::new(),
+            pending_v2_bundles: Vec::new(),
+            pending_edge_bootstrap: Vec::new(),
+            next_v2_frame_seq: 1,
             pending_writes: Vec::new(),
             pending_events: Vec::new(),
             evidence: SessionEvidence::default(),
@@ -4268,6 +4370,39 @@ impl WasmV2SessionInitiator {
             .map_err(WasmError::from)?;
         self.phase = V2WasmSessionPhase::Active(Box::new(machine));
         Ok(())
+    }
+
+    fn with_group_v2_opt_in_inner(&mut self) -> Result<(), WasmError> {
+        require_unstarted(self.started)?;
+        let V2WasmSessionPhase::Active(machine) =
+            std::mem::replace(&mut self.phase, V2WasmSessionPhase::Closed)
+        else {
+            return Err("v2 session closed".to_owned().into());
+        };
+        let machine = (*machine)
+            .with_group_v2_opt_in(true)
+            .map_err(WasmError::from)?;
+        self.phase = V2WasmSessionPhase::Active(Box::new(machine));
+        Ok(())
+    }
+
+    fn apply_group_v2_frames_inner(
+        &mut self,
+        book: &mut WasmGroupBook,
+        roster: &WasmRoster,
+        peer_session_id: u64,
+        now_unix: u64,
+    ) -> serde_json::Value {
+        let bundles = std::mem::take(&mut self.pending_v2_bundles);
+        let edge_frames = std::mem::take(&mut self.pending_edge_bootstrap);
+        book.apply_v2_frames_inner(
+            &roster.inner,
+            self.peer_device_id.as_deref(),
+            peer_session_id,
+            &bundles,
+            &edge_frames,
+            now_unix,
+        )
     }
 
     fn take_route_sets_json(&mut self) -> String {
@@ -4367,8 +4502,32 @@ impl WasmV2SessionInitiator {
             V2SessionAction::PathUpgradeReceived(msg) => {
                 self.pending_events.push(path_upgrade_event_json(&msg)?);
             }
-            V2SessionAction::GroupBundleReceived(_)
-            | V2SessionAction::GroupEdgeBootstrapReceived(_) => {}
+            V2SessionAction::GroupBundleReceived(bundle) => {
+                let frame_seq = alloc_v2_frame_seq(&mut self.next_v2_frame_seq)?;
+                self.pending_events.push(json!({
+                    "event": "group_v2_bundle_unverified",
+                    "frame_seq": frame_seq,
+                    "group_id": bundle.group_id(),
+                    "kind": group::v2::bundle_kind_str(bundle.kind()),
+                }));
+                if self.pending_v2_bundles.len() >= MAX_PENDING_RENDEZVOUS {
+                    self.pending_v2_bundles.remove(0);
+                }
+                self.pending_v2_bundles.push((frame_seq, *bundle));
+            }
+            V2SessionAction::GroupEdgeBootstrapReceived(frame) => {
+                let frame_seq = alloc_v2_frame_seq(&mut self.next_v2_frame_seq)?;
+                self.pending_events.push(json!({
+                    "event": "group_v2_edge_bootstrap_unverified",
+                    "frame_seq": frame_seq,
+                    "group_id": frame.group_id(),
+                    "rv_seq": frame.rv_seq(),
+                }));
+                if self.pending_edge_bootstrap.len() >= MAX_PENDING_RENDEZVOUS {
+                    self.pending_edge_bootstrap.remove(0);
+                }
+                self.pending_edge_bootstrap.push((frame_seq, frame));
+            }
             V2SessionAction::CloseTransport { code, reason } => {
                 self.pending_events.push(closed_event_json(code, &reason));
             }
@@ -4623,6 +4782,30 @@ impl WasmV2SessionInitiator {
         Ok(book
             .apply_rendezvous_inner(&roster.inner, self.peer_device_id.as_deref(), &frames, now)
             .to_string())
+    }
+
+    /// Applies buffered `0x0E` bundles and `0x0F` edge bootstrap frames to `book` as delivered by
+    /// this authenticated peer, enforcing the observer-only gate and returning redacted metadata.
+    #[wasm_bindgen]
+    pub fn apply_group_v2_frames(
+        &mut self,
+        book: &mut WasmGroupBook,
+        roster: &WasmRoster,
+        peer_session_id: f64,
+        now_unix: f64,
+    ) -> Result<String, JsValue> {
+        let sid = f64_to_u64(peer_session_id, "peer_session_id").map_err(to_js_err)?;
+        let now = f64_to_u64(now_unix, "now_unix").map_err(to_js_err)?;
+        Ok(self
+            .apply_group_v2_frames_inner(book, roster, sid, now)
+            .to_string())
+    }
+
+    /// Opts this session into `groups-v2` negotiation (`SessionHello.group_v2 = true`).
+    /// Valid only before `start()`.
+    #[wasm_bindgen]
+    pub fn with_group_v2_opt_in(&mut self) -> Result<(), JsValue> {
+        self.with_group_v2_opt_in_inner().map_err(to_js_err)
     }
 
     /// Sets what the connect expects of the host, checked against `HostHello` before `msg3`.
@@ -8990,5 +9173,466 @@ mod meeting_tests {
         assert_eq!(claim["sas_required"], true);
         assert_eq!(claim["pairing_sas"], outcome["sas"]);
         assert_eq!(claim["device_id"], outcome["host_device_id"]);
+    }
+
+    #[test]
+    fn wasm_v1_and_v2_sessions_opt_in_buffer_and_apply_group_v2_frames() {
+        use tendril_core::group_v2::{
+            GROUP_V2_VERSION, GenesisAnchor, GenesisRoot, GroupBundleKind, GroupManifestV2Unsigned,
+            GroupMemberMode, GroupMemberV2, GroupRootV2, SIG_SCHEME_HYBRID_V1,
+            assemble_quorum_manifest, derive_edge_bootstrap, derive_genesis_hash,
+            edge_bootstrap_hash_b64url, group_id_from_genesis_hash, rendezvous_key_hash_b64url,
+            sign_manifest_share_deterministic,
+        };
+        use tendril_core::roster::V2PeerSecrets;
+        use tendril_core::v2::V2SessionResponder;
+
+        fn format_rfc3339_utc(secs: u64) -> String {
+            let days = (secs / 86_400) as i64;
+            let sod = secs % 86_400;
+            let z = days + 719_468;
+            let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+            let doe = (z - era * 146_097) as u64;
+            let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+            let y = yoe as i64 + era * 400;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let d = doy - (153 * mp + 2) / 5 + 1;
+            let m = if mp < 10 { mp + 3 } else { mp - 9 };
+            let y = if m <= 2 { y + 1 } else { y };
+            format!(
+                "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+                sod / 3600,
+                (sod % 3600) / 60,
+                sod % 60
+            )
+        }
+
+        let now = 1_795_564_800u64;
+        let host_id = EndpointIdentity::generate()
+            .unwrap()
+            .with_host_id("wasm-gv2-host");
+        let cli_id = WasmIdentity::generate_inner(Some("wasm-gv2-cli")).unwrap();
+        let mut host_roster = Roster::new();
+        host_roster
+            .insert_pinned_host(
+                "wasm-gv2-cli".to_owned(),
+                "wasm-gv2-cli".to_owned(),
+                *cli_id.inner.static_key().public_bytes(),
+                Some(cli_id.inner.signing_key().public_key().clone()),
+                0,
+                Vec::new(),
+            )
+            .unwrap();
+
+        let anchor = GenesisAnchor {
+            v: GROUP_V2_VERSION,
+            salt: b64url_encode(&[0x33; 16]),
+            threshold: 1,
+            initial_roots: vec![GenesisRoot {
+                device_id: host_id.device_id(),
+                signing_pub_hash: b64url_encode(&host_id.signing_key().signing_pub_hash()),
+                votes: 1,
+            }],
+            recovery_commitment: None,
+        };
+        let gh = derive_genesis_hash(&anchor).unwrap();
+        let gid = group_id_from_genesis_hash(&gh);
+        let rk = [0x6Bu8; 32];
+        let eb = *derive_edge_bootstrap(&rk, &gh, &gid).unwrap();
+        let unsigned = GroupManifestV2Unsigned {
+            v: GROUP_V2_VERSION,
+            group_id: gid.clone(),
+            genesis_hash: b64url_encode(&gh),
+            name: "wasm-v2".to_owned(),
+            seq: 1,
+            root_epoch: 1,
+            rv_seq: 1,
+            min_wire_version: 2,
+            ts: format_rfc3339_utc(now),
+            expires_at: format_rfc3339_utc(now + 86_400),
+            sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+            threshold: 1,
+            roots: vec![GroupRootV2 {
+                device_id: host_id.device_id(),
+                votes: 1,
+            }],
+            genesis: Some(anchor),
+            prev_epoch_hash: None,
+            root_signing_pubs: Some(BTreeMap::from([(
+                host_id.device_id(),
+                host_id.signing_key().public_key().to_b64url(),
+            )])),
+            recovery_commitment: None,
+            recovery: None,
+            rendezvous_key_hash: Some(rendezvous_key_hash_b64url(&gid, &rk).unwrap()),
+            edge_bootstrap_hash: Some(edge_bootstrap_hash_b64url(&gid, &eb).unwrap()),
+            members: vec![
+                GroupMemberV2::new(
+                    host_id.static_key().public_bytes(),
+                    "host",
+                    GroupMemberMode::Root,
+                    host_id.signing_key().public_key(),
+                    Vec::new(),
+                    vec![format!("group.send:{gid}")],
+                ),
+                GroupMemberV2::new(
+                    cli_id.inner.static_key().public_bytes(),
+                    "web",
+                    GroupMemberMode::Observer,
+                    cli_id.inner.signing_key().public_key(),
+                    Vec::new(),
+                    vec![format!("group.recv:{gid}")],
+                ),
+            ],
+            revoked_members: Vec::new(),
+        };
+        let share = sign_manifest_share_deterministic(
+            &unsigned,
+            &host_id.device_id(),
+            host_id.signing_key(),
+        )
+        .unwrap();
+        let manifest = assemble_quorum_manifest(unsigned, vec![share]).unwrap();
+        let manifest_bytes = manifest.to_wire_bytes().unwrap();
+
+        // 1. WasmSessionClient (Wire v1) opt-in + 0x0E + 0x0F buffering + apply.
+        let mut cli_roster = WasmRoster::new();
+        cli_roster
+            .inner
+            .insert_pinned_host(
+                "wasm-gv2-host".to_owned(),
+                "wasm-gv2-host".to_owned(),
+                *host_id.static_key().public_bytes(),
+                Some(host_id.signing_key().public_key().clone()),
+                0,
+                Vec::new(),
+            )
+            .unwrap();
+        let mut cli_sess =
+            WasmSessionClient::new_inner(&cli_id, "wasm-gv2-host", None, None).unwrap();
+        cli_sess.with_group_v2_opt_in_inner().unwrap();
+        let sm1 = cli_sess.start().unwrap();
+        assert!(cli_sess.with_group_v2_opt_in_inner().is_err());
+
+        let mut host_sess = SessionMachine::new_responder(&host_id, None).unwrap();
+        host_sess.set_group_v2_supported(true);
+        let actions = host_sess
+            .feed_bytes(&sm1, now, 10, &mut host_roster)
+            .unwrap();
+        let sm2 = collect_session_writes(actions);
+        let est = serde_json::from_str::<serde_json::Value>(
+            &cli_sess
+                .step_bytes(&sm2, now as f64, 20.0, &mut cli_roster)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(est["established"], true);
+        host_sess
+            .feed_bytes(
+                &b64url_decode(est["write_b64"].as_str().unwrap()).unwrap(),
+                now,
+                25,
+                &mut host_roster,
+            )
+            .unwrap();
+
+        let bundle_actions = host_sess
+            .send_group_bundle(GroupBundleKind::ManifestV2, &manifest_bytes, 30)
+            .unwrap();
+        let step = serde_json::from_str::<serde_json::Value>(
+            &cli_sess
+                .step_bytes(
+                    &collect_session_writes(bundle_actions),
+                    now as f64,
+                    30.0,
+                    &mut cli_roster,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let ev = step["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["event"] == "group_v2_bundle_unverified")
+            .unwrap();
+        assert_eq!(ev["group_id"], gid);
+        assert_eq!(ev["kind"], "manifest_v2");
+        assert_eq!(ev["frame_seq"], 1);
+        assert_eq!(cli_sess.pending_v2_bundles.len(), 1);
+
+        let edge_frame = tendril_core::group_v2::GroupEdgeBootstrapFrame::new(&gid, 1, eb).unwrap();
+        let edge_actions = host_sess
+            .send_group_edge_bootstrap(&edge_frame, 40)
+            .unwrap();
+        let step2 = serde_json::from_str::<serde_json::Value>(
+            &cli_sess
+                .step_bytes(
+                    &collect_session_writes(edge_actions),
+                    now as f64,
+                    40.0,
+                    &mut cli_roster,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let edge_ev = step2["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["event"] == "group_v2_edge_bootstrap_unverified")
+            .unwrap();
+        assert_eq!(edge_ev["group_id"], gid);
+        assert_eq!(edge_ev["rv_seq"], 1);
+        assert_eq!(edge_ev["frame_seq"], 2);
+        assert!(!step2.to_string().contains(&b64url_encode(&eb)));
+        assert_eq!(cli_sess.pending_edge_bootstrap.len(), 1);
+
+        let mut book = WasmGroupBook::new(&cli_id);
+        book.register_pinned_genesis_v2_inner(&b64url_encode(&gh), None, None)
+            .unwrap();
+        let applied = cli_sess.apply_group_v2_frames_inner(&mut book, &cli_roster, 1, now);
+        assert_eq!(applied["applied"].as_array().unwrap().len(), 2, "{applied}");
+        assert_eq!(
+            applied["rejected"].as_array().unwrap().len(),
+            0,
+            "{applied}"
+        );
+        assert_eq!(applied["bundle_outcomes"][0]["frame_seq"], 1);
+        assert_eq!(applied["edge_outcomes"][0]["frame_seq"], 2);
+        assert!(!applied.to_string().contains(&b64url_encode(&eb)));
+        assert!(book.inner.edge_secrets_v2(&gid).is_some());
+
+        // 2. WasmV2SessionInitiator (Wire v2) opt-in + 0x0E + 0x0F buffering + apply.
+        let mut v2_cli_roster = WasmRoster::new();
+        let v2_secret = [0xA7u8; 32];
+        v2_cli_roster
+            .inner
+            .insert_pinned_host(
+                "wasm-gv2-host".to_owned(),
+                "wasm-gv2-host".to_owned(),
+                *host_id.static_key().public_bytes(),
+                Some(host_id.signing_key().public_key().clone()),
+                0,
+                Vec::new(),
+            )
+            .unwrap();
+        let mut host_v2_roster = Roster::new();
+        host_v2_roster
+            .insert_pinned_host(
+                "wasm-gv2-cli".to_owned(),
+                "wasm-gv2-cli".to_owned(),
+                *cli_id.inner.static_key().public_bytes(),
+                Some(cli_id.inner.signing_key().public_key().clone()),
+                0,
+                Vec::new(),
+            )
+            .unwrap();
+        let cli_dev_id = cli_id.inner.device_id();
+        let peer_sec = V2PeerSecrets::new(v2_secret, [0xB1; 32]);
+        v2_cli_roster
+            .inner
+            .set_peer_v2_secrets("wasm-gv2-host", peer_sec.clone())
+            .unwrap();
+        host_v2_roster
+            .set_peer_v2_secrets("wasm-gv2-cli", peer_sec)
+            .unwrap();
+        let mut v2_cli =
+            WasmV2SessionInitiator::new_inner(&cli_id, "wasm-gv2-host", &v2_cli_roster, None, None)
+                .unwrap();
+        v2_cli.with_group_v2_opt_in_inner().unwrap();
+        #[allow(clippy::cast_precision_loss)]
+        let m1 = v2_cli.start(now as f64).unwrap();
+        assert!(v2_cli.with_group_v2_opt_in_inner().is_err());
+
+        let mut v2_resp = V2SessionResponder::new(&host_id).unwrap();
+        v2_resp.set_group_v2_supported(true);
+        let r1_actions = v2_resp
+            .feed_bytes(&m1, now, 10, &mut host_v2_roster)
+            .unwrap();
+        let m2 = collect_v2_writes(r1_actions);
+        let s1 = serde_json::from_str::<serde_json::Value>(
+            &v2_cli
+                .step_bytes(&m2, now as f64, 20.0, &mut v2_cli_roster)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(s1["established"], true);
+        let m3 = std::mem::take(&mut v2_cli.pending_writes);
+        let _ = v2_resp
+            .feed_bytes(&m3, now, 30, &mut host_v2_roster)
+            .unwrap();
+        let _ = std::mem::take(&mut v2_cli.pending_events);
+
+        let b_actions = v2_resp
+            .seal_group_bundle(GroupBundleKind::ManifestV2, &manifest_bytes, 40)
+            .unwrap();
+        let _ = v2_cli
+            .step_bytes(
+                &collect_v2_writes(b_actions),
+                now as f64,
+                40.0,
+                &mut v2_cli_roster,
+            )
+            .unwrap();
+        let e_actions = v2_resp.seal_group_edge_bootstrap(&edge_frame, 50).unwrap();
+        let _ = v2_cli
+            .step_bytes(
+                &collect_v2_writes(e_actions),
+                now as f64,
+                50.0,
+                &mut v2_cli_roster,
+            )
+            .unwrap();
+        let evs = std::mem::take(&mut v2_cli.pending_events);
+        let v2_bundle_ev = evs
+            .iter()
+            .find(|e| e["event"] == "group_v2_bundle_unverified")
+            .unwrap();
+        let v2_edge_ev = evs
+            .iter()
+            .find(|e| e["event"] == "group_v2_edge_bootstrap_unverified")
+            .unwrap();
+        assert_eq!(v2_bundle_ev["frame_seq"], 1);
+        assert_eq!(v2_edge_ev["frame_seq"], 2);
+        assert!(
+            !serde_json::Value::Array(evs)
+                .to_string()
+                .contains(&b64url_encode(&eb))
+        );
+
+        let mut book2 = WasmGroupBook::new(&cli_id);
+        book2
+            .register_pinned_genesis_v2_inner(&b64url_encode(&gh), None, None)
+            .unwrap();
+        let v2_applied = v2_cli.apply_group_v2_frames_inner(&mut book2, &v2_cli_roster, 2, now);
+        assert_eq!(
+            v2_applied["applied"].as_array().unwrap().len(),
+            2,
+            "{v2_applied}"
+        );
+        assert_eq!(
+            v2_applied["rejected"].as_array().unwrap().len(),
+            0,
+            "{v2_applied}"
+        );
+        assert_eq!(v2_applied["bundle_outcomes"].as_array().unwrap().len(), 1);
+        assert_eq!(v2_applied["bundle_outcomes"][0]["frame_seq"], 1);
+        assert_eq!(v2_applied["bundle_outcomes"][0]["status"], "applied");
+        assert_eq!(v2_applied["edge_outcomes"].as_array().unwrap().len(), 1);
+        assert_eq!(v2_applied["edge_outcomes"][0]["frame_seq"], 2);
+        assert_eq!(v2_applied["edge_outcomes"][0]["status"], "applied");
+        assert!(!v2_applied.to_string().contains(&b64url_encode(&eb)));
+        assert!(book2.inner.edge_secrets_v2(&gid).is_some());
+        assert_eq!(host_sess.peer_group_v2(), Some(true));
+        assert_eq!(v2_resp.peer_group_v2(), Some(true));
+
+        // 3. Default-off SessionHello omits group_v2 on both WasmSessionClient and WasmV2SessionInitiator.
+        let mut default_v1 =
+            WasmSessionClient::new_inner(&cli_id, "wasm-gv2-host", None, None).unwrap();
+        let def_m1 = default_v1.start().unwrap();
+        let mut def_v1_host = SessionMachine::new_responder(&host_id, None).unwrap();
+        def_v1_host.set_group_v2_supported(true);
+        let _ = def_v1_host
+            .feed_bytes(&def_m1, now, 10, &mut host_roster)
+            .unwrap();
+        assert_eq!(def_v1_host.peer_group_v2(), None);
+
+        let mut default_v2 =
+            WasmV2SessionInitiator::new_inner(&cli_id, "wasm-gv2-host", &v2_cli_roster, None, None)
+                .unwrap();
+        #[allow(clippy::cast_precision_loss)]
+        let def_v2_m1 = default_v2.start(now as f64).unwrap();
+        let mut def_v2_host = V2SessionResponder::new(&host_id).unwrap();
+        def_v2_host.set_group_v2_supported(true);
+        let _ = def_v2_host
+            .feed_bytes(&def_v2_m1, now, 10, &mut host_v2_roster)
+            .unwrap();
+        assert_eq!(def_v2_host.peer_group_v2(), None);
+
+        // 4. MAX_PENDING_RENDEZVOUS (16) eviction on pending_v2_bundles and pending_edge_bootstrap.
+        let mut emitted_edge_seqs = Vec::new();
+        let mut emitted_bundle_seqs = Vec::new();
+        for i in 1..=(MAX_PENDING_RENDEZVOUS as u64 + 2) {
+            let ts = 100 + i * 11_000;
+            let ef = tendril_core::group_v2::GroupEdgeBootstrapFrame::new(&gid, i, eb).unwrap();
+            let ea = host_sess.send_group_edge_bootstrap(&ef, ts).unwrap();
+            let edge_step = serde_json::from_str::<serde_json::Value>(
+                &cli_sess
+                    .step_bytes(
+                        &collect_session_writes(ea),
+                        now as f64,
+                        ts as f64,
+                        &mut cli_roster,
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+            emitted_edge_seqs.push(
+                edge_step["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|e| e["event"] == "group_v2_edge_bootstrap_unverified")
+                    .unwrap()["frame_seq"]
+                    .as_u64()
+                    .unwrap(),
+            );
+            let ba = host_sess
+                .send_group_bundle(GroupBundleKind::ManifestV2, &manifest_bytes, ts + 100)
+                .unwrap();
+            let bundle_step = serde_json::from_str::<serde_json::Value>(
+                &cli_sess
+                    .step_bytes(
+                        &collect_session_writes(ba),
+                        now as f64,
+                        (ts + 100) as f64,
+                        &mut cli_roster,
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+            emitted_bundle_seqs.push(
+                bundle_step["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|e| e["event"] == "group_v2_bundle_unverified")
+                    .unwrap()["frame_seq"]
+                    .as_u64()
+                    .unwrap(),
+            );
+        }
+        assert_eq!(cli_sess.pending_v2_bundles.len(), MAX_PENDING_RENDEZVOUS);
+        assert_eq!(
+            cli_sess.pending_edge_bootstrap.len(),
+            MAX_PENDING_RENDEZVOUS
+        );
+        assert_eq!(cli_sess.pending_edge_bootstrap[0].1.rv_seq(), 3);
+        assert_eq!(
+            cli_sess.pending_edge_bootstrap[MAX_PENDING_RENDEZVOUS - 1]
+                .1
+                .rv_seq(),
+            MAX_PENDING_RENDEZVOUS as u64 + 2
+        );
+        let evicted_out = cli_sess.apply_group_v2_frames_inner(&mut book, &cli_roster, 1, now);
+        let edge_outcome_seqs: Vec<u64> = evicted_out["edge_outcomes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["frame_seq"].as_u64().unwrap())
+            .collect();
+        let bundle_outcome_seqs: Vec<u64> = evicted_out["bundle_outcomes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["frame_seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(edge_outcome_seqs, emitted_edge_seqs[2..]);
+        assert_eq!(bundle_outcome_seqs, emitted_bundle_seqs[2..]);
+        assert!(edge_outcome_seqs.windows(2).all(|w| w[0] < w[1]));
+        assert!(bundle_outcome_seqs.windows(2).all(|w| w[0] < w[1]));
+        let _ = cli_dev_id;
     }
 }

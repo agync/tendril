@@ -102,6 +102,7 @@ bindings/web: bindings/wasm bindings/wasm-p2p ## Run Web SDK security tests, con
 	cargo build -p tendril-cli --bin tendril-conformance-peer --bin tendril
 	node --test bindings/web/test/security.test.mjs
 	node --test bindings/web/test/group.test.mjs
+	node --test bindings/web/test/group_v2_observer.test.mjs
 	node --test bindings/web/test/pairing_uri.test.mjs
 	node --test bindings/web/test/connect_lock.test.mjs
 	node --test bindings/web/test/routes_vectors.test.mjs
