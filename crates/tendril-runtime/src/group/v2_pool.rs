@@ -278,6 +278,7 @@ pub(crate) struct LinkV2 {
     meta: Mutex<LinkMeta>,
     bundle_tx: AsyncMutex<BundlePacer>,
     stream_attach: Mutex<Option<Arc<StreamReadAttach>>>,
+    rt: Option<tokio::runtime::Handle>,
     closed: AtomicBool,
     cancel: Notify,
 }
@@ -417,8 +418,14 @@ impl LinkV2 {
 
     fn close_transport(self: &Arc<Self>) {
         self.shutdown();
+        let Some(rt) = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| self.rt.clone())
+        else {
+            return;
+        };
         let link = Arc::clone(self);
-        tokio::spawn(async move {
+        rt.spawn(async move {
             let _ = timeout(CLOSE_GRACE, link.io.send_close(1000, "group v2 closed")).await;
         });
     }
@@ -4280,6 +4287,7 @@ impl InnerV2 {
             }),
             bundle_tx: AsyncMutex::new(BundlePacer::default()),
             stream_attach: Mutex::new(None),
+            rt: tokio::runtime::Handle::try_current().ok(),
             closed: AtomicBool::new(false),
             cancel: Notify::new(),
         });
@@ -7785,5 +7793,148 @@ mod round1_tests {
 
         pool_a.close();
         pool_b.close();
+    }
+
+    #[tokio::test]
+    async fn authorize_peer_evicts_revoked_slot_without_ambient_tokio_reactor() {
+        let now = now_secs();
+        let (_da, store_a, id_a) = make_node(71);
+        let (_db, _store_b, id_b) = make_node(72);
+        let rv = [0x71; 32];
+        let (gh, gid, m1) = build_m1(
+            &id_a,
+            &[(&id_a, GroupMemberMode::Root, "direct:127.0.0.1:1".into())],
+            rv,
+            now,
+        );
+        let edge_key = *derive_edge_bootstrap(&rv, &gh, &gid).unwrap();
+        let grant_b = build_grant(
+            &m1,
+            &id_a,
+            &id_b,
+            GroupMemberMode::Spoke,
+            [71; 16],
+            now,
+            now + 60,
+        );
+        group_v2_register_pinned_genesis(&store_a, gh, None).unwrap();
+        group_v2_ingest_manifest(
+            &store_a,
+            &m1,
+            &id_a.device_id(),
+            id_a.static_key().public_bytes(),
+            now,
+            None,
+            None,
+        )
+        .unwrap();
+        group_v2_install_secrets(
+            &store_a,
+            &gid,
+            &id_a.device_id(),
+            &id_a.device_id(),
+            id_a.static_key().public_bytes(),
+            V2GroupSecrets::new(rv, 1),
+            now,
+        )
+        .unwrap();
+
+        let pool_a = GroupPoolV2::open(
+            store_a.clone(),
+            Arc::clone(&id_a),
+            &gid,
+            GroupPoolConfig::new(vec![Arc::new(DirectDialer::new())]),
+            None,
+        )
+        .unwrap();
+
+        let (_init, resp) = make_raw_v2_pair(&id_b, &id_a, edge_key, &gid, now).await;
+        let seq1 = GroupSeqV2 {
+            group_id: gid.clone(),
+            seq: 1,
+            root_epoch: 1,
+            crl_epoch: None,
+            crl_seq: None,
+        };
+        let (link_a, kept_a) = pool_a
+            .inner
+            .install(
+                AcceptedV2 {
+                    io: AcceptedV2Io::V2(resp),
+                    peer_id: id_b.device_id(),
+                    peer_static: *id_b.static_key().public_bytes(),
+                    peer_group_v2: Some(true),
+                    peer_groups_v2: Some(vec![seq1.clone()]),
+                    peer_quorum_grant: Some(grant_b.clone()),
+                    peer_v1_groups_present: false,
+                    has_v1_grant: false,
+                    exported: None,
+                    matched: Some(Zeroizing::new(edge_key)),
+                },
+                id_b.device_id(),
+                false,
+                V2AdmitKind::WireV2EdgeBootstrap { rv_seq: 1 },
+                seq1,
+                Some(grant_b),
+            )
+            .unwrap();
+        assert!(kept_a);
+
+        // Revoke peer B synchronously in store without yielding to the book watcher.
+        let rv2 = [0x72; 32];
+        let edge_key2 = *derive_edge_bootstrap(&rv2, &gh, &gid).unwrap();
+        let m2_body = GroupManifestV2Unsigned {
+            v: 2,
+            group_id: gid.clone(),
+            genesis_hash: b64url_encode(&gh),
+            name: "g".into(),
+            seq: 2,
+            root_epoch: 1,
+            rv_seq: 2,
+            min_wire_version: 2,
+            ts: rfc3339(now + 1),
+            expires_at: rfc3339(now + 86_400),
+            sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+            threshold: 1,
+            roots: m1.roots.clone(),
+            genesis: None,
+            prev_epoch_hash: None,
+            root_signing_pubs: None,
+            recovery_commitment: None,
+            recovery: None,
+            rendezvous_key_hash: Some(rendezvous_key_hash_b64url(&gid, &rv2).unwrap()),
+            edge_bootstrap_hash: Some(edge_bootstrap_hash_b64url(&gid, &edge_key2).unwrap()),
+            members: m1.members.clone(),
+            revoked_members: vec![id_b.device_id()],
+        };
+        let m2_share =
+            sign_manifest_share_deterministic(&m2_body, &id_a.device_id(), id_a.signing_key())
+                .unwrap();
+        let m2 = assemble_quorum_manifest(m2_body, vec![m2_share]).unwrap();
+        group_v2_ingest_manifest(
+            &store_a,
+            &m2,
+            &id_a.device_id(),
+            id_a.static_key().public_bytes(),
+            now + 1,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let pool_c = pool_a.clone();
+        let peer_id = id_b.device_id();
+        let cap = format!("group.send:{gid}");
+        let res = std::thread::spawn(move || pool_c.authorize_peer(&peer_id, &cap))
+            .join()
+            .expect("authorize_peer must not panic without ambient Tokio reactor");
+
+        assert!(
+            matches!(res, Err(RuntimeError::Core(ref e)) if e.code() == "group_member_revoked"),
+            "expected group_member_revoked, got {res:?}"
+        );
+        assert!(link_a.is_closed(), "revoked peer slot must be closed");
+        assert!(pool_a.connected_peers().is_empty());
+        pool_a.close();
     }
 }
