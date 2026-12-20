@@ -11,24 +11,24 @@ use std::time::Duration;
 
 use subtle::ConstantTimeEq;
 use tendril_core::PREAMBLE_LEN;
-use tendril_core::crypto::b64url_decode_array;
+use tendril_core::crypto::{b64url_decode_array, b64url_encode};
 use tendril_core::error::CoreError;
 use tendril_core::grants::AuditEvent;
-use tendril_core::group::{GroupBook, derive_pair_bootstrap};
+use tendril_core::group::{GroupBook, derive_group_mailbox_secret, derive_pair_bootstrap};
 use tendril_core::group_v2::{
     EpochBatch, EpochBatchOutcome, GrantIngestOutcome, GrantReplacementAction, GroupBundleArtifact,
     GroupBundleKind, GroupEdgeBootstrapFrame, GroupManifestV2, GroupMemberMode, GroupSeqV2,
     GroupSyncSummary, GroupV2IngestOutcome, MAX_PENDING_CATCHUPS, QuorumGrant,
-    QuorumGrantVerifierRole, QuorumRevocationList, VerifiedQuorumCrl, VerifiedQuorumGrant,
-    check_quorum_grant_replacement, derive_edge_bootstrap, reverify_quorum_grant_live,
-    verify_quorum_grant,
+    QuorumGrantVerifierRole, QuorumRevocationList, VerifiedMemberPinV2, VerifiedQuorumCrl,
+    VerifiedQuorumGrant, check_quorum_grant_replacement, derive_edge_bootstrap,
+    derive_group_edge_mailbox_secret, reverify_quorum_grant_live, verify_quorum_grant,
 };
 use tendril_core::identity::EndpointIdentity;
 use tendril_core::policy::CandidateEndpoint;
 use tendril_core::roster::{PeerState, Roster, V2PeerSecrets};
-use tendril_core::v2::MAX_PADDED_PAYLOAD_LEN;
+use tendril_core::v2::{MAX_PADDED_PAYLOAD_LEN, PaddingPolicy};
 use tendril_core::wire::{Intent, Preamble};
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, timeout};
 use zeroize::Zeroizing;
@@ -42,10 +42,22 @@ use super::v2_gossip::{
     member_static_matches_v2, plan_responder_gossip, plan_summary_reply,
 };
 use super::v2_secrets::EdgePeerSecretCache;
+use super::v2_stream::{
+    StreamReadAttach, TendrilStream, TendrilStreamConfig, compute_max_chunk_len,
+    stream_read_chunk_cost,
+};
+#[cfg(feature = "p2p-iroh")]
+use super::v2_transport::p2p_v2_plan_v2;
+use super::v2_transport::{next_expiry_delay_v2, relay_mailbox_plan_v2};
 use super::{
     BOOTSTRAP_COMMIT_TIMEOUT, BroadcastReport, CLOSE_GRACE, CONTROL_EVENT_RESERVE, Delivery,
-    EVENT_QUEUE_CAP, GatedStore, GroupPoolConfig, MAX_CONCURRENT_GROUP_DIALS,
-    MAX_PENDING_BOOTSTRAP_COMMITS, PeerPendingSlot, blocking, candidates_from_hints, into_report,
+    EVENT_QUEUE_CAP, GatedStore, GroupPoolConfig, MAILBOX_RETRY_DELAY, MAX_CONCURRENT_GROUP_DIALS,
+    MAX_PENDING_BOOTSTRAP_COMMITS, MailboxListener, MailboxPlan, PeerPendingSlot, V1MailboxClaim,
+    blocking, candidates_from_hints, into_report, relay_url_host,
+};
+#[cfg(feature = "p2p-iroh")]
+use super::{
+    P2pMailboxListener, P2pMailboxPlan, SiblingP2pDialer, build_group_p2p_v2_listener_options,
 };
 use crate::driver::{
     ConcurrentSession, DEFAULT_PRE_AUTH_TIMEOUT, SessionDriver, SessionEvent, V1GroupV2Init,
@@ -53,7 +65,13 @@ use crate::driver::{
 };
 use crate::error::RuntimeError;
 use crate::provider::{PathDialer, PathListener, PathStream, PrefixedPathStream, peek_exact};
-use crate::providers::RelayV2Dialer;
+#[cfg(feature = "p2p-iroh")]
+use crate::providers::relay_v2::MailboxSecretSource;
+#[cfg(feature = "p2p-iroh")]
+use crate::providers::{P2pOptions, P2pRelayMode, P2pV2Dialer, P2pV2Listener};
+use crate::providers::{
+    RelayListener, RelayListenerConfig, RelayV2Dialer, RelayV2Listener, RelayV2ListenerConfig,
+};
 use crate::rate_limit::{HalfOpenGuard, PreAuthRateLimiter};
 use crate::store::{RosterStamp, StateStore, store_change_notifier, store_change_seq};
 use crate::v2_driver::{
@@ -125,6 +143,13 @@ impl LinkV2Io {
         match self {
             Self::V1(s) => s.shutdown(),
             Self::V2(s) => s.shutdown(),
+        }
+    }
+
+    fn padding_policy(&self) -> Option<PaddingPolicy> {
+        match self {
+            Self::V1(_) => None,
+            Self::V2(s) => Some(s.padding_policy()),
         }
     }
 
@@ -252,12 +277,21 @@ pub(crate) struct LinkV2 {
     peer_group_seq: Option<GroupSeqV2>,
     meta: Mutex<LinkMeta>,
     bundle_tx: AsyncMutex<BundlePacer>,
+    stream_attach: Mutex<Option<Arc<StreamReadAttach>>>,
     closed: AtomicBool,
     cancel: Notify,
 }
 
 impl LinkV2 {
-    fn is_closed(&self) -> bool {
+    pub(super) fn link_id(&self) -> u64 {
+        self.id
+    }
+
+    pub(super) fn peer_device_id(&self) -> &str {
+        &self.peer_id
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
 
@@ -289,13 +323,89 @@ impl LinkV2 {
         }
     }
 
-    fn shutdown(&self) {
+    fn stream_attach(&self) -> Option<Arc<StreamReadAttach>> {
+        self.stream_attach
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn attach_stream(&self, attach: Arc<StreamReadAttach>) -> Result<(), RuntimeError> {
+        let mut guard = self
+            .stream_attach
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_some() {
+            return Err(RuntimeError::Protocol(
+                "stream already attached to peer link".to_owned(),
+            ));
+        }
+        *guard = Some(Arc::clone(&attach));
+        if self.is_closed() {
+            *guard = None;
+            attach.abort();
+            return Err(RuntimeError::Closed);
+        }
+        Ok(())
+    }
+
+    pub(super) fn detach_stream_and_mark_closed_if(&self, attach_id: u64) -> bool {
+        let mut guard = self
+            .stream_attach
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.as_ref().is_some_and(|a| a.id == attach_id) {
+            // Mark closed before clearing stream_attach so handle_event cannot fall back to AppData.
+            self.closed.store(true, Ordering::Release);
+            *guard = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn abort_stream(&self) {
+        let attach = self
+            .stream_attach
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(attach) = attach {
+            attach.abort();
+        }
+    }
+
+    fn close_stream_cleanly(&self) {
+        let attach = self
+            .stream_attach
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(attach) = attach {
+            attach.close_cleanly();
+        }
+    }
+
+    pub(super) async fn send_data_authorized(
+        &self,
+        payload: &[u8],
+        verify: impl FnOnce() -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        self.io.send_data_authorized(payload, verify).await
+    }
+
+    pub(super) async fn send_close(&self, code: u16, reason: &str) -> Result<(), RuntimeError> {
+        self.io.send_close(code, reason).await
+    }
+
+    pub(super) fn shutdown(&self) {
         self.closed.store(true, Ordering::Release);
         self.cancel.notify_waiters();
+        self.abort_stream();
         self.io.shutdown();
     }
 
-    async fn cancelled(&self) {
+    pub(super) async fn cancelled(&self) {
         let notified = self.cancel.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
@@ -336,8 +446,8 @@ type AuthorityCheckV2 =
     dyn Fn(&GroupBook, &Roster, &LinkV2, bool, u64) -> Result<(), RuntimeError> + Send + Sync;
 
 #[derive(Clone)]
-struct WriteAuthorityV2 {
-    inner: Arc<InnerV2>,
+pub(super) struct WriteAuthorityV2 {
+    inner: Weak<InnerV2>,
     link: Arc<LinkV2>,
     check: Arc<AuthorityCheckV2>,
     denied: Arc<AtomicBool>,
@@ -346,23 +456,104 @@ struct WriteAuthorityV2 {
 impl WriteAuthorityV2 {
     fn new(inner: &Arc<InnerV2>, link: &Arc<LinkV2>, check: Arc<AuthorityCheckV2>) -> Self {
         Self {
-            inner: Arc::clone(inner),
+            inner: Arc::downgrade(inner),
             link: Arc::clone(link),
             check,
             denied: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    fn verify(&self) -> Result<(), RuntimeError> {
-        let res = self.inner.write_authority(&self.link, &*self.check);
+    pub(super) fn verify(&self) -> Result<(), RuntimeError> {
+        let Some(inner) = self.inner.upgrade() else {
+            self.denied.store(true, Ordering::Release);
+            return Err(RuntimeError::Closed);
+        };
+        let res = inner.write_authority(&self.link, &*self.check);
         if res.is_err() {
             self.denied.store(true, Ordering::Release);
         }
         res
     }
 
-    fn was_denied(&self) -> bool {
+    pub(super) fn was_denied(&self) -> bool {
         self.denied.load(Ordering::Acquire)
+    }
+}
+
+struct ListenerStateV2 {
+    last_gen: u64,
+    relay_mailboxes: HashMap<String, MailboxListener>,
+    #[cfg(feature = "p2p-iroh")]
+    p2p_mailboxes: HashMap<String, P2pMailboxListener>,
+}
+
+impl ListenerStateV2 {
+    fn new() -> Self {
+        Self {
+            last_gen: 0,
+            relay_mailboxes: HashMap::new(),
+            #[cfg(feature = "p2p-iroh")]
+            p2p_mailboxes: HashMap::new(),
+        }
+    }
+
+    fn drain_and_abort(&mut self) {
+        for (_, entry) in self.relay_mailboxes.drain() {
+            entry.task.abort();
+        }
+        #[cfg(feature = "p2p-iroh")]
+        for (_, entry) in self.p2p_mailboxes.drain() {
+            *entry
+                .secret_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            entry.task.abort();
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        if !self.relay_mailboxes.is_empty() {
+            return true;
+        }
+        #[cfg(feature = "p2p-iroh")]
+        if !self.p2p_mailboxes.is_empty() {
+            return true;
+        }
+        false
+    }
+}
+
+struct ListenerPlanV2 {
+    plan_gen: u64,
+    relay: MailboxPlan,
+    #[cfg(feature = "p2p-iroh")]
+    p2p: P2pMailboxPlan,
+}
+
+struct PendingStreamAttach {
+    id: u64,
+    cfg: TendrilStreamConfig,
+    send_cap: String,
+    recv_cap: String,
+    tx: oneshot::Sender<Result<TendrilStream, RuntimeError>>,
+}
+
+struct PendingAttachGuard {
+    inner: Arc<InnerV2>,
+    peer_id: String,
+    id: u64,
+}
+
+impl Drop for PendingAttachGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .inner
+            .pending_stream_attaches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.get(&self.peer_id).is_some_and(|e| e.id == self.id) {
+            map.remove(&self.peer_id);
+        }
     }
 }
 
@@ -379,11 +570,12 @@ struct PoolStateV2 {
     roster: Roster,
     roster_stamp: Option<RosterStamp>,
     mesh_routes_edges: bool,
+    plan_gen: u64,
     slots: HashMap<String, Arc<LinkV2>>,
     staged_catchups: BTreeMap<u64, StagedCatchup>,
 }
 
-struct InnerV2 {
+pub(super) struct InnerV2 {
     store: GatedStore,
     identity: Arc<EndpointIdentity>,
     local_id: String,
@@ -393,6 +585,12 @@ struct InnerV2 {
     wake: Option<Arc<dyn WakeProvider>>,
     edge_cache: Arc<Mutex<EdgePeerSecretCache>>,
     state: Mutex<PoolStateV2>,
+    listeners: Mutex<ListenerStateV2>,
+    reconcile_notify: Arc<Notify>,
+    pins_tx: watch::Sender<Vec<VerifiedMemberPinV2>>,
+    next_stream_id: AtomicU64,
+    pending_stream_attaches: Mutex<HashMap<String, PendingStreamAttach>>,
+    inbound_streams: Mutex<Option<(mpsc::Sender<TendrilStream>, TendrilStreamConfig)>>,
     peer_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     dial_sem: Semaphore,
     next_link_id: AtomicU64,
@@ -410,6 +608,18 @@ struct InnerV2 {
 
 impl Drop for InnerV2 {
     fn drop(&mut self) {
+        self.pins_tx.send_if_modified(|cur| {
+            if cur.is_empty() {
+                false
+            } else {
+                cur.clear();
+                true
+            }
+        });
+        self.listeners
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain_and_abort();
         let state = self
             .state
             .get_mut()
@@ -520,6 +730,14 @@ impl GroupPoolV2 {
             .max_concurrent_dials
             .clamp(1, MAX_CONCURRENT_GROUP_DIALS);
         let mesh_routes_edges = config.mesh_routes_edges;
+        let initial_pins =
+            if local_group_mode(&book, group_id, &local_id, &local_static, now).is_none() {
+                Vec::new()
+            } else {
+                book.verified_member_pins_v2(group_id, now)
+                    .unwrap_or_default()
+            };
+        let (pins_tx, _pins_rx) = watch::channel(initial_pins);
         let pool = Self {
             inner: Arc::new(InnerV2 {
                 store: GatedStore::new(store),
@@ -540,9 +758,16 @@ impl GroupPoolV2 {
                     roster,
                     roster_stamp,
                     mesh_routes_edges,
+                    plan_gen: 0,
                     slots: HashMap::new(),
                     staged_catchups: BTreeMap::new(),
                 }),
+                listeners: Mutex::new(ListenerStateV2::new()),
+                reconcile_notify: Arc::new(Notify::new()),
+                pins_tx,
+                next_stream_id: AtomicU64::new(1),
+                pending_stream_attaches: Mutex::new(HashMap::new()),
+                inbound_streams: Mutex::new(None),
                 peer_locks: Mutex::new(HashMap::new()),
                 next_link_id: AtomicU64::new(1),
                 events_tx,
@@ -596,13 +821,174 @@ impl GroupPoolV2 {
     /// Updates `mesh_routes_edges` and immediately runs Section 6.3's sweep.
     pub fn set_mesh_routes_edges(&self, enabled: bool) -> Result<(), RuntimeError> {
         self.inner.ensure_open()?;
-        let migrated = {
+        let (migrated, plan) = {
             let mut st = self.inner.lock_state();
             st.mesh_routes_edges = enabled;
-            self.inner.sweep_locked(&mut st)
+            let migrated = self.inner.sweep_locked(&mut st);
+            let plan = self
+                .inner
+                .compute_listener_plans_locked(&mut st, current_unix_secs());
+            (migrated, plan)
         };
         self.inner.persist_migrated_inline(migrated);
+        self.inner.reconcile_listeners(plan);
         Ok(())
+    }
+
+    /// Returns the active verified inline member pins for this group.
+    pub fn verified_member_pins(&self) -> Result<Vec<VerifiedMemberPinV2>, RuntimeError> {
+        self.inner.ensure_open()?;
+        let now = current_unix_secs();
+        self.inner.refresh_with_state(|st| {
+            if local_group_mode(
+                &st.book,
+                &self.inner.group_id,
+                &self.inner.local_id,
+                &self.inner.local_static,
+                now,
+            )
+            .is_none()
+            {
+                self.inner.publish_pins_locked(st, now);
+                return Err(CoreError::GroupUnauthorized(
+                    "local device lacks active group v2 membership".to_owned(),
+                )
+                .into());
+            }
+            self.inner.publish_pins_locked(st, now);
+            Ok(st.book.verified_member_pins_v2(&self.inner.group_id, now)?)
+        })
+    }
+
+    /// Subscribes to updates of this group's active verified inline member pins.
+    #[must_use]
+    pub fn subscribe_member_pins(&self) -> watch::Receiver<Vec<VerifiedMemberPinV2>> {
+        self.ensure_book_watcher();
+        self.inner.pins_tx.subscribe()
+    }
+
+    /// Opens or attaches a [`TendrilStream`] over `peer_id`'s group v2 session.
+    pub async fn open_stream(
+        &self,
+        peer_id: &str,
+        cap: Option<&str>,
+    ) -> Result<TendrilStream, RuntimeError> {
+        let mut cfg = TendrilStreamConfig::new();
+        if let Some(c) = cap {
+            cfg = cfg.with_cap(c);
+        }
+        self.open_stream_with_config(peer_id, cfg).await
+    }
+
+    /// Opens or attaches a [`TendrilStream`] with explicit stream config.
+    pub async fn open_stream_with_config(
+        &self,
+        peer_id: &str,
+        cfg: TendrilStreamConfig,
+    ) -> Result<TendrilStream, RuntimeError> {
+        self.inner.ensure_open()?;
+        self.ensure_book_watcher();
+        let send_cap = cfg
+            .cap
+            .clone()
+            .unwrap_or_else(|| format!("group.send:{}", self.inner.group_id));
+        let recv_cap = format!("group.recv:{}", self.inner.group_id);
+        let now = current_unix_secs();
+        self.inner.refresh_with_state(|st| {
+            let session_grant = st
+                .slots
+                .get(peer_id)
+                .filter(|l| !l.is_closed())
+                .and_then(|l| l.lock_meta().session_grant.clone());
+            st.book.authorize_group_v2(
+                &self.inner.group_id,
+                &self.inner.local_id,
+                &self.inner.local_static,
+                &self.inner.local_id,
+                None,
+                &send_cap,
+                now,
+            )?;
+            st.book.authorize_group_v2(
+                &self.inner.group_id,
+                &self.inner.local_id,
+                &self.inner.local_static,
+                peer_id,
+                session_grant.as_ref(),
+                &recv_cap,
+                now,
+            )?;
+            Ok(())
+        })?;
+
+        let lock = self.inner.peer_lock(peer_id);
+        let _guard = lock.lock().await;
+        if let Some(link) = self.inner.healthy_link(peer_id) {
+            return self.inner.attach_stream(&link, &cfg, send_cap, recv_cap);
+        }
+
+        let attach_id = self.inner.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, mut rx) = oneshot::channel();
+        {
+            let mut pending = self
+                .inner
+                .pending_stream_attaches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.insert(
+                peer_id.to_owned(),
+                PendingStreamAttach {
+                    id: attach_id,
+                    cfg: cfg.clone(),
+                    send_cap: send_cap.clone(),
+                    recv_cap: recv_cap.clone(),
+                    tx,
+                },
+            );
+        }
+        let pending_guard = PendingAttachGuard {
+            inner: Arc::clone(&self.inner),
+            peer_id: peer_id.to_owned(),
+            id: attach_id,
+        };
+        let _permit = self
+            .inner
+            .dial_sem
+            .acquire()
+            .await
+            .map_err(|_| RuntimeError::Closed)?;
+        let link = self.inner.dial(peer_id).await.map_err(|err| match err {
+            DialError::Offline(reason) => {
+                RuntimeError::Protocol(format!("peer {peer_id} offline: {reason}"))
+            }
+            DialError::Failed(reason) => RuntimeError::Protocol(reason),
+        })?;
+        drop(pending_guard);
+        match rx.try_recv() {
+            Ok(Ok(stream)) if !stream.is_link_closed() && stream.link_id() == link.id => Ok(stream),
+            Ok(Ok(stale)) => {
+                drop(stale);
+                self.inner.attach_stream(&link, &cfg, send_cap, recv_cap)
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => self.inner.attach_stream(&link, &cfg, send_cap, recv_cap),
+        }
+    }
+
+    /// Registers an inbound [`TendrilStream`] queue for newly accepted sessions.
+    pub fn inbound_streams(
+        &self,
+        cfg: TendrilStreamConfig,
+    ) -> Result<mpsc::Receiver<TendrilStream>, RuntimeError> {
+        self.inner.ensure_open()?;
+        self.ensure_book_watcher();
+        let (tx, rx) = mpsc::channel(64);
+        *self
+            .inner
+            .inbound_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((tx, cfg));
+        Ok(rx)
     }
 
     pub(crate) fn mesh_routes_edges(&self) -> bool {
@@ -1130,6 +1516,15 @@ impl GroupPoolV2 {
     pub fn close(&self) {
         self.inner.closed.store(true, Ordering::Release);
         self.inner.close_notify.notify_waiters();
+        self.inner.pins_tx.send_if_modified(|cur| {
+            if cur.is_empty() {
+                false
+            } else {
+                cur.clear();
+                true
+            }
+        });
+        self.inner.lock_listeners().drain_and_abort();
         self.disconnect_all();
         for task in self
             .inner
@@ -1180,33 +1575,81 @@ impl GroupPoolV2 {
             let store_notify = store_change_notifier();
             let mut last_seq = store_change_seq();
             let mut first_pass = true;
+            let mut last_refresh_failed = false;
             loop {
                 if !first_pass {
+                    let (close_notify, reconcile_notify) = {
+                        let Some(inner) = weak.upgrade() else {
+                            return;
+                        };
+                        if inner.closed.load(Ordering::Acquire) {
+                            return;
+                        }
+                        (
+                            Arc::clone(&inner.close_notify),
+                            Arc::clone(&inner.reconcile_notify),
+                        )
+                    };
                     let notified = store_notify.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
+                    let reconcile_notified = reconcile_notify.notified();
+                    tokio::pin!(reconcile_notified);
+                    reconcile_notified.as_mut().enable();
+                    let closed = close_notify.notified();
+                    tokio::pin!(closed);
+                    closed.as_mut().enable();
+
                     let Some(inner) = weak.upgrade() else {
                         return;
                     };
                     if inner.closed.load(Ordering::Acquire) {
                         return;
                     }
-                    let close_notify = Arc::clone(&inner.close_notify);
+                    let listeners_active = inner.lock_listeners().is_active();
+                    let expiry_delay = {
+                        let st = inner.lock_state();
+                        let slot_deadlines: Vec<u64> = st
+                            .slots
+                            .values()
+                            .filter(|l| !l.is_closed())
+                            .filter_map(|l| {
+                                l.lock_meta()
+                                    .session_grant
+                                    .as_ref()
+                                    .map(|g| g.not_after_unix())
+                            })
+                            .collect();
+                        let has_active_state = listeners_active
+                            || !st.slots.is_empty()
+                            || !inner.pins_tx.borrow().is_empty();
+                        let delay = next_expiry_delay_v2(
+                            &st.book,
+                            &inner.group_id,
+                            slot_deadlines,
+                            has_active_state,
+                            current_unix_secs(),
+                        );
+                        if last_refresh_failed && delay == Some(Duration::from_millis(50)) {
+                            Some(Duration::from_secs(1))
+                        } else {
+                            delay
+                        }
+                    };
                     drop(inner);
-                    let closed = close_notify.notified();
-                    tokio::pin!(closed);
-                    closed.as_mut().enable();
-                    if weak
-                        .upgrade()
-                        .is_none_or(|inner| inner.closed.load(Ordering::Acquire))
-                    {
-                        return;
-                    }
+
                     if store_change_seq() == last_seq {
                         tokio::select! {
                             biased;
                             () = &mut closed => return,
+                            () = &mut reconcile_notified => {}
                             () = &mut notified => {}
+                            () = async {
+                                match expiry_delay {
+                                    Some(d) => tokio::time::sleep(d).await,
+                                    None => std::future::pending().await,
+                                }
+                            } => {}
                             () = async {
                                 match fallback {
                                     Some(d) => tokio::time::sleep(d).await,
@@ -1224,17 +1667,24 @@ impl GroupPoolV2 {
                 if inner.closed.load(Ordering::Acquire) {
                     return;
                 }
-                let migrated = {
+                let (migrated, plan) = {
                     let mut st = inner.lock_state();
-                    match inner.refresh_locked(&mut st) {
-                        Ok(migrated) => migrated,
+                    let migrated = match inner.refresh_locked(&mut st) {
+                        Ok(migrated) => {
+                            last_refresh_failed = false;
+                            migrated
+                        }
                         Err(err) => {
+                            last_refresh_failed = true;
                             tracing::debug!(error = %err, "group v2 book refresh failed");
                             Vec::new()
                         }
-                    }
+                    };
+                    let plan = inner.compute_listener_plans_locked(&mut st, current_unix_secs());
+                    (migrated, plan)
                 };
                 inner.persist_migrated_inline(migrated);
+                inner.reconcile_listeners(plan);
             }
         });
         self.inner.track(task.abort_handle());
@@ -1316,7 +1766,13 @@ impl InnerV2 {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn track(&self, handle: AbortHandle) {
+    fn lock_listeners(&self) -> MutexGuard<'_, ListenerStateV2> {
+        self.listeners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn track(&self, handle: AbortHandle) {
         let mut tasks = self
             .tasks
             .lock()
@@ -1327,6 +1783,326 @@ impl InnerV2 {
         }
         tasks.retain(|t| !t.is_finished());
         tasks.push(handle);
+    }
+
+    fn current_pins_snapshot_locked(&self, st: &PoolStateV2, now: u64) -> Vec<VerifiedMemberPinV2> {
+        if local_group_mode(
+            &st.book,
+            &self.group_id,
+            &self.local_id,
+            &self.local_static,
+            now,
+        )
+        .is_none()
+        {
+            return Vec::new();
+        }
+        st.book
+            .verified_member_pins_v2(&self.group_id, now)
+            .unwrap_or_default()
+    }
+
+    fn publish_pins_locked(&self, st: &PoolStateV2, now: u64) {
+        let pins = self.current_pins_snapshot_locked(st, now);
+        self.pins_tx.send_if_modified(|cur| {
+            if self.closed.load(Ordering::Acquire) || *cur == pins {
+                false
+            } else {
+                *cur = pins;
+                true
+            }
+        });
+    }
+
+    fn compute_listener_plans_locked(&self, st: &mut PoolStateV2, now: u64) -> ListenerPlanV2 {
+        st.plan_gen += 1;
+        let relay = relay_mailbox_plan_v2(
+            &st.book,
+            &self.group_id,
+            &self.local_id,
+            &self.local_static,
+            now,
+            self.cfg.relay_listen,
+            st.mesh_routes_edges,
+            &self.cfg.served_v1_relays,
+        );
+        #[cfg(feature = "p2p-iroh")]
+        let p2p = p2p_v2_plan_v2(
+            &st.book,
+            &self.group_id,
+            &self.local_id,
+            &self.local_static,
+            now,
+            self.cfg.relay_listen,
+            st.mesh_routes_edges,
+            self.cfg.p2p_options.as_ref(),
+        );
+        ListenerPlanV2 {
+            plan_gen: st.plan_gen,
+            relay,
+            #[cfg(feature = "p2p-iroh")]
+            p2p,
+        }
+    }
+
+    fn reconcile_listeners(self: &Arc<Self>, plan: ListenerPlanV2) {
+        let mut needs_watcher_spawn = false;
+        {
+            let mut guard = self.lock_listeners();
+            if self.closed.load(Ordering::Acquire) || plan.plan_gen <= guard.last_gen {
+                return;
+            }
+            guard.last_gen = plan.plan_gen;
+            guard.relay_mailboxes.retain(|key, current| {
+                let keep = plan.relay.iter().any(|(k, url, secret)| {
+                    k == key
+                        && *url == current.url
+                        && match (secret, &current.secret) {
+                            (Some(a), Some(b)) => bool::from(a.ct_eq(&**b)),
+                            (None, None) => true,
+                            _ => false,
+                        }
+                });
+                if !keep {
+                    current.task.abort();
+                }
+                keep
+            });
+            #[cfg(feature = "p2p-iroh")]
+            guard.p2p_mailboxes.retain(|key, current| {
+                let keep = plan.p2p.iter().any(|(k, mode, secret)| {
+                    k == key
+                        && *mode == current.relay_mode
+                        && bool::from(secret.ct_eq(&*current.secret))
+                });
+                if !keep {
+                    *current
+                        .secret_cell
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    current.task.abort();
+                }
+                keep
+            });
+
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let now = Instant::now();
+                for (key, url, secret) in plan.relay {
+                    if let Some(current) = guard.relay_mailboxes.get_mut(&key) {
+                        if !current.task.is_finished() {
+                            continue;
+                        }
+                        match current.retry_after {
+                            None => {
+                                current.retry_after = Some(now + MAILBOX_RETRY_DELAY);
+                                continue;
+                            }
+                            Some(at) if now < at => continue,
+                            Some(_) => {}
+                        }
+                    }
+                    let task = rt.spawn(Self::run_relay_mailbox_v2(
+                        Arc::downgrade(self),
+                        url.clone(),
+                        secret.clone(),
+                    ));
+                    self.track(task.abort_handle());
+                    guard.relay_mailboxes.insert(
+                        key,
+                        MailboxListener {
+                            url,
+                            secret,
+                            task: task.abort_handle(),
+                            retry_after: None,
+                        },
+                    );
+                }
+                #[cfg(feature = "p2p-iroh")]
+                for (key, relay_mode, secret) in plan.p2p {
+                    if let Some(current) = guard.p2p_mailboxes.get_mut(&key) {
+                        if !current.task.is_finished() {
+                            continue;
+                        }
+                        match current.retry_after {
+                            None => {
+                                current.retry_after = Some(now + MAILBOX_RETRY_DELAY);
+                                continue;
+                            }
+                            Some(at) if now < at => continue,
+                            Some(_) => {}
+                        }
+                    }
+                    let secret_cell = Arc::new(Mutex::new(Some(secret.clone())));
+                    let task = rt.spawn(Self::run_p2p_mailbox_v2(
+                        Arc::downgrade(self),
+                        relay_mode.clone(),
+                        Arc::clone(&secret_cell),
+                    ));
+                    self.track(task.abort_handle());
+                    guard.p2p_mailboxes.insert(
+                        key,
+                        P2pMailboxListener {
+                            relay_mode,
+                            secret,
+                            secret_cell,
+                            task: task.abort_handle(),
+                            retry_after: None,
+                        },
+                    );
+                }
+            } else {
+                #[cfg(feature = "p2p-iroh")]
+                let missing_p2p = plan.p2p.iter().any(|(k, _, _)| {
+                    guard
+                        .p2p_mailboxes
+                        .get(k)
+                        .is_none_or(|c| c.task.is_finished())
+                });
+                #[cfg(not(feature = "p2p-iroh"))]
+                let missing_p2p = false;
+                let missing_relay = plan.relay.iter().any(|(k, _, _)| {
+                    guard
+                        .relay_mailboxes
+                        .get(k)
+                        .is_none_or(|c| c.task.is_finished())
+                });
+                if missing_relay || missing_p2p {
+                    needs_watcher_spawn = true;
+                }
+            }
+        }
+        if needs_watcher_spawn {
+            self.reconcile_notify.notify_waiters();
+        }
+    }
+
+    async fn run_relay_mailbox_v2(
+        weak: Weak<Self>,
+        url: String,
+        secret: Option<Zeroizing<[u8; 32]>>,
+    ) {
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        {
+            let _listeners = inner.lock_listeners();
+            if inner.closed.load(Ordering::Acquire) {
+                return;
+            }
+        }
+        let auth = inner.cfg.relay_auth.clone();
+        let power_profile = inner.cfg.power_profile;
+        let identity = Arc::clone(&inner.identity);
+        drop(inner);
+        let bound: Result<(Box<dyn PathListener>, Option<V1MailboxClaim>), RuntimeError> =
+            match secret {
+                Some(secret) => {
+                    let cfg = RelayV2ListenerConfig {
+                        auth,
+                        power_profile,
+                        ..RelayV2ListenerConfig::default()
+                    };
+                    RelayV2Listener::bind_with_config(url, *secret, cfg)
+                        .await
+                        .map(|l| (Box::new(l) as Box<dyn PathListener>, None))
+                }
+                None => {
+                    let signing = identity.signing_key();
+                    let relay_pub = b64url_encode(signing.ed25519_public_bytes());
+                    let host = relay_url_host(&url).unwrap_or_default();
+                    match V1MailboxClaim::take(&relay_pub, &host) {
+                        None => Err(RuntimeError::Protocol(
+                            "relay mailbox held by another pool".to_owned(),
+                        )),
+                        Some(claim) => RelayListener::bind_with_config(
+                            url,
+                            None,
+                            signing.ed25519_signing_key(),
+                            auth,
+                            RelayListenerConfig::new().with_power_profile(power_profile),
+                        )
+                        .await
+                        .map(|l| (Box::new(l) as Box<dyn PathListener>, Some(claim))),
+                    }
+                }
+            };
+        match bound {
+            Ok((listener, _claim)) => accept_loop_v2(weak, listener, false).await,
+            Err(err) => tracing::debug!(error = %err, "group v2 relay mailbox not registered"),
+        }
+    }
+
+    #[cfg(feature = "p2p-iroh")]
+    async fn run_p2p_mailbox_v2(
+        weak: Weak<Self>,
+        relay_mode: P2pRelayMode,
+        secret_cell: Arc<Mutex<Option<Zeroizing<[u8; 32]>>>>,
+    ) {
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        {
+            let _listeners = inner.lock_listeners();
+            if inner.closed.load(Ordering::Acquire) {
+                return;
+            }
+        }
+        let listener_port_mapping = inner
+            .cfg
+            .p2p_listener_port_mapping
+            .or_else(|| (!inner.cfg.power_profile.p2p_port_mapping_default()).then_some(false));
+        let options = build_group_p2p_v2_listener_options(
+            relay_mode,
+            inner.cfg.p2p_options.as_ref(),
+            listener_port_mapping,
+        );
+        drop(inner);
+        let cell = Arc::clone(&secret_cell);
+        let secret_source: MailboxSecretSource = Arc::new(move || {
+            cell.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        });
+        match P2pV2Listener::bind(options, secret_source).await {
+            Ok(listener) => accept_loop_v2(weak, Box::new(listener), false).await,
+            Err(err) => tracing::debug!(error = %err, "group v2 iroh://v2 listener not bound"),
+        }
+    }
+
+    fn attach_stream(
+        self: &Arc<Self>,
+        link: &Arc<LinkV2>,
+        cfg: &TendrilStreamConfig,
+        send_cap: String,
+        recv_cap: String,
+    ) -> Result<TendrilStream, RuntimeError> {
+        let session_padding = link.io.padding_policy();
+        let padding = session_padding.as_ref().unwrap_or(&self.cfg.padding);
+        let max_chunk_len = compute_max_chunk_len(link.wire, padding)?;
+        let attach_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let reserved = TendrilStream::reserve_read(attach_id, cfg);
+        link.attach_stream(Arc::clone(&reserved.attach))?;
+        let check = self.app_send_check(send_cap, recv_cap);
+        let auth = WriteAuthorityV2::new(self, link, check);
+        Ok(TendrilStream::finish_attached(
+            self,
+            Arc::clone(link),
+            self.group_id.clone(),
+            reserved,
+            auth,
+            self.cfg.write_timeout,
+            max_chunk_len,
+        ))
+    }
+
+    pub(super) fn remove_slot_and_close(&self, link: &Arc<LinkV2>) {
+        self.remove_slot(link);
+        link.close_transport();
+    }
+
+    pub(super) fn remove_slot_and_shutdown(&self, link: &Arc<LinkV2>) {
+        self.remove_slot(link);
+        link.shutdown();
     }
 
     fn view_book(&self) -> Result<GroupBook, RuntimeError> {
@@ -1392,7 +2168,7 @@ impl InnerV2 {
             .cloned()
     }
 
-    fn remove_slot(&self, link: &Arc<LinkV2>) {
+    pub(super) fn remove_slot(&self, link: &Arc<LinkV2>) {
         link.closed.store(true, Ordering::Release);
         link.cancel.notify_waiters();
         let mut st = self.lock_state();
@@ -1665,16 +2441,19 @@ impl InnerV2 {
 
         let Some(manifest) = st.book.manifest_v2(gid).cloned() else {
             self.close_all_slots_locked(st);
+            self.publish_pins_locked(st, now);
             return migrated;
         };
         if st.book.verified_member_pins_v2(gid, now).is_err() {
             self.close_all_slots_locked(st);
+            self.publish_pins_locked(st, now);
             return migrated;
         }
         let Some((local_mode, local_is_inline)) =
             local_group_mode(&st.book, gid, &self.local_id, &self.local_static, now)
         else {
             self.close_all_slots_locked(st);
+            self.publish_pins_locked(st, now);
             return migrated;
         };
         let active_crl = st.book.active_crl_v2(gid);
@@ -1784,6 +2563,7 @@ impl InnerV2 {
                     .purge_peer(gid, &id);
             }
         }
+        self.publish_pins_locked(st, now);
         migrated
     }
 
@@ -2161,7 +2941,14 @@ impl InnerV2 {
                     r.upgrade_peer_to_v2(&member.device_id, pw.clone())?;
                     plans.push(DialPlan::WireV2 {
                         secret: *pw.reconnect_secret(),
-                        mailbox: Some(Zeroizing::new(*pw.mailbox_secret())),
+                        mailbox: dial_mailbox_for_plan(
+                            &st.book,
+                            &self.group_id,
+                            local_mode,
+                            peer_id,
+                            member.mode,
+                            manifest,
+                        ),
                         hints: member.endpoints.clone(),
                         target_host_id: member.device_id.clone(),
                         roster: r,
@@ -2501,7 +3288,29 @@ impl InnerV2 {
         }
         #[cfg(feature = "p2p-iroh")]
         {
-            let _ = p2p_mailbox;
+            let p2p_pos = dialers
+                .iter()
+                .position(|d| d.provider_id() == tendril_core::policy::ProviderId::P2p);
+            if p2p_pos.is_some() || self.cfg.p2p_options.is_some() {
+                let v2 = p2p_mailbox.map(|m| {
+                    let key = Zeroizing::new(*m);
+                    let source: MailboxSecretSource = Arc::new(move || Some(key.clone()));
+                    let base_opts = self
+                        .cfg
+                        .p2p_options
+                        .clone()
+                        .unwrap_or_else(|| P2pOptions::for_dialer(P2pRelayMode::N0Public));
+                    P2pV2Dialer::new(base_opts, source)
+                });
+                let sibling_p2p: Arc<dyn PathDialer> = Arc::new(SiblingP2pDialer {
+                    v1: p2p_pos.map(|i| Arc::clone(&dialers[i])),
+                    v2,
+                });
+                match p2p_pos {
+                    Some(i) => dialers[i] = sibling_p2p,
+                    None => dialers.push(sibling_p2p),
+                }
+            }
         }
         #[cfg(not(feature = "p2p-iroh"))]
         let _ = p2p_mailbox;
@@ -3470,6 +4279,7 @@ impl InnerV2 {
                 evidenced_peer_version: evidenced,
             }),
             bundle_tx: AsyncMutex::new(BundlePacer::default()),
+            stream_attach: Mutex::new(None),
             closed: AtomicBool::new(false),
             cancel: Notify::new(),
         });
@@ -3569,6 +4379,77 @@ impl InnerV2 {
         st.slots.insert(link.peer_id.clone(), Arc::clone(&link));
         drop(st);
         self.persist_migrated_inline(migrated);
+
+        // Attach pending outbound or inbound TendrilStream before starting the link reader task.
+        let pending = self
+            .pending_stream_attaches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&link.peer_id);
+        if let Some(pending) = pending {
+            let res = self.attach_stream(&link, &pending.cfg, pending.send_cap, pending.recv_cap);
+            let _ = pending.tx.send(res);
+        } else if !link.is_local_initiator {
+            let inbound = {
+                let mut guard = self
+                    .inbound_streams
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some((tx, cfg)) = guard.as_ref() {
+                    if tx.is_closed() {
+                        *guard = None;
+                        None
+                    } else {
+                        Some((tx.clone(), cfg.clone()))
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((tx, cfg)) = inbound {
+                match tx.try_reserve() {
+                    Ok(permit) => {
+                        let send_cap = cfg
+                            .cap
+                            .clone()
+                            .unwrap_or_else(|| format!("group.send:{}", self.group_id));
+                        let recv_cap = format!("group.recv:{}", self.group_id);
+                        match self.attach_stream(&link, &cfg, send_cap, recv_cap) {
+                            Ok(stream) => permit.send(stream),
+                            Err(err) => {
+                                let ev = self.audit(
+                                    &link.peer_id,
+                                    "group.stream",
+                                    format!("attach_stream failed: {err}"),
+                                );
+                                self.emit_control(ev);
+                                drop(permit);
+                                self.remove_slot(&link);
+                                link.shutdown();
+                                return Err(err);
+                            }
+                        }
+                    }
+                    Err(mpsc::error::TrySendError::Full(())) => {
+                        let ev = self.audit(
+                            &link.peer_id,
+                            "group.stream",
+                            "inbound stream queue full".to_owned(),
+                        );
+                        self.emit_control(ev);
+                    }
+                    Err(mpsc::error::TrySendError::Closed(())) => {
+                        let mut guard = self
+                            .inbound_streams
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if guard.as_ref().is_some_and(|(cur, _)| cur.same_channel(&tx)) {
+                            *guard = None;
+                        }
+                    }
+                }
+            }
+        }
 
         let weak = Arc::downgrade(self);
         let reader = Arc::clone(&link);
@@ -3890,7 +4771,7 @@ impl InnerV2 {
     }
 
     async fn apply_crl_v2(
-        &self,
+        self: &Arc<Self>,
         crl: &QuorumRevocationList,
     ) -> Result<VerifiedQuorumCrl, RuntimeError> {
         if crl.group_id != self.group_id {
@@ -3972,7 +4853,7 @@ impl InnerV2 {
         skip_link_id: Option<u64>,
         _now: u64,
     ) {
-        let (forward_links, migrated) = {
+        let (forward_links, migrated, plan) = {
             let mut st = self.lock_state();
             let migrated = self.refresh_locked(&mut st).unwrap_or_default();
             let verified = st.book.verified_local_grant_v2(&self.group_id).cloned();
@@ -4000,11 +4881,13 @@ impl InnerV2 {
                 }
             }
             let migrated2 = self.sweep_locked(&mut st);
+            let plan = self.compute_listener_plans_locked(&mut st, current_unix_secs());
             let mut all_mig = migrated;
             all_mig.extend(migrated2);
-            (to_forward, all_mig)
+            (to_forward, all_mig, plan)
         };
         self.persist_migrated_inline(migrated);
+        self.reconcile_listeners(plan);
         if let Ok(payload) = grant.to_wire_bytes() {
             for link in forward_links {
                 if link.is_closed() {
@@ -4023,8 +4906,8 @@ impl InnerV2 {
         }
     }
 
-    fn post_commit_refresh(&self, promoted_to_hub: bool, root_epoch: u64, seq: u64) {
-        let migrated = {
+    fn post_commit_refresh(self: &Arc<Self>, promoted_to_hub: bool, root_epoch: u64, seq: u64) {
+        let (migrated, plan) = {
             let mut st = self.lock_state();
             if promoted_to_hub {
                 let target = (root_epoch, seq);
@@ -4035,16 +4918,19 @@ impl InnerV2 {
                     }
                 }
             }
-            self.refresh_locked(&mut st).unwrap_or_default()
+            let migrated = self.refresh_locked(&mut st).unwrap_or_default();
+            let plan = self.compute_listener_plans_locked(&mut st, current_unix_secs());
+            (migrated, plan)
         };
         self.persist_migrated_inline(migrated);
+        self.reconcile_listeners(plan);
     }
 
     async fn handle_event(self: &Arc<Self>, link: &Arc<LinkV2>, event: SessionEvent) -> bool {
         match event {
             SessionEvent::AppData(payload) => {
                 let cap = format!("group.send:{}", self.group_id);
-                let migrated = {
+                let (deliver, migrated) = {
                     let mut st = self.lock_state();
                     let migrated = self.refresh_locked(&mut st).unwrap_or_default();
                     let now = current_unix_secs();
@@ -4082,17 +4968,51 @@ impl InnerV2 {
                         });
                     let current = !link.is_closed()
                         && st.slots.get(&link.peer_id).is_some_and(|l| l.id == link.id);
-                    match verdict {
-                        Ok(()) if current => self.emit_data(&link.peer_id, payload),
-                        Ok(()) => {}
+                    let deliver = match verdict {
+                        Ok(()) if current => true,
+                        Ok(()) => false,
                         Err(err) => {
                             let ev = self.audit(&link.peer_id, &cap, err.to_string());
                             self.emit_control(ev);
+                            false
                         }
-                    }
-                    migrated
+                    };
+                    (deliver, migrated)
                 };
                 self.persist_migrated_inline(migrated);
+                if deliver {
+                    if let Some(attach) = link.stream_attach() {
+                        if payload.is_empty() {
+                            return !link.is_closed();
+                        }
+                        let needed = u32::try_from(stream_read_chunk_cost(payload.len()))
+                            .unwrap_or(u32::MAX);
+                        tokio::select! {
+                            biased;
+                            () = link.cancelled() => return false,
+                            res = attach.budget.acquire_many(needed) => match res {
+                                Ok(permit) => {
+                                    if link.is_closed() {
+                                        return false;
+                                    }
+                                    permit.forget();
+                                    if attach.tx.send(payload).is_err() {
+                                        let _ = link.detach_stream_and_mark_closed_if(attach.id);
+                                        return false;
+                                    }
+                                }
+                                Err(_) => {
+                                    let _ = link.detach_stream_and_mark_closed_if(attach.id);
+                                    return false;
+                                }
+                            }
+                        }
+                    } else if link.is_closed() {
+                        return false;
+                    } else {
+                        self.emit_data(&link.peer_id, payload);
+                    }
+                }
                 !link.is_closed()
             }
             SessionEvent::Rekeyed { .. } => {
@@ -4370,7 +5290,7 @@ impl InnerV2 {
     }
 
     async fn apply_rendezvous_v2(
-        &self,
+        self: &Arc<Self>,
         sender: &str,
         frame: tendril_core::group::GroupRendezvousFrame,
     ) -> Result<(), RuntimeError> {
@@ -4393,16 +5313,19 @@ impl InnerV2 {
             })
         })
         .await?;
-        let migrated = {
+        let (migrated, plan) = {
             let mut st = self.lock_state();
-            self.refresh_locked(&mut st).unwrap_or_default()
+            let migrated = self.refresh_locked(&mut st).unwrap_or_default();
+            let plan = self.compute_listener_plans_locked(&mut st, current_unix_secs());
+            (migrated, plan)
         };
         self.persist_migrated_inline(migrated);
+        self.reconcile_listeners(plan);
         Ok(())
     }
 
     async fn apply_edge_bootstrap_v2(
-        &self,
+        self: &Arc<Self>,
         sender: &str,
         frame: GroupEdgeBootstrapFrame,
     ) -> Result<(), RuntimeError> {
@@ -4432,12 +5355,58 @@ impl InnerV2 {
             })
         })
         .await?;
-        let migrated = {
+        let (migrated, plan) = {
             let mut st = self.lock_state();
-            self.refresh_locked(&mut st).unwrap_or_default()
+            let migrated = self.refresh_locked(&mut st).unwrap_or_default();
+            let plan = self.compute_listener_plans_locked(&mut st, current_unix_secs());
+            (migrated, plan)
         };
         self.persist_migrated_inline(migrated);
+        self.reconcile_listeners(plan);
         Ok(())
+    }
+}
+
+fn dial_mailbox_for_plan(
+    book: &GroupBook,
+    group_id: &str,
+    local_mode: GroupMemberMode,
+    peer_id: &str,
+    peer_mode: GroupMemberMode,
+    manifest: &GroupManifestV2,
+) -> Option<Zeroizing<[u8; 32]>> {
+    if manifest.min_wire_version != 2 {
+        return None;
+    }
+    let rv_secrets = book
+        .secrets_v2(group_id)
+        .filter(|s| s.seq() == manifest.seq);
+    if local_mode.is_hub() && peer_mode.is_hub() {
+        if let Some(rv) = rv_secrets {
+            Some(derive_group_mailbox_secret(
+                rv.group_rendezvous_key(),
+                rv.seq(),
+                peer_id,
+            ))
+        } else if book.edge_secrets_outbound_only(group_id) && peer_mode == GroupMemberMode::Root {
+            let edge = book
+                .edge_secrets_v2(group_id)
+                .filter(|s| s.rv_seq() == manifest.rv_seq)?;
+            derive_group_edge_mailbox_secret(edge.edge_bootstrap(), edge.rv_seq(), peer_id).ok()
+        } else {
+            None
+        }
+    } else if local_mode == GroupMemberMode::Root && peer_mode == GroupMemberMode::Spoke {
+        let (rv, gh) = (rv_secrets?, book.genesis_hash_v2(group_id)?);
+        let edge_key = derive_edge_bootstrap(rv.group_rendezvous_key(), gh, group_id).ok()?;
+        derive_group_edge_mailbox_secret(&edge_key, manifest.rv_seq, peer_id).ok()
+    } else if is_edge_mode(local_mode) && peer_mode.is_hub() {
+        let edge = book
+            .edge_secrets_v2(group_id)
+            .filter(|s| s.rv_seq() == manifest.rv_seq)?;
+        derive_group_edge_mailbox_secret(edge.edge_bootstrap(), edge.rv_seq(), peer_id).ok()
+    } else {
+        None
     }
 }
 
@@ -4557,11 +5526,16 @@ async fn run_link_v2(weak: Weak<InnerV2>, link: Arc<LinkV2>) {
         })
         .abort_handle(),
     );
+    let mut clean_eof = false;
     loop {
         let event = match link.io.next_event(&link.roster).await {
             Ok(Some(ev)) => ev,
             Ok(None) | Err(_) => break,
         };
+        if let SessionEvent::Closed { code, .. } = event {
+            clean_eof = code == 1000;
+            break;
+        }
         let Some(inner) = weak.upgrade() else {
             break;
         };
@@ -4570,6 +5544,11 @@ async fn run_link_v2(weak: Weak<InnerV2>, link: Arc<LinkV2>) {
         }
     }
     drop(_tick_guard);
+    if clean_eof {
+        link.close_stream_cleanly();
+    } else {
+        link.abort_stream();
+    }
     if let Some(inner) = weak.upgrade() {
         inner.remove_slot(&link);
     } else {
@@ -6535,5 +7514,276 @@ mod round1_tests {
         assert!(!reopened[0].is_closed());
         assert!(hub.pool_v2(&gid).is_some_and(|p| !p.is_closed()));
         reopened[0].close();
+    }
+
+    #[tokio::test]
+    async fn dropping_group_pool_v2_tears_down_inner_with_live_stream_and_buffered_inbound() {
+        use tokio::io::AsyncWriteExt;
+
+        let now = now_secs();
+        let (_da, store_a, id_a) = make_node(71);
+        let (_db, store_b, id_b) = make_node(72);
+        let mut listener = DirectListener::bind("127.0.0.1:0".parse().unwrap(), None)
+            .await
+            .unwrap();
+        let addr_b = format!("direct:{}", listener.local_addr());
+        let rv = [0x73; 32];
+        let (gh, gid, m1) = build_m1(
+            &id_a,
+            &[
+                (&id_a, GroupMemberMode::Root, "direct:127.0.0.1:1".into()),
+                (&id_b, GroupMemberMode::Mesh, addr_b),
+            ],
+            rv,
+            now,
+        );
+        for (store, id) in [(&store_a, &id_a), (&store_b, &id_b)] {
+            group_v2_register_pinned_genesis(store, gh, None).unwrap();
+            group_v2_ingest_manifest(
+                store,
+                &m1,
+                &id.device_id(),
+                id.static_key().public_bytes(),
+                now,
+                None,
+                None,
+            )
+            .unwrap();
+            group_v2_install_secrets(
+                store,
+                &gid,
+                &id_a.device_id(),
+                &id.device_id(),
+                id.static_key().public_bytes(),
+                V2GroupSecrets::new(rv, 1),
+                now,
+            )
+            .unwrap();
+        }
+        let pool_a = GroupPoolV2::open(
+            store_a,
+            Arc::clone(&id_a),
+            &gid,
+            GroupPoolConfig::new(vec![Arc::new(DirectDialer::new())]),
+            None,
+        )
+        .unwrap();
+        let pool_b = GroupPoolV2::open(
+            store_b,
+            Arc::clone(&id_b),
+            &gid,
+            GroupPoolConfig::new(vec![Arc::new(DirectDialer::new())]),
+            None,
+        )
+        .unwrap();
+        let b_in = pool_b.inbound_streams(TendrilStreamConfig::new()).unwrap();
+        let acc = tokio::spawn({
+            let pool_b = pool_b.clone();
+            async move {
+                let s = listener.accept().await.unwrap();
+                pool_b.accept(s).await.unwrap();
+            }
+        });
+        let mut stream_a = pool_a.open_stream(&id_b.device_id(), None).await.unwrap();
+        acc.await.unwrap();
+        assert!(!b_in.is_empty(), "inbound stream must be buffered in rx");
+
+        async fn wait_strong_count_zero(weak: &Weak<InnerV2>, msg: &str) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while weak.strong_count() > 0 && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(weak.strong_count(), 0, "{msg}");
+        }
+
+        let weak_a = Arc::downgrade(&pool_a.inner);
+        let weak_b = Arc::downgrade(&pool_b.inner);
+        drop(pool_a);
+        wait_strong_count_zero(
+            &weak_a,
+            "InnerV2 leaked while outbound TendrilStream remained alive",
+        )
+        .await;
+        let err = stream_a.write_all(b"after-drop").await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+
+        drop(pool_b);
+        wait_strong_count_zero(
+            &weak_b,
+            "InnerV2 leaked via buffered inbound TendrilStream cycle",
+        )
+        .await;
+        drop(stream_a);
+        drop(b_in);
+    }
+
+    #[test]
+    fn verified_member_pins_closed_and_publish_blocked_after_close() {
+        let now = now_secs();
+        let (_da, store_a, id_a) = make_node(73);
+        let rv = [0x74; 32];
+        let (gh, gid, m1) = build_m1(
+            &id_a,
+            &[(&id_a, GroupMemberMode::Root, "direct:127.0.0.1:1".into())],
+            rv,
+            now,
+        );
+        group_v2_register_pinned_genesis(&store_a, gh, None).unwrap();
+        group_v2_ingest_manifest(
+            &store_a,
+            &m1,
+            &id_a.device_id(),
+            id_a.static_key().public_bytes(),
+            now,
+            None,
+            None,
+        )
+        .unwrap();
+        let pool = GroupPoolV2::open(
+            store_a,
+            id_a,
+            &gid,
+            GroupPoolConfig::new(vec![Arc::new(DirectDialer::new())]),
+            None,
+        )
+        .unwrap();
+        assert!(!pool.verified_member_pins().unwrap().is_empty());
+        let mut sub = pool.subscribe_member_pins();
+        assert!(!sub.borrow_and_update().is_empty());
+
+        pool.close();
+        assert!(matches!(
+            pool.verified_member_pins(),
+            Err(RuntimeError::Closed)
+        ));
+        assert!(sub.borrow_and_update().is_empty());
+
+        let st = pool.inner.lock_state();
+        pool.inner.publish_pins_locked(&st, now);
+        drop(st);
+        assert!(
+            !sub.has_changed().unwrap(),
+            "in-flight publish must not notify closed pins_tx"
+        );
+        assert!(sub.borrow().is_empty());
+    }
+
+    #[tokio::test]
+    async fn tendril_stream_read_budget_charges_chunk_overhead_and_releases_on_read() {
+        use super::super::v2_stream::STREAM_READ_CHUNK_OVERHEAD;
+        use tokio::io::AsyncReadExt;
+
+        let now = now_secs();
+        let (_da, store_a, id_a) = make_node(75);
+        let (_db, store_b, id_b) = make_node(76);
+        let mut listener = DirectListener::bind("127.0.0.1:0".parse().unwrap(), None)
+            .await
+            .unwrap();
+        let addr_b = format!("direct:{}", listener.local_addr());
+        let rv = [0x75; 32];
+        let (gh, gid, m1) = build_m1(
+            &id_a,
+            &[
+                (&id_a, GroupMemberMode::Root, "direct:127.0.0.1:1".into()),
+                (&id_b, GroupMemberMode::Mesh, addr_b),
+            ],
+            rv,
+            now,
+        );
+        for (store, id) in [(&store_a, &id_a), (&store_b, &id_b)] {
+            group_v2_register_pinned_genesis(store, gh, None).unwrap();
+            group_v2_ingest_manifest(
+                store,
+                &m1,
+                &id.device_id(),
+                id.static_key().public_bytes(),
+                now,
+                None,
+                None,
+            )
+            .unwrap();
+            group_v2_install_secrets(
+                store,
+                &gid,
+                &id_a.device_id(),
+                &id.device_id(),
+                id.static_key().public_bytes(),
+                V2GroupSecrets::new(rv, 1),
+                now,
+            )
+            .unwrap();
+        }
+        let pool_a = GroupPoolV2::open(
+            store_a,
+            Arc::clone(&id_a),
+            &gid,
+            GroupPoolConfig::new(vec![Arc::new(DirectDialer::new())]),
+            None,
+        )
+        .unwrap();
+        let pool_b = GroupPoolV2::open(
+            store_b,
+            Arc::clone(&id_b),
+            &gid,
+            GroupPoolConfig::new(vec![Arc::new(DirectDialer::new())]),
+            None,
+        )
+        .unwrap();
+        let acc = tokio::spawn({
+            let pool_b = pool_b.clone();
+            async move {
+                let s = listener.accept().await.unwrap();
+                pool_b.accept(s).await.unwrap();
+            }
+        });
+        let cfg =
+            TendrilStreamConfig::new().with_max_read_queue_bytes(tendril_core::MAX_APP_DATA_LEN);
+        let mut stream = pool_a
+            .open_stream_with_config(&id_b.device_id(), cfg)
+            .await
+            .unwrap();
+        acc.await.unwrap();
+
+        let cap = stream.max_read_queue_bytes();
+        let link = pool_a.inner.healthy_link(&id_b.device_id()).unwrap();
+        let attach = link.stream_attach().unwrap();
+        let unit = u32::try_from(stream_read_chunk_cost(1)).unwrap();
+        assert_eq!(unit as usize, STREAM_READ_CHUNK_OVERHEAD);
+
+        let mut chunks = 0usize;
+        while let Ok(permit) = attach.budget.try_acquire_many(unit) {
+            permit.forget();
+            attach.tx.send(vec![b'q']).unwrap();
+            chunks += 1;
+        }
+        assert_eq!(chunks, cap / STREAM_READ_CHUNK_OVERHEAD);
+        assert!(attach.budget.available_permits() < STREAM_READ_CHUNK_OVERHEAD);
+
+        let mut drained = vec![0u8; chunks];
+        stream.read_exact(&mut drained).await.unwrap();
+        assert_eq!(attach.budget.available_permits(), cap);
+
+        // Partial read releases only bytes read; chunk overhead releases when the chunk ends.
+        let small_cost = u32::try_from(stream_read_chunk_cost(10)).unwrap();
+        assert_eq!(small_cost as usize, STREAM_READ_CHUNK_OVERHEAD);
+        attach.budget.try_acquire_many(small_cost).unwrap().forget();
+        attach.tx.send(vec![0xAB; 10]).unwrap();
+        assert_eq!(
+            attach.budget.available_permits(),
+            cap - STREAM_READ_CHUNK_OVERHEAD
+        );
+
+        let mut first = [0u8; 4];
+        stream.read_exact(&mut first).await.unwrap();
+        assert_eq!(
+            attach.budget.available_permits(),
+            cap - STREAM_READ_CHUNK_OVERHEAD + 4
+        );
+        let mut rest = [0u8; 6];
+        stream.read_exact(&mut rest).await.unwrap();
+        assert_eq!(attach.budget.available_permits(), cap);
+
+        pool_a.close();
+        pool_b.close();
     }
 }

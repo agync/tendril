@@ -1087,6 +1087,13 @@ impl GroupBook {
         self.groups_v2.get(group_id).map(|r| &r.manifest)
     }
 
+    /// Returns the parsed RFC 3339 UTC expiry timestamp (Unix seconds) of `group_id`'s v2 manifest.
+    #[must_use]
+    pub fn manifest_v2_expires_at_unix(&self, group_id: &str) -> Option<u64> {
+        let rec = self.groups_v2.get(group_id)?;
+        parse_rfc3339_utc(&rec.manifest.expires_at).ok()
+    }
+
     #[must_use]
     pub fn genesis_hash_v2(&self, group_id: &str) -> Option<&[u8; 32]> {
         self.groups_v2.get(group_id).map(|r| &r.genesis_hash)

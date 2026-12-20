@@ -55,7 +55,7 @@ use crate::providers::p2p::{MAX_P2P_CUSTOM_RELAYS, parse_v2_p2p_relays};
 use crate::providers::relay_v2::MailboxSecretSource;
 #[cfg(feature = "p2p-iroh")]
 use crate::providers::{
-    P2pOptions, P2pRelayMode, P2pV2Dialer, P2pV2Listener, parse_p2p_relay_modes,
+    P2pBindAddrs, P2pOptions, P2pRelayMode, P2pV2Dialer, P2pV2Listener, parse_p2p_relay_modes,
 };
 use crate::providers::{
     RelayClientAuth, RelayListener, RelayListenerConfig, RelayV2Dialer, RelayV2Listener,
@@ -76,7 +76,7 @@ const EVENT_QUEUE_CAP: usize = 1024;
 const CONTROL_EVENT_RESERVE: usize = 64;
 const CLOSE_GRACE: Duration = Duration::from_secs(1);
 /// Earliest respawn of a relay mailbox listener task after it finished.
-const MAILBOX_RETRY_DELAY: Duration = Duration::from_secs(5);
+pub(super) const MAILBOX_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 /// Idle limit of an ordinary admin control session accepted by a pool: it closes when no
 /// group control frame arrives for this long.
@@ -937,39 +937,39 @@ struct Inner {
 }
 
 #[cfg(feature = "p2p-iroh")]
-struct P2pMailboxListener {
-    relay_mode: P2pRelayMode,
-    secret: Zeroizing<[u8; 32]>,
-    secret_cell: Arc<Mutex<Option<Zeroizing<[u8; 32]>>>>,
-    task: AbortHandle,
-    retry_after: Option<Instant>,
+pub(super) struct P2pMailboxListener {
+    pub(super) relay_mode: P2pRelayMode,
+    pub(super) secret: Zeroizing<[u8; 32]>,
+    pub(super) secret_cell: Arc<Mutex<Option<Zeroizing<[u8; 32]>>>>,
+    pub(super) task: AbortHandle,
+    pub(super) retry_after: Option<Instant>,
 }
 
 #[cfg(feature = "p2p-iroh")]
-type P2pMailboxPlan = Vec<(String, P2pRelayMode, Zeroizing<[u8; 32]>)>;
+pub(super) type P2pMailboxPlan = Vec<(String, P2pRelayMode, Zeroizing<[u8; 32]>)>;
 
 /// One relay mailbox listener task, keyed in [`Inner::relay_mailboxes`] by kind and canonical
 /// relay host.
-struct MailboxListener {
-    url: String,
-    secret: Option<Zeroizing<[u8; 32]>>,
-    task: AbortHandle,
-    retry_after: Option<Instant>,
+pub(super) struct MailboxListener {
+    pub(super) url: String,
+    pub(super) secret: Option<Zeroizing<[u8; 32]>>,
+    pub(super) task: AbortHandle,
+    pub(super) retry_after: Option<Instant>,
 }
 
 /// One planned relay mailbox registration: `(key, url, group mailbox secret)`. A `None` secret
 /// is the identity's `/v1/relay` mailbox.
-type MailboxPlan = Vec<(String, String, Option<Zeroizing<[u8; 32]>>)>;
+pub(super) type MailboxPlan = Vec<(String, String, Option<Zeroizing<[u8; 32]>>)>;
 
 /// `(relay_pub, canonical host)` pairs whose `/v1/relay` identity mailbox a pool of this
 /// process holds, so two pools of one identity never displace each other on a relay.
 static V1_MAILBOX_CLAIMS: Mutex<Option<HashSet<(String, String)>>> = Mutex::new(None);
 
 /// A held [`V1_MAILBOX_CLAIMS`] entry, released on drop.
-struct V1MailboxClaim((String, String));
+pub(super) struct V1MailboxClaim((String, String));
 
 impl V1MailboxClaim {
-    fn take(relay_pub: &str, host: &str) -> Option<Self> {
+    pub(super) fn take(relay_pub: &str, host: &str) -> Option<Self> {
         let key = (relay_pub.to_owned(), host.to_owned());
         let inserted = V1_MAILBOX_CLAIMS
             .lock()
@@ -2726,7 +2726,7 @@ fn candidates_from_hints(hints: &[String], v2_relay: bool, v2_p2p: bool) -> Vec<
 }
 
 #[cfg(feature = "p2p-iroh")]
-fn p2p_relay_mode_key(mode: &P2pRelayMode) -> String {
+pub(super) fn p2p_relay_mode_key(mode: &P2pRelayMode) -> String {
     match mode {
         P2pRelayMode::Disabled => "disabled".to_owned(),
         P2pRelayMode::N0Public => "default".to_owned(),
@@ -2762,7 +2762,19 @@ pub(crate) fn build_group_p2p_v2_listener_options(
     );
     let mut all_configured = false;
     if let Some(cfg) = cfg_opts {
-        options.bind_addrs = cfg.bind_addrs.clone();
+        options.bind_addrs = match &cfg.bind_addrs {
+            P2pBindAddrs::AllInterfaces => P2pBindAddrs::AllInterfaces,
+            P2pBindAddrs::Only { v4, v6 } => P2pBindAddrs::Only {
+                v4: v4.map(|mut addr| {
+                    addr.set_port(0);
+                    addr
+                }),
+                v6: v6.map(|mut addr| {
+                    addr.set_port(0);
+                    addr
+                }),
+            },
+        };
         options.allow_private_addrs = cfg.allow_private_addrs;
         options.dns_pins = cfg.dns_pins.clone();
         if is_custom {
@@ -2858,19 +2870,19 @@ fn p2p_v2_plan(
 }
 
 /// Parses a `ws://` or `wss://` relay hint, with or without the `relay:` prefix.
-fn relay_url(hint: &str) -> Option<url::Url> {
+pub(super) fn relay_url(hint: &str) -> Option<url::Url> {
     let raw = hint.strip_prefix("relay:").unwrap_or(hint);
     let parsed = url::Url::parse(raw).ok()?;
     matches!(parsed.scheme(), "ws" | "wss").then_some(parsed)
 }
 
 /// Whether `hint` is a `/v2/relay` mailbox relay URL.
-fn is_v2_relay_url(hint: &str) -> bool {
+pub(super) fn is_v2_relay_url(hint: &str) -> bool {
     relay_url(hint).is_some_and(|u| u.path() == "/v2/relay")
 }
 
 /// The canonical relay host (no port) of a relay hint: the identity a relay verifies.
-fn relay_url_host(hint: &str) -> Option<String> {
+pub(super) fn relay_url_host(hint: &str) -> Option<String> {
     canonical_relay_host(relay_url(hint)?.host_str()?).ok()
 }
 
@@ -3004,9 +3016,9 @@ impl PathDialer for SiblingRelayDialer {
 /// The `iroh` P2P dialer for one peer dial: `iroh://v2` hints go to a [`P2pV2Dialer`] on the
 /// target's mailbox secret, and legacy `iroh://<id>` hints go to the configured v1 P2P dialer.
 #[cfg(feature = "p2p-iroh")]
-struct SiblingP2pDialer {
-    v1: Option<Arc<dyn PathDialer>>,
-    v2: Option<P2pV2Dialer>,
+pub(super) struct SiblingP2pDialer {
+    pub(super) v1: Option<Arc<dyn PathDialer>>,
+    pub(super) v2: Option<P2pV2Dialer>,
 }
 
 #[cfg(feature = "p2p-iroh")]
@@ -4852,6 +4864,8 @@ mod admin;
 mod v2_gossip;
 mod v2_pool;
 mod v2_secrets;
+mod v2_stream;
+mod v2_transport;
 pub use admin::{
     GroupV2GrantSender, GroupV2InitResult, default_group_caps, format_rfc3339_utc,
     group_add_member, group_create, group_forget, group_ingest_manifest, group_remove_member,
@@ -4860,12 +4874,14 @@ pub use admin::{
     group_v2_install_secrets, group_v2_prepare_and_sign_manifest, group_v2_register_pinned_genesis,
     group_v2_validate_proposal, normalize_endpoint_hint,
 };
+pub use tendril_core::group_v2::VerifiedMemberPinV2;
 pub use v2_gossip::{GroupV2FrameKind, GroupV2FrameOutcome, handle_session_group_v2_frame};
 pub use v2_pool::{GroupPoolV2, GroupV2Event};
 pub use v2_secrets::{
     EdgeCacheSweepReport, EdgePeerSecretCache, EdgePeerSecretEntry, EdgePromotionAction,
     Msg1CandidateSource, Msg1MidstateCandidate, Msg1MidstateTable,
 };
+pub use v2_stream::{DEFAULT_STREAM_READ_QUEUE_BYTES, TendrilStream, TendrilStreamConfig};
 
 #[cfg(test)]
 mod tests;

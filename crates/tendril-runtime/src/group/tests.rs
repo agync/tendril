@@ -1991,6 +1991,31 @@ fn group_p2p_v2_listener_options_preserve_split_defaults_and_gate_relay_auth() {
 }
 
 #[cfg(feature = "p2p-iroh")]
+#[test]
+fn group_p2p_v2_listener_options_zero_fixed_bind_ports() {
+    use std::net::{SocketAddrV4, SocketAddrV6};
+
+    use crate::providers::{P2pBindAddrs, P2pOptions, P2pRelayMode};
+
+    let v4_fixed: SocketAddrV4 = "127.0.0.1:41234".parse().unwrap();
+    let v6_fixed: SocketAddrV6 = "[::1]:51234".parse().unwrap();
+    let cfg_opts =
+        P2pOptions::for_dialer(P2pRelayMode::Disabled).with_bind_addrs(P2pBindAddrs::Only {
+            v4: Some(v4_fixed),
+            v6: Some(v6_fixed),
+        });
+    let listener =
+        super::build_group_p2p_v2_listener_options(P2pRelayMode::Disabled, Some(&cfg_opts), None);
+    assert_eq!(
+        listener.bind_addrs,
+        P2pBindAddrs::Only {
+            v4: Some("127.0.0.1:0".parse().unwrap()),
+            v6: Some("[::1]:0".parse().unwrap()),
+        }
+    );
+}
+
+#[cfg(feature = "p2p-iroh")]
 #[tokio::test]
 async fn group_relay_dialers_omit_p2p_v2_when_p2p_unconfigured() {
     let a = Node::new(74).await;
