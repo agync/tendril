@@ -156,6 +156,86 @@ class TendrilClientUnitTest {
   }
 
   @Test
+  fun tendrilEndpointGroupV2AndNativeExposeGroupV2Methods() {
+    val epMethods = TendrilEndpoint::class.java.declaredMethods.map { it.name }.toSet()
+    for (name in
+      listOf(
+        "groupV2InitSingle",
+        "groupV2ValidateProposal",
+        "groupV2PrepareAndSignManifest",
+        "groupV2SignGrant",
+        "groupV2SignCrl",
+        "groupV2RegisterPinnedGenesis",
+        "groupV2IngestManifest",
+        "groupV2IngestEpochBatch",
+        "groupV2IngestCrl",
+        "groupV2IngestLocalGrant",
+        "groupV2Forget",
+        "groupV2ListJson",
+        "openGroupV2",
+      )) {
+      assertTrue("missing TendrilEndpoint.$name", epMethods.contains(name))
+    }
+
+    val groupV2Methods = TendrilGroupV2::class.java.declaredMethods.map { it.name }.toSet()
+    for (name in
+      listOf(
+        "localEndpoint",
+        "setMeshRoutesEdges",
+        "verifiedMemberPinsJson",
+        "sync",
+        "sendTo",
+        "broadcast",
+        "pushQuorumGrant",
+        "pollEvent",
+        "authorizePeer",
+        "close",
+      )) {
+      assertTrue("missing TendrilGroupV2.$name", groupV2Methods.contains(name))
+    }
+
+    val nativeMethods = TendrilNative::class.java.declaredMethods.map { it.name }.toSet()
+    for (name in
+      listOf(
+        "groupV2DeriveGenesisJson",
+        "groupV2InitSingle",
+        "groupV2ValidateProposal",
+        "groupV2PrepareAndSignManifest",
+        "groupV2AssembleManifest",
+        "groupV2SignGrant",
+        "groupV2AssembleGrant",
+        "groupV2SignCrl",
+        "groupV2AssembleCrl",
+        "groupV2RegisterPinnedGenesis",
+        "groupV2IngestManifest",
+        "groupV2IngestEpochBatch",
+        "groupV2IngestCrl",
+        "groupV2IngestLocalGrant",
+        "groupV2Forget",
+        "groupV2ListJson",
+        "groupV2Open",
+        "groupV2LocalEndpoint",
+        "groupV2SetMeshRoutesEdges",
+        "groupV2VerifiedMemberPinsJson",
+        "groupV2Sync",
+        "groupV2SendTo",
+        "groupV2Broadcast",
+        "groupV2PushQuorumGrant",
+        "groupV2PollEvent",
+        "groupV2AuthorizePeer",
+        "groupV2Close",
+        "groupV2Free",
+      )) {
+      assertTrue("missing TendrilNative.$name", nativeMethods.contains(name))
+    }
+
+    val failure = TendrilGroupV2Exception("group_equivocation", "conflicting proposal")
+    assertEquals("group_equivocation", failure.code)
+    assertEquals("conflicting proposal", failure.message)
+    assertTrue(failure is IllegalStateException)
+  }
+
+  @Test
   fun tendrilSessionAndNativeExposePeerId() {
     val sessionMethods = TendrilSession::class.java.declaredMethods.map { it.name }.toSet()
     assertTrue("missing TendrilSession.peerId", sessionMethods.contains("peerId"))

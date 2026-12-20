@@ -2754,5 +2754,188 @@ public final class TendrilJniConformanceTest {
     System.out.println("JNI_REFUSAL_OK=true");
     verifyMeetingFlow(root);
     System.out.println("JNI_MEETING_OK=true");
+    verifyGroupV2();
+    System.out.println("JNI_GROUP_V2_OK=true");
+  }
+
+  private static void checkGroupV2Code(String expectedCode, Runnable call) {
+    try {
+      call.run();
+    } catch (TendrilGroupV2Exception e) {
+      check(
+          expectedCode.equals(e.getCode()),
+          "expected TendrilGroupV2Exception code " + expectedCode + ", got " + e.getCode());
+      return;
+    }
+    throw new AssertionError("expected TendrilGroupV2Exception code " + expectedCode);
+  }
+
+  private static String rfc3339Offset(long offsetSecs) {
+    return java.time.Instant.now()
+        .plusSeconds(offsetSecs)
+        .truncatedTo(java.time.temporal.ChronoUnit.SECONDS)
+        .toString();
+  }
+
+  private static void verifyGroupV2() throws Exception {
+    Path dir = Files.createTempDirectory("tendril-jni-group-v2-");
+    Path otherDir = Files.createTempDirectory("tendril-jni-group-v2-peer-");
+    long ep = TendrilNative.endpointNew(dir.toString(), null);
+    long peer = TendrilNative.endpointNew(otherDir.toString(), null);
+    long g = 0;
+    try {
+      Map<String, Object> info = asObj(Json.parse(TendrilNative.endpointInfoJson(ep)));
+      String deviceId = asStr(info.get("device_id"));
+      String staticPub = asStr(info.get("static_pub"));
+      String signingPub = asStr(info.get("signing_pub"));
+      String signingPubHash = asStr(info.get("signing_pub_hash"));
+      String relayPub = asStr(info.get("relay_pub"));
+
+      Map<String, Object> peerInfo = asObj(Json.parse(TendrilNative.endpointInfoJson(peer)));
+      String peerDeviceId = asStr(peerInfo.get("device_id"));
+
+      Map<String, Object> anchor =
+          Map.of(
+              "v", 2,
+              "salt", b64Url(new byte[] {7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7}),
+              "threshold", 1,
+              "initial_roots",
+                  List.of(
+                      Map.of(
+                          "device_id", deviceId,
+                          "signing_pub_hash", signingPubHash,
+                          "votes", 1)));
+      String anchorJson = Json.stringify(anchor);
+      String derived = TendrilNative.groupV2DeriveGenesisJson(anchorJson);
+      check(derived.contains("grp_"), "derived genesis must include grp_ id");
+      Map<String, Object> derivedObj = asObj(Json.parse(derived));
+      String derivedGid = asStr(derivedObj.get("group_id"));
+      String derivedGh = asStr(derivedObj.get("genesis_hash"));
+
+      // Oversize manifest proposal error code.
+      checkGroupV2Code(
+          "group_manifest_too_large",
+          () -> TendrilNative.groupV2AssembleManifest(" ".repeat(256 * 1024 + 1), "[]"));
+
+      // R12 equivocation guard throws typed TendrilGroupV2Exception.
+      TendrilNative.groupV2RegisterPinnedGenesis(ep, derivedGh, 0L, null);
+      Map<String, Object> member = new LinkedHashMap<>();
+      member.put("device_id", deviceId);
+      member.put("static_pub", staticPub);
+      member.put("name", "root");
+      member.put("mode", "root");
+      member.put("signing_pub_hash", signingPubHash);
+      member.put("relay_pub", relayPub);
+      member.put("endpoints", List.of());
+      member.put("caps", List.of("group.send:" + derivedGid, "group.recv:" + derivedGid));
+
+      Map<String, Object> proposal = new LinkedHashMap<>();
+      proposal.put("v", 2);
+      proposal.put("group_id", derivedGid);
+      proposal.put("genesis_hash", derivedGh);
+      proposal.put("name", "jni-eq");
+      proposal.put("seq", 1);
+      proposal.put("root_epoch", 1);
+      proposal.put("rv_seq", 0);
+      proposal.put("min_wire_version", 1);
+      proposal.put("ts", rfc3339Offset(0L));
+      proposal.put("expires_at", rfc3339Offset(3600L));
+      proposal.put("sig_scheme", "hybrid-ed25519-mldsa65-v1");
+      proposal.put("threshold", 1);
+      proposal.put("roots", List.of(Map.of("device_id", deviceId, "votes", 1)));
+      proposal.put("genesis", anchor);
+      proposal.put("root_signing_pubs", Map.of(deviceId, signingPub));
+      proposal.put("members", List.of(member));
+      proposal.put("revoked_members", List.of());
+      String proposalJson = Json.stringify(proposal);
+      checkGroupV2Code(
+          "group_bundle_too_large",
+          () ->
+              TendrilNative.groupV2AssembleManifest(
+                  proposalJson, " ".repeat(2 * 1024 * 1024 + 1)));
+      TendrilNative.groupV2PrepareAndSignManifest(ep, proposalJson, null);
+      proposal.put("name", "jni-eq-fork");
+      String forkJson = Json.stringify(proposal);
+      checkGroupV2Code(
+          "group_equivocation",
+          () -> TendrilNative.groupV2PrepareAndSignManifest(ep, forkJson, null));
+
+      String m1Json = TendrilNative.groupV2InitSingle(ep, "jni-v2", 2, null, 3600L);
+      check(!m1Json.contains("group_rendezvous_key"), "secret leaked in init_single");
+      check(!m1Json.contains("edge_bootstrap_key"), "edge secret leaked in init_single");
+      Map<String, Object> m1 = asObj(Json.parse(m1Json));
+      String gid = asStr(m1.get("group_id"));
+      String gh = asStr(m1.get("genesis_hash"));
+      String listJson = TendrilNative.groupV2ListJson(ep);
+      check(listJson.contains(gid), "list_json must include initialized group");
+
+      checkGroupV2Code("group_unauthorized", () -> TendrilNative.groupV2Forget(ep, gid));
+
+      g = TendrilNative.groupV2Open(ep, gid, null, false);
+      check(TendrilNative.groupV2LocalEndpoint(g) == null, "null listen addr gives null endpoint");
+      String pinsJson = TendrilNative.groupV2VerifiedMemberPinsJson(g);
+      check(pinsJson.contains(deviceId), "verified pins must include local root");
+      check(TendrilNative.groupV2PollEvent(g, 0L) == null, "idle poll returns null");
+
+      // Revoking a device via CRL throws typed group_member_revoked on authorizePeer.
+      Map<String, Object> crlUnsigned = new LinkedHashMap<>();
+      crlUnsigned.put("v", 2);
+      crlUnsigned.put("group_id", gid);
+      crlUnsigned.put("genesis_hash", gh);
+      crlUnsigned.put("root_epoch", 1);
+      crlUnsigned.put("seq", 1);
+      crlUnsigned.put("revoked_devices", List.of(peerDeviceId));
+      crlUnsigned.put("revoked_nonces", List.of());
+      crlUnsigned.put("ts", rfc3339Offset(2L));
+      String crlUnsignedJson = Json.stringify(crlUnsigned);
+      String crlShare = TendrilNative.groupV2SignCrl(ep, crlUnsignedJson);
+      String crlJson = TendrilNative.groupV2AssembleCrl(crlUnsignedJson, "[" + crlShare + "]");
+      TendrilNative.groupV2IngestCrl(ep, crlJson);
+      final long groupHandle = g;
+      checkGroupV2Code(
+          "group_member_revoked",
+          () -> TendrilNative.groupV2AuthorizePeer(groupHandle, peerDeviceId, "group.send:" + gid));
+
+      // Parked pollEvent wakes promptly and throws IllegalStateException on close.
+      final Throwable[] pollErr = new Throwable[1];
+      long pollT0 = System.nanoTime();
+      Thread pollThread =
+          new Thread(
+              () -> {
+                try {
+                  for (int i = 0; i < 16; i++) {
+                    TendrilNative.groupV2PollEvent(groupHandle, 30000L);
+                  }
+                } catch (Throwable t) {
+                  pollErr[0] = t;
+                }
+              });
+      pollThread.start();
+      Thread.sleep(150L);
+      TendrilNative.groupV2Close(g);
+      pollThread.join(2000L);
+      long pollElapsedMs = (System.nanoTime() - pollT0) / 1_000_000L;
+      check(pollElapsedMs < 1500L, "groupV2Close wakeup stalled: " + pollElapsedMs + "ms");
+      check(
+          pollErr[0] instanceof IllegalStateException,
+          "expected IllegalStateException on close wakeup, got " + pollErr[0]);
+
+      TendrilNative.groupV2Close(g);
+      boolean closedFailed = false;
+      try {
+        TendrilNative.groupV2Sync(g);
+      } catch (IllegalStateException e) {
+        closedFailed = true;
+      }
+      check(closedFailed, "sync after close must fail");
+    } finally {
+      if (g != 0) {
+        TendrilNative.groupV2Free(g);
+      }
+      TendrilNative.endpointClose(peer);
+      TendrilNative.endpointFree(peer);
+      TendrilNative.endpointClose(ep);
+      TendrilNative.endpointFree(ep);
+    }
   }
 }

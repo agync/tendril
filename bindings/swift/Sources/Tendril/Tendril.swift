@@ -22,6 +22,11 @@ public enum TendrilError: Error, Equatable, Sendable {
   /// `meeting_not_found`, `pairing_code_invalid` or `invalid_pairing_uri`. A failure with no
   /// stable code is `ffi` or `invalidArgument`, and a wait that times out is `wouldBlock`.
   case meeting(code: String)
+  /// A groups-v2 call failed with a stable core code such as `group_equivocation`,
+  /// `group_member_revoked`, `group_manifest_too_large` or `group_bundle_too_large`. A failure
+  /// with no stable code is `ffi` or `invalidArgument`; timeouts are `wouldBlock`, close wakeup
+  /// is `eof`, and peer refusals are `refused`.
+  case groupV2(code: String, message: String)
 }
 
 /// Why a host refused this device. Read the app guidance on each case.
@@ -295,11 +300,11 @@ private func readLastFfi(code: Bool) -> String {
   return String(cString: larger)
 }
 
-private func lastFfiError() -> String { readLastFfi(code: false) }
+internal func lastFfiError() -> String { readLastFfi(code: false) }
 
-private func lastFfiErrorCode() -> String { readLastFfi(code: true) }
+internal func lastFfiErrorCode() -> String { readLastFfi(code: true) }
 
-private func ffiError(_ code: Int32, fallback: String) -> TendrilError {
+internal func ffiError(_ code: Int32, fallback: String) -> TendrilError {
   if code == TENDRIL_WOULD_BLOCK.rawValue {
     return .wouldBlock
   }
@@ -332,7 +337,29 @@ private func meetingError(_ code: Int32, fallback: String) -> TendrilError {
   return .ffi(code: code, message: msg.isEmpty ? fallback : msg)
 }
 
-private func takeOutCString(_ ptr: UnsafeMutablePointer<CChar>?) -> String {
+/// `ffiError` for groups-v2 calls: preserves `.wouldBlock`, `.eof`, and `.refused`, and maps
+/// any other failure with a stable core code to `.groupV2(code:message:)`.
+internal func groupV2Error(_ code: Int32, fallback: String) -> TendrilError {
+  if code == TENDRIL_WOULD_BLOCK.rawValue {
+    return .wouldBlock
+  }
+  if code == TENDRIL_EOF.rawValue {
+    return .eof
+  }
+  // Both reads happen back to back on the failing thread; every other FFI call clears them.
+  let msg = lastFfiError()
+  let stableCode = lastFfiErrorCode()
+  if let refusal = TendrilRefusal(code: stableCode) {
+    return .refused(refusal)
+  }
+  let message = msg.isEmpty ? fallback : msg
+  if !stableCode.isEmpty {
+    return .groupV2(code: stableCode, message: message)
+  }
+  return .ffi(code: code, message: message)
+}
+
+internal func takeOutCString(_ ptr: UnsafeMutablePointer<CChar>?) -> String {
   guard let ptr else {
     return ""
   }
@@ -340,7 +367,7 @@ private func takeOutCString(_ ptr: UnsafeMutablePointer<CChar>?) -> String {
   return String(cString: ptr)
 }
 
-private func withValidatedCString<R>(
+internal func withValidatedCString<R>(
   _ value: String,
   name: String,
   _ body: (UnsafePointer<CChar>) throws -> R
@@ -351,7 +378,7 @@ private func withValidatedCString<R>(
   return try value.withCString(body)
 }
 
-private func withOptionalValidatedCString<R>(
+internal func withOptionalValidatedCString<R>(
   _ value: String?,
   name: String,
   _ body: (UnsafePointer<CChar>?) throws -> R
@@ -1073,8 +1100,8 @@ public final class TendrilEndpoint: @unchecked Sendable {
   private var handle: OpaquePointer?
   private var activeCalls: Int = 0
   private var closing: Bool = false
-  private let hasSealedStore: Bool
-  private let isExtensionProfile: Bool
+  internal let hasSealedStore: Bool
+  internal let isExtensionProfile: Bool
   /// Guards `pathMonitor`, `pathRefreshes` and `monitorClosed`. A monitor is swapped in or out
   /// with this lock held, and `start()` and `cancel()` run outside it. `close()` sets
   /// `monitorClosed` under it, so no monitor survives a close, and a monitor that was cancelled
@@ -1309,7 +1336,7 @@ public final class TendrilEndpoint: @unchecked Sendable {
   }
   #endif
 
-  private func withExpiringStateActivityIfNeeded<T>(
+  internal func withExpiringStateActivityIfNeeded<T>(
     allowExpireClose: Bool = false,
     _ body: @escaping @Sendable () throws -> T
   ) throws -> T {
@@ -1363,7 +1390,7 @@ public final class TendrilEndpoint: @unchecked Sendable {
     }
   }
 
-  private func withHandle<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
+  internal func withHandle<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
     cond.lock()
     guard !closing, let h = handle else {
       cond.unlock()
@@ -2513,8 +2540,8 @@ public final class TendrilSession: @unchecked Sendable {
   private var handle: OpaquePointer?
   private var activeCalls: Int = 0
   private var closing: Bool = false
-  private let hasSealedStore: Bool
-  private let isExtensionProfile: Bool
+  internal let hasSealedStore: Bool
+  internal let isExtensionProfile: Bool
 
   internal init(
     handle: OpaquePointer,
@@ -2576,7 +2603,7 @@ public final class TendrilSession: @unchecked Sendable {
     }
   }
 
-  private func withHandle<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
+  internal func withHandle<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
     cond.lock()
     guard !closing, let h = handle else {
       cond.unlock()
@@ -2670,7 +2697,7 @@ public final class TendrilSession: @unchecked Sendable {
 }
 
 extension TendrilEndpoint {
-  private func manifestCall(
+  internal func manifestCall(
     _ name: String,
     _ call: @escaping @Sendable (OpaquePointer, inout UnsafeMutablePointer<CChar>?) throws -> Int32
   ) throws -> String {
@@ -2771,8 +2798,8 @@ public final class TendrilGroup: @unchecked Sendable {
   private var handle: OpaquePointer?
   private var activeCalls: Int = 0
   private var closing: Bool = false
-  private let hasSealedStore: Bool
-  private let isExtensionProfile: Bool
+  internal let hasSealedStore: Bool
+  internal let isExtensionProfile: Bool
 
   internal init(
     handle: OpaquePointer,
@@ -2784,7 +2811,7 @@ public final class TendrilGroup: @unchecked Sendable {
     self.isExtensionProfile = isExtensionProfile
   }
 
-  private func withExpiringStateActivityIfNeeded<T>(
+  internal func withExpiringStateActivityIfNeeded<T>(
     allowExpireClose: Bool = false,
     _ body: @escaping @Sendable () throws -> T
   ) throws -> T {
@@ -2836,7 +2863,7 @@ public final class TendrilGroup: @unchecked Sendable {
     }
   }
 
-  private func withHandle<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
+  internal func withHandle<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
     cond.lock()
     guard !closing, let h = handle else {
       cond.unlock()

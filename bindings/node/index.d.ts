@@ -159,6 +159,11 @@ export function meetingMailboxPubForUrl(
   epoch: number
 ): Promise<Buffer>;
 
+export function groupV2DeriveGenesis(genesisAnchorJson: string): string;
+export function groupV2AssembleManifest(proposalJson: string, sharesJson: string): string;
+export function groupV2AssembleGrant(grantUnsignedJson: string, sharesJson: string): string;
+export function groupV2AssembleCrl(crlUnsignedJson: string, sharesJson: string): string;
+
 export class Endpoint {
   constructor(stateDir?: string | null, hostId?: string | null);
   infoJson(): string;
@@ -400,6 +405,51 @@ export class Endpoint {
     listenAddr?: string | null,
     relayListen?: boolean | null
   ): Promise<Group>;
+  groupV2InitSingle(
+    name: string,
+    minWireVersion: number,
+    endpoints?: string[] | null,
+    ttlSecs?: number | null
+  ): Promise<string>;
+  groupV2ValidateProposal(
+    proposalJson: string,
+    preSignedSharesJson?: string | null
+  ): Promise<string>;
+  groupV2PrepareAndSignManifest(
+    proposalJson: string,
+    preSignedSharesJson?: string | null
+  ): Promise<string>;
+  groupV2SignGrant(grantUnsignedJson: string): Promise<string>;
+  groupV2SignCrl(crlUnsignedJson: string): Promise<string>;
+  groupV2RegisterPinnedGenesis(
+    genesisHashB64: string,
+    checkpointEpoch?: number | null,
+    checkpointHashB64?: string | null
+  ): Promise<string>;
+  groupV2IngestManifest(
+    manifestJson: string,
+    boundGroupId?: string | null,
+    pairedSenderId?: string | null
+  ): Promise<string>;
+  groupV2IngestEpochBatch(
+    batchJson: string,
+    boundGroupId?: string | null,
+    pairedSenderId?: string | null
+  ): Promise<string>;
+  groupV2IngestCrl(crlJson: string): Promise<string>;
+  groupV2IngestLocalGrant(
+    grantJson: string,
+    senderPeerId: string,
+    senderKind: number
+  ): Promise<string>;
+  groupV2Forget(groupId: string): Promise<void>;
+  groupV2ListJson(): Promise<string>;
+  groupV2Open(
+    groupId: string,
+    listenAddr?: string | null,
+    relayListen?: boolean | null,
+    meshRoutesEdges?: boolean | null
+  ): Promise<GroupV2>;
   close(): void;
 }
 
@@ -409,6 +459,21 @@ export class Group {
   readonly localEndpoint: string | null;
   broadcast(data: Buffer, requiredCap?: string | null): Promise<string>;
   sync(): Promise<string>;
+  pollEvent(timeoutMs?: number | null): Promise<string | null>;
+  authorizePeer(peerId: string, cap: string): boolean;
+  close(): Promise<void>;
+}
+
+export class GroupV2 {
+  private constructor();
+  readonly groupId: string;
+  readonly localEndpoint: string | null;
+  setMeshRoutesEdges(enabled: boolean): void;
+  verifiedMemberPinsJson(): string;
+  sync(): Promise<string>;
+  sendTo(peerId: string, data: Buffer, requiredCap?: string | null): Promise<void>;
+  broadcast(data: Buffer, requiredCap?: string | null): Promise<string>;
+  pushQuorumGrant(peerId: string, grantJson: string): Promise<void>;
   pollEvent(timeoutMs?: number | null): Promise<string | null>;
   authorizePeer(peerId: string, cap: string): boolean;
   close(): Promise<void>;

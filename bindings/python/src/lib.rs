@@ -1,5 +1,6 @@
 //! Python PyO3 bindings over `tendril-core` and `tendril-runtime` with GIL release.
 
+mod group_v2;
 mod meeting;
 mod route_set;
 
@@ -55,13 +56,13 @@ use tendril_runtime::v2_driver::drive_v2_pair_initiator_with_policy;
 use tendril_runtime::{
     ApnsPushMode, BroadcastReport, BrokerDialer, ConcurrentSession, ConcurrentV2Session,
     DEFAULT_PRE_AUTH_TIMEOUT, DEFAULT_WRITE_TIMEOUT, DirectDialer, DirectListener, GroupEvent,
-    GroupFrameKind, GroupFrameOutcome, GroupPool, GroupPoolConfig, InboundRouter, LocalDialer,
-    LocalReachability, M2mEnrollOptions, MAX_OUTER_FRAME_LEN, OverlayDialer, P2pDialer,
-    P2pListener, P2pOptions, P2pRelayAuth, P2pRelayMode, P2pV2RosterSync, PathDialer, PathListener,
-    PathStream, PowerProfile, RelayClientAuth, RelayDialer, RelayListener, RelayListenerConfig,
-    RelayV2Dialer, RelayV2Listener, RelayV2ListenerConfig, RuntimeError, SessionDriver,
-    SessionEvent, StateStore, V2ResponderState, V2SessionDriver, WakeAdapterKind, WakeConfigSpec,
-    WakeTag, WakeTransportSettings, active_v2_mailbox_secrets, build_wake_provider,
+    GroupFrameKind, GroupFrameOutcome, GroupPool, GroupPoolConfig, GroupPoolV2, InboundRouter,
+    LocalDialer, LocalReachability, M2mEnrollOptions, MAX_OUTER_FRAME_LEN, OverlayDialer,
+    P2pDialer, P2pListener, P2pOptions, P2pRelayAuth, P2pRelayMode, P2pV2RosterSync, PathDialer,
+    PathListener, PathStream, PowerProfile, RelayClientAuth, RelayDialer, RelayListener,
+    RelayListenerConfig, RelayV2Dialer, RelayV2Listener, RelayV2ListenerConfig, RuntimeError,
+    SessionDriver, SessionEvent, StateStore, V2ResponderState, V2SessionDriver, WakeAdapterKind,
+    WakeConfigSpec, WakeTag, WakeTransportSettings, active_v2_mailbox_secrets, build_wake_provider,
     connect_with_wake_policy, default_p2p_dialer_port_mapping, default_p2p_listener_port_mapping,
     dial_endpoint_with_auth, drive_m2m_enroll_initiator_with_floor,
     drive_m2m_enroll_initiator_with_routes, drive_pair_initiator_with_store,
@@ -1408,6 +1409,7 @@ struct Endpoint {
     self_m2m_enabled: Arc<AtomicBool>,
     m2m_enabled: Arc<AtomicBool>,
     groups: StdMutex<Vec<Weak<GroupPool>>>,
+    groups_v2: StdMutex<Vec<Weak<GroupPoolV2>>>,
     /// URLs bound by `serve_relay`, so a group pool never displaces their identity mailbox.
     served_v1_relays: Arc<StdMutex<Vec<String>>>,
     /// Store-or-memory roster handle shared by the policy drivers, the route setter and the
@@ -1821,6 +1823,7 @@ impl Endpoint {
                 self_m2m_enabled: Arc::new(AtomicBool::new(false)),
                 m2m_enabled: Arc::new(AtomicBool::new(has_active_anchor)),
                 groups: StdMutex::new(Vec::new()),
+                groups_v2: StdMutex::new(Vec::new()),
                 served_v1_relays: Arc::new(StdMutex::new(Vec::new())),
                 access,
                 announce,
@@ -1997,6 +2000,282 @@ impl Endpoint {
         })
         .inspect(|group| {
             let mut groups = self.groups.lock().unwrap_or_else(|e| e.into_inner());
+            groups.retain(|w| w.upgrade().is_some_and(|p| !p.is_closed()));
+            groups.push(Arc::downgrade(&group.pool));
+        })
+    }
+
+    #[pyo3(signature = (name, min_wire_version, endpoints=None, ttl_secs=2592000))]
+    fn group_v2_init_single(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        min_wire_version: u8,
+        endpoints: Option<Vec<String>>,
+        ttl_secs: u64,
+    ) -> PyResult<String> {
+        let store = self.group_store()?;
+        let identity = Arc::clone(&self.identity);
+        let name = name.to_owned();
+        let endpoints = endpoints.unwrap_or_default();
+        let commit = self.held_commit();
+        py.detach(move || {
+            commit()?;
+            group_v2::init_single(
+                &store,
+                &identity,
+                &name,
+                min_wire_version,
+                endpoints,
+                ttl_secs,
+            )
+        })
+    }
+
+    #[pyo3(signature = (proposal_json, pre_signed_shares_json=None))]
+    fn group_v2_validate_proposal(
+        &self,
+        py: Python<'_>,
+        proposal_json: &str,
+        pre_signed_shares_json: Option<&str>,
+    ) -> PyResult<String> {
+        let store = self.group_store()?;
+        let identity = Arc::clone(&self.identity);
+        let proposal_json = proposal_json.to_owned();
+        let pre_signed = pre_signed_shares_json.map(ToOwned::to_owned);
+        let commit = self.held_commit();
+        py.detach(move || {
+            commit()?;
+            group_v2::validate_proposal(&store, &identity, &proposal_json, pre_signed.as_deref())
+        })
+    }
+
+    #[pyo3(signature = (proposal_json, pre_signed_shares_json=None))]
+    fn group_v2_prepare_and_sign_manifest(
+        &self,
+        py: Python<'_>,
+        proposal_json: &str,
+        pre_signed_shares_json: Option<&str>,
+    ) -> PyResult<String> {
+        let store = self.group_store()?;
+        let identity = Arc::clone(&self.identity);
+        let proposal_json = proposal_json.to_owned();
+        let pre_signed = pre_signed_shares_json.map(ToOwned::to_owned);
+        let commit = self.held_commit();
+        py.detach(move || {
+            commit()?;
+            group_v2::prepare_and_sign_manifest(
+                &store,
+                &identity,
+                &proposal_json,
+                pre_signed.as_deref(),
+            )
+        })
+    }
+
+    fn group_v2_sign_grant(&self, py: Python<'_>, grant_unsigned_json: &str) -> PyResult<String> {
+        let _store = self.group_store()?;
+        let identity = Arc::clone(&self.identity);
+        let grant_unsigned_json = grant_unsigned_json.to_owned();
+        let commit = self.held_commit();
+        py.detach(move || {
+            commit()?;
+            group_v2::sign_grant(&identity, &grant_unsigned_json)
+        })
+    }
+
+    fn group_v2_sign_crl(&self, py: Python<'_>, crl_unsigned_json: &str) -> PyResult<String> {
+        let _store = self.group_store()?;
+        let identity = Arc::clone(&self.identity);
+        let crl_unsigned_json = crl_unsigned_json.to_owned();
+        let commit = self.held_commit();
+        py.detach(move || {
+            commit()?;
+            group_v2::sign_crl(&identity, &crl_unsigned_json)
+        })
+    }
+
+    #[pyo3(signature = (genesis_hash_b64, checkpoint_epoch=0, checkpoint_hash_b64=None))]
+    fn group_v2_register_pinned_genesis(
+        &self,
+        py: Python<'_>,
+        genesis_hash_b64: &str,
+        checkpoint_epoch: u64,
+        checkpoint_hash_b64: Option<&str>,
+    ) -> PyResult<String> {
+        let store = self.group_store()?;
+        let genesis_hash_b64 = genesis_hash_b64.to_owned();
+        let checkpoint_hash_b64 = checkpoint_hash_b64.map(ToOwned::to_owned);
+        let commit = self.held_commit();
+        py.detach(move || {
+            commit()?;
+            group_v2::register_pinned_genesis(
+                &store,
+                &genesis_hash_b64,
+                checkpoint_epoch,
+                checkpoint_hash_b64.as_deref(),
+            )
+        })
+    }
+
+    #[pyo3(signature = (manifest_json, bound_group_id=None, paired_sender_id=None))]
+    fn group_v2_ingest_manifest(
+        &self,
+        py: Python<'_>,
+        manifest_json: &str,
+        bound_group_id: Option<&str>,
+        paired_sender_id: Option<&str>,
+    ) -> PyResult<String> {
+        let store = self.group_store()?;
+        let identity = Arc::clone(&self.identity);
+        let manifest_json = manifest_json.to_owned();
+        let bound_group_id = bound_group_id.map(ToOwned::to_owned);
+        let paired_sender_id = paired_sender_id.map(ToOwned::to_owned);
+        let commit = self.held_commit();
+        py.detach(move || {
+            commit()?;
+            group_v2::ingest_manifest(
+                &store,
+                &identity,
+                &manifest_json,
+                bound_group_id.as_deref(),
+                paired_sender_id.as_deref(),
+            )
+        })
+    }
+
+    #[pyo3(signature = (batch_json, bound_group_id=None, paired_sender_id=None))]
+    fn group_v2_ingest_epoch_batch(
+        &self,
+        py: Python<'_>,
+        batch_json: &str,
+        bound_group_id: Option<&str>,
+        paired_sender_id: Option<&str>,
+    ) -> PyResult<String> {
+        let store = self.group_store()?;
+        let identity = Arc::clone(&self.identity);
+        let batch_json = batch_json.to_owned();
+        let bound_group_id = bound_group_id.map(ToOwned::to_owned);
+        let paired_sender_id = paired_sender_id.map(ToOwned::to_owned);
+        let commit = self.held_commit();
+        py.detach(move || {
+            commit()?;
+            group_v2::ingest_epoch_batch(
+                &store,
+                &identity,
+                &batch_json,
+                bound_group_id.as_deref(),
+                paired_sender_id.as_deref(),
+            )
+        })
+    }
+
+    fn group_v2_ingest_crl(&self, py: Python<'_>, crl_json: &str) -> PyResult<String> {
+        let store = self.group_store()?;
+        let identity = Arc::clone(&self.identity);
+        let crl_json = crl_json.to_owned();
+        let commit = self.held_commit();
+        py.detach(move || {
+            commit()?;
+            group_v2::ingest_crl(&store, &identity, &crl_json)
+        })
+    }
+
+    fn group_v2_ingest_local_grant(
+        &self,
+        py: Python<'_>,
+        grant_json: &str,
+        sender_peer_id: &str,
+        sender_kind: u8,
+    ) -> PyResult<String> {
+        let store = self.group_store()?;
+        let identity = Arc::clone(&self.identity);
+        let grant_json = grant_json.to_owned();
+        let sender_peer_id = sender_peer_id.to_owned();
+        let commit = self.held_commit();
+        py.detach(move || {
+            commit()?;
+            group_v2::ingest_local_grant(
+                &store,
+                &identity,
+                &grant_json,
+                &sender_peer_id,
+                sender_kind,
+            )
+        })
+    }
+
+    fn group_v2_forget(&self, py: Python<'_>, group_id: &str) -> PyResult<()> {
+        let store = self.group_store()?;
+        let identity = Arc::clone(&self.identity);
+        let group_id = group_id.to_owned();
+        let commit = self.held_commit();
+        py.detach(move || {
+            commit()?;
+            group_v2::forget(&store, &identity, &group_id)
+        })
+    }
+
+    fn group_v2_list_json(&self, py: Python<'_>) -> PyResult<String> {
+        let store = self.group_store()?;
+        let commit = self.held_commit();
+        py.detach(move || {
+            commit()?;
+            group_v2::list_json(&store)
+        })
+    }
+
+    #[pyo3(signature = (group_id, listen_addr=None, relay_listen=false, mesh_routes_edges=false))]
+    fn group_v2_open(
+        &self,
+        py: Python<'_>,
+        group_id: &str,
+        listen_addr: Option<&str>,
+        relay_listen: bool,
+        mesh_routes_edges: bool,
+    ) -> PyResult<group_v2::GroupV2> {
+        let store = self.group_store()?;
+        let identity = Arc::clone(&self.identity);
+        let rt = Arc::clone(&self.rt);
+        let transport_cfg = self.snapshot_transport_cfg();
+        let relay_auth = transport_cfg.relay_auth.clone();
+        let p2p_opts = transport_cfg.build_p2p_group_options();
+        let power_profile = transport_cfg.power_profile;
+        let p2p_listener_pm = transport_cfg.p2p_port_mapping;
+        let served_v1_relays = self
+            .served_v1_relays
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let group_id = group_id.to_owned();
+        let addr: Option<SocketAddr> = listen_addr
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.parse()
+                    .map_err(|e| value_err(format!("invalid address: {e}")))
+            })
+            .transpose()?;
+        let commit = self.held_commit();
+        py.detach(move || {
+            commit()?;
+            let rt_for_pool = Arc::clone(&rt);
+            rt_for_pool.block_on(group_v2::open_pool_v2(
+                rt,
+                store,
+                identity,
+                group_id,
+                addr,
+                relay_listen,
+                mesh_routes_edges,
+                relay_auth,
+                p2p_opts,
+                p2p_listener_pm,
+                power_profile,
+                served_v1_relays,
+            ))
+        })
+        .inspect(|group| {
+            let mut groups = self.groups_v2.lock().unwrap_or_else(|e| e.into_inner());
             groups.retain(|w| w.upgrade().is_some_and(|p| !p.is_closed()));
             groups.push(Arc::downgrade(&group.pool));
         })
@@ -3908,6 +4187,13 @@ impl Endpoint {
             .drain(..)
             .filter_map(|w| w.upgrade())
             .collect();
+        let pools_v2: Vec<Arc<GroupPoolV2>> = self
+            .groups_v2
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .filter_map(|w| w.upgrade())
+            .collect();
         let announce = Arc::clone(&self.announce);
         let cached_dialers = self.take_cached_dialers();
         py.detach(move || {
@@ -3918,6 +4204,9 @@ impl Endpoint {
             }
             let _guard = rt.enter();
             for pool in pools {
+                pool.close();
+            }
+            for pool in pools_v2 {
                 pool.close();
             }
         });
@@ -4174,8 +4463,9 @@ impl Session {
     }
 }
 
-/// Hands an ordinary-session `0x0A`/`0x0B` to the runtime when the endpoint has a state store
-/// and reports the redacted outcome. Store-less endpoints surface the unverified event instead.
+/// Hands an ordinary-session `0x0A`/`0x0B`/`0x0E`/`0x0F` to the runtime when the endpoint has
+/// a state store and reports the redacted outcome. Store-less endpoints surface the unverified
+/// event instead.
 async fn group_frame_json(
     store: Option<&Arc<StateStore>>,
     identity: &EndpointIdentity,
@@ -4188,14 +4478,21 @@ async fn group_frame_json(
             .ok_or_else(|| PyRuntimeError::new_err("session peer is not authenticated"))?;
         let store = Arc::clone(store);
         let local_id = identity.device_id();
+        let local_static = *identity.static_key().public_bytes();
         let probe = ev.clone();
         let outcome = tokio::task::spawn_blocking(move || {
+            if let Some(val) =
+                group_v2::handle_v2_session_event(&store, &local_id, &local_static, &peer, &probe)
+            {
+                return Some(val);
+            }
             handle_session_group_frame(&store, &local_id, &peer, &probe)
+                .map(|o| group_frame_outcome_json(&o))
         })
         .await
         .map_err(py_err)?;
         if let Some(outcome) = outcome {
-            return Ok(group_frame_outcome_json(&outcome));
+            return Ok(outcome);
         }
     }
     match &ev {
@@ -4417,11 +4714,17 @@ fn _tendril(m: &Bound<'_, PyModule>) -> PyResult<()> {
         meeting::meeting_mailbox_pub_for_url_py,
         m
     )?)?;
+    m.add_function(wrap_pyfunction!(group_v2::group_v2_derive_genesis, m)?)?;
+    m.add_function(wrap_pyfunction!(group_v2::group_v2_assemble_manifest, m)?)?;
+    m.add_function(wrap_pyfunction!(group_v2::group_v2_assemble_grant, m)?)?;
+    m.add_function(wrap_pyfunction!(group_v2::group_v2_assemble_crl, m)?)?;
     m.add_class::<Endpoint>()?;
     m.add_class::<Session>()?;
     m.add_class::<Group>()?;
+    m.add_class::<group_v2::GroupV2>()?;
     m.add("RefusedError", m.py().get_type::<RefusedError>())?;
     m.add("MeetingError", m.py().get_type::<MeetingError>())?;
+    m.add("GroupV2Error", m.py().get_type::<group_v2::GroupV2Error>())?;
     Ok(())
 }
 

@@ -18,6 +18,7 @@ extern "C" {
 typedef struct TendrilEndpoint TendrilEndpoint;
 typedef struct TendrilSession TendrilSession;
 typedef struct TendrilGroup TendrilGroup;
+typedef struct TendrilGroupV2 TendrilGroupV2;
 
 enum TendrilResult {
     TENDRIL_OK = 0,
@@ -495,6 +496,158 @@ int32_t tendril_group_authorize_peer(const TendrilGroup *group, const char *peer
 /* Idempotent. Later calls on the handle return TENDRIL_ERR_CLOSED; tendril_group_free is safe after close. */
 int32_t tendril_group_close(TendrilGroup *group);
 void tendril_group_free(TendrilGroup *group);
+
+/*
+ * Multi-root quorum groups v2 (spec/groups-v2.md). Admin calls need a state-directory or sealed
+ * endpoint. Raw group rendezvous keys, edge bootstrap secrets, pairwise secrets, and private keys
+ * never cross this boundary. Free every out string with tendril_string_free. On failure, *out is
+ * left untouched.
+ *
+ * Ordinary-session 0x0E/0x0F frames (and 0x0B when the group is stored as v2):
+ * tendril_session_poll_event hands them to the runtime on state-directory or sealed endpoints and
+ * reports group_v2_<kind>_<ingested|rejected> ({group_id, seq?, error?}). Store-less endpoints
+ * report group_bundle_unverified and group_edge_bootstrap_unverified.
+ *
+ * Caller-trust boundary: bound_group_id, paired_sender_id, and sender_kind must come from an
+ * authenticated session context (never from untrusted wire payloads or caller-supplied strings).
+ * sender_kind for tendril_group_v2_ingest_local_grant:
+ *   0 = GroupBound (sender_is_routed_mesh = false)
+ *   1 = GroupBound (sender_is_routed_mesh = true)
+ *   2 = UnboundPaired
+ *
+ * Signing semantics: tendril_group_v2_sign_grant and tendril_group_v2_sign_crl are pure signing
+ * helpers with no GroupBook check; R12 equivocation guards apply to manifest signing via
+ * tendril_group_v2_prepare_and_sign_manifest.
+ */
+int32_t tendril_group_v2_derive_genesis_json(const char *genesis_anchor_json, char **out_info_json);
+int32_t tendril_group_v2_init_single(
+    TendrilEndpoint *ep,
+    const char *name,
+    uint8_t min_wire_version,
+    const char *endpoints_json,
+    uint64_t ttl_secs,
+    char **out_manifest_json
+);
+int32_t tendril_group_v2_validate_proposal(
+    TendrilEndpoint *ep,
+    const char *proposal_json,
+    const char *pre_signed_shares_json,
+    char **out_validation_json
+);
+int32_t tendril_group_v2_prepare_and_sign_manifest(
+    TendrilEndpoint *ep,
+    const char *proposal_json,
+    const char *pre_signed_shares_json,
+    char **out_share_json
+);
+int32_t tendril_group_v2_assemble_manifest(
+    const char *proposal_json,
+    const char *shares_json,
+    char **out_manifest_json
+);
+int32_t tendril_group_v2_sign_grant(
+    TendrilEndpoint *ep,
+    const char *grant_unsigned_json,
+    char **out_share_json
+);
+int32_t tendril_group_v2_assemble_grant(
+    const char *grant_unsigned_json,
+    const char *shares_json,
+    char **out_grant_json
+);
+int32_t tendril_group_v2_sign_crl(
+    TendrilEndpoint *ep,
+    const char *crl_unsigned_json,
+    char **out_share_json
+);
+int32_t tendril_group_v2_assemble_crl(
+    const char *crl_unsigned_json,
+    const char *shares_json,
+    char **out_crl_json
+);
+int32_t tendril_group_v2_register_pinned_genesis(
+    TendrilEndpoint *ep,
+    const char *genesis_hash_b64,
+    uint64_t checkpoint_epoch,
+    const char *checkpoint_hash_b64,
+    char **out_evicted_json
+);
+int32_t tendril_group_v2_ingest_manifest(
+    TendrilEndpoint *ep,
+    const char *manifest_json,
+    const char *bound_group_id,
+    const char *paired_sender_id,
+    char **out_outcome_json
+);
+int32_t tendril_group_v2_ingest_epoch_batch(
+    TendrilEndpoint *ep,
+    const char *batch_json,
+    const char *bound_group_id,
+    const char *paired_sender_id,
+    char **out_outcome_json
+);
+int32_t tendril_group_v2_ingest_crl(
+    TendrilEndpoint *ep,
+    const char *crl_json,
+    char **out_crl_info_json
+);
+int32_t tendril_group_v2_ingest_local_grant(
+    TendrilEndpoint *ep,
+    const char *grant_json,
+    const char *sender_peer_id,
+    uint8_t sender_kind,
+    char **out_outcome_json
+);
+int32_t tendril_group_v2_forget(TendrilEndpoint *ep, const char *group_id);
+int32_t tendril_group_v2_list_json(TendrilEndpoint *ep, char **out_ids_json);
+int32_t tendril_group_v2_open(
+    TendrilEndpoint *ep,
+    const char *group_id,
+    const char *listen_addr,
+    uint8_t mesh_routes_edges,
+    TendrilGroupV2 **out_group
+);
+/* Endpoint bound by listen_addr at open time; *out_endpoint is NULL when none (free otherwise). */
+int32_t tendril_group_v2_local_endpoint(const TendrilGroupV2 *group, char **out_endpoint);
+int32_t tendril_group_v2_set_mesh_routes_edges(TendrilGroupV2 *group, uint8_t enabled);
+int32_t tendril_group_v2_verified_member_pins_json(
+    const TendrilGroupV2 *group,
+    char **out_pins_json
+);
+int32_t tendril_group_v2_sync(TendrilGroupV2 *group, char **out_report_json);
+int32_t tendril_group_v2_send_to(
+    TendrilGroupV2 *group,
+    const char *peer_id,
+    const char *required_cap,
+    const uint8_t *data_ptr,
+    size_t data_len
+);
+int32_t tendril_group_v2_broadcast(
+    TendrilGroupV2 *group,
+    const char *required_cap,
+    const uint8_t *data_ptr,
+    size_t data_len,
+    char **out_report_json
+);
+int32_t tendril_group_v2_push_quorum_grant(
+    TendrilGroupV2 *group,
+    const char *peer_id,
+    const char *grant_json
+);
+/* Returns TENDRIL_OK with an event, TENDRIL_WOULD_BLOCK on timeout, TENDRIL_EOF when a parked
+ * poll wakes on close, and TENDRIL_ERR_CLOSED on subsequent calls after close (matching v1). */
+int32_t tendril_group_v2_poll_event(
+    TendrilGroupV2 *group,
+    uint64_t timeout_ms,
+    char **out_event_json
+);
+int32_t tendril_group_v2_authorize_peer(
+    const TendrilGroupV2 *group,
+    const char *peer_id,
+    const char *cap
+);
+int32_t tendril_group_v2_close(TendrilGroupV2 *group);
+void tendril_group_v2_free(TendrilGroupV2 *group);
 
 #ifdef __cplusplus
 }

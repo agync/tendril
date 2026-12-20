@@ -142,14 +142,15 @@ static int refusal_from_code(const char *code, const char **reason, int *close_c
   return 0;
 }
 
-/* Throws dev.tendril.TendrilMeetingException(code, message). Returns 1 when it threw. A missing
- * class or constructor is cleared and returns 0 so the caller can throw IllegalStateException
- * instead; out-of-memory and initialisation errors stay pending. */
-static int throw_meeting(JNIEnv *env, const char *code, const char *msg) {
+/* Throws class_desc(code, message) where class_desc is a JNI internal class name such as
+ * "dev/tendril/TendrilMeetingException". Returns 1 when it threw. A missing class or constructor is
+ * cleared and returns 0 so the caller can throw IllegalStateException instead; out-of-memory and
+ * initialisation errors stay pending. */
+static int throw_coded(JNIEnv *env, const char *class_desc, const char *code, const char *msg) {
   if ((*env)->ExceptionCheck(env)) {
     return 0;
   }
-  jclass cls = (*env)->FindClass(env, "dev/tendril/TendrilMeetingException");
+  jclass cls = (*env)->FindClass(env, class_desc);
   if (cls == NULL) {
     (*env)->ExceptionClear(env);
     return 0;
@@ -183,9 +184,17 @@ static int throw_meeting(JNIEnv *env, const char *code, const char *msg) {
   return threw;
 }
 
+static int throw_meeting(JNIEnv *env, const char *code, const char *msg) {
+  return throw_coded(env, "dev/tendril/TendrilMeetingException", code, msg);
+}
+
+static int throw_group_v2(JNIEnv *env, const char *code, const char *msg) {
+  return throw_coded(env, "dev/tendril/TendrilGroupV2Exception", code, msg);
+}
+
 /* Reads tendril_last_error and tendril_last_error_code back to back, first thing after the
  * failing call and on its thread: any other FFI entry point clears both. */
-static void throw_ffi_error_kind(JNIEnv *env, int32_t rc, const char *fallback, int meeting) {
+static void throw_ffi_error_kind(JNIEnv *env, int32_t rc, const char *fallback, int kind) {
   if ((*env)->ExceptionCheck(env)) {
     return;
   }
@@ -220,8 +229,10 @@ static void throw_ffi_error_kind(JNIEnv *env, int32_t rc, const char *fallback, 
   int threw = 0;
   if (refused) {
     threw = throw_refused(env, reason, close_code, text);
-  } else if (meeting && err_code[0] != '\0') {
+  } else if (kind == 1 && err_code[0] != '\0') {
     threw = throw_meeting(env, err_code, text);
+  } else if (kind == 2 && err_code[0] != '\0') {
+    threw = throw_group_v2(env, err_code, text);
   }
   if (!threw) {
     throw_ex(env, class_name, text);
@@ -239,6 +250,12 @@ static void throw_ffi_error(JNIEnv *env, int32_t rc, const char *fallback) {
  * dev.tendril.TendrilMeetingException(code, message). */
 static void throw_meeting_error(JNIEnv *env, int32_t rc, const char *fallback) {
   throw_ffi_error_kind(env, rc, fallback, 1);
+}
+
+/* Like throw_ffi_error, but a failure that carries a stable core code throws
+ * dev.tendril.TendrilGroupV2Exception(code, message). */
+static void throw_group_v2_error(JNIEnv *env, int32_t rc, const char *fallback) {
+  throw_ffi_error_kind(env, rc, fallback, 2);
 }
 
 static int dup_opt_utf8(JNIEnv *env, jstring s, char **out_buf) {
@@ -2366,5 +2383,738 @@ JNIEXPORT void JNICALL Java_dev_tendril_TendrilNative_groupFree(
   (void)cls;
   if (ptr != 0) {
     tendril_group_free((TendrilGroup *)(uintptr_t)ptr);
+  }
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_groupV2DeriveGenesisJson(
+    JNIEnv *env, jclass cls, jstring genesis_anchor_json) {
+  (void)cls;
+  if (genesis_anchor_json == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid groupV2DeriveGenesisJson arguments");
+    return NULL;
+  }
+  char *c_anchor = NULL;
+  char *out = NULL;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, genesis_anchor_json, &c_anchor)) {
+    rc = tendril_group_v2_derive_genesis_json(c_anchor, &out);
+  }
+  free(c_anchor);
+  if ((*env)->ExceptionCheck(env)) {
+    return NULL;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_derive_genesis_json failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_groupV2InitSingle(
+    JNIEnv *env, jclass cls, jlong ep_ptr, jstring name, jint min_wire_version,
+    jstring endpoints_json, jlong ttl_secs) {
+  (void)cls;
+  if (ep_ptr == 0 || name == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid groupV2InitSingle arguments");
+    return NULL;
+  }
+  if (min_wire_version < 0 || min_wire_version > 255) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "min_wire_version must be 0..=255");
+    return NULL;
+  }
+  if (!require_non_negative_jlong(env, ttl_secs, "ttl_secs")) {
+    return NULL;
+  }
+  char *c_name = NULL;
+  char *c_endpoints = NULL;
+  char *out = NULL;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, name, &c_name) && dup_opt_utf8(env, endpoints_json, &c_endpoints)) {
+    rc = tendril_group_v2_init_single(
+        (TendrilEndpoint *)(uintptr_t)ep_ptr, c_name, (uint8_t)min_wire_version, c_endpoints,
+        (uint64_t)ttl_secs, &out);
+  }
+  free(c_name);
+  free(c_endpoints);
+  if ((*env)->ExceptionCheck(env)) {
+    return NULL;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_init_single failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_groupV2ValidateProposal(
+    JNIEnv *env, jclass cls, jlong ep_ptr, jstring proposal_json, jstring pre_signed_shares_json) {
+  (void)cls;
+  if (ep_ptr == 0 || proposal_json == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid groupV2ValidateProposal arguments");
+    return NULL;
+  }
+  char *c_prop = NULL;
+  char *c_pre = NULL;
+  char *out = NULL;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, proposal_json, &c_prop) &&
+      dup_opt_utf8(env, pre_signed_shares_json, &c_pre)) {
+    rc = tendril_group_v2_validate_proposal(
+        (TendrilEndpoint *)(uintptr_t)ep_ptr, c_prop, c_pre, &out);
+  }
+  free(c_prop);
+  free(c_pre);
+  if ((*env)->ExceptionCheck(env)) {
+    return NULL;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_validate_proposal failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_groupV2PrepareAndSignManifest(
+    JNIEnv *env, jclass cls, jlong ep_ptr, jstring proposal_json, jstring pre_signed_shares_json) {
+  (void)cls;
+  if (ep_ptr == 0 || proposal_json == NULL) {
+    throw_ex(
+        env, "java/lang/IllegalArgumentException", "invalid groupV2PrepareAndSignManifest arguments");
+    return NULL;
+  }
+  char *c_prop = NULL;
+  char *c_pre = NULL;
+  char *out = NULL;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, proposal_json, &c_prop) &&
+      dup_opt_utf8(env, pre_signed_shares_json, &c_pre)) {
+    rc = tendril_group_v2_prepare_and_sign_manifest(
+        (TendrilEndpoint *)(uintptr_t)ep_ptr, c_prop, c_pre, &out);
+  }
+  free(c_prop);
+  free(c_pre);
+  if ((*env)->ExceptionCheck(env)) {
+    return NULL;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_prepare_and_sign_manifest failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_groupV2AssembleManifest(
+    JNIEnv *env, jclass cls, jstring proposal_json, jstring shares_json) {
+  (void)cls;
+  if (proposal_json == NULL || shares_json == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid groupV2AssembleManifest arguments");
+    return NULL;
+  }
+  char *c_prop = NULL;
+  char *c_shares = NULL;
+  char *out = NULL;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, proposal_json, &c_prop) && dup_opt_utf8(env, shares_json, &c_shares)) {
+    rc = tendril_group_v2_assemble_manifest(c_prop, c_shares, &out);
+  }
+  free(c_prop);
+  free(c_shares);
+  if ((*env)->ExceptionCheck(env)) {
+    return NULL;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_assemble_manifest failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_groupV2SignGrant(
+    JNIEnv *env, jclass cls, jlong ep_ptr, jstring grant_unsigned_json) {
+  (void)cls;
+  if (ep_ptr == 0 || grant_unsigned_json == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid groupV2SignGrant arguments");
+    return NULL;
+  }
+  char *c_grant = NULL;
+  char *out = NULL;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, grant_unsigned_json, &c_grant)) {
+    rc = tendril_group_v2_sign_grant((TendrilEndpoint *)(uintptr_t)ep_ptr, c_grant, &out);
+  }
+  free(c_grant);
+  if ((*env)->ExceptionCheck(env)) {
+    return NULL;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_sign_grant failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_groupV2AssembleGrant(
+    JNIEnv *env, jclass cls, jstring grant_unsigned_json, jstring shares_json) {
+  (void)cls;
+  if (grant_unsigned_json == NULL || shares_json == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid groupV2AssembleGrant arguments");
+    return NULL;
+  }
+  char *c_grant = NULL;
+  char *c_shares = NULL;
+  char *out = NULL;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, grant_unsigned_json, &c_grant) && dup_opt_utf8(env, shares_json, &c_shares)) {
+    rc = tendril_group_v2_assemble_grant(c_grant, c_shares, &out);
+  }
+  free(c_grant);
+  free(c_shares);
+  if ((*env)->ExceptionCheck(env)) {
+    return NULL;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_assemble_grant failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_groupV2SignCrl(
+    JNIEnv *env, jclass cls, jlong ep_ptr, jstring crl_unsigned_json) {
+  (void)cls;
+  if (ep_ptr == 0 || crl_unsigned_json == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid groupV2SignCrl arguments");
+    return NULL;
+  }
+  char *c_crl = NULL;
+  char *out = NULL;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, crl_unsigned_json, &c_crl)) {
+    rc = tendril_group_v2_sign_crl((TendrilEndpoint *)(uintptr_t)ep_ptr, c_crl, &out);
+  }
+  free(c_crl);
+  if ((*env)->ExceptionCheck(env)) {
+    return NULL;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_sign_crl failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_groupV2AssembleCrl(
+    JNIEnv *env, jclass cls, jstring crl_unsigned_json, jstring shares_json) {
+  (void)cls;
+  if (crl_unsigned_json == NULL || shares_json == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid groupV2AssembleCrl arguments");
+    return NULL;
+  }
+  char *c_crl = NULL;
+  char *c_shares = NULL;
+  char *out = NULL;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, crl_unsigned_json, &c_crl) && dup_opt_utf8(env, shares_json, &c_shares)) {
+    rc = tendril_group_v2_assemble_crl(c_crl, c_shares, &out);
+  }
+  free(c_crl);
+  free(c_shares);
+  if ((*env)->ExceptionCheck(env)) {
+    return NULL;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_assemble_crl failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_groupV2RegisterPinnedGenesis(
+    JNIEnv *env, jclass cls, jlong ep_ptr, jstring genesis_hash_b64, jlong checkpoint_epoch,
+    jstring checkpoint_hash_b64) {
+  (void)cls;
+  if (ep_ptr == 0 || genesis_hash_b64 == NULL) {
+    throw_ex(
+        env,
+        "java/lang/IllegalArgumentException",
+        "invalid groupV2RegisterPinnedGenesis arguments");
+    return NULL;
+  }
+  if (!require_non_negative_jlong(env, checkpoint_epoch, "checkpoint_epoch")) {
+    return NULL;
+  }
+  char *c_genesis = NULL;
+  char *c_cp = NULL;
+  char *out = NULL;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, genesis_hash_b64, &c_genesis) &&
+      dup_opt_utf8(env, checkpoint_hash_b64, &c_cp)) {
+    rc = tendril_group_v2_register_pinned_genesis(
+        (TendrilEndpoint *)(uintptr_t)ep_ptr, c_genesis, (uint64_t)checkpoint_epoch, c_cp, &out);
+  }
+  free(c_genesis);
+  free(c_cp);
+  if ((*env)->ExceptionCheck(env)) {
+    return NULL;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_register_pinned_genesis failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_groupV2IngestManifest(
+    JNIEnv *env, jclass cls, jlong ep_ptr, jstring manifest_json, jstring bound_group_id,
+    jstring paired_sender_id) {
+  (void)cls;
+  if (ep_ptr == 0 || manifest_json == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid groupV2IngestManifest arguments");
+    return NULL;
+  }
+  char *c_manifest = NULL;
+  char *c_bound = NULL;
+  char *c_sender = NULL;
+  char *out = NULL;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, manifest_json, &c_manifest) &&
+      dup_opt_utf8(env, bound_group_id, &c_bound) &&
+      dup_opt_utf8(env, paired_sender_id, &c_sender)) {
+    rc = tendril_group_v2_ingest_manifest(
+        (TendrilEndpoint *)(uintptr_t)ep_ptr, c_manifest, c_bound, c_sender, &out);
+  }
+  free(c_manifest);
+  free(c_bound);
+  free(c_sender);
+  if ((*env)->ExceptionCheck(env)) {
+    return NULL;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_ingest_manifest failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_groupV2IngestEpochBatch(
+    JNIEnv *env, jclass cls, jlong ep_ptr, jstring batch_json, jstring bound_group_id,
+    jstring paired_sender_id) {
+  (void)cls;
+  if (ep_ptr == 0 || batch_json == NULL) {
+    throw_ex(
+        env, "java/lang/IllegalArgumentException", "invalid groupV2IngestEpochBatch arguments");
+    return NULL;
+  }
+  char *c_batch = NULL;
+  char *c_bound = NULL;
+  char *c_sender = NULL;
+  char *out = NULL;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, batch_json, &c_batch) &&
+      dup_opt_utf8(env, bound_group_id, &c_bound) &&
+      dup_opt_utf8(env, paired_sender_id, &c_sender)) {
+    rc = tendril_group_v2_ingest_epoch_batch(
+        (TendrilEndpoint *)(uintptr_t)ep_ptr, c_batch, c_bound, c_sender, &out);
+  }
+  free(c_batch);
+  free(c_bound);
+  free(c_sender);
+  if ((*env)->ExceptionCheck(env)) {
+    return NULL;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_ingest_epoch_batch failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_groupV2IngestCrl(
+    JNIEnv *env, jclass cls, jlong ep_ptr, jstring crl_json) {
+  (void)cls;
+  if (ep_ptr == 0 || crl_json == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid groupV2IngestCrl arguments");
+    return NULL;
+  }
+  char *c_crl = NULL;
+  char *out = NULL;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, crl_json, &c_crl)) {
+    rc = tendril_group_v2_ingest_crl((TendrilEndpoint *)(uintptr_t)ep_ptr, c_crl, &out);
+  }
+  free(c_crl);
+  if ((*env)->ExceptionCheck(env)) {
+    return NULL;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_ingest_crl failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_groupV2IngestLocalGrant(
+    JNIEnv *env, jclass cls, jlong ep_ptr, jstring grant_json, jstring sender_peer_id,
+    jint sender_kind) {
+  (void)cls;
+  if (ep_ptr == 0 || grant_json == NULL || sender_peer_id == NULL) {
+    throw_ex(
+        env, "java/lang/IllegalArgumentException", "invalid groupV2IngestLocalGrant arguments");
+    return NULL;
+  }
+  if (sender_kind < 0 || sender_kind > 255) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "sender_kind must be 0..=255");
+    return NULL;
+  }
+  char *c_grant = NULL;
+  char *c_sender = NULL;
+  char *out = NULL;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, grant_json, &c_grant) && dup_opt_utf8(env, sender_peer_id, &c_sender)) {
+    rc = tendril_group_v2_ingest_local_grant(
+        (TendrilEndpoint *)(uintptr_t)ep_ptr, c_grant, c_sender, (uint8_t)sender_kind, &out);
+  }
+  free(c_grant);
+  free(c_sender);
+  if ((*env)->ExceptionCheck(env)) {
+    return NULL;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_ingest_local_grant failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+JNIEXPORT void JNICALL Java_dev_tendril_TendrilNative_groupV2Forget(
+    JNIEnv *env, jclass cls, jlong ep_ptr, jstring group_id) {
+  (void)cls;
+  if (ep_ptr == 0 || group_id == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid groupV2Forget arguments");
+    return;
+  }
+  char *c_gid = NULL;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, group_id, &c_gid)) {
+    rc = tendril_group_v2_forget((TendrilEndpoint *)(uintptr_t)ep_ptr, c_gid);
+  }
+  free(c_gid);
+  if ((*env)->ExceptionCheck(env)) {
+    return;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_forget failed");
+  }
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_groupV2ListJson(
+    JNIEnv *env, jclass cls, jlong ep_ptr) {
+  (void)cls;
+  if (ep_ptr == 0) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid groupV2ListJson arguments");
+    return NULL;
+  }
+  char *out = NULL;
+  int32_t rc = tendril_group_v2_list_json((TendrilEndpoint *)(uintptr_t)ep_ptr, &out);
+  if (rc != TENDRIL_OK) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_list_json failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+JNIEXPORT jlong JNICALL Java_dev_tendril_TendrilNative_groupV2Open(
+    JNIEnv *env, jclass cls, jlong ep_ptr, jstring group_id, jstring listen_addr,
+    jboolean mesh_routes_edges) {
+  (void)cls;
+  if (ep_ptr == 0 || group_id == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid groupV2Open arguments");
+    return 0;
+  }
+  char *c_gid = NULL;
+  char *c_listen = NULL;
+  TendrilGroupV2 *group = NULL;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, group_id, &c_gid) && dup_opt_utf8(env, listen_addr, &c_listen)) {
+    rc = tendril_group_v2_open(
+        (TendrilEndpoint *)(uintptr_t)ep_ptr, c_gid, c_listen,
+        mesh_routes_edges == JNI_TRUE ? 1 : 0, &group);
+  }
+  free(c_gid);
+  free(c_listen);
+  if ((*env)->ExceptionCheck(env)) {
+    if (group != NULL) {
+      tendril_group_v2_free(group);
+    }
+    return 0;
+  }
+  if (rc != TENDRIL_OK || group == NULL) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_open failed");
+    return 0;
+  }
+  return (jlong)(uintptr_t)group;
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_groupV2LocalEndpoint(
+    JNIEnv *env, jclass cls, jlong ptr) {
+  (void)cls;
+  if (ptr == 0) {
+    throw_ex(env, "java/lang/IllegalStateException", "group v2 closed");
+    return NULL;
+  }
+  char *out = NULL;
+  int32_t rc = tendril_group_v2_local_endpoint((TendrilGroupV2 *)(uintptr_t)ptr, &out);
+  if (rc != TENDRIL_OK) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_local_endpoint failed");
+    return NULL;
+  }
+  if (out == NULL) {
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+JNIEXPORT void JNICALL Java_dev_tendril_TendrilNative_groupV2SetMeshRoutesEdges(
+    JNIEnv *env, jclass cls, jlong ptr, jboolean enabled) {
+  (void)cls;
+  if (ptr == 0) {
+    throw_ex(env, "java/lang/IllegalStateException", "group v2 closed");
+    return;
+  }
+  int32_t rc = tendril_group_v2_set_mesh_routes_edges(
+      (TendrilGroupV2 *)(uintptr_t)ptr, enabled == JNI_TRUE ? 1 : 0);
+  if (rc != TENDRIL_OK) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_set_mesh_routes_edges failed");
+  }
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_groupV2VerifiedMemberPinsJson(
+    JNIEnv *env, jclass cls, jlong ptr) {
+  (void)cls;
+  if (ptr == 0) {
+    throw_ex(env, "java/lang/IllegalStateException", "group v2 closed");
+    return NULL;
+  }
+  char *out = NULL;
+  int32_t rc = tendril_group_v2_verified_member_pins_json((TendrilGroupV2 *)(uintptr_t)ptr, &out);
+  if (rc != TENDRIL_OK) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_verified_member_pins_json failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_groupV2Sync(
+    JNIEnv *env, jclass cls, jlong ptr) {
+  (void)cls;
+  if (ptr == 0) {
+    throw_ex(env, "java/lang/IllegalStateException", "group v2 closed");
+    return NULL;
+  }
+  char *out = NULL;
+  int32_t rc = tendril_group_v2_sync((TendrilGroupV2 *)(uintptr_t)ptr, &out);
+  if (rc != TENDRIL_OK) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_sync failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+JNIEXPORT void JNICALL Java_dev_tendril_TendrilNative_groupV2SendTo(
+    JNIEnv *env, jclass cls, jlong ptr, jstring peer_id, jstring required_cap, jbyteArray data) {
+  (void)cls;
+  if (ptr == 0 || peer_id == NULL || data == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid groupV2SendTo arguments");
+    return;
+  }
+  jsize len = (*env)->GetArrayLength(env, data);
+  if (len < 0) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid data length");
+    return;
+  }
+  char *c_peer = NULL;
+  char *c_cap = NULL;
+  if (!dup_opt_utf8(env, peer_id, &c_peer) || !dup_opt_utf8(env, required_cap, &c_cap)) {
+    free(c_peer);
+    free(c_cap);
+    return;
+  }
+  uint8_t stack_buf[4096];
+  uint8_t *heap_buf = NULL;
+  uint8_t *buf = stack_buf;
+  if (len > (jsize)sizeof(stack_buf)) {
+    heap_buf = (uint8_t *)malloc((size_t)len);
+    if (heap_buf == NULL) {
+      free(c_peer);
+      free(c_cap);
+      throw_ex(env, "java/lang/OutOfMemoryError", "malloc failed");
+      return;
+    }
+    buf = heap_buf;
+  }
+  if (len > 0) {
+    (*env)->GetByteArrayRegion(env, data, 0, len, (jbyte *)buf);
+    if ((*env)->ExceptionCheck(env)) {
+      zeroize_bytes(buf, (size_t)len);
+      free(heap_buf);
+      free(c_peer);
+      free(c_cap);
+      return;
+    }
+  }
+  int32_t rc = tendril_group_v2_send_to(
+      (TendrilGroupV2 *)(uintptr_t)ptr, c_peer, c_cap, len > 0 ? buf : NULL, (size_t)len);
+  if (len > 0) {
+    zeroize_bytes(buf, (size_t)len);
+  }
+  free(heap_buf);
+  free(c_peer);
+  free(c_cap);
+  if (rc != TENDRIL_OK) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_send_to failed");
+  }
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_groupV2Broadcast(
+    JNIEnv *env, jclass cls, jlong ptr, jstring required_cap, jbyteArray data) {
+  (void)cls;
+  if (ptr == 0 || data == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid groupV2Broadcast arguments");
+    return NULL;
+  }
+  jsize len = (*env)->GetArrayLength(env, data);
+  if (len < 0) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid data length");
+    return NULL;
+  }
+  char *c_cap = NULL;
+  if (!dup_opt_utf8(env, required_cap, &c_cap)) {
+    return NULL;
+  }
+  uint8_t stack_buf[4096];
+  uint8_t *heap_buf = NULL;
+  uint8_t *buf = stack_buf;
+  if (len > (jsize)sizeof(stack_buf)) {
+    heap_buf = (uint8_t *)malloc((size_t)len);
+    if (heap_buf == NULL) {
+      free(c_cap);
+      throw_ex(env, "java/lang/OutOfMemoryError", "malloc failed");
+      return NULL;
+    }
+    buf = heap_buf;
+  }
+  if (len > 0) {
+    (*env)->GetByteArrayRegion(env, data, 0, len, (jbyte *)buf);
+    if ((*env)->ExceptionCheck(env)) {
+      zeroize_bytes(buf, (size_t)len);
+      free(heap_buf);
+      free(c_cap);
+      return NULL;
+    }
+  }
+  char *out = NULL;
+  int32_t rc = tendril_group_v2_broadcast(
+      (TendrilGroupV2 *)(uintptr_t)ptr, c_cap, len > 0 ? buf : NULL, (size_t)len, &out);
+  if (len > 0) {
+    zeroize_bytes(buf, (size_t)len);
+  }
+  free(heap_buf);
+  free(c_cap);
+  if (rc != TENDRIL_OK) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_broadcast failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+JNIEXPORT void JNICALL Java_dev_tendril_TendrilNative_groupV2PushQuorumGrant(
+    JNIEnv *env, jclass cls, jlong ptr, jstring peer_id, jstring grant_json) {
+  (void)cls;
+  if (ptr == 0 || peer_id == NULL || grant_json == NULL) {
+    throw_ex(
+        env, "java/lang/IllegalArgumentException", "invalid groupV2PushQuorumGrant arguments");
+    return;
+  }
+  char *c_peer = NULL;
+  char *c_grant = NULL;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, peer_id, &c_peer) && dup_opt_utf8(env, grant_json, &c_grant)) {
+    rc = tendril_group_v2_push_quorum_grant((TendrilGroupV2 *)(uintptr_t)ptr, c_peer, c_grant);
+  }
+  free(c_peer);
+  free(c_grant);
+  if ((*env)->ExceptionCheck(env)) {
+    return;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_push_quorum_grant failed");
+  }
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_groupV2PollEvent(
+    JNIEnv *env, jclass cls, jlong ptr, jlong timeout_ms) {
+  (void)cls;
+  if (ptr == 0) {
+    throw_ex(env, "java/lang/IllegalStateException", "group v2 closed");
+    return NULL;
+  }
+  if (!require_non_negative_jlong(env, timeout_ms, "timeout_ms")) {
+    return NULL;
+  }
+  char *out = NULL;
+  int32_t rc = tendril_group_v2_poll_event(
+      (TendrilGroupV2 *)(uintptr_t)ptr, (uint64_t)timeout_ms, &out);
+  if (rc == TENDRIL_WOULD_BLOCK) {
+    return NULL;
+  }
+  if (rc == TENDRIL_EOF) {
+    throw_ex(env, "java/lang/IllegalStateException", "group v2 pool closed");
+    return NULL;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_poll_event failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+JNIEXPORT void JNICALL Java_dev_tendril_TendrilNative_groupV2AuthorizePeer(
+    JNIEnv *env, jclass cls, jlong ptr, jstring peer_id, jstring cap) {
+  (void)cls;
+  if (ptr == 0 || peer_id == NULL || cap == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid groupV2AuthorizePeer arguments");
+    return;
+  }
+  char *c_peer = NULL;
+  char *c_cap = NULL;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, peer_id, &c_peer) && dup_opt_utf8(env, cap, &c_cap)) {
+    rc = tendril_group_v2_authorize_peer((TendrilGroupV2 *)(uintptr_t)ptr, c_peer, c_cap);
+  }
+  free(c_peer);
+  free(c_cap);
+  if ((*env)->ExceptionCheck(env)) {
+    return;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_authorize_peer failed");
+  }
+}
+
+JNIEXPORT void JNICALL Java_dev_tendril_TendrilNative_groupV2Close(
+    JNIEnv *env, jclass cls, jlong ptr) {
+  (void)env;
+  (void)cls;
+  if (ptr != 0) {
+    tendril_group_v2_close((TendrilGroupV2 *)(uintptr_t)ptr);
+  }
+}
+
+JNIEXPORT void JNICALL Java_dev_tendril_TendrilNative_groupV2Free(
+    JNIEnv *env, jclass cls, jlong ptr) {
+  (void)env;
+  (void)cls;
+  if (ptr != 0) {
+    tendril_group_v2_free((TendrilGroupV2 *)(uintptr_t)ptr);
   }
 }
