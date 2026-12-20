@@ -2808,9 +2808,14 @@ fn batch2a_sec05_relay_partition_and_unattributed_bucket() {
 }
 
 #[cfg(feature = "p2p-iroh")]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn batch2a_sec06_p2p_per_peer_accept_cap() {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tendril_runtime::{TENDRIL_P2P_ALPN, parse_p2p_endpoint};
+    use tokio::sync::Notify;
+
+    const ATTACKER_BURST: usize = 68;
 
     let mut listener = P2pListener::bind_with_options(
         tendril_runtime::P2pOptions::for_listener(P2pRelayMode::Disabled).with_port_mapping(false),
@@ -2828,39 +2833,74 @@ async fn batch2a_sec06_p2p_per_peer_accept_cap() {
         .await
         .expect("bind attacker endpoint");
 
-    // Peer A floods 68 concurrent connections (> MAX_CONCURRENT_ACCEPTS = 64) without writing the
-    // 0x54 stream magic byte; per-peer pre/post-handshake caps limit Peer A to 4 slots.
-    let started = Instant::now();
-    let held = Arc::new(Mutex::new(Vec::new()));
-    let mut burst = Vec::new();
-    for _ in 0..68 {
-        let ep = attacker_ep.clone();
-        let addr = target_addr.clone();
-        let held_c = Arc::clone(&held);
-        burst.push(tokio::spawn(async move {
-            if let Ok(Ok(conn)) = timeout(
-                Duration::from_millis(250),
-                ep.connect(addr, TENDRIL_P2P_ALPN),
-            )
-            .await
-                && let Ok(bi) = conn.open_bi().await
-            {
-                held_c.lock().expect("held lock").push((conn, bi));
-            }
-        }));
-    }
-    tokio::time::sleep(Duration::from_millis(260)).await;
-    let held_count = held.lock().expect("held lock").len();
-    assert!(
-        held_count >= 4,
-        "expected >= 4 attacker connections holding per-peer cap, got {held_count}"
-    );
-
     let legit_dialer = P2pDialer::bind_with_options(
         tendril_runtime::P2pOptions::for_dialer(P2pRelayMode::Disabled).with_port_mapping(false),
     )
     .await
     .expect("bind legit dialer");
+
+    // Peer A floods 68 concurrent connections (> MAX_CONCURRENT_ACCEPTS = 64) without writing the
+    // 0x54 stream magic byte; per-peer pre/post-handshake caps limit Peer A to 4 slots.
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let first_held_at = Arc::new(OnceLock::new());
+    let initiated = Arc::new(AtomicUsize::new(0));
+    let progress = Arc::new(Notify::new());
+    let mut burst = Vec::with_capacity(ATTACKER_BURST);
+    for _ in 0..ATTACKER_BURST {
+        let ep = attacker_ep.clone();
+        let addr = target_addr.clone();
+        let held_c = Arc::clone(&held);
+        let first_held_c = Arc::clone(&first_held_at);
+        let initiated_c = Arc::clone(&initiated);
+        let progress_c = Arc::clone(&progress);
+        burst.push(tokio::spawn(async move {
+            let connecting_res = ep
+                .connect_with_opts(addr, TENDRIL_P2P_ALPN, Default::default())
+                .await;
+            initiated_c.fetch_add(1, Ordering::AcqRel);
+            progress_c.notify_waiters();
+            if let Ok(connecting) = connecting_res
+                && let Ok(Ok(conn)) = timeout(Duration::from_secs(2), connecting).await
+            {
+                let _ = first_held_c.set(Instant::now());
+                if let Ok(bi) = conn.open_bi().await {
+                    held_c.lock().expect("held lock").push((conn, bi));
+                    progress_c.notify_waiters();
+                }
+            }
+        }));
+    }
+    let ready = timeout(Duration::from_secs(5), async {
+        loop {
+            let notified = progress.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if initiated.load(Ordering::Acquire) == ATTACKER_BURST
+                && held.lock().expect("held lock").len() >= 4
+            {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await;
+    let initiated_count = initiated.load(Ordering::Acquire);
+    let held_count = held.lock().expect("held lock").len();
+    assert!(
+        ready.is_ok(),
+        "timed out waiting for attacker flood (initiated={initiated_count}/{ATTACKER_BURST}, held={held_count})"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let held_count = held.lock().expect("held lock").len();
+    assert!(
+        held_count >= 4,
+        "expected >= 4 attacker connections holding per-peer cap, got {held_count}"
+    );
+    let first_held = first_held_at
+        .get()
+        .copied()
+        .expect("first held timestamp set");
+
     let dial_task = tokio::spawn(async move { legit_dialer.dial(&ep_str).await });
     let srv_stream = timeout(Duration::from_secs(2), listener.accept())
         .await
@@ -2868,7 +2908,7 @@ async fn batch2a_sec06_p2p_per_peer_accept_cap() {
         .expect("accept ok");
     let cli_stream = dial_task.await.expect("dial join").expect("legit dial ok");
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        first_held.elapsed() < Duration::from_secs(2),
         "legit dial must succeed before attacker accept_bi timeouts expire"
     );
     assert_eq!(srv_stream.provider_id(), ProviderId::P2p);
