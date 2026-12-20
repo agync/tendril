@@ -232,11 +232,17 @@ export interface PollEvent {
   refusal?: RefusalReason | null;
   peer_device_id?: string;
   upgrade?: PathUpgradeMessage;
-  /** `group_manifest_unverified` and `group_rendezvous_unverified` events. */
+  /** `group_manifest_unverified`, `group_rendezvous_unverified`, and `group_v2_*_unverified` events. */
   group_id?: string;
+  /** Monotonic per-session sequence on `group_v2_*_unverified` events. */
+  frame_seq?: number;
+  /** Artifact kind on `group_v2_bundle_unverified` events. */
+  kind?: string;
+  /** Rendezvous sequence on `group_v2_edge_bootstrap_unverified` events. */
+  rv_seq?: number;
   /** Strict wire JSON of an unverified manifest; never trusted until the group book verifies it. */
   manifest_json?: string;
-  /** Set on `group_rendezvous_unverified` once the group book applied or refused the frame. */
+  /** Set on unverified group frame events once the group book applied or refused the frame. */
   applied?: boolean;
   error?: string;
 }
@@ -673,6 +679,172 @@ export class TendrilWebGroup {
   close(): void;
 }
 
+export type GroupV2MemberMode = "root" | "mesh" | "spoke" | "observer" | "operator";
+
+/** `0` = group-bound direct, `1` = group-bound routed mesh, `2` = unbound paired. */
+export type GroupV2SenderKind = 0 | 1 | 2;
+
+export interface GroupV2Checkpoint {
+  rootEpoch: number;
+  hashB64: string;
+}
+
+export interface GroupV2IngestOptions {
+  boundGroupId?: string | null;
+  pairedSenderId?: string | null;
+}
+
+export interface GroupV2EpochBatchOptions extends GroupV2IngestOptions {
+  peerSessionId?: number;
+}
+
+export interface GroupV2RootView {
+  device_id: string;
+  votes: number;
+}
+
+export interface GroupV2MemberView {
+  device_id: string;
+  name: string;
+  mode: GroupV2MemberMode;
+  static_pub: string;
+  signing_pub_hash: string;
+  relay_pub: string;
+  endpoints: string[];
+  caps: string[];
+}
+
+export interface GroupV2CrlRef {
+  root_epoch: number;
+  seq: number;
+}
+
+export interface GroupV2InfoView {
+  group_id: string;
+  genesis_hash: string;
+  name: string;
+  root_epoch: number;
+  seq: number;
+  rv_seq: number;
+  min_wire_version: number;
+  threshold: number;
+  expires_at: string;
+  roots: GroupV2RootView[];
+  members: GroupV2MemberView[];
+  revoked_members: string[];
+  active_crl: GroupV2CrlRef | null;
+  local_mode: GroupV2MemberMode | null;
+}
+
+export interface GroupV2VerifiedMemberPin {
+  device_id: string;
+  mode: GroupV2MemberMode;
+  static_pub: string;
+  signing_pub_hash: string;
+  caps: string[];
+}
+
+export type GroupV2EvictedSquat =
+  | { kind: "v1"; group_id: string }
+  | { kind: "v2"; group_id: string; genesis_hash: string };
+
+export interface GroupV2IngestOutcome {
+  group_id: string;
+  genesis_hash: string;
+  root_epoch: number;
+  seq: number;
+  rv_seq: number;
+  status: "created" | "updated" | "unchanged";
+  newly_revoked: string[];
+  newly_joined: string[];
+  removed: string[];
+  dropped_rendezvous_secrets: boolean;
+  dropped_edge_secrets: boolean;
+  cleared_local_grant: boolean;
+  promoted_to_hub: boolean;
+  self_static_pub_collision: boolean;
+  evicted_squat: GroupV2EvictedSquat | null;
+  grant_updated: boolean;
+}
+
+export type GroupV2EpochBatchOutcome =
+  | {
+      status: "catchup_pending";
+      group_id: string;
+      genesis_hash: string;
+      staged_root_epoch: number;
+      staged_seq: number;
+      deadline_unix: number;
+    }
+  | GroupV2IngestOutcome;
+
+export interface GroupV2CrlOutcome {
+  group_id: string;
+  root_epoch: number;
+  seq: number;
+  idempotent_replay: boolean;
+  revoked_devices: string[];
+  revoked_nonces: string[];
+}
+
+export interface GroupV2GrantOutcome {
+  group_id: string;
+  action: "replace" | "idempotent_sync";
+  cleared_previous_mode: GroupV2MemberMode | null;
+  mode: GroupV2MemberMode;
+  pruned_pairwise: number;
+}
+
+export type GroupV2Event =
+  | { event: "app_data"; sender_device_id: string; payload_b64: string }
+  | { event: "manifest_updated"; root_epoch: number; seq: number; rv_seq: number }
+  | { event: "crl_updated"; root_epoch: number; seq: number }
+  | { event: "grant_updated"; mode: GroupV2MemberMode | null }
+  | { event: "edge_bootstrap_updated"; rv_seq: number }
+  | { event: "member_joined"; device_id: string }
+  | { event: "member_revoked"; device_id: string }
+  | { event: "audit"; audit: unknown; count: number };
+
+export interface GroupV2ObserverSession {
+  readonly peerDeviceId: string | null;
+  pollEvent?(timeoutMs?: number): Promise<PollEvent>;
+}
+
+export interface TendrilWebGroupV2ObserverOptions {
+  pumpPollMs?: number;
+}
+
+export type GroupV2UpdateSummary =
+  | { kind: "manifest_v2"; group_id: string; outcome: GroupV2IngestOutcome }
+  | { kind: "epoch_batch"; group_id: string; outcome: GroupV2EpochBatchOutcome }
+  | { kind: "quorum_crl"; group_id: string; outcome: GroupV2CrlOutcome }
+  | { kind: "quorum_grant"; group_id: string; outcome: GroupV2GrantOutcome }
+  | { kind: "edge_bootstrap"; group_id: string; rv_seq: number }
+  | { kind: "forgotten"; group_id: string };
+
+/**
+ * Strictly observer-only groups-v2 inbound handle over the app's sessions. Obtain one with
+ * `TendrilWebClient.openGroupV2Observer()`. No broadcast, send, signing, or admin APIs exist.
+ */
+export class TendrilWebGroupV2Observer {
+  private constructor();
+  readonly groupId: string;
+  isClosed(): boolean;
+  info(): GroupV2InfoView;
+  verifiedMemberPins(): GroupV2VerifiedMemberPin[];
+  authorizePeer(peerId: string, cap: string): true;
+  attach(session: GroupV2ObserverSession): string;
+  detach(peerId: string): void;
+  handleSessionEvent(
+    session: GroupV2ObserverSession,
+    event: PollEvent | Record<string, unknown>
+  ): Promise<void>;
+  on(name: GroupV2Event["event"] | "*", fn: (event: GroupV2Event) => void): () => boolean;
+  pollEvent(timeoutMs?: number): Promise<GroupV2Event | null>;
+  close(): void;
+  _onV2Update(summary: GroupV2UpdateSummary): void;
+}
+
 export class WasmV2SessionInitiator {
   constructor(
     identity: unknown,
@@ -699,6 +871,13 @@ export class WasmV2SessionInitiator {
   tick(now_unix: number, now_ms: number, roster: unknown): Uint8Array;
   peer_device_id(): string | undefined;
   apply_group_rendezvous(book: unknown, roster: unknown, now_unix: number): string;
+  apply_group_v2_frames(
+    book: unknown,
+    roster: unknown,
+    peer_session_id: number,
+    now_unix: number
+  ): string;
+  with_group_v2_opt_in(): void;
   is_established(): boolean;
   is_closed(): boolean;
   free(): void;
@@ -775,6 +954,8 @@ export interface ConnectPolicyOptions {
   maxInFlight?: number | null;
   /** Opt-in idle session close timer in milliseconds (`1..=2147483647`), reset on app events. */
   idleTimeoutMs?: number | null;
+  /** Opt in to `groups-v2` negotiation (`SessionHello.group_v2 = true`); default `false`. */
+  groupV2OptIn?: boolean;
 }
 
 /**
@@ -864,6 +1045,33 @@ export class TendrilWebClient {
    * available, and there is no inbound listener.
    */
   openGroup(groupId: string, options?: TendrilWebGroupOptions): TendrilWebGroup;
+  groupV2Ids(): string[];
+  groupV2Info(groupId: string): GroupV2InfoView;
+  groupV2VerifiedMemberPins(groupId: string): GroupV2VerifiedMemberPin[];
+  groupV2AuthorizePeer(groupId: string, peerId: string, cap: string): true;
+  registerGroupV2PinnedGenesis(
+    genesisHashB64: string,
+    checkpoint?: GroupV2Checkpoint | null
+  ): Promise<GroupV2EvictedSquat | null>;
+  ingestGroupV2Manifest(
+    manifestJson: string | object,
+    opts?: GroupV2IngestOptions
+  ): Promise<GroupV2IngestOutcome>;
+  ingestGroupV2EpochBatch(
+    batchJson: string | object,
+    opts?: GroupV2EpochBatchOptions
+  ): Promise<GroupV2EpochBatchOutcome>;
+  ingestGroupV2Crl(crlJson: string | object): Promise<GroupV2CrlOutcome>;
+  ingestGroupV2LocalGrant(
+    grantJson: string | object,
+    senderDeviceId: string,
+    senderKind: GroupV2SenderKind
+  ): Promise<GroupV2GrantOutcome>;
+  forgetGroupV2(groupId: string): Promise<boolean>;
+  openGroupV2Observer(
+    groupId: string,
+    options?: TendrilWebGroupV2ObserverOptions
+  ): TendrilWebGroupV2Observer;
   enroll(
     options: WebTransportDialOptions & {
       hostId: string;

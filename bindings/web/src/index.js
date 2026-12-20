@@ -41,7 +41,11 @@ import {
   validateBrokerWsUrl,
   validateRelayWsUrl,
 } from "./relay.js";
-import { TendrilWebGroup } from "./group.js";
+import {
+  TendrilWebGroup,
+  TendrilWebGroupV2Observer,
+  matchGroupV2FrameOutcomes,
+} from "./group.js";
 import { redactHint } from "./redact.js";
 import { createIndexedDbVault, openTendrilVault } from "./vault.js";
 import {
@@ -69,6 +73,7 @@ export {
   MAX_WT_QUEUED_BYTES,
   RelayStream,
   TendrilWebGroup,
+  TendrilWebGroupV2Observer,
   WebRtcStream,
   WtStream,
   createIndexedDbVault,
@@ -292,6 +297,8 @@ const APP_ACTIVITY_EVENTS = new Set([
   "revocation_updated",
   "group_manifest_unverified",
   "group_rendezvous_unverified",
+  "group_v2_bundle_unverified",
+  "group_v2_edge_bootstrap_unverified",
 ]);
 const RUNG_BUDGET_MS = 4000;
 const ROSTER_LOCK_WARN_MS = 5000;
@@ -975,6 +982,8 @@ export class TendrilWebClient {
   #onPersistGroupBook;
   #onPersistGroupBookBytes;
   #openGroups = new Set();
+  #openGroupV2Observers = new Set();
+  #nextGroupV2SessionId = 1;
   #groupPersistChain = Promise.resolve();
   #groupMutationLock = Promise.resolve();
   #freed = false;
@@ -1531,9 +1540,13 @@ export class TendrilWebClient {
   /**
    * Serializes every group book mutation (snapshot, apply, persist, restore on failure) so a
    * failed persist can never restore a snapshot that erases a concurrent mutation.
+   *
+   * Note: `pending_epoch_catchups` in `GroupBook` is `#[serde(skip)]`, so callers whose
+   * mutation is atomic on `Err` pass `restoreOnFnError: false` to avoid wiping unrelated
+   * sessions' in-memory catch-up staging; only a genuine `#persistGroupBook()` failure rolls back.
    */
-  #mutateGroupBook(fn) {
-    const run = this.#groupMutationLock.then(() => this.#mutateGroupBookLocked(fn));
+  #mutateGroupBook(fn, options = {}) {
+    const run = this.#groupMutationLock.then(() => this.#mutateGroupBookLocked(fn, options));
     this.#groupMutationLock = run.then(
       () => {},
       () => {}
@@ -1541,8 +1554,8 @@ export class TendrilWebClient {
     return run;
   }
 
-  /** Runs `fn` against the group book and persists the result, restoring state on failure. */
-  async #mutateGroupBookLocked(fn) {
+  /** Runs `fn` against the group book and persists when `shouldPersist(result)` is true. */
+  async #mutateGroupBookLocked(fn, { shouldPersist = () => true, restoreOnFnError = true } = {}) {
     if (this.#wasmFreed) {
       throw new Error("TendrilWebClient has been freed");
     }
@@ -1551,7 +1564,18 @@ export class TendrilWebClient {
     }
     const prev = this.#snapshotGroupBytes();
     try {
-      const result = fn();
+      let result;
+      try {
+        result = fn();
+      } catch (err) {
+        if (restoreOnFnError) {
+          this.#restoreGroupBytes(prev);
+        }
+        throw err;
+      }
+      if (!shouldPersist(result)) {
+        return result;
+      }
       try {
         await this.#persistGroupBook();
       } catch (err) {
@@ -1559,9 +1583,6 @@ export class TendrilWebClient {
         throw err;
       }
       return result;
-    } catch (err) {
-      this.#restoreGroupBytes(prev);
-      throw err;
     } finally {
       if (prev) {
         prev.fill(0);
@@ -1680,8 +1701,257 @@ export class TendrilWebClient {
     });
   }
 
-  #groupHook() {
-    return { applyRendezvous: (wasmSession) => this.#applyGroupRendezvous(wasmSession) };
+  #notifyGroupV2Observers(summary) {
+    for (const observer of [...this.#openGroupV2Observers]) {
+      observer._onV2Update(summary);
+    }
+  }
+
+  /** Lists stored groups-v2 ids. */
+  groupV2Ids() {
+    this.#ensureOpen();
+    return JSON.parse(this.#groups.group_v2_ids_json());
+  }
+
+  /** Returns public metadata for stored groups-v2 `groupId` with zero secret bytes. */
+  groupV2Info(groupId) {
+    this.#ensureOpen();
+    return JSON.parse(this.#groups.group_v2_info_json(groupId, nowUnixSecs()));
+  }
+
+  /** Returns active verified member pins for `groupId` after verifying local observer mode. */
+  groupV2VerifiedMemberPins(groupId) {
+    this.#ensureOpen();
+    return JSON.parse(this.#groups.verified_member_pins_v2_json(groupId, nowUnixSecs()));
+  }
+
+  /** Returns true when local observer status is live and `peerId` holds `cap`; throws otherwise. */
+  groupV2AuthorizePeer(groupId, peerId, cap) {
+    this.#ensureOpen();
+    this.#groups.authorize_peer_v2(groupId, peerId, cap, nowUnixSecs());
+    return true;
+  }
+
+  /** Registers an out-of-band pinned genesis hash reservation, returning null or evicted squat info. */
+  async registerGroupV2PinnedGenesis(genesisHashB64, checkpoint = null) {
+    return this.#withHold(async () => {
+      this.#ensureUnlocked();
+      const cpEpoch =
+        checkpoint !== null && checkpoint !== undefined ? (checkpoint.rootEpoch ?? null) : null;
+      const cpHash =
+        checkpoint !== null && checkpoint !== undefined ? (checkpoint.hashB64 ?? null) : null;
+      return this.#mutateGroupBook(
+        () => JSON.parse(this.#groups.register_pinned_genesis_v2(genesisHashB64, cpEpoch, cpHash)),
+        { restoreOnFnError: false }
+      );
+    });
+  }
+
+  /** Verifies and ingests a `GroupManifestV2` wire JSON string or object. */
+  async ingestGroupV2Manifest(manifestJson, opts = {}) {
+    return this.#withHold(async () => {
+      this.#ensureUnlocked();
+      const text = typeof manifestJson === "string" ? manifestJson : JSON.stringify(manifestJson);
+      const boundGroupId = opts?.boundGroupId ?? null;
+      const pairedSenderId = opts?.pairedSenderId ?? null;
+      const outcome = await this.#mutateGroupBook(
+        () =>
+          JSON.parse(
+            this.#groups.ingest_manifest_v2(
+              this.#roster,
+              text,
+              boundGroupId,
+              pairedSenderId,
+              nowUnixSecs()
+            )
+          ),
+        {
+          restoreOnFnError: false,
+          shouldPersist: (o) => o.status !== "unchanged",
+        }
+      );
+      this.#notifyGroupV2Observers({ kind: "manifest_v2", group_id: outcome.group_id, outcome });
+      return outcome;
+    });
+  }
+
+  /** Verifies and ingests an `EpochBatch` wire JSON string or object. */
+  async ingestGroupV2EpochBatch(batchJson, opts = {}) {
+    return this.#withHold(async () => {
+      this.#ensureUnlocked();
+      const text = typeof batchJson === "string" ? batchJson : JSON.stringify(batchJson);
+      const peerSessionId = opts?.peerSessionId ?? 0;
+      const boundGroupId = opts?.boundGroupId ?? null;
+      const pairedSenderId = opts?.pairedSenderId ?? null;
+      const outcome = await this.#mutateGroupBook(
+        () =>
+          JSON.parse(
+            this.#groups.ingest_epoch_batch_v2(
+              this.#roster,
+              peerSessionId,
+              text,
+              boundGroupId,
+              pairedSenderId,
+              nowUnixSecs()
+            )
+          ),
+        {
+          restoreOnFnError: false,
+          shouldPersist: (o) =>
+            o.status !== "catchup_pending" && !(o.status === "unchanged" && !o.grant_updated),
+        }
+      );
+      this.#notifyGroupV2Observers({ kind: "epoch_batch", group_id: outcome.group_id, outcome });
+      return outcome;
+    });
+  }
+
+  /** Verifies and ingests a `QuorumRevocationList` wire JSON string or object. */
+  async ingestGroupV2Crl(crlJson) {
+    return this.#withHold(async () => {
+      this.#ensureUnlocked();
+      const text = typeof crlJson === "string" ? crlJson : JSON.stringify(crlJson);
+      const outcome = await this.#mutateGroupBook(
+        () => JSON.parse(this.#groups.ingest_crl_v2(text, nowUnixSecs())),
+        {
+          restoreOnFnError: false,
+          shouldPersist: (o) => !o.idempotent_replay,
+        }
+      );
+      this.#notifyGroupV2Observers({ kind: "quorum_crl", group_id: outcome.group_id, outcome });
+      return outcome;
+    });
+  }
+
+  /**
+   * Verifies and ingests an observer-only `QuorumGrant` wire JSON string or object.
+   * `senderKind`: 0 = group-bound direct, 1 = group-bound routed mesh, 2 = unbound paired.
+   */
+  async ingestGroupV2LocalGrant(grantJson, senderDeviceId, senderKind) {
+    return this.#withHold(async () => {
+      this.#ensureUnlocked();
+      const text = typeof grantJson === "string" ? grantJson : JSON.stringify(grantJson);
+      const outcome = await this.#mutateGroupBook(
+        () =>
+          JSON.parse(
+            this.#groups.ingest_local_grant_v2(
+              this.#roster,
+              text,
+              senderDeviceId,
+              senderKind,
+              nowUnixSecs()
+            )
+          ),
+        {
+          restoreOnFnError: false,
+          shouldPersist: (o) => o.action === "replace",
+        }
+      );
+      this.#notifyGroupV2Observers({ kind: "quorum_grant", group_id: outcome.group_id, outcome });
+      return outcome;
+    });
+  }
+
+  /** Forgets stored groups-v2 state for `groupId` and notifies open observers. */
+  async forgetGroupV2(groupId) {
+    return this.#withHold(async () => {
+      this.#ensureUnlocked();
+      const removed = await this.#mutateGroupBook(() => this.#groups.forget_group_v2(groupId), {
+        restoreOnFnError: false,
+        shouldPersist: (r) => Boolean(r),
+      });
+      if (removed) {
+        this.#notifyGroupV2Observers({ kind: "forgotten", group_id: groupId });
+      }
+      return removed;
+    });
+  }
+
+  /** Opens a strictly observer-only handle for a stored groups-v2 group. */
+  openGroupV2Observer(groupId, options = {}) {
+    this.#ensureUnlocked();
+    this.#groups.check_local_observer_v2(groupId, nowUnixSecs());
+    const book = this.#groups;
+    const backend = {
+      info: () => this.groupV2Info(groupId),
+      verifiedMemberPins: () => this.groupV2VerifiedMemberPins(groupId),
+      authorize: (peerId, cap) => this.groupV2AuthorizePeer(groupId, peerId, cap),
+      authorizeInbound: (peerId, cap) => {
+        this.#ensureOpen();
+        return book.authorize_inbound_v2(groupId, peerId, cap, nowUnixSecs());
+      },
+      checkLocalObserver: () => {
+        this.#ensureOpen();
+        return book.check_local_observer_v2(groupId, nowUnixSecs());
+      },
+      localDeviceId: () => book.local_device_id(),
+    };
+    const observer = TendrilWebGroupV2Observer._create(groupId, backend, options, (obs) =>
+      this.#openGroupV2Observers.delete(obs)
+    );
+    this.#openGroupV2Observers.add(observer);
+    return observer;
+  }
+
+  async #applyGroupV2Frames(wasmSession, peerSessionId) {
+    return this.#withHold(async () => {
+      this.#ensureUnlocked();
+      const v2Mutated = (item) => {
+        if (item.kind === "edge_bootstrap") {
+          return true;
+        }
+        const o = item.outcome;
+        if (!o) {
+          return false;
+        }
+        if (item.kind === "manifest_v2") {
+          return o.status !== "unchanged";
+        }
+        if (item.kind === "epoch_batch") {
+          return o.status !== "catchup_pending" && !(o.status === "unchanged" && !o.grant_updated);
+        }
+        if (item.kind === "quorum_crl") {
+          return !o.idempotent_replay;
+        }
+        if (item.kind === "quorum_grant") {
+          return o.action === "replace";
+        }
+        return false;
+      };
+      const result = await this.#mutateGroupBook(
+        () =>
+          JSON.parse(
+            wasmSession.apply_group_v2_frames(
+              this.#groups,
+              this.#roster,
+              peerSessionId,
+              nowUnixSecs()
+            )
+          ),
+        {
+          restoreOnFnError: false,
+          shouldPersist: (res) => (res.applied ?? []).some(v2Mutated),
+        }
+      );
+      for (const item of result.applied ?? []) {
+        this.#notifyGroupV2Observers(item);
+      }
+      return result;
+    });
+  }
+
+  #groupHook(peerSessionId = 0) {
+    return {
+      applyRendezvous: (wasmSession) => this.#applyGroupRendezvous(wasmSession),
+      applyV2Frames: (wasmSession) => this.#applyGroupV2Frames(wasmSession, peerSessionId),
+      dropPendingCatchups: () => {
+        if (!this.#freed && this.#groups) {
+          try {
+            this.#groups.drop_pending_epoch_catchups_v2(peerSessionId);
+          } catch {}
+        }
+      },
+    };
   }
 
   async enroll({
@@ -2632,6 +2902,7 @@ export class TendrilWebClient {
       lowPower = false,
       maxInFlight = null,
       idleTimeoutMs = null,
+      groupV2OptIn = false,
     } = opts;
     if (!Array.isArray(iceServers)) {
       throw new TypeError("iceServers must be an array");
@@ -2680,6 +2951,7 @@ export class TendrilWebClient {
         lowPower: Boolean(lowPower),
         maxInFlight: normalizedMaxInFlight,
         idleTimeoutMs: normalizedIdleTimeoutMs,
+        groupV2OptIn: groupV2OptIn === true,
       };
       if (endpoint || relayUrl) {
         return await this.#connectExplicit(ctx, {
@@ -2741,6 +3013,9 @@ export class TendrilWebClient {
       }
       if (Array.isArray(upgradeCaps) && upgradeCaps.length > 0) {
         session.with_upgrade_caps(JSON.stringify(upgradeCaps));
+      }
+      if (ctx.groupV2OptIn === true) {
+        session.with_group_v2_opt_in();
       }
     } catch (err) {
       session.free();
@@ -2882,119 +3157,135 @@ export class TendrilWebClient {
     }
   }
 
-  #handOff(ctx, session, stream, startedMs, initialEvents, recoveryRoutes, routeProvider = null) {
+  async #handOff(ctx, session, stream, startedMs, initialEvents, recoveryRoutes, routeProvider = null) {
     let releaseSession = null;
-    const webSession = new TendrilWebSession(
-      SESSION_TOKEN,
-      session,
-      stream,
-      this.#roster,
-      startedMs,
-      {
-        withRoster: (fn, options) => this.#withRoster(fn, options),
-        lockClient: (persistErr) => this.#lockClient(persistErr),
-        snapshotRoster: () => this.#snapshotRosterBytes(),
-        rosterChangedSince: (prev) => this.#rosterChangedSince(prev),
-        peerId: ctx.peer,
-        routePolicy: ctx.policy,
-        recoveryRoutes: recoveryRoutes ?? null,
-        routeProvider,
-        grantJson: ctx.grantJson ?? null,
-        idleTimeoutMs: ctx.idleTimeoutMs ?? null,
-        dialUpgradeSession: async (newStream, deadlineMs, expectedPeerDeviceId) => {
-          this.#ensureOpen();
-          const upgradeCtx = {
-            ...ctx,
-            crlSeq: null,
-            recoveryUri: null,
-            grantJson: webSession._currentGrantJson(),
-            webrtcUpgrade: false,
-          };
-          const newSession = await this.#withRoster(
-            () => this.#newSession(upgradeCtx, this.#roster, null, null, null),
-            { readOnly: true }
-          );
-          let committed = false;
-          try {
-            const newStartedMs = performance.now();
-            const newInitialEvents = await this.#driveHandshake(
-              upgradeCtx,
-              newSession,
-              newStream,
-              this.#roster,
-              deadlineMs,
-              newStartedMs,
-              true,
-              null
+    let webSession = null;
+    try {
+      webSession = new TendrilWebSession(
+        SESSION_TOKEN,
+        session,
+        stream,
+        this.#roster,
+        startedMs,
+        {
+          withRoster: (fn, options) => this.#withRoster(fn, options),
+          lockClient: (persistErr) => this.#lockClient(persistErr),
+          snapshotRoster: () => this.#snapshotRosterBytes(),
+          rosterChangedSince: (prev) => this.#rosterChangedSince(prev),
+          peerId: ctx.peer,
+          routePolicy: ctx.policy,
+          recoveryRoutes: recoveryRoutes ?? null,
+          routeProvider,
+          grantJson: ctx.grantJson ?? null,
+          idleTimeoutMs: ctx.idleTimeoutMs ?? null,
+          dialUpgradeSession: async (newStream, deadlineMs, expectedPeerDeviceId) => {
+            this.#ensureOpen();
+            const upgradeCtx = {
+              ...ctx,
+              crlSeq: null,
+              recoveryUri: null,
+              grantJson: webSession._currentGrantJson(),
+              webrtcUpgrade: false,
+            };
+            const newSession = await this.#withRoster(
+              () => this.#newSession(upgradeCtx, this.#roster, null, null, null),
+              { readOnly: true }
             );
-            await this.#withRoster(
-              async (tx) => {
-                const prev = this.#snapshotRosterBytes();
-                let checkErr = null;
-                try {
-                  this.#checkWinner(upgradeCtx, newSession, true);
-                  const newPeerDevId =
-                    typeof newSession.peer_device_id === "function"
-                      ? (newSession.peer_device_id() ?? null)
-                      : null;
-                  if (
-                    typeof expectedPeerDeviceId !== "string" ||
-                    expectedPeerDeviceId.length === 0 ||
-                    typeof newPeerDevId !== "string" ||
-                    newPeerDevId.length === 0 ||
-                    newPeerDevId !== expectedPeerDeviceId
-                  ) {
-                    throw codedError(
-                      "host_key_unverified",
-                      "upgraded WebRTC peer device identity mismatch"
-                    );
-                  }
-                } catch (err) {
-                  checkErr = err;
-                }
-                if (this.#rosterChangedSince(prev)) {
+            let committed = false;
+            try {
+              const newStartedMs = performance.now();
+              const newInitialEvents = await this.#driveHandshake(
+                upgradeCtx,
+                newSession,
+                newStream,
+                this.#roster,
+                deadlineMs,
+                newStartedMs,
+                true,
+                null
+              );
+              await this.#withRoster(
+                async (tx) => {
+                  const prev = this.#snapshotRosterBytes();
+                  let checkErr = null;
                   try {
-                    await tx.persist({ rollback: false });
-                  } catch (persistErr) {
-                    this.#lockClient(persistErr);
-                    prev?.fill(0);
-                    throw codedError(
-                      checkErr?.code,
-                      checkErr
-                        ? `${errorText(checkErr)}; failed to persist roster update: ${errorText(persistErr)}`
-                        : `failed to persist roster update: ${errorText(persistErr)}`,
-                      { cause: persistErr }
-                    );
+                    this.#checkWinner(upgradeCtx, newSession, true);
+                    const newPeerDevId =
+                      typeof newSession.peer_device_id === "function"
+                        ? (newSession.peer_device_id() ?? null)
+                        : null;
+                    if (
+                      typeof expectedPeerDeviceId !== "string" ||
+                      expectedPeerDeviceId.length === 0 ||
+                      typeof newPeerDevId !== "string" ||
+                      newPeerDevId.length === 0 ||
+                      newPeerDevId !== expectedPeerDeviceId
+                    ) {
+                      throw codedError(
+                        "host_key_unverified",
+                        "upgraded WebRTC peer device identity mismatch"
+                      );
+                    }
+                  } catch (err) {
+                    checkErr = err;
                   }
-                }
-                prev?.fill(0);
-                if (checkErr) {
-                  throw checkErr;
-                }
-              },
-              { snapshot: false }
-            );
-            committed = true;
-            return { newSession, newStartedMs, newInitialEvents };
-          } finally {
-            if (!committed) {
-              newSession.free();
+                  if (this.#rosterChangedSince(prev)) {
+                    try {
+                      await tx.persist({ rollback: false });
+                    } catch (persistErr) {
+                      this.#lockClient(persistErr);
+                      prev?.fill(0);
+                      throw codedError(
+                        checkErr?.code,
+                        checkErr
+                          ? `${errorText(checkErr)}; failed to persist roster update: ${errorText(persistErr)}`
+                          : `failed to persist roster update: ${errorText(persistErr)}`,
+                        { cause: persistErr }
+                      );
+                    }
+                  }
+                  prev?.fill(0);
+                  if (checkErr) {
+                    throw checkErr;
+                  }
+                },
+                { snapshot: false }
+              );
+              committed = true;
+              return { newSession, newStartedMs, newInitialEvents };
+            } finally {
+              if (!committed) {
+                newSession.free();
+              }
             }
+          },
+        },
+        [],
+        () => {
+          if (releaseSession) {
+            releaseSession();
+            releaseSession = null;
           }
         },
-      },
-      initialEvents,
-      () => {
-        if (releaseSession) {
-          releaseSession();
-          releaseSession = null;
-        }
-      },
-      ctx.wire === 2,
-      this.#groupHook()
-    );
-    releaseSession = this.#attachSession(webSession);
-    return webSession;
+        ctx.wire === 2,
+        this.#groupHook(this.#nextGroupV2SessionId++)
+      );
+      releaseSession = this.#attachSession(webSession);
+      await webSession._applyInitialEvents(initialEvents);
+      return webSession;
+    } catch (err) {
+      if (webSession) {
+        await webSession.close().catch(() => {});
+      } else {
+        try {
+          session.free();
+        } catch {}
+        try {
+          await stream.close();
+        } catch {}
+      }
+      throw err;
+    }
   }
 
   async #connectExplicit(ctx, t) {
@@ -3132,7 +3423,8 @@ export class TendrilWebClient {
         });
       }
       this.#ensureUnlocked();
-      const webSession = this.#handOff(
+      handedOff = true;
+      const webSession = await this.#handOff(
         ctx,
         session,
         stream,
@@ -3141,7 +3433,6 @@ export class TendrilWebClient {
         recoveryRoutes,
         explicitProvider
       );
-      handedOff = true;
       if (
         ctx.autoUpgradeWebRtc &&
         explicitProvider !== "p2p" &&
@@ -3557,7 +3848,7 @@ export class TendrilWebClient {
       if (winner.cand.hint) {
         this.#lkgRoutes.set(peer, winner.cand.hint);
       }
-      const webSession = this.#handOff(
+      const webSession = await this.#handOff(
         ctx,
         winner.session,
         winner.stream,
@@ -3852,6 +4143,9 @@ export class TendrilWebClient {
     for (const group of [...this.#openGroups]) {
       group.close();
     }
+    for (const observer of [...this.#openGroupV2Observers]) {
+      observer.close();
+    }
     for (const sess of [...this.#activeSessions]) {
       sess._abortFromClientFree();
     }
@@ -4073,27 +4367,61 @@ export class TendrilWebSession {
     }
   }
 
-  async #applyGroupEvents(events) {
-    if (!this.#groupHook || !events.some((ev) => ev.event === "group_rendezvous_unverified")) {
+  async _applyInitialEvents(events) {
+    if (!Array.isArray(events) || events.length === 0) {
       return;
     }
-    let result;
-    try {
-      result = await this.#groupHook.applyRendezvous(this.#session);
-    } catch (err) {
-      this.#failPersistAndClose(err);
-      throw new Error(`failed to persist group update: ${err.message || err}`, { cause: err });
+    const v2Events = events.filter(
+      (ev) =>
+        ev?.event === "group_v2_bundle_unverified" ||
+        ev?.event === "group_v2_edge_bootstrap_unverified"
+    );
+    if (v2Events.length > 0) {
+      await this.#applyGroupEvents(v2Events);
     }
-    for (const ev of events) {
-      if (ev.event !== "group_rendezvous_unverified") {
-        continue;
+    this.#queue.push(...events);
+  }
+
+  async #applyGroupEvents(events) {
+    if (!this.#groupHook) {
+      return;
+    }
+    if (events.some((ev) => ev.event === "group_rendezvous_unverified")) {
+      let result;
+      try {
+        result = await this.#groupHook.applyRendezvous(this.#session);
+      } catch (err) {
+        this.#failPersistAndClose(err);
+        throw new Error(`failed to persist group update: ${err.message || err}`, { cause: err });
       }
-      const match = (r) => r.group_id === ev.group_id && r.seq === ev.seq;
-      const rejected = result.rejected.find(match);
-      ev.applied = !rejected && result.applied.some(match);
-      if (rejected) {
-        ev.error = rejected.error;
+      for (const ev of events) {
+        if (ev.event !== "group_rendezvous_unverified") {
+          continue;
+        }
+        const match = (r) => r.group_id === ev.group_id && r.seq === ev.seq;
+        const rejected = result.rejected.find(match);
+        ev.applied = !rejected && result.applied.some(match);
+        if (rejected) {
+          ev.error = rejected.error;
+        }
       }
+    }
+    const bundleEvents = events.filter((ev) => ev.event === "group_v2_bundle_unverified");
+    const edgeEvents = events.filter((ev) => ev.event === "group_v2_edge_bootstrap_unverified");
+    if (
+      (bundleEvents.length > 0 || edgeEvents.length > 0) &&
+      typeof this.#groupHook.applyV2Frames === "function"
+    ) {
+      let result;
+      try {
+        result = await this.#groupHook.applyV2Frames(this.#session);
+      } catch (err) {
+        this.#failPersistAndClose(err);
+        throw new Error(`failed to persist group v2 update: ${err.message || err}`, {
+          cause: err,
+        });
+      }
+      matchGroupV2FrameOutcomes(bundleEvents, edgeEvents, result);
     }
   }
 
@@ -4481,12 +4809,6 @@ export class TendrilWebSession {
         this.#stream = newStream;
         this.#startedMs = handoff.newStartedMs;
         this.#routeProvider = "p2p";
-        const filteredEvents = (handoff.newInitialEvents ?? []).filter(
-          (ev) => ev?.event !== "established"
-        );
-        if (filteredEvents.length > 0) {
-          this.#queue.push(...filteredEvents);
-        }
         this.route = { hint: null, endpoint: "webrtc://tendril/v1", provider: "p2p" };
         cutoverDone = true;
         try {
@@ -4497,6 +4819,12 @@ export class TendrilWebSession {
             await sendProtocolBytes(oldStream, closeOut);
           }
         } catch {}
+        const filteredEvents = (handoff.newInitialEvents ?? []).filter(
+          (ev) => ev?.event !== "established"
+        );
+        if (filteredEvents.length > 0) {
+          await this._applyInitialEvents(filteredEvents);
+        }
       });
       return { upgraded: true, route: this.route };
     } finally {
@@ -4756,6 +5084,7 @@ export class TendrilWebSession {
           this.#freed = true;
           this.#session.free();
         }
+        this.#groupHook?.dropPendingCatchups?.();
         if (typeof this.#onRelease === "function") {
           const rel = this.#onRelease;
           this.#onRelease = null;
