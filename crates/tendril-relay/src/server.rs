@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -63,12 +63,12 @@ fn current_unix_secs() -> u64 {
         .as_secs()
 }
 
-static RELAY_RING_INIT: Once = Once::new();
-
-fn ensure_rustls_ring_provider() {
-    RELAY_RING_INIT.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
+fn ring_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    // rustls >=0.23.48 deprecates ring::default_provider() for lacking PQ KX;
+    // Tendril negotiates hybrid ML-KEM-768 inside Noise and uses ring across
+    // mobile, container, and WASM targets without aws-lc-sys.
+    #[allow(deprecated)]
+    Arc::new(rustls::crypto::ring::default_provider())
 }
 
 /// IPv4 or IPv6 CIDR matcher used to configure trusted reverse proxies.
@@ -1290,7 +1290,6 @@ impl RelayServer {
                 ));
             }
             (Some(cert_path), Some(key_path)) => {
-                ensure_rustls_ring_provider();
                 let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
                     .map_err(|e| {
                         RelayError::Tls(format!("read cert '{}': {e}", cert_path.display()))
@@ -1310,10 +1309,15 @@ impl RelayServer {
                 let key = PrivateKeyDer::from_pem_slice(&key_bytes).map_err(|e| {
                     RelayError::Tls(format!("parse private key '{}': {e}", key_path.display()))
                 })?;
-                let server_cfg = rustls::ServerConfig::builder()
-                    .with_no_client_auth()
-                    .with_single_cert(certs, key)
-                    .map_err(|e| RelayError::Tls(format!("invalid TLS cert/key pair: {e}")))?;
+                let server_cfg =
+                    rustls::ServerConfig::builder_with_provider(ring_crypto_provider())
+                        .with_safe_default_protocol_versions()
+                        .map_err(|e| {
+                            RelayError::Tls(format!("configure TLS protocol versions: {e}"))
+                        })?
+                        .with_no_client_auth()
+                        .with_single_cert(certs, key)
+                        .map_err(|e| RelayError::Tls(format!("invalid TLS cert/key pair: {e}")))?;
                 Some(TlsAcceptor::from(Arc::new(server_cfg)))
             }
         };

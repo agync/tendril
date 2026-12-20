@@ -20,6 +20,11 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::{Connector, connect_async_tls_with_config, connect_async_with_config};
 
+fn test_ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    #[allow(deprecated)]
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 fn generate_ephemeral_cert(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let ca_cnf = dir.join("ca.cnf");
     let ca_key = dir.join("ca.key");
@@ -111,7 +116,6 @@ fn generate_ephemeral_cert(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
 
 #[tokio::test]
 async fn sec15_native_rustls_wss_listener_and_config_validation() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let tmp = TempDir::new().expect("tempdir");
     let (ca_cert_path, cert_path, key_path) = generate_ephemeral_cert(tmp.path());
 
@@ -145,7 +149,9 @@ async fn sec15_native_rustls_wss_listener_and_config_validation() {
             .add(cert.expect("parse ca cert"))
             .expect("add ca cert");
     }
-    let client_cfg = rustls::ClientConfig::builder()
+    let client_cfg = rustls::ClientConfig::builder_with_provider(test_ring_provider())
+        .with_safe_default_protocol_versions()
+        .expect("tls versions")
         .with_root_certificates(roots)
         .with_no_client_auth();
 
@@ -1802,7 +1808,6 @@ async fn sec16_pre_upgrade_trusted_proxy_stall_is_bounded() {
 async fn sec18_tls_key_rejects_symlink_and_world_readable() {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let tmp = TempDir::new().expect("tempdir");
     let (_ca_cert_path, cert_path, key_path) = generate_ephemeral_cert(tmp.path());
 
@@ -2333,7 +2338,6 @@ async fn paas_healthz_probe_serves_http_and_rejects_ws_upgrade_over_plain_and_tl
         String::from_utf8(buf).expect("valid utf8 http response")
     }
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let server = RelayServer::bind(RelayConfig::default())
         .await
         .expect("bind plain relay");
@@ -2443,7 +2447,9 @@ async fn paas_healthz_probe_serves_http_and_rejects_ws_upgrade_over_plain_and_tl
             .expect("add ca cert");
     }
     let tls_cfg = Arc::new(
-        rustls::ClientConfig::builder()
+        rustls::ClientConfig::builder_with_provider(test_ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("tls versions")
             .with_root_certificates(roots)
             .with_no_client_auth(),
     );

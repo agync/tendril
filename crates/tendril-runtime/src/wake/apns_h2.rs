@@ -31,7 +31,7 @@ use super::{
     validate_wake_endpoint_url, wake_epoch_start_secs,
 };
 use crate::error::RuntimeError;
-use crate::providers::{ensure_rustls_ring_provider, is_loopback_host};
+use crate::providers::{is_loopback_host, rustls_ring_provider};
 use crate::redact::redact_text;
 
 /// Provider JWT refresh interval in seconds (45 minutes; Apple APNs tokens expire at 60 min).
@@ -364,8 +364,12 @@ fn build_tls_connector(
     root_certs: &rustls::RootCertStore,
     auth: &ApnsH2AuthRuntime,
 ) -> Result<TlsConnector, RuntimeError> {
-    ensure_rustls_ring_provider();
-    let builder = rustls::ClientConfig::builder().with_root_certificates(root_certs.clone());
+    let builder = rustls::ClientConfig::builder_with_provider(rustls_ring_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|err| {
+            RuntimeError::Protocol(format!("invalid TLS protocol configuration: {err}"))
+        })?
+        .with_root_certificates(root_certs.clone());
     let mut tls_config = match auth {
         ApnsH2AuthRuntime::ClientCert { cert_pem, key_pem } => {
             let certs: Vec<CertificateDer<'static>> =
