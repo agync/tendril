@@ -10242,7 +10242,8 @@ mod route_state_tests {
             }
         }
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         ca_params.key_usages = vec![
@@ -10262,7 +10263,9 @@ mod route_state_tests {
 
         let mut root_store = RootCertStore::empty();
         root_store.add(ca_cert.der().clone()).unwrap();
-        let mut server_cfg = rustls::ServerConfig::builder()
+        let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(
                 vec![srv_cert.der().clone()],

@@ -33,6 +33,11 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify};
 use tokio_rustls::TlsAcceptor;
 
+fn test_ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    #[allow(deprecated)]
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 fn b64_std_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
@@ -179,12 +184,16 @@ impl Drop for MockApnsH2Server {
 
 impl MockApnsH2Server {
     async fn start(pki: &EphemeralPki, require_client_auth: bool) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let builder = rustls::ServerConfig::builder();
+        let builder = rustls::ServerConfig::builder_with_provider(test_ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("tls versions");
         let builder = if require_client_auth {
-            let verifier = WebPkiClientVerifier::builder(Arc::new(pki.root_store.clone()))
-                .build()
-                .expect("client verifier");
+            let verifier = WebPkiClientVerifier::builder_with_provider(
+                Arc::new(pki.root_store.clone()),
+                test_ring_provider(),
+            )
+            .build()
+            .expect("client verifier");
             builder.with_client_cert_verifier(verifier)
         } else {
             builder.with_no_client_auth()
@@ -581,7 +590,9 @@ async fn http_wake_provider_empty_roots_fails_https_while_valid_roots_succeed_an
     let addr = listener.local_addr().unwrap();
 
     let server_cfg = Arc::new(
-        rustls::ServerConfig::builder()
+        rustls::ServerConfig::builder_with_provider(test_ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("tls versions")
             .with_no_client_auth()
             .with_single_cert(
                 vec![pki.server_cert_der.clone()],
@@ -986,7 +997,9 @@ async fn apns_h2_rejects_arbitrary_hosts_without_opt_in_target_token_conflict_an
     let no_alpn_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let no_alpn_addr = no_alpn_listener.local_addr().unwrap();
     let no_alpn_cfg = Arc::new(
-        rustls::ServerConfig::builder()
+        rustls::ServerConfig::builder_with_provider(test_ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("tls versions")
             .with_no_client_auth()
             .with_single_cert(
                 vec![pki.server_cert_der.clone()],
@@ -1113,8 +1126,9 @@ async fn wake_coalescer_debug_redacts_targets_and_tokens() {
 #[tokio::test]
 async fn apns_h2_pooled_conn_drop_aborts_task_and_closes_peer() {
     let pki = generate_test_pki();
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut server_cfg = rustls::ServerConfig::builder()
+    let mut server_cfg = rustls::ServerConfig::builder_with_provider(test_ring_provider())
+        .with_safe_default_protocol_versions()
+        .expect("tls versions")
         .with_no_client_auth()
         .with_single_cert(
             vec![pki.server_cert_der.clone()],

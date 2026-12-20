@@ -178,9 +178,21 @@ pub async fn dial_endpoint_with_auth(
 
 static RUSTLS_RING_INIT: Once = Once::new();
 
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    // rustls >=0.23.48 deprecates ring::default_provider() for lacking PQ KX;
+    // Tendril negotiates hybrid ML-KEM-768 inside Noise and uses ring across
+    // mobile, container, and WASM targets without aws-lc-sys.
+    #[allow(deprecated)]
+    rustls::crypto::ring::default_provider()
+}
+
+pub(crate) fn rustls_ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(ring_provider())
+}
+
 pub(crate) fn ensure_rustls_ring_provider() {
     RUSTLS_RING_INIT.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = ring_provider().install_default();
     });
 }
 

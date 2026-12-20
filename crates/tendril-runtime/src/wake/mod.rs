@@ -35,7 +35,7 @@ use crate::providers::egress::{
     AddrPolicy, DestClass, HostResolver, SkipReason, SystemResolver, classify_destination,
     resolve_checked, scoped_addr_policy,
 };
-use crate::providers::{ensure_rustls_ring_provider, is_loopback_host};
+use crate::providers::{is_loopback_host, rustls_ring_provider};
 use crate::redact::redact_url_str;
 use crate::v2_driver::WakeDialOptions;
 
@@ -973,6 +973,16 @@ impl Default for HttpWakeProvider {
     }
 }
 
+fn build_wake_tls_config(root_certs: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
+    Arc::new(
+        rustls::ClientConfig::builder_with_provider(rustls_ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("ring provider supports safe default TLS versions")
+            .with_root_certificates(root_certs)
+            .with_no_client_auth(),
+    )
+}
+
 impl HttpWakeProvider {
     /// Creates an [`HttpWakeProvider`] with default timeout (`3s`), coalescing (`5s`),
     /// and Mozilla/WebPKI root certificates (`webpki-roots`) for HTTPS endpoints.
@@ -988,16 +998,12 @@ impl HttpWakeProvider {
     }
 
     fn with_roots(root_certs: rustls::RootCertStore) -> Self {
-        ensure_rustls_ring_provider();
         let root_cert_count = root_certs.len();
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_certs)
-            .with_no_client_auth();
         Self {
             timeout: DEFAULT_WAKE_TIMEOUT,
             coalescer: WakeCoalescer::default(),
             root_cert_count,
-            tls_config: Arc::new(tls_config),
+            tls_config: build_wake_tls_config(root_certs),
         }
     }
 
@@ -1025,12 +1031,8 @@ impl HttpWakeProvider {
     /// Configures the TLS root certificate store for `https://` wake endpoints.
     #[must_use]
     pub fn with_root_certs(mut self, root_certs: rustls::RootCertStore) -> Self {
-        ensure_rustls_ring_provider();
         self.root_cert_count = root_certs.len();
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_certs)
-            .with_no_client_auth();
-        self.tls_config = Arc::new(tls_config);
+        self.tls_config = build_wake_tls_config(root_certs);
         self
     }
 

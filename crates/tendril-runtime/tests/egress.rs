@@ -576,14 +576,14 @@ impl rustls::server::ResolvesServerCert for SniSpy {
 /// Feeds each connection to a rustls server until its ClientHello is parsed; foreign plaintext
 /// probes fail the TLS parse and record nothing.
 async fn capture_sni(listener: TcpListener, spy: Arc<SniSpy>) {
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = Arc::new(
-        rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("versions")
-        .with_no_client_auth()
-        .with_cert_resolver(spy),
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_no_client_auth()
+            .with_cert_resolver(spy),
     );
     loop {
         let Ok((mut sock, _)) = listener.accept().await else {
