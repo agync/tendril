@@ -46,7 +46,7 @@
       <a href="/docs/">Docs</a>
       <a class="nav-mid" href="https://github.com/agync/tendril">GitHub</a>
     </nav>
-    <span class="tag">v0.3</span>
+    <span class="tag">v0.5</span>
     <button class="theme-toggle" type="button" aria-label="Switch colour theme" data-theme-toggle>
       <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M8 1.75a6.25 6.25 0 0 1 0 12.5z" fill="currentColor"/></svg>
     </button>
@@ -329,7 +329,7 @@
     <div>
       <dt>A group chat with many members</dt>
       <dd class="alt-use">MLS, Messaging Layer Security</dd>
-      <dd class="alt-why">Tendril links are between two devices. A <a href="/how-it-works#groups">group</a> links at most 32, each pair with its own session, and group encryption is out of scope for v1.</dd>
+      <dd class="alt-why">Tendril links are pairwise, each pair with its own session, and group encryption (a shared room key or ratchet) is out of scope. <a href="/how-it-works#groups">Groups</a> scale to 32 devices in v1, or 256 inline members plus quorum-signed edge grants in v2, built for device and controller fleets rather than large group chats.</dd>
     </div>
     <div>
       <dt>Hiding who talks to whom</dt>
