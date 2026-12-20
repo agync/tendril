@@ -179,3 +179,11 @@ make bindings/check     # Run Go, Python, Node, Web WASM, and Kotlin JNI suites
 - **Mobile (`bindings/swift` and `bindings/kotlin`):**
   - Expose `serveP2pV2` (`tendril_endpoint_serve_p2p_v2` via `TendrilNative.endpointServeP2pV2` in Kotlin/JNI and C ABI in Swift) and `ephemeral` options in `configureP2p(portMapping:bindAddrs:ephemeral:)` / `configureP2p(portMapping, bindAddrs, ephemeral)`.
   - Split `p2p_port_mapping` defaults set `false` on mobile (`ios`/`android`) listeners and on all dialers across platforms, avoiding unsolicited router UPnP/NAT-PMP probes.
+
+## Groups v2 browser observer
+
+Browser WASM supports `groups-v2` (`spec/groups-v2.md`, [ADR 0007](../adr/0007-groups-v2-quorum.md)) strictly in `observer` mode. Non-observer modes (`root`, `mesh`, `spoke`, `operator`), outbound group send/broadcast, manifest signing, listening, and admin APIs are absent or fail closed with `GroupModeDenied`.
+
+- **`WasmGroupBook` (`crates/tendril-wasm/src/group/v2.rs`):** Exports `group_v2_ids_json`, `register_pinned_genesis_v2`, `ingest_manifest_v2`, `ingest_epoch_batch_v2`, `drop_pending_epoch_catchups_v2`, `ingest_crl_v2`, `ingest_local_grant_v2`, `group_v2_info_json`, `check_local_observer_v2`, `verified_member_pins_v2_json`, `authorize_peer_v2`, `authorize_inbound_v2`, and `forget_group_v2`. Installing `0x0B` rendezvous secrets on a stored v2 group fails closed with `GroupModeDenied` (`browser WASM observer cannot install 0x0B group secrets`).
+- **`TendrilWebGroupV2Observer` (`bindings/web/src/group.js`):** Obtained from `TendrilWebClient.openGroupV2Observer()`, exposing `groupId`, `isClosed`, `info`, `verifiedMemberPins`, `authorizePeer`, `attach`, `detach`, `handleSessionEvent`, `on`, `pollEvent`, and `close`. Inbound delivery operates over app-supplied WebSocket sessions without outbound send or listener APIs.
+- **Session opt-in:** Ordinary `TendrilWebClient` sessions leave `groupV2OptIn` defaulted to `false`, omitting `SessionHello.group_v2` so frozen v1 peers using `deny_unknown_fields` stay compatible.
