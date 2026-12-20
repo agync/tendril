@@ -4133,6 +4133,17 @@ impl ConcurrentV2Session {
         self.provider_id
     }
 
+    /// Returns the active [`PaddingPolicy`] governing this session.
+    #[must_use]
+    pub fn padding_policy(&self) -> PaddingPolicy {
+        self.core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sealed
+            .padding()
+            .clone()
+    }
+
     /// Returns the path-upgrade capabilities negotiated with the peer.
     #[must_use]
     pub fn negotiated_upgrade_caps(&self) -> &[String] {
