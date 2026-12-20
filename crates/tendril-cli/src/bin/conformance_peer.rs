@@ -1,5 +1,6 @@
 //! Line-delimited JSON stdin/stdout conformance peer driving `tendril-runtime`.
 
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -12,6 +13,13 @@ use tendril_core::crypto::{
     b64url_decode_array, b64url_encode, random_bytes,
 };
 use tendril_core::grants::{Grant, canonical_json};
+use tendril_core::group_v2::{
+    EpochBatch, EpochBatchOutcome, EvictedSquatV2, GrantReplacementAction, GroupManifestV2,
+    GroupManifestV2Unsigned, GroupV2IngestOutcome, GroupV2IngestStatus, QuorumGrant,
+    QuorumGrantUnsigned, QuorumRevocationList, QuorumRevocationListUnsigned, QuorumSignature,
+    assemble_quorum_crl, assemble_quorum_grant, assemble_quorum_manifest,
+    group_id_from_genesis_hash, sign_quorum_crl, sign_quorum_grant,
+};
 use tendril_core::identity::{EndpointIdentity, SigningKeyPin};
 use tendril_core::pairing::{
     EnrollmentPolicy, PairAction, PairOutcome, PairingCodeKind, PairingConfig, PairingInitiator,
@@ -25,14 +33,18 @@ use tendril_core::wire::{FLAG_PAKE_PAIR, Intent, Preamble, WIRE_VERSION, WIRE_VE
 use tendril_core::{PREAMBLE_LEN, UPGRADE_CAP_WEBRTC_V1};
 use tendril_runtime::{
     ApnsPushMode, BrokerDialer, BrokerListener, BrokerServerConfig, DEFAULT_PRE_AUTH_TIMEOUT,
-    DEFAULT_WRITE_TIMEOUT, DirectDialer, DirectListener, LocalDialer, MAX_OUTER_FRAME_LEN,
-    OverlayDialer, P2pDialer, P2pOptions, P2pRelayAuth, P2pRelayMode, P2pV2Listener, PathDialer,
-    PathListener, PathStream, PrefixedPathStream, RelayClientAuth, RelayDialer, RelayListener,
-    RelayV2Dialer, RelayV2Listener, RelayV2ListenerConfig, SessionDriver, SessionEvent, StateStore,
+    DEFAULT_WRITE_TIMEOUT, DirectDialer, DirectListener, GroupPoolConfig, GroupPoolV2,
+    GroupV2Event, GroupV2GrantSender, LocalDialer, MAX_OUTER_FRAME_LEN, OverlayDialer, P2pDialer,
+    P2pOptions, P2pRelayAuth, P2pRelayMode, P2pV2Listener, PathDialer, PathListener, PathStream,
+    PrefixedPathStream, RelayClientAuth, RelayDialer, RelayListener, RelayV2Dialer,
+    RelayV2Listener, RelayV2ListenerConfig, SessionDriver, SessionEvent, StateStore,
     V2ResponderState, V2SessionDriver, WakeAdapterKind, WakeConfigSpec, WakeTransportSettings,
     WebRtcUpgradeEndpoint, WebRtcUpgradeHandle, WtDialer, WtListener, active_v2_mailbox_secrets,
     build_wake_provider, drive_pair_responder_with_policy, drive_v2_pake_pair_initiator,
-    drive_v2_pake_pair_responder, lookup_v2_mailbox_secret_for_pair,
+    drive_v2_pake_pair_responder, group_v2_ingest_crl, group_v2_ingest_epoch_batch,
+    group_v2_ingest_local_grant, group_v2_ingest_manifest, group_v2_init_single,
+    group_v2_prepare_and_sign_manifest, group_v2_register_pinned_genesis,
+    group_v2_validate_proposal, lookup_v2_mailbox_secret_for_pair,
     lookup_v2_mailbox_secret_for_target, pairing_path_kind_for_stream, parse_p2p_relay_mode,
     parse_p2p_relay_modes, peek_exact, pinned_pairing_floor, probe_p2p_v2_endpoint,
     wake_and_connect_v2_session,
@@ -306,6 +318,23 @@ fn parse_signing_pin(encoded: &str) -> Result<SigningKeyPin, String> {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum ListenDirectArg {
+    Bool(bool),
+    Addr(SocketAddr),
+}
+
+impl ListenDirectArg {
+    fn resolve(self) -> Option<SocketAddr> {
+        match self {
+            Self::Bool(true) => Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            Self::Bool(false) => None,
+            Self::Addr(addr) => Some(addr),
+        }
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum PeerCmd {
     Init {
@@ -438,6 +467,106 @@ enum PeerCmd {
         code: Option<u16>,
         reason: Option<String>,
     },
+    GroupV2InitSingle {
+        name: String,
+        min_wire_version: Option<u8>,
+        #[serde(default)]
+        endpoints: Vec<String>,
+        ttl_secs: Option<u64>,
+    },
+    GroupV2PinGenesis {
+        genesis_hash_b64: String,
+        checkpoint_epoch: Option<u64>,
+        checkpoint_hash_b64: Option<String>,
+    },
+    GroupV2ValidateProposal {
+        proposal: Box<GroupManifestV2Unsigned>,
+        #[serde(default)]
+        pre_signed_shares: Vec<QuorumSignature>,
+    },
+    GroupV2PrepareSignManifest {
+        proposal: Box<GroupManifestV2Unsigned>,
+        #[serde(default)]
+        pre_signed_shares: Vec<QuorumSignature>,
+    },
+    GroupV2AssembleManifest {
+        proposal: Box<GroupManifestV2Unsigned>,
+        shares: Vec<QuorumSignature>,
+    },
+    GroupV2IngestManifest {
+        manifest: Box<GroupManifestV2>,
+        bound_group_id: Option<String>,
+        paired_sender_device_id: Option<String>,
+    },
+    GroupV2IngestEpochBatch {
+        batch: Box<EpochBatch>,
+        bound_group_id: Option<String>,
+        paired_sender_device_id: Option<String>,
+    },
+    GroupV2SignGrant {
+        proposal: QuorumGrantUnsigned,
+    },
+    GroupV2AssembleGrant {
+        proposal: QuorumGrantUnsigned,
+        shares: Vec<QuorumSignature>,
+    },
+    GroupV2IngestLocalGrant {
+        grant: QuorumGrant,
+        sender_device_id: String,
+        #[serde(default)]
+        bound_mesh: bool,
+        #[serde(default)]
+        unbound_paired: bool,
+    },
+    GroupV2SignCrl {
+        proposal: QuorumRevocationListUnsigned,
+    },
+    GroupV2AssembleCrl {
+        proposal: QuorumRevocationListUnsigned,
+        shares: Vec<QuorumSignature>,
+    },
+    GroupV2IngestCrl {
+        crl: QuorumRevocationList,
+    },
+    GroupV2OpenPool {
+        group_id: String,
+        #[serde(default)]
+        mesh_routes_edges: bool,
+        #[serde(default)]
+        relay_listen: bool,
+        listen_direct: Option<ListenDirectArg>,
+    },
+    GroupV2Send {
+        group_id: String,
+        peer_device_id: String,
+        cap: Option<String>,
+        data_utf8: Option<String>,
+        data_b64: Option<String>,
+    },
+    GroupV2Broadcast {
+        group_id: String,
+        cap: Option<String>,
+        data_utf8: Option<String>,
+        data_b64: Option<String>,
+    },
+    GroupV2Sync {
+        group_id: String,
+    },
+    GroupV2PushGrant {
+        group_id: String,
+        peer_device_id: String,
+        grant: QuorumGrant,
+    },
+    GroupV2PollEvent {
+        group_id: String,
+        timeout_ms: Option<u64>,
+    },
+    GroupV2Pins {
+        group_id: String,
+    },
+    GroupV2ClosePool {
+        group_id: String,
+    },
     Shutdown,
 }
 
@@ -516,6 +645,7 @@ struct PeerState {
     webrtc_rx: mpsc::Receiver<Box<dyn PathStream>>,
     listener_tasks: Vec<JoinHandle<()>>,
     session: Option<SessionBackend>,
+    v2_pools: HashMap<String, GroupPoolV2>,
 }
 
 impl PeerState {
@@ -537,6 +667,7 @@ impl PeerState {
             webrtc_rx,
             listener_tasks: Vec::new(),
             session: None,
+            v2_pools: HashMap::new(),
         }
     }
 
@@ -582,10 +713,17 @@ impl PeerState {
             handle.abort();
         }
     }
+
+    fn close_v2_pools(&mut self) {
+        for (_, pool) in self.v2_pools.drain() {
+            pool.close();
+        }
+    }
 }
 
 impl Drop for PeerState {
     fn drop(&mut self) {
+        self.close_v2_pools();
         self.shutdown_listeners();
     }
 }
@@ -801,6 +939,107 @@ fn ok_json<T: Serialize>(v: T) -> serde_json::Value {
 
 fn err_json(msg: impl Into<String>) -> serde_json::Value {
     serde_json::json!({ "ok": false, "error": msg.into() })
+}
+
+fn require_store_and_identity(
+    state: &PeerState,
+) -> Result<(&StateStore, &EndpointIdentity), String> {
+    let id = state
+        .identity
+        .as_ref()
+        .ok_or_else(|| "init required before group_v2 command".to_owned())?;
+    let store = state
+        .store
+        .as_ref()
+        .ok_or_else(|| "state_dir required in init for group_v2 commands".to_owned())?;
+    Ok((store, id))
+}
+
+fn decode_data_payload(
+    data_utf8: Option<String>,
+    data_b64: Option<String>,
+) -> Result<Vec<u8>, String> {
+    match (data_utf8, data_b64) {
+        (Some(s), None) => Ok(s.into_bytes()),
+        (None, Some(b)) => b64url_decode(&b).map_err(|e| e.to_string()),
+        (Some(_), Some(_)) => Err("data_utf8 and data_b64 are mutually exclusive".to_owned()),
+        (None, None) => Err("either data_utf8 or data_b64 is required".to_owned()),
+    }
+}
+
+fn v2_status_str(status: GroupV2IngestStatus) -> &'static str {
+    match status {
+        GroupV2IngestStatus::Created => "created",
+        GroupV2IngestStatus::Updated => "updated",
+        GroupV2IngestStatus::Unchanged => "unchanged",
+    }
+}
+
+fn v2_action_str(action: GrantReplacementAction) -> &'static str {
+    match action {
+        GrantReplacementAction::Replace => "replace",
+        GrantReplacementAction::IdempotentSync => "idempotent_sync",
+    }
+}
+
+fn v2_evicted_squat_json(evicted: Option<&EvictedSquatV2>) -> serde_json::Value {
+    match evicted {
+        None => serde_json::Value::Null,
+        Some(EvictedSquatV2::V1 { group_id }) => serde_json::json!({
+            "kind": "v1",
+            "group_id": group_id,
+        }),
+        Some(EvictedSquatV2::V2 {
+            group_id,
+            genesis_hash,
+        }) => serde_json::json!({
+            "kind": "v2",
+            "group_id": group_id,
+            "genesis_hash": b64url_encode(genesis_hash),
+        }),
+    }
+}
+
+fn v2_manifest_outcome_json(outcome: &GroupV2IngestOutcome) -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "group_id": outcome.group_id,
+        "root_epoch": outcome.root_epoch,
+        "seq": outcome.seq,
+        "rv_seq": outcome.rv_seq,
+        "status": v2_status_str(outcome.status),
+        "promoted_to_hub": outcome.promoted_to_hub,
+        "newly_joined": outcome.newly_joined,
+        "newly_revoked": outcome.newly_revoked,
+        "removed": outcome.removed,
+    })
+}
+
+fn handle_group_v2_init_single(
+    state: &PeerState,
+    name: String,
+    min_wire_version: Option<u8>,
+    endpoints: Vec<String>,
+    ttl_secs: Option<u64>,
+) -> serde_json::Value {
+    let (store, identity) = match require_store_and_identity(state) {
+        Ok(pair) => pair,
+        Err(e) => return err_json(e),
+    };
+    let wire_ver = min_wire_version.unwrap_or(2);
+    let ttl = ttl_secs.unwrap_or(86_400 * 30);
+    match group_v2_init_single(store, identity, &name, wire_ver, endpoints, ttl, now_unix()) {
+        Ok(result) => serde_json::json!({
+            "ok": true,
+            "group_id": result.group_id,
+            "genesis_hash": result.manifest.genesis_hash,
+            "root_epoch": result.manifest.root_epoch,
+            "seq": result.manifest.seq,
+            "rv_seq": result.manifest.rv_seq,
+            "manifest": ok_json(result.manifest),
+        }),
+        Err(e) => err_json(e.to_string()),
+    }
 }
 
 async fn dispatch_cmd(state: &mut PeerState, cmd: PeerCmd) -> (serde_json::Value, bool) {
@@ -2264,7 +2503,593 @@ async fn dispatch_cmd(state: &mut PeerState, cmd: PeerCmd) -> (serde_json::Value
                 (serde_json::json!({ "ok": true }), false)
             }
         }
+        PeerCmd::GroupV2InitSingle {
+            name,
+            min_wire_version,
+            endpoints,
+            ttl_secs,
+        } => (
+            handle_group_v2_init_single(state, name, min_wire_version, endpoints, ttl_secs),
+            false,
+        ),
+        PeerCmd::GroupV2PinGenesis {
+            genesis_hash_b64,
+            checkpoint_epoch,
+            checkpoint_hash_b64,
+        } => {
+            let (store, _) = match require_store_and_identity(state) {
+                Ok(pair) => pair,
+                Err(e) => return (err_json(e), false),
+            };
+            if checkpoint_epoch.is_some() != checkpoint_hash_b64.is_some() {
+                return (
+                    err_json("checkpoint_epoch and checkpoint_hash_b64 must be provided together"),
+                    false,
+                );
+            }
+            let genesis_hash = match b64url_decode_array::<32>(&genesis_hash_b64) {
+                Ok(h) => h,
+                Err(e) => return (err_json(format!("invalid genesis_hash_b64: {e}")), false),
+            };
+            let checkpoint = match (checkpoint_epoch, checkpoint_hash_b64) {
+                (Some(epoch), Some(raw)) => match b64url_decode_array::<32>(&raw) {
+                    Ok(h) => Some((epoch, h)),
+                    Err(e) => {
+                        return (err_json(format!("invalid checkpoint_hash_b64: {e}")), false);
+                    }
+                },
+                (None, None) => None,
+                _ => unreachable!(),
+            };
+            match group_v2_register_pinned_genesis(store, genesis_hash, checkpoint) {
+                Ok(evicted) => (
+                    serde_json::json!({
+                        "ok": true,
+                        "group_id": group_id_from_genesis_hash(&genesis_hash),
+                        "genesis_hash": b64url_encode(&genesis_hash),
+                        "checkpoint_epoch": checkpoint_epoch,
+                        "evicted_squat": v2_evicted_squat_json(evicted.as_ref()),
+                    }),
+                    false,
+                ),
+                Err(e) => (err_json(e.to_string()), false),
+            }
+        }
+        PeerCmd::GroupV2ValidateProposal {
+            proposal,
+            pre_signed_shares,
+        } => {
+            let (store, identity) = match require_store_and_identity(state) {
+                Ok(pair) => pair,
+                Err(e) => return (err_json(e), false),
+            };
+            match group_v2_validate_proposal(
+                store,
+                &proposal,
+                &identity.device_id(),
+                &pre_signed_shares,
+                now_unix(),
+            ) {
+                Ok(v) => (
+                    serde_json::json!({
+                        "ok": true,
+                        "required_pre_signed_new_weight": v.required_pre_signed_new_weight,
+                        "clamped": v.clamped,
+                        "overlap_new_weight_needed": v.overlap_new_weight_needed,
+                        "critical_overlap_roots": v.critical_overlap_roots,
+                    }),
+                    false,
+                ),
+                Err(e) => (err_json(e.to_string()), false),
+            }
+        }
+        PeerCmd::GroupV2PrepareSignManifest {
+            proposal,
+            pre_signed_shares,
+        } => {
+            let (store, identity) = match require_store_and_identity(state) {
+                Ok(pair) => pair,
+                Err(e) => return (err_json(e), false),
+            };
+            match group_v2_prepare_and_sign_manifest(
+                store,
+                &proposal,
+                identity,
+                &pre_signed_shares,
+                now_unix(),
+            ) {
+                Ok(share) => (
+                    serde_json::json!({ "ok": true, "share": ok_json(share) }),
+                    false,
+                ),
+                Err(e) => (err_json(e.to_string()), false),
+            }
+        }
+        PeerCmd::GroupV2AssembleManifest { proposal, shares } => {
+            match assemble_quorum_manifest(*proposal, shares)
+                .and_then(|m| m.to_wire_bytes().map(|_| m))
+            {
+                Ok(manifest) => (
+                    serde_json::json!({ "ok": true, "manifest": ok_json(manifest) }),
+                    false,
+                ),
+                Err(e) => (err_json(e.to_string()), false),
+            }
+        }
+        PeerCmd::GroupV2IngestManifest {
+            manifest,
+            bound_group_id,
+            paired_sender_device_id,
+        } => {
+            let (store, identity) = match require_store_and_identity(state) {
+                Ok(pair) => pair,
+                Err(e) => return (err_json(e), false),
+            };
+            if let Err(e) = manifest.to_wire_bytes() {
+                return (err_json(e.to_string()), false);
+            }
+            match group_v2_ingest_manifest(
+                store,
+                &manifest,
+                &identity.device_id(),
+                identity.static_key().public_bytes(),
+                now_unix(),
+                bound_group_id.as_deref(),
+                paired_sender_device_id.as_deref(),
+            ) {
+                Ok(outcome) => (v2_manifest_outcome_json(&outcome), false),
+                Err(e) => (err_json(e.to_string()), false),
+            }
+        }
+        PeerCmd::GroupV2IngestEpochBatch {
+            batch,
+            bound_group_id,
+            paired_sender_device_id,
+        } => {
+            let (store, identity) = match require_store_and_identity(state) {
+                Ok(pair) => pair,
+                Err(e) => return (err_json(e), false),
+            };
+            if let Err(e) = batch.to_wire_bytes() {
+                return (err_json(e.to_string()), false);
+            }
+            match group_v2_ingest_epoch_batch(
+                store,
+                0,
+                &batch,
+                &identity.device_id(),
+                identity.static_key().public_bytes(),
+                now_unix(),
+                bound_group_id.as_deref(),
+                paired_sender_device_id.as_deref(),
+                None,
+            ) {
+                Ok(EpochBatchOutcome::CatchupPending {
+                    group_id,
+                    genesis_hash,
+                    staged_root_epoch,
+                    staged_seq,
+                    deadline_unix,
+                }) => (
+                    serde_json::json!({
+                        "ok": true,
+                        "status": "catchup_pending",
+                        "group_id": group_id,
+                        "genesis_hash": b64url_encode(&genesis_hash),
+                        "staged_root_epoch": staged_root_epoch,
+                        "staged_seq": staged_seq,
+                        "deadline_unix": deadline_unix,
+                    }),
+                    false,
+                ),
+                Ok(EpochBatchOutcome::Committed(outcome)) => {
+                    (v2_manifest_outcome_json(&outcome), false)
+                }
+                Err(e) => (err_json(e.to_string()), false),
+            }
+        }
+        PeerCmd::GroupV2SignGrant { proposal } => {
+            let (_, identity) = match require_store_and_identity(state) {
+                Ok(pair) => pair,
+                Err(e) => return (err_json(e), false),
+            };
+            match sign_quorum_grant(&proposal, &identity.device_id(), identity.signing_key()) {
+                Ok(share) => (
+                    serde_json::json!({ "ok": true, "share": ok_json(share) }),
+                    false,
+                ),
+                Err(e) => (err_json(e.to_string()), false),
+            }
+        }
+        PeerCmd::GroupV2AssembleGrant { proposal, shares } => {
+            match assemble_quorum_grant(proposal, shares).and_then(|g| g.to_wire_bytes().map(|_| g))
+            {
+                Ok(grant) => (
+                    serde_json::json!({ "ok": true, "grant": ok_json(grant) }),
+                    false,
+                ),
+                Err(e) => (err_json(e.to_string()), false),
+            }
+        }
+        PeerCmd::GroupV2IngestLocalGrant {
+            grant,
+            sender_device_id,
+            bound_mesh,
+            unbound_paired,
+        } => {
+            if bound_mesh && unbound_paired {
+                return (
+                    err_json("bound_mesh and unbound_paired are mutually exclusive"),
+                    false,
+                );
+            }
+            let (store, identity) = match require_store_and_identity(state) {
+                Ok(pair) => pair,
+                Err(e) => return (err_json(e), false),
+            };
+            if let Err(e) = grant.to_wire_bytes() {
+                return (err_json(e.to_string()), false);
+            }
+            let sender = if unbound_paired {
+                GroupV2GrantSender::UnboundPaired {
+                    sender_device_id: &sender_device_id,
+                }
+            } else {
+                GroupV2GrantSender::GroupBound {
+                    sender_device_id: &sender_device_id,
+                    sender_is_routed_mesh: bound_mesh,
+                }
+            };
+            match group_v2_ingest_local_grant(
+                store,
+                &grant,
+                &identity.device_id(),
+                identity.static_key().public_bytes(),
+                sender,
+                now_unix(),
+            ) {
+                Ok(outcome) => (
+                    serde_json::json!({
+                        "ok": true,
+                        "group_id": outcome.group_id,
+                        "mode": outcome.mode,
+                        "action": v2_action_str(outcome.action),
+                        "pruned_pairwise": outcome.pruned_pairwise,
+                    }),
+                    false,
+                ),
+                Err(e) => (err_json(e.to_string()), false),
+            }
+        }
+        PeerCmd::GroupV2SignCrl { proposal } => {
+            let (_, identity) = match require_store_and_identity(state) {
+                Ok(pair) => pair,
+                Err(e) => return (err_json(e), false),
+            };
+            match sign_quorum_crl(&proposal, &identity.device_id(), identity.signing_key()) {
+                Ok(share) => (
+                    serde_json::json!({ "ok": true, "share": ok_json(share) }),
+                    false,
+                ),
+                Err(e) => (err_json(e.to_string()), false),
+            }
+        }
+        PeerCmd::GroupV2AssembleCrl { proposal, shares } => {
+            match assemble_quorum_crl(proposal, shares).and_then(|c| c.to_wire_bytes().map(|_| c)) {
+                Ok(crl) => (
+                    serde_json::json!({ "ok": true, "crl": ok_json(crl) }),
+                    false,
+                ),
+                Err(e) => (err_json(e.to_string()), false),
+            }
+        }
+        PeerCmd::GroupV2IngestCrl { crl } => {
+            let (store, identity) = match require_store_and_identity(state) {
+                Ok(pair) => pair,
+                Err(e) => return (err_json(e), false),
+            };
+            if let Err(e) = crl.to_wire_bytes() {
+                return (err_json(e.to_string()), false);
+            }
+            match group_v2_ingest_crl(store, &crl, &identity.device_id(), now_unix()) {
+                Ok(verified) => {
+                    let stored = verified.crl();
+                    (
+                        serde_json::json!({
+                            "ok": true,
+                            "group_id": stored.group_id,
+                            "root_epoch": stored.root_epoch,
+                            "seq": stored.seq,
+                            "revoked_devices": stored.revoked_devices,
+                            "revoked_nonces": stored.revoked_nonces,
+                        }),
+                        false,
+                    )
+                }
+                Err(e) => (err_json(e.to_string()), false),
+            }
+        }
+        PeerCmd::GroupV2OpenPool {
+            group_id,
+            mesh_routes_edges,
+            relay_listen,
+            listen_direct,
+        } => {
+            let (store, identity) = match require_store_and_identity(state) {
+                Ok(pair) => pair,
+                Err(e) => return (err_json(e), false),
+            };
+            if state.v2_pools.contains_key(&group_id) {
+                return (
+                    err_json(format!("v2 pool already open for {group_id}")),
+                    false,
+                );
+            }
+            let dialers: Vec<Arc<dyn PathDialer>> = vec![
+                Arc::new(DirectDialer::new()),
+                Arc::new(LocalDialer::new()),
+                Arc::new(RelayDialer::new().with_auth(state.transport_cfg.relay_auth.clone())),
+            ];
+            let config = GroupPoolConfig::new(dialers)
+                .with_relay_auth(state.transport_cfg.relay_auth.clone())
+                .with_relay_listen(relay_listen)
+                .with_mesh_routes_edges(mesh_routes_edges);
+            let pool = match GroupPoolV2::open(
+                store.clone(),
+                Arc::new(identity.clone()),
+                &group_id,
+                config,
+                None,
+            ) {
+                Ok(p) => p,
+                Err(e) => return (err_json(e.to_string()), false),
+            };
+            let direct_endpoint =
+                if let Some(addr) = listen_direct.and_then(ListenDirectArg::resolve) {
+                    let listener = match DirectListener::bind(addr, None).await {
+                        Ok(l) => l,
+                        Err(e) => {
+                            pool.close();
+                            return (err_json(e.to_string()), false);
+                        }
+                    };
+                    let ep = listener.local_endpoint();
+                    if let Err(e) = pool.serve(Box::new(listener)) {
+                        pool.close();
+                        return (err_json(e.to_string()), false);
+                    }
+                    Some(ep)
+                } else {
+                    None
+                };
+            state.v2_pools.insert(group_id.clone(), pool);
+            let mut resp = serde_json::json!({
+                "ok": true,
+                "group_id": group_id,
+            });
+            if let Some(ep) = direct_endpoint {
+                resp["direct_endpoint"] = serde_json::Value::String(ep);
+            }
+            (resp, false)
+        }
+        PeerCmd::GroupV2Send {
+            group_id,
+            peer_device_id,
+            cap,
+            data_utf8,
+            data_b64,
+        } => {
+            let Some(pool) = state.v2_pools.get(&group_id).cloned() else {
+                return (err_json(format!("v2 pool not open for {group_id}")), false);
+            };
+            let payload = match decode_data_payload(data_utf8, data_b64) {
+                Ok(p) => p,
+                Err(e) => return (err_json(e), false),
+            };
+            match pool
+                .send_to(&peer_device_id, cap.as_deref(), &payload)
+                .await
+            {
+                Ok(()) => (
+                    serde_json::json!({
+                        "ok": true,
+                        "group_id": group_id,
+                        "peer_device_id": peer_device_id,
+                        "delivered": true,
+                    }),
+                    false,
+                ),
+                Err(e) => (err_json(e.to_string()), false),
+            }
+        }
+        PeerCmd::GroupV2Broadcast {
+            group_id,
+            cap,
+            data_utf8,
+            data_b64,
+        } => {
+            let Some(pool) = state.v2_pools.get(&group_id).cloned() else {
+                return (err_json(format!("v2 pool not open for {group_id}")), false);
+            };
+            let payload = match decode_data_payload(data_utf8, data_b64) {
+                Ok(p) => p,
+                Err(e) => return (err_json(e), false),
+            };
+            match pool.broadcast(cap.as_deref(), &payload).await {
+                Ok(report) => (
+                    serde_json::json!({
+                        "ok": true,
+                        "group_id": group_id,
+                        "delivered": report.delivered,
+                        "offline": report.offline,
+                        "failed": report.failed,
+                    }),
+                    false,
+                ),
+                Err(e) => (err_json(e.to_string()), false),
+            }
+        }
+        PeerCmd::GroupV2Sync { group_id } => {
+            let Some(pool) = state.v2_pools.get(&group_id).cloned() else {
+                return (err_json(format!("v2 pool not open for {group_id}")), false);
+            };
+            match pool.sync().await {
+                Ok(report) => (
+                    serde_json::json!({
+                        "ok": true,
+                        "group_id": group_id,
+                        "delivered": report.delivered,
+                        "offline": report.offline,
+                        "failed": report.failed,
+                    }),
+                    false,
+                ),
+                Err(e) => (err_json(e.to_string()), false),
+            }
+        }
+        PeerCmd::GroupV2PushGrant {
+            group_id,
+            peer_device_id,
+            grant,
+        } => {
+            let Some(pool) = state.v2_pools.get(&group_id).cloned() else {
+                return (err_json(format!("v2 pool not open for {group_id}")), false);
+            };
+            if let Err(e) = grant.to_wire_bytes() {
+                return (err_json(e.to_string()), false);
+            }
+            match pool.push_quorum_grant(&peer_device_id, &grant).await {
+                Ok(()) => (
+                    serde_json::json!({
+                        "ok": true,
+                        "group_id": group_id,
+                        "peer_device_id": peer_device_id,
+                    }),
+                    false,
+                ),
+                Err(e) => (err_json(e.to_string()), false),
+            }
+        }
+        PeerCmd::GroupV2PollEvent {
+            group_id,
+            timeout_ms,
+        } => {
+            let Some(pool) = state.v2_pools.get(&group_id).cloned() else {
+                return (err_json(format!("v2 pool not open for {group_id}")), false);
+            };
+            let wait = Duration::from_millis(timeout_ms.unwrap_or(5_000));
+            let resp = match pool.poll_event(wait).await {
+                Some(GroupV2Event::AppData {
+                    sender_device_id,
+                    payload,
+                }) => serde_json::json!({
+                    "ok": true,
+                    "event": "app_data",
+                    "group_id": group_id,
+                    "sender_device_id": sender_device_id,
+                    "len": payload.len(),
+                    "utf8": String::from_utf8_lossy(&payload).into_owned(),
+                    "data_b64": b64url_encode(&payload),
+                }),
+                Some(GroupV2Event::ManifestUpdated { root_epoch, seq }) => serde_json::json!({
+                    "ok": true,
+                    "event": "manifest_updated",
+                    "group_id": group_id,
+                    "root_epoch": root_epoch,
+                    "seq": seq,
+                }),
+                Some(GroupV2Event::CrlUpdated { root_epoch, seq }) => serde_json::json!({
+                    "ok": true,
+                    "event": "crl_updated",
+                    "group_id": group_id,
+                    "root_epoch": root_epoch,
+                    "seq": seq,
+                }),
+                Some(GroupV2Event::GrantUpdated { mode }) => serde_json::json!({
+                    "ok": true,
+                    "event": "grant_updated",
+                    "group_id": group_id,
+                    "mode": mode,
+                }),
+                Some(GroupV2Event::MemberJoined { device_id }) => serde_json::json!({
+                    "ok": true,
+                    "event": "member_joined",
+                    "group_id": group_id,
+                    "device_id": device_id,
+                }),
+                Some(GroupV2Event::MemberRevoked { device_id }) => serde_json::json!({
+                    "ok": true,
+                    "event": "member_revoked",
+                    "group_id": group_id,
+                    "device_id": device_id,
+                }),
+                Some(GroupV2Event::Audit(audit)) => serde_json::json!({
+                    "ok": true,
+                    "event": "audit",
+                    "group_id": group_id,
+                    "audit": ok_json(audit),
+                }),
+                None => serde_json::json!({
+                    "ok": true,
+                    "event": "timeout",
+                    "group_id": group_id,
+                }),
+            };
+            (resp, false)
+        }
+        PeerCmd::GroupV2Pins { group_id } => {
+            let (store, _) = match require_store_and_identity(state) {
+                Ok(pair) => pair,
+                Err(e) => return (err_json(e), false),
+            };
+            let book = match store.load_group_book() {
+                Ok(b) => b,
+                Err(e) => return (err_json(e.to_string()), false),
+            };
+            match book.verified_member_pins_v2(&group_id, now_unix()) {
+                Ok(verified) => {
+                    let pins: Vec<serde_json::Value> = verified
+                        .into_iter()
+                        .map(|pin| {
+                            serde_json::json!({
+                                "device_id": pin.device_id,
+                                "mode": pin.mode,
+                                "static_pub": b64url_encode(&pin.static_pub),
+                                "signing_pub_hash": b64url_encode(&pin.signing_pub_hash),
+                                "caps": pin.caps,
+                            })
+                        })
+                        .collect();
+                    (
+                        serde_json::json!({
+                            "ok": true,
+                            "group_id": group_id,
+                            "pins": pins,
+                        }),
+                        false,
+                    )
+                }
+                Err(e) => (err_json(e.to_string()), false),
+            }
+        }
+        PeerCmd::GroupV2ClosePool { group_id } => {
+            let closed = if let Some(pool) = state.v2_pools.remove(&group_id) {
+                pool.close();
+                true
+            } else {
+                false
+            };
+            (
+                serde_json::json!({
+                    "ok": true,
+                    "group_id": group_id,
+                    "closed": closed,
+                }),
+                false,
+            )
+        }
         PeerCmd::Shutdown => {
+            state.close_v2_pools();
             if let Some(mut session) = state.session.take() {
                 let _ = session.send_close(1000, "shutdown").await;
             }
