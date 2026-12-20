@@ -1,0 +1,2995 @@
+//! Hermetic end-to-end tests for `tendril group v2` and `tendril-conformance-peer` groups-v2 ops.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tempfile::TempDir;
+use tendril_core::crypto::{b64url_encode, random_bytes};
+use tendril_core::group::V2GroupSecrets;
+use tendril_core::group_v2::{
+    GROUP_V2_VERSION, GenesisAnchor, GenesisRoot, GroupManifestV2, GroupManifestV2Unsigned,
+    GroupMemberMode, GroupMemberV2, GroupRecoveryV2Unsigned, GroupRootV2, QuorumGrantUnsigned,
+    QuorumRevocationListUnsigned, QuorumSignature, RecoveryAnchor, SIG_SCHEME_HYBRID_V1,
+    derive_edge_bootstrap, derive_genesis_hash, derive_recovery_commitment,
+    edge_bootstrap_hash_b64url, epoch_hash_from_signed_bytes, group_id_from_genesis_hash,
+    manifest_v2_signed_bytes, quorum_crl_signed_bytes, quorum_grant_signed_bytes,
+    recovery_signed_bytes_from_manifest, rendezvous_key_hash_b64url,
+};
+use tendril_core::identity::EndpointIdentity;
+use tendril_core::relay_auth::RelayAuthScope;
+use tendril_core::roster::{OperatorEndpoint, V2PeerSecrets};
+use tendril_core::routes::RouteSet;
+use tendril_relay::{RelayConfig, RelayServer};
+use tendril_runtime::{StateStore, default_group_caps, group_v2_install_secrets};
+use zeroize::Zeroizing;
+
+const EVENT_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn tendril_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_tendril")
+}
+
+fn peer_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_tendril-conformance-peer")
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("unix clock")
+        .as_secs()
+}
+
+fn rfc3339(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        sod / 3600,
+        (sod % 3600) / 60,
+        sod % 60
+    )
+}
+
+fn free_addr() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind probe");
+    listener.local_addr().expect("probe addr").to_string()
+}
+
+fn run(state_dir: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(tendril_bin())
+        .arg("--state-dir")
+        .arg(state_dir)
+        .args(args)
+        .output()
+        .expect("run tendril bin")
+}
+
+fn run_ok(state_dir: &Path, args: &[&str]) -> serde_json::Value {
+    let out = run(state_dir, args);
+    assert!(
+        out.status.success(),
+        "{args:?} failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "{args:?} stdout not json ({e}): {}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    })
+}
+
+fn write_json<T: serde::Serialize>(path: &Path, value: &T) {
+    let bytes = serde_json::to_vec(value).expect("serialize json");
+    std::fs::write(path, bytes).expect("write json");
+}
+
+fn load_id(dir: &Path) -> EndpointIdentity {
+    StateStore::open_or_create(dir)
+        .expect("open store")
+        .load_or_generate_identity(None)
+        .expect("load identity")
+}
+
+fn member_of(
+    id: &EndpointIdentity,
+    name: &str,
+    mode: GroupMemberMode,
+    gid: &str,
+    endpoints: Vec<String>,
+) -> GroupMemberV2 {
+    GroupMemberV2::new(
+        id.static_key().public_bytes(),
+        name,
+        mode,
+        id.signing_key().public_key(),
+        endpoints,
+        default_group_caps(gid),
+    )
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn assert_no_secret(text: &str, secret: &[u8; 32], label: &str) {
+    let b64 = b64url_encode(secret);
+    let hex = hex_lower(secret);
+    assert!(
+        !text.contains(&b64),
+        "{label} leaked as b64url in output: {text}"
+    );
+    assert!(
+        !text.contains(&hex),
+        "{label} leaked as hex in output: {text}"
+    );
+}
+
+struct Serve {
+    child: Child,
+    events: Receiver<serde_json::Value>,
+    listening: serde_json::Value,
+}
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Serve {
+    fn start(state_dir: &Path, listen: &str, extra: &[&str]) -> Self {
+        let mut child = Command::new(tendril_bin())
+            .arg("--state-dir")
+            .arg(state_dir)
+            .args(["serve", "--listen", listen])
+            .args(extra)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn serve");
+        let stdout = child.stdout.take().expect("serve stdout");
+        let (tx, events) = channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Ok(value) = serde_json::from_str(&line)
+                    && tx.send(value).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let mut serve = Self {
+            child,
+            events,
+            listening: serde_json::Value::Null,
+        };
+        serve.listening = serve.wait_event("listening");
+        assert_eq!(serve.listening["direct_endpoint"], listen);
+        serve
+    }
+
+    fn wait_event(&self, name: &str) -> serde_json::Value {
+        self.wait_matching(name, |_| true)
+    }
+
+    fn wait_matching(
+        &self,
+        name: &str,
+        pred: impl Fn(&serde_json::Value) -> bool,
+    ) -> serde_json::Value {
+        let deadline = Instant::now() + EVENT_TIMEOUT;
+        let mut seen = Vec::new();
+        loop {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or_default();
+            let ev = self.events.recv_timeout(left).unwrap_or_else(|_| {
+                panic!("timed out waiting for event {name}; seen events: {seen:?}")
+            });
+            if ev["event"] == name && pred(&ev) {
+                return ev;
+            }
+            seen.push(ev);
+        }
+    }
+
+    fn stop(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn enroll_with_root(root_dir: &Path, root: &serde_json::Value, serve: &Serve, peer_dir: &Path) {
+    let root_id = root["device_id"].as_str().expect("root id");
+    let peer_id = run_ok(peer_dir, &["init"])["device_id"]
+        .as_str()
+        .expect("peer id")
+        .to_owned();
+    let token = root_dir.join(format!("enroll-{peer_id}.json"));
+    run_ok(
+        root_dir,
+        &[
+            "enroll-token",
+            "--target-host",
+            root_id,
+            "--subject",
+            &peer_id,
+            "--out",
+            token.to_str().expect("token path"),
+        ],
+    );
+    let enrolled = run(
+        peer_dir,
+        &[
+            "enroll",
+            "--endpoint",
+            serve.listening["direct_endpoint"].as_str().expect("ep"),
+            "--host-id",
+            root_id,
+            "--host-static-pub",
+            root["static_pub"].as_str().expect("static"),
+            "--host-signing-pub",
+            root["signing_pub"].as_str().expect("signing"),
+            "--token-file",
+            token.to_str().expect("token path"),
+        ],
+    );
+    assert!(
+        enrolled.status.success(),
+        "enroll failed: {}",
+        String::from_utf8_lossy(&enrolled.stderr)
+    );
+    serve.wait_event("enrolled");
+}
+
+struct PeerProc {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<std::process::ChildStdout>,
+}
+
+impl Drop for PeerProc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl PeerProc {
+    fn spawn() -> Self {
+        let mut child = Command::new(peer_bin())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn conformance peer");
+        let stdin = child.stdin.take().expect("peer stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("peer stdout"));
+        Self {
+            child,
+            stdin,
+            stdout,
+        }
+    }
+
+    fn call(&mut self, cmd: serde_json::Value) -> serde_json::Value {
+        let line = serde_json::to_string(&cmd).expect("encode cmd");
+        writeln!(self.stdin, "{line}").expect("write cmd");
+        self.stdin.flush().expect("flush cmd");
+        let mut resp = String::new();
+        let n = self.stdout.read_line(&mut resp).expect("read resp");
+        assert!(n > 0, "conformance peer exited unexpectedly for {line}");
+        serde_json::from_str(&resp).unwrap_or_else(|e| panic!("bad peer json ({e}): {resp}"))
+    }
+
+    fn call_ok(&mut self, cmd: serde_json::Value) -> serde_json::Value {
+        let resp = self.call(cmd);
+        assert_eq!(resp["ok"], true, "peer cmd failed: {resp}");
+        resp
+    }
+}
+
+#[test]
+fn group_v2_multi_root_ceremony_r12_epoch_batch_and_redaction() {
+    let work = TempDir::new().expect("work dir");
+    let r1_dir = TempDir::new().expect("r1 dir");
+    let r2_dir = TempDir::new().expect("r2 dir");
+    let r3_dir = TempDir::new().expect("r3 dir");
+    let r4_dir = TempDir::new().expect("r4 dir");
+    let fresh_dir = TempDir::new().expect("fresh dir");
+
+    for dir in [
+        r1_dir.path(),
+        r2_dir.path(),
+        r3_dir.path(),
+        r4_dir.path(),
+        fresh_dir.path(),
+    ] {
+        run_ok(dir, &["init"]);
+    }
+
+    let r1 = load_id(r1_dir.path());
+    let r2 = load_id(r2_dir.path());
+    let r3 = load_id(r3_dir.path());
+    let r4 = load_id(r4_dir.path());
+
+    let mut initial_roots: Vec<GenesisRoot> = [&r1, &r2, &r3]
+        .into_iter()
+        .map(|id| GenesisRoot {
+            device_id: id.device_id(),
+            signing_pub_hash: b64url_encode(&id.signing_key().signing_pub_hash()),
+            votes: 1,
+        })
+        .collect();
+    initial_roots.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+
+    let anchor = GenesisAnchor {
+        v: GROUP_V2_VERSION,
+        salt: b64url_encode(&random_bytes::<16>().expect("salt")),
+        threshold: 2,
+        initial_roots,
+        recovery_commitment: None,
+    };
+    let gh = derive_genesis_hash(&anchor).expect("genesis hash");
+    let gh_b64 = b64url_encode(&gh);
+    let gid = group_id_from_genesis_hash(&gh);
+
+    let rv_key = random_bytes::<32>().expect("rv key");
+    let edge_key = *derive_edge_bootstrap(&rv_key, &gh, &gid).expect("edge key");
+    let now = now_unix();
+
+    let mut roots_e1: Vec<GroupRootV2> = [&r1, &r2, &r3]
+        .into_iter()
+        .map(|id| GroupRootV2 {
+            device_id: id.device_id(),
+            votes: 1,
+        })
+        .collect();
+    roots_e1.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+
+    let mut members_e1 = vec![
+        member_of(&r1, "r1", GroupMemberMode::Root, &gid, Vec::new()),
+        member_of(&r2, "r2", GroupMemberMode::Root, &gid, Vec::new()),
+        member_of(&r3, "r3", GroupMemberMode::Root, &gid, Vec::new()),
+    ];
+    members_e1.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+
+    let root_pubs_e1: BTreeMap<String, String> = [&r1, &r2, &r3]
+        .into_iter()
+        .map(|id| (id.device_id(), id.signing_key().public_key().to_b64url()))
+        .collect();
+
+    let m1_body = GroupManifestV2Unsigned {
+        v: GROUP_V2_VERSION,
+        group_id: gid.clone(),
+        genesis_hash: gh_b64.clone(),
+        name: "council".to_owned(),
+        seq: 1,
+        root_epoch: 1,
+        rv_seq: 1,
+        min_wire_version: 2,
+        ts: rfc3339(now),
+        expires_at: rfc3339(now + 86_400),
+        sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+        threshold: 2,
+        roots: roots_e1,
+        genesis: Some(anchor),
+        prev_epoch_hash: None,
+        root_signing_pubs: Some(root_pubs_e1),
+        recovery_commitment: None,
+        recovery: None,
+        rendezvous_key_hash: Some(rendezvous_key_hash_b64url(&gid, &rv_key).expect("rv hash")),
+        edge_bootstrap_hash: Some(edge_bootstrap_hash_b64url(&gid, &edge_key).expect("edge hash")),
+        members: members_e1,
+        revoked_members: Vec::new(),
+    };
+    let m1_path = work.path().join("m1.unsigned.json");
+    write_json(&m1_path, &m1_body);
+
+    for dir in [
+        r1_dir.path(),
+        r2_dir.path(),
+        r3_dir.path(),
+        r4_dir.path(),
+        fresh_dir.path(),
+    ] {
+        let pinned = run_ok(
+            dir,
+            &["group", "v2", "pin-genesis", "--genesis-hash", &gh_b64],
+        );
+        assert_eq!(pinned["group_id"], gid);
+        assert_eq!(pinned["genesis_hash"], gh_b64);
+    }
+
+    let val = run_ok(
+        r1_dir.path(),
+        &[
+            "group",
+            "v2",
+            "validate-proposal",
+            "--proposal-file",
+            m1_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(val["required_pre_signed_new_weight"], 0);
+
+    let r1_sig1 = work.path().join("r1.e1.sig.json");
+    let r2_sig1 = work.path().join("r2.e1.sig.json");
+    run_ok(
+        r1_dir.path(),
+        &[
+            "group",
+            "v2",
+            "prepare-sign",
+            "--proposal-file",
+            m1_path.to_str().unwrap(),
+            "--out",
+            r1_sig1.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        r2_dir.path(),
+        &[
+            "group",
+            "v2",
+            "prepare-sign",
+            "--proposal-file",
+            m1_path.to_str().unwrap(),
+            "--out",
+            r2_sig1.to_str().unwrap(),
+        ],
+    );
+
+    // R12 equivocation guard must reject signing a conflicting seq=1 proposal on r1.
+    let mut conflict = m1_body.clone();
+    conflict.name = "evil-fork".to_owned();
+    let conflict_path = work.path().join("m1.conflict.json");
+    write_json(&conflict_path, &conflict);
+    let refused = run(
+        r1_dir.path(),
+        &[
+            "group",
+            "v2",
+            "prepare-sign",
+            "--proposal-file",
+            conflict_path.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !refused.status.success(),
+        "R12 must reject equivocating seq=1 share"
+    );
+
+    let m1_signed_path = work.path().join("m1.signed.json");
+    run_ok(
+        r1_dir.path(),
+        &[
+            "group",
+            "v2",
+            "assemble-manifest",
+            "--proposal-file",
+            m1_path.to_str().unwrap(),
+            "--share-file",
+            r1_sig1.to_str().unwrap(),
+            "--share-file",
+            r2_sig1.to_str().unwrap(),
+            "--out",
+            m1_signed_path.to_str().unwrap(),
+        ],
+    );
+
+    for dir in [r1_dir.path(), r2_dir.path(), r3_dir.path()] {
+        let ing = run_ok(
+            dir,
+            &[
+                "group",
+                "v2",
+                "ingest-manifest",
+                "--file",
+                m1_signed_path.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(ing["group_id"], gid);
+        assert_eq!(ing["status"], "created");
+        assert_eq!(ing["root_epoch"], 1);
+    }
+
+    // Epoch-2 rotation swapping r3 -> r4 (new-roots-first requires r4's pre-signed share).
+    let m1_signed_bytes = manifest_v2_signed_bytes(&m1_body).expect("m1 signed bytes");
+    let e1_hash = epoch_hash_from_signed_bytes(&m1_signed_bytes);
+    let rv_key_e2 = random_bytes::<32>().expect("rv key e2");
+    let edge_key_e2 = *derive_edge_bootstrap(&rv_key_e2, &gh, &gid).expect("edge key e2");
+
+    let mut roots_e2: Vec<GroupRootV2> = [&r1, &r2, &r4]
+        .into_iter()
+        .map(|id| GroupRootV2 {
+            device_id: id.device_id(),
+            votes: 1,
+        })
+        .collect();
+    roots_e2.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+
+    let mut members_e2 = vec![
+        member_of(&r1, "r1", GroupMemberMode::Root, &gid, Vec::new()),
+        member_of(&r2, "r2", GroupMemberMode::Root, &gid, Vec::new()),
+        member_of(&r4, "r4", GroupMemberMode::Root, &gid, Vec::new()),
+    ];
+    members_e2.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+
+    let root_pubs_e2: BTreeMap<String, String> =
+        BTreeMap::from([(r4.device_id(), r4.signing_key().public_key().to_b64url())]);
+
+    let m2_body = GroupManifestV2Unsigned {
+        v: GROUP_V2_VERSION,
+        group_id: gid.clone(),
+        genesis_hash: gh_b64.clone(),
+        name: "council".to_owned(),
+        seq: 2,
+        root_epoch: 2,
+        rv_seq: 2,
+        min_wire_version: 2,
+        ts: rfc3339(now + 1),
+        expires_at: rfc3339(now + 86_400),
+        sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+        threshold: 2,
+        roots: roots_e2,
+        genesis: None,
+        prev_epoch_hash: Some(b64url_encode(&e1_hash)),
+        root_signing_pubs: Some(root_pubs_e2),
+        recovery_commitment: None,
+        recovery: None,
+        rendezvous_key_hash: Some(rendezvous_key_hash_b64url(&gid, &rv_key_e2).expect("rv hash 2")),
+        edge_bootstrap_hash: Some(
+            edge_bootstrap_hash_b64url(&gid, &edge_key_e2).expect("edge hash 2"),
+        ),
+        members: members_e2,
+        revoked_members: vec![r3.device_id()],
+    };
+    let m2_path = work.path().join("m2.unsigned.json");
+    write_json(&m2_path, &m2_body);
+
+    // Without r4's pre-signed share, overlap root r1 must refuse to sign M_e2.
+    let no_new = run(
+        r1_dir.path(),
+        &[
+            "group",
+            "v2",
+            "prepare-sign",
+            "--proposal-file",
+            m2_path.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !no_new.status.success(),
+        "r1 must refuse epoch-2 signing without r4 pre-signed share"
+    );
+
+    let r4_sig2 = work.path().join("r4.e2.sig.json");
+    let r1_sig2 = work.path().join("r1.e2.sig.json");
+    let r2_sig2 = work.path().join("r2.e2.sig.json");
+    run_ok(
+        r4_dir.path(),
+        &[
+            "group",
+            "v2",
+            "prepare-sign",
+            "--proposal-file",
+            m2_path.to_str().unwrap(),
+            "--out",
+            r4_sig2.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        r1_dir.path(),
+        &[
+            "group",
+            "v2",
+            "prepare-sign",
+            "--proposal-file",
+            m2_path.to_str().unwrap(),
+            "--pre-signed-share-file",
+            r4_sig2.to_str().unwrap(),
+            "--out",
+            r1_sig2.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        r2_dir.path(),
+        &[
+            "group",
+            "v2",
+            "prepare-sign",
+            "--proposal-file",
+            m2_path.to_str().unwrap(),
+            "--pre-signed-share-file",
+            r4_sig2.to_str().unwrap(),
+            "--out",
+            r2_sig2.to_str().unwrap(),
+        ],
+    );
+
+    let m2_signed_path = work.path().join("m2.signed.json");
+    let shares_array_path = work.path().join("e2.shares.json");
+    let r1_share: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&r1_sig2).unwrap()).unwrap();
+    let r2_share: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&r2_sig2).unwrap()).unwrap();
+    let r4_share: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&r4_sig2).unwrap()).unwrap();
+    write_json(&shares_array_path, &vec![r1_share, r2_share, r4_share]);
+
+    run_ok(
+        r1_dir.path(),
+        &[
+            "group",
+            "v2",
+            "assemble-manifest",
+            "--proposal-file",
+            m2_path.to_str().unwrap(),
+            "--share-file",
+            shares_array_path.to_str().unwrap(),
+            "--out",
+            m2_signed_path.to_str().unwrap(),
+        ],
+    );
+
+    for dir in [r1_dir.path(), r2_dir.path(), r3_dir.path()] {
+        let ing = run_ok(
+            dir,
+            &[
+                "group",
+                "v2",
+                "ingest-manifest",
+                "--file",
+                m2_signed_path.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(ing["root_epoch"], 2);
+        assert_eq!(ing["status"], "updated");
+    }
+
+    // Export EpochBatch from epoch 0 on r1 to onboard r4 (inline root) and fresh_dir (via QuorumGrant).
+    let fresh_id = load_id(fresh_dir.path());
+    let fresh_grant_u = QuorumGrantUnsigned {
+        v: GROUP_V2_VERSION,
+        group_id: gid.clone(),
+        genesis_hash: gh_b64.clone(),
+        root_epoch: 2,
+        subject: fresh_id.device_id(),
+        mode: GroupMemberMode::Observer,
+        subject_static_pub: b64url_encode(fresh_id.static_key().public_bytes()),
+        caps: default_group_caps(&gid),
+        not_before: rfc3339(now.saturating_sub(10)),
+        not_after: rfc3339(now + 3600),
+        nonce: b64url_encode(&random_bytes::<16>().expect("fresh nonce")),
+    };
+    let fresh_grant_u_path = work.path().join("fresh.grant.unsigned.json");
+    let fresh_grant_r1_sig = work.path().join("fresh.grant.r1.sig.json");
+    let fresh_grant_r2_sig = work.path().join("fresh.grant.r2.sig.json");
+    let fresh_grant_path = work.path().join("fresh.grant.signed.json");
+    write_json(&fresh_grant_u_path, &fresh_grant_u);
+    run_ok(
+        r1_dir.path(),
+        &[
+            "group",
+            "v2",
+            "sign-grant",
+            "--proposal-file",
+            fresh_grant_u_path.to_str().unwrap(),
+            "--out",
+            fresh_grant_r1_sig.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        r2_dir.path(),
+        &[
+            "group",
+            "v2",
+            "sign-grant",
+            "--proposal-file",
+            fresh_grant_u_path.to_str().unwrap(),
+            "--out",
+            fresh_grant_r2_sig.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        r1_dir.path(),
+        &[
+            "group",
+            "v2",
+            "assemble-grant",
+            "--proposal-file",
+            fresh_grant_u_path.to_str().unwrap(),
+            "--share-file",
+            fresh_grant_r1_sig.to_str().unwrap(),
+            "--share-file",
+            fresh_grant_r2_sig.to_str().unwrap(),
+            "--out",
+            fresh_grant_path.to_str().unwrap(),
+        ],
+    );
+
+    let batch_path = work.path().join("batch.json");
+    let batch = run_ok(
+        r1_dir.path(),
+        &[
+            "group",
+            "v2",
+            "export-epoch-batch",
+            &gid,
+            "--from-epoch",
+            "0",
+            "--out",
+            batch_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(batch["epoch_manifests"].as_array().unwrap().len(), 1);
+    assert_eq!(batch["tip"]["root_epoch"], 2);
+
+    let ing_r4 = run_ok(
+        r4_dir.path(),
+        &[
+            "group",
+            "v2",
+            "ingest-epoch-batch",
+            "--file",
+            batch_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(ing_r4["root_epoch"], 2);
+    assert_eq!(ing_r4["status"], "created");
+
+    let fresh_batch_path = work.path().join("fresh.batch.json");
+    run_ok(
+        r1_dir.path(),
+        &[
+            "group",
+            "v2",
+            "export-epoch-batch",
+            &gid,
+            "--from-epoch",
+            "0",
+            "--grant-file",
+            fresh_grant_path.to_str().unwrap(),
+            "--out",
+            fresh_batch_path.to_str().unwrap(),
+        ],
+    );
+    let ing_fresh = run_ok(
+        fresh_dir.path(),
+        &[
+            "group",
+            "v2",
+            "ingest-epoch-batch",
+            "--file",
+            fresh_batch_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(ing_fresh["root_epoch"], 2);
+    assert_eq!(ing_fresh["status"], "created");
+
+    // Verify list, show, pins, and secret redaction.
+    let store_r1 = StateStore::open_or_create(r1_dir.path()).expect("store r1");
+    group_v2_install_secrets(
+        &store_r1,
+        &gid,
+        &r1.device_id(),
+        &r1.device_id(),
+        r1.static_key().public_bytes(),
+        V2GroupSecrets::new(rv_key_e2, 2),
+        now + 1,
+    )
+    .expect("install e2 rv secret");
+
+    for args in [
+        vec!["group", "v2", "list"],
+        vec!["group", "v2", "show", &gid],
+        vec!["group", "v2", "pins", &gid],
+        vec!["group", "show", &gid],
+    ] {
+        let out = run(r1_dir.path(), &args);
+        assert!(out.status.success(), "{args:?} failed");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert_no_secret(&text, &rv_key, "rv_key_e1");
+        assert_no_secret(&text, &edge_key, "edge_key_e1");
+        assert_no_secret(&text, &rv_key_e2, "rv_key_e2");
+        assert_no_secret(&text, &edge_key_e2, "edge_key_e2");
+    }
+
+    let list_json = run_ok(r1_dir.path(), &["group", "v2", "list"]);
+    assert_eq!(list_json["groups"].as_array().unwrap().len(), 1);
+    assert_eq!(list_json["groups"][0]["root_epoch"], 2);
+    assert_eq!(list_json["groups"][0]["threshold"], 2);
+    assert_eq!(list_json["groups"][0]["local_mode"], "root");
+
+    let pins_json = run_ok(r1_dir.path(), &["group", "v2", "pins", &gid]);
+    let pin_ids: Vec<&str> = pins_json["pins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["device_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(pin_ids.len(), 3);
+    assert!(!pin_ids.contains(&r3.device_id().as_str()));
+
+    // group v2 forget refuses active root r1 and succeeds for revoked r3 and non-member fresh.
+    let forget_root = run(r1_dir.path(), &["group", "v2", "forget", &gid]);
+    assert!(!forget_root.status.success(), "active root must not forget");
+
+    let forget_revoked = run_ok(r3_dir.path(), &["group", "v2", "forget", &gid]);
+    assert_eq!(forget_revoked["forgotten"], true);
+
+    let forget_fresh = run_ok(fresh_dir.path(), &["group", "v2", "forget", &gid]);
+    assert_eq!(forget_fresh["forgotten"], true);
+}
+
+#[test]
+fn group_v2_serve_push_admin_send_broadcast_grant_r11_and_crl() {
+    let work = TempDir::new().expect("work dir");
+    let root_dir = TempDir::new().expect("root dir");
+    let b_dir = TempDir::new().expect("b dir");
+    let c_dir = TempDir::new().expect("c dir");
+    let d_dir = TempDir::new().expect("d dir");
+
+    let (root_addr, b_addr, c_addr, d_addr) = (free_addr(), free_addr(), free_addr(), free_addr());
+    let root_info = run_ok(root_dir.path(), &["init"]);
+    let enroll_serve = Serve::start(root_dir.path(), &root_addr, &["--allow-enroll"]);
+    enroll_with_root(root_dir.path(), &root_info, &enroll_serve, b_dir.path());
+    enroll_with_root(root_dir.path(), &root_info, &enroll_serve, c_dir.path());
+    enroll_with_root(root_dir.path(), &root_info, &enroll_serve, d_dir.path());
+    enroll_serve.stop();
+
+    let root_id = load_id(root_dir.path());
+    let b_id = load_id(b_dir.path());
+    let c_id = load_id(c_dir.path());
+    let d_id = load_id(d_dir.path());
+
+    // Initialize a 1-of-1 v2 group on root via CLI init-single.
+    let init_out = run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "init-single",
+            "--name",
+            "live",
+            "--wire-v2",
+            "--endpoint",
+            &format!("direct:{root_addr}"),
+        ],
+    );
+    let gid = init_out["group_id"].as_str().unwrap().to_owned();
+    let gh_b64 = init_out["genesis_hash"].as_str().unwrap().to_owned();
+    let gh = tendril_core::crypto::b64url_decode_array::<32>(&gh_b64).expect("decode gh");
+    let m1: GroupManifestV2 =
+        serde_json::from_value(init_out["manifest"].clone()).expect("parse m1");
+
+    // Advance manifest to seq=2 adding B as an inline mesh member.
+    let rv_key_2 = random_bytes::<32>().expect("rv key 2");
+    let edge_key_2 = *derive_edge_bootstrap(&rv_key_2, &gh, &gid).expect("edge key 2");
+    let now = now_unix();
+    let mut members = vec![
+        member_of(
+            &root_id,
+            "root",
+            GroupMemberMode::Root,
+            &gid,
+            vec![format!("direct:{root_addr}")],
+        ),
+        member_of(
+            &b_id,
+            "mesh-b",
+            GroupMemberMode::Mesh,
+            &gid,
+            vec![format!("direct:{b_addr}")],
+        ),
+    ];
+    members.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+
+    let m2_body = GroupManifestV2Unsigned {
+        v: GROUP_V2_VERSION,
+        group_id: gid.clone(),
+        genesis_hash: gh_b64.clone(),
+        name: "live".to_owned(),
+        seq: 2,
+        root_epoch: 1,
+        rv_seq: 2,
+        min_wire_version: 2,
+        ts: rfc3339(now + 1),
+        expires_at: m1.expires_at,
+        sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+        threshold: 1,
+        roots: vec![GroupRootV2 {
+            device_id: root_id.device_id(),
+            votes: 1,
+        }],
+        genesis: None,
+        prev_epoch_hash: None,
+        root_signing_pubs: None,
+        recovery_commitment: None,
+        recovery: None,
+        rendezvous_key_hash: Some(rendezvous_key_hash_b64url(&gid, &rv_key_2).expect("rv hash")),
+        edge_bootstrap_hash: Some(
+            edge_bootstrap_hash_b64url(&gid, &edge_key_2).expect("edge hash"),
+        ),
+        members,
+        revoked_members: Vec::new(),
+    };
+    let m2_unsigned_path = work.path().join("live.m2.unsigned.json");
+    let m2_sig_path = work.path().join("live.m2.sig.json");
+    let m2_signed_path = work.path().join("live.m2.signed.json");
+    write_json(&m2_unsigned_path, &m2_body);
+    run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "prepare-sign",
+            "--proposal-file",
+            m2_unsigned_path.to_str().unwrap(),
+            "--out",
+            m2_sig_path.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "assemble-manifest",
+            "--proposal-file",
+            m2_unsigned_path.to_str().unwrap(),
+            "--share-file",
+            m2_sig_path.to_str().unwrap(),
+            "--out",
+            m2_signed_path.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "ingest-manifest",
+            "--file",
+            m2_signed_path.to_str().unwrap(),
+        ],
+    );
+    let root_store = StateStore::open_or_create(root_dir.path()).expect("root store");
+    group_v2_install_secrets(
+        &root_store,
+        &gid,
+        &root_id.device_id(),
+        &root_id.device_id(),
+        root_id.static_key().public_bytes(),
+        V2GroupSecrets::new(rv_key_2, 2),
+        now + 1,
+    )
+    .expect("install seq=2 secret");
+
+    // Export EpochBatch (M1 opening + M2 tip) so newly enrolled peers onboard in one push.
+    let live_batch_path = work.path().join("live.batch.json");
+    run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "export-epoch-batch",
+            &gid,
+            "--from-epoch",
+            "0",
+            "--out",
+            live_batch_path.to_str().unwrap(),
+        ],
+    );
+
+    // Push EpochBatch + 0x0B to B's live tendril serve.
+    let b_serve = Serve::start(b_dir.path(), &b_addr, &["--wire-v2"]);
+    let push_b = run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "push-admin",
+            "--peer",
+            &b_id.device_id(),
+            "--epoch-batch-file",
+            live_batch_path.to_str().unwrap(),
+            "--send-secrets",
+            "--endpoint",
+            &format!("direct:{b_addr}"),
+        ],
+    );
+    assert_eq!(push_b["delivered"], true);
+    assert_eq!(push_b["sent_secret"], true);
+    assert_eq!(push_b["secret_kind"], "rendezvous");
+    assert_no_secret(&push_b.to_string(), &rv_key_2, "push_b rv_key_2");
+    b_serve.wait_matching("group_v2_epoch_batch_ingested", |e| e["group_id"] == gid);
+    b_serve.wait_matching("group_v2_rendezvous_ingested", |e| {
+        e["group_id"] == gid && e["seq"] == 2
+    });
+
+    // Sign and assemble a QuorumGrant for spoke C, push M2 + grant + 0x0F to C's serve.
+    let c_grant_unsigned = QuorumGrantUnsigned {
+        v: GROUP_V2_VERSION,
+        group_id: gid.clone(),
+        genesis_hash: gh_b64.clone(),
+        root_epoch: 1,
+        subject: c_id.device_id(),
+        mode: GroupMemberMode::Spoke,
+        subject_static_pub: b64url_encode(c_id.static_key().public_bytes()),
+        caps: default_group_caps(&gid),
+        not_before: rfc3339(now.saturating_sub(10)),
+        not_after: rfc3339(now + 3600),
+        nonce: b64url_encode(&random_bytes::<16>().expect("c nonce")),
+    };
+    let c_grant_u_path = work.path().join("c.grant.unsigned.json");
+    let c_grant_sig_path = work.path().join("c.grant.sig.json");
+    let c_grant_path = work.path().join("c.grant.signed.json");
+    write_json(&c_grant_u_path, &c_grant_unsigned);
+    run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "sign-grant",
+            "--proposal-file",
+            c_grant_u_path.to_str().unwrap(),
+            "--out",
+            c_grant_sig_path.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "assemble-grant",
+            "--proposal-file",
+            c_grant_u_path.to_str().unwrap(),
+            "--share-file",
+            c_grant_sig_path.to_str().unwrap(),
+            "--out",
+            c_grant_path.to_str().unwrap(),
+        ],
+    );
+
+    let c_batch_path = work.path().join("c.batch.json");
+    run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "export-epoch-batch",
+            &gid,
+            "--from-epoch",
+            "0",
+            "--grant-file",
+            c_grant_path.to_str().unwrap(),
+            "--out",
+            c_batch_path.to_str().unwrap(),
+        ],
+    );
+
+    let c_serve = Serve::start(c_dir.path(), &c_addr, &["--wire-v2"]);
+    let push_c = run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "push-admin",
+            "--peer",
+            &c_id.device_id(),
+            "--epoch-batch-file",
+            c_batch_path.to_str().unwrap(),
+            "--grant-file",
+            c_grant_path.to_str().unwrap(),
+            "--send-secrets",
+            "--endpoint",
+            &format!("direct:{c_addr}"),
+        ],
+    );
+    assert_eq!(push_c["delivered"], true);
+    assert_eq!(push_c["sent_secret"], true);
+    assert_eq!(push_c["secret_kind"], "edge_bootstrap");
+    assert_no_secret(&push_c.to_string(), &edge_key_2, "push_c edge_key_2");
+    c_serve.wait_matching("group_v2_epoch_batch_ingested", |e| e["group_id"] == gid);
+    c_serve.wait_matching("group_v2_quorum_grant_ingested", |e| e["group_id"] == gid);
+    c_serve.wait_matching("group_v2_edge_bootstrap_ingested", |e| e["group_id"] == gid);
+    c_serve.stop();
+
+    // Test R11 withholding: push-admin --send-secrets to Roster-paired operator D must withhold 0x0F.
+    let d_grant_unsigned = QuorumGrantUnsigned {
+        v: GROUP_V2_VERSION,
+        group_id: gid.clone(),
+        genesis_hash: gh_b64.clone(),
+        root_epoch: 1,
+        subject: d_id.device_id(),
+        mode: GroupMemberMode::Operator,
+        subject_static_pub: b64url_encode(d_id.static_key().public_bytes()),
+        caps: default_group_caps(&gid),
+        not_before: rfc3339(now.saturating_sub(10)),
+        not_after: rfc3339(now + 3600),
+        nonce: b64url_encode(&random_bytes::<16>().expect("d nonce")),
+    };
+    let d_grant_u_path = work.path().join("d.grant.unsigned.json");
+    let d_grant_sig_path = work.path().join("d.grant.sig.json");
+    let d_grant_path = work.path().join("d.grant.signed.json");
+    write_json(&d_grant_u_path, &d_grant_unsigned);
+    run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "sign-grant",
+            "--proposal-file",
+            d_grant_u_path.to_str().unwrap(),
+            "--out",
+            d_grant_sig_path.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "assemble-grant",
+            "--proposal-file",
+            d_grant_u_path.to_str().unwrap(),
+            "--share-file",
+            d_grant_sig_path.to_str().unwrap(),
+            "--out",
+            d_grant_path.to_str().unwrap(),
+        ],
+    );
+
+    let d_batch_path = work.path().join("d.batch.json");
+    run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "export-epoch-batch",
+            &gid,
+            "--from-epoch",
+            "0",
+            "--grant-file",
+            d_grant_path.to_str().unwrap(),
+            "--out",
+            d_batch_path.to_str().unwrap(),
+        ],
+    );
+
+    let d_serve = Serve::start(d_dir.path(), &d_addr, &["--wire-v2"]);
+    let push_d = run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "push-admin",
+            "--peer",
+            &d_id.device_id(),
+            "--epoch-batch-file",
+            d_batch_path.to_str().unwrap(),
+            "--grant-file",
+            d_grant_path.to_str().unwrap(),
+            "--send-secrets",
+            "--endpoint",
+            &format!("direct:{d_addr}"),
+        ],
+    );
+    assert_eq!(push_d["delivered"], true);
+    assert_eq!(push_d["sent_secret"], false);
+    assert_eq!(push_d["secret_withheld"], "r11_paired_operator");
+    d_serve.wait_matching("group_v2_epoch_batch_ingested", |e| e["group_id"] == gid);
+    d_serve.wait_matching("group_v2_quorum_grant_ingested", |e| e["group_id"] == gid);
+    d_serve.stop();
+    let d_show = run_ok(d_dir.path(), &["group", "v2", "show", &gid]);
+    assert!(d_show["edge_bootstrap_rv_seq"].is_null());
+
+    // Start root serve and verify C -> root send, root -> B broadcast/sync, and --redact-logs.
+    let root_serve = Serve::start(root_dir.path(), &root_addr, &["--wire-v2"]);
+    let send_c = run_ok(
+        c_dir.path(),
+        &[
+            "group",
+            "v2",
+            "send",
+            &gid,
+            "--peer",
+            &root_id.device_id(),
+            "--message",
+            "hello-from-spoke",
+        ],
+    );
+    assert_eq!(send_c["delivered"], true);
+    let data_ev = root_serve.wait_matching("group_v2_data", |e| e["group_id"] == gid);
+    assert_eq!(data_ev["sender_device_id"], c_id.device_id());
+    assert_eq!(data_ev["utf8"], "hello-from-spoke");
+
+    let bcast = run_ok(
+        root_dir.path(),
+        &["group", "v2", "broadcast", &gid, "--message", "root-bcast"],
+    );
+    assert!(
+        bcast["delivered"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == b_id.device_id().as_str())
+    );
+    let b_data = b_serve.wait_matching("group_v2_data", |e| e["group_id"] == gid);
+    assert_eq!(b_data["utf8"], "root-bcast");
+
+    let synced = run_ok(root_dir.path(), &["group", "v2", "sync", &gid]);
+    assert_eq!(synced["root_epoch"], 1);
+    assert_eq!(synced["seq"], 2);
+    root_serve.stop();
+
+    let redacted_serve = Serve::start(root_dir.path(), &root_addr, &["--wire-v2", "--redact-logs"]);
+    run_ok(
+        c_dir.path(),
+        &[
+            "group",
+            "v2",
+            "send",
+            &gid,
+            "--peer",
+            &root_id.device_id(),
+            "--message",
+            "top-secret-payload",
+        ],
+    );
+    let red_ev = redacted_serve.wait_matching("group_v2_data", |e| e["group_id"] == gid);
+    assert_eq!(red_ev["utf8"], "<redacted>");
+
+    // Sign and assemble a CRL revoking spoke C and inline mesh B, ingest on root, verify pins & fail-closed send.
+    let mut revoked_devices = vec![b_id.device_id(), c_id.device_id()];
+    revoked_devices.sort();
+    let crl_unsigned = QuorumRevocationListUnsigned {
+        v: GROUP_V2_VERSION,
+        group_id: gid.clone(),
+        genesis_hash: gh_b64,
+        root_epoch: 1,
+        seq: 1,
+        revoked_devices,
+        revoked_nonces: Vec::new(),
+        ts: rfc3339(now + 2),
+    };
+    let crl_u_path = work.path().join("crl.unsigned.json");
+    let crl_sig_path = work.path().join("crl.sig.json");
+    let crl_path = work.path().join("crl.signed.json");
+    write_json(&crl_u_path, &crl_unsigned);
+    run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "sign-crl",
+            "--proposal-file",
+            crl_u_path.to_str().unwrap(),
+            "--out",
+            crl_sig_path.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "assemble-crl",
+            "--proposal-file",
+            crl_u_path.to_str().unwrap(),
+            "--share-file",
+            crl_sig_path.to_str().unwrap(),
+            "--out",
+            crl_path.to_str().unwrap(),
+        ],
+    );
+    let crl_ing = run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "ingest-crl",
+            "--file",
+            crl_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(crl_ing["seq"], 1);
+
+    let pins = run_ok(root_dir.path(), &["group", "v2", "pins", &gid]);
+    let pin_ids: Vec<&str> = pins["pins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["device_id"].as_str().unwrap())
+        .collect();
+    assert!(!pin_ids.contains(&b_id.device_id().as_str()));
+    assert!(!pin_ids.contains(&c_id.device_id().as_str()));
+    assert!(pin_ids.contains(&root_id.device_id().as_str()));
+
+    let revoked_send = run(
+        c_dir.path(),
+        &[
+            "group",
+            "v2",
+            "send",
+            &gid,
+            "--peer",
+            &root_id.device_id(),
+            "--message",
+            "should-fail",
+            "--timeout",
+            "3",
+        ],
+    );
+    assert!(
+        !revoked_send.status.success(),
+        "revoked spoke send must fail closed"
+    );
+
+    // group show <v2_gid> delegates cleanly to v2 show.
+    let delegated = run_ok(root_dir.path(), &["group", "show", &gid]);
+    assert_eq!(delegated["group_id"], gid);
+    assert_eq!(delegated["local_mode"], "root");
+    assert_eq!(delegated["manifest"]["seq"], 2);
+
+    redacted_serve.stop();
+    b_serve.stop();
+}
+
+#[test]
+fn conformance_peer_group_v2_round_trip() {
+    let root_dir = TempDir::new().expect("peer root dir");
+    let mesh_dir = TempDir::new().expect("peer mesh dir");
+
+    let mut root = PeerProc::spawn();
+    let mut mesh = PeerProc::spawn();
+
+    let root_init = root.call_ok(serde_json::json!({
+        "op": "init",
+        "state_dir": root_dir.path(),
+    }));
+    let mesh_init = mesh.call_ok(serde_json::json!({
+        "op": "init",
+        "state_dir": mesh_dir.path(),
+    }));
+    let root_id = root_init["device_id"].as_str().unwrap().to_owned();
+    let mesh_id = mesh_init["device_id"].as_str().unwrap().to_owned();
+
+    let root_ep = free_addr();
+    let init_single = root.call_ok(serde_json::json!({
+        "op": "group_v2_init_single",
+        "name": "peer-test",
+        "min_wire_version": 2,
+        "endpoints": [format!("direct:{root_ep}")],
+    }));
+    let gid = init_single["group_id"].as_str().unwrap().to_owned();
+    let gh_b64 = init_single["genesis_hash"].as_str().unwrap().to_owned();
+    let m1: GroupManifestV2 = serde_json::from_value(init_single["manifest"].clone()).unwrap();
+
+    // Build a seq=2 manifest including both root and mesh so root can open a listening pool.
+    let root_ep_id = load_id(root_dir.path());
+    let mesh_ep_id = load_id(mesh_dir.path());
+    let gh = tendril_core::crypto::b64url_decode_array::<32>(&gh_b64).unwrap();
+    let rv_key = random_bytes::<32>().unwrap();
+    let edge_key = *derive_edge_bootstrap(&rv_key, &gh, &gid).unwrap();
+    let now = now_unix();
+    let mut members = vec![
+        member_of(
+            &root_ep_id,
+            "root",
+            GroupMemberMode::Root,
+            &gid,
+            vec![format!("direct:{root_ep}")],
+        ),
+        member_of(&mesh_ep_id, "mesh", GroupMemberMode::Mesh, &gid, Vec::new()),
+    ];
+    members.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    let m2_body = GroupManifestV2Unsigned {
+        v: GROUP_V2_VERSION,
+        group_id: gid.clone(),
+        genesis_hash: gh_b64.clone(),
+        name: "peer-test".to_owned(),
+        seq: 2,
+        root_epoch: 1,
+        rv_seq: 2,
+        min_wire_version: 2,
+        ts: rfc3339(now + 1),
+        expires_at: m1.expires_at,
+        sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+        threshold: 1,
+        roots: vec![GroupRootV2 {
+            device_id: root_id.clone(),
+            votes: 1,
+        }],
+        genesis: None,
+        prev_epoch_hash: None,
+        root_signing_pubs: None,
+        recovery_commitment: None,
+        recovery: None,
+        rendezvous_key_hash: Some(rendezvous_key_hash_b64url(&gid, &rv_key).unwrap()),
+        edge_bootstrap_hash: Some(edge_bootstrap_hash_b64url(&gid, &edge_key).unwrap()),
+        members,
+        revoked_members: Vec::new(),
+    };
+    let share = root.call_ok(serde_json::json!({
+        "op": "group_v2_prepare_sign_manifest",
+        "proposal": m2_body,
+    }))["share"]
+        .clone();
+    let manifest = root.call_ok(serde_json::json!({
+        "op": "group_v2_assemble_manifest",
+        "proposal": m2_body,
+        "shares": [share],
+    }))["manifest"]
+        .clone();
+    root.call_ok(serde_json::json!({
+        "op": "group_v2_ingest_manifest",
+        "manifest": manifest,
+    }));
+    let m1_val = init_single["manifest"].clone();
+    mesh.call_ok(serde_json::json!({
+        "op": "group_v2_pin_genesis",
+        "genesis_hash_b64": gh_b64,
+    }));
+    mesh.call_ok(serde_json::json!({
+        "op": "group_v2_ingest_epoch_batch",
+        "batch": {
+            "v": GROUP_V2_VERSION,
+            "group_id": gid,
+            "epoch_manifests": [m1_val],
+            "tip": manifest,
+        },
+    }));
+
+    let root_store = StateStore::open_or_create(root_dir.path()).expect("root store");
+    let mesh_store = StateStore::open_or_create(mesh_dir.path()).expect("mesh store");
+    group_v2_install_secrets(
+        &root_store,
+        &gid,
+        &root_id,
+        &root_id,
+        root_ep_id.static_key().public_bytes(),
+        V2GroupSecrets::new(rv_key, 2),
+        now + 1,
+    )
+    .expect("install root seq=2 secret");
+    group_v2_install_secrets(
+        &mesh_store,
+        &gid,
+        &root_id,
+        &mesh_id,
+        mesh_ep_id.static_key().public_bytes(),
+        V2GroupSecrets::new(rv_key, 2),
+        now + 1,
+    )
+    .expect("install mesh seq=2 secret");
+
+    let open_root = root.call_ok(serde_json::json!({
+        "op": "group_v2_open_pool",
+        "group_id": gid,
+        "listen_direct": root_ep,
+    }));
+    assert_eq!(open_root["direct_endpoint"], root_ep);
+    mesh.call_ok(serde_json::json!({
+        "op": "group_v2_open_pool",
+        "group_id": gid,
+    }));
+
+    let sent = mesh.call_ok(serde_json::json!({
+        "op": "group_v2_send",
+        "group_id": gid,
+        "peer_device_id": root_id,
+        "data_utf8": "conformance-ping",
+    }));
+    assert_eq!(sent["delivered"], true);
+
+    let ev = root.call_ok(serde_json::json!({
+        "op": "group_v2_poll_event",
+        "group_id": gid,
+        "timeout_ms": 5000,
+    }));
+    assert_eq!(ev["event"], "app_data");
+    assert_eq!(ev["sender_device_id"], mesh_id);
+    assert_eq!(ev["utf8"], "conformance-ping");
+
+    let pins = root.call_ok(serde_json::json!({
+        "op": "group_v2_pins",
+        "group_id": gid,
+    }));
+    assert_eq!(pins["pins"].as_array().unwrap().len(), 2);
+
+    assert_eq!(
+        mesh.call_ok(serde_json::json!({
+            "op": "group_v2_close_pool",
+            "group_id": gid,
+        }))["closed"],
+        true
+    );
+    assert_eq!(
+        root.call_ok(serde_json::json!({
+            "op": "group_v2_close_pool",
+            "group_id": gid,
+        }))["closed"],
+        true
+    );
+    root.call_ok(serde_json::json!({ "op": "shutdown" }));
+    mesh.call_ok(serde_json::json!({ "op": "shutdown" }));
+}
+
+#[test]
+fn group_v2_security_regressions_negative_cases() {
+    let work = TempDir::new().expect("work dir");
+    let root_dir = TempDir::new().expect("root dir");
+    let b_dir = TempDir::new().expect("b dir");
+    let op_dir = TempDir::new().expect("op dir");
+
+    let (root_addr, b_addr) = (free_addr(), free_addr());
+    let root_info = run_ok(root_dir.path(), &["init"]);
+    let enroll_serve = Serve::start(root_dir.path(), &root_addr, &["--allow-enroll"]);
+    enroll_with_root(root_dir.path(), &root_info, &enroll_serve, b_dir.path());
+    enroll_with_root(root_dir.path(), &root_info, &enroll_serve, op_dir.path());
+    enroll_serve.stop();
+
+    let root_id = load_id(root_dir.path());
+    let b_id = load_id(b_dir.path());
+    let op_id = load_id(op_dir.path());
+
+    let init_out = run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "init-single",
+            "--name",
+            "sec",
+            "--wire-v2",
+            "--endpoint",
+            &format!("direct:{root_addr}"),
+        ],
+    );
+    let gid = init_out["group_id"].as_str().unwrap().to_owned();
+    let gh_b64 = init_out["genesis_hash"].as_str().unwrap().to_owned();
+    let gh = tendril_core::crypto::b64url_decode_array::<32>(&gh_b64).unwrap();
+    let m1: GroupManifestV2 = serde_json::from_value(init_out["manifest"].clone()).unwrap();
+    let now = now_unix();
+
+    // 1. export-epoch-batch fails closed when from_epoch > tip.root_epoch.
+    let bad_export = run(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "export-epoch-batch",
+            &gid,
+            "--from-epoch",
+            "99",
+        ],
+    );
+    assert!(
+        !bad_export.status.success(),
+        "export-epoch-batch with from_epoch > tip must fail closed"
+    );
+
+    // 2. ingest-grant rejects --bound-mesh and --unbound-paired together (clap conflict).
+    let dummy_grant = work.path().join("dummy.grant.json");
+    std::fs::write(&dummy_grant, b"{}").unwrap();
+    let bad_grant_flags = run(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "ingest-grant",
+            "--file",
+            dummy_grant.to_str().unwrap(),
+            "--sender",
+            &root_id.device_id(),
+            "--bound-mesh",
+            "--unbound-paired",
+        ],
+    );
+    assert!(
+        !bad_grant_flags.status.success(),
+        "ingest-grant with both --bound-mesh and --unbound-paired must fail"
+    );
+
+    // 3. ingest-manifest strictly rejects unknown fields and explicit JSON null.
+    let mut unknown_field_val = init_out["manifest"].clone();
+    unknown_field_val["extra_bogus"] = serde_json::Value::Bool(true);
+    let unknown_field_path = work.path().join("m1.unknown.json");
+    write_json(&unknown_field_path, &unknown_field_val);
+    let res_unknown = run(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "ingest-manifest",
+            "--file",
+            unknown_field_path.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !res_unknown.status.success(),
+        "ingest-manifest must reject unknown fields"
+    );
+
+    let mut null_field_val = init_out["manifest"].clone();
+    null_field_val["prev_epoch_hash"] = serde_json::Value::Null;
+    let null_field_path = work.path().join("m1.null.json");
+    write_json(&null_field_path, &null_field_val);
+    let res_null = run(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "ingest-manifest",
+            "--file",
+            null_field_path.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !res_null.status.success(),
+        "ingest-manifest must reject explicit JSON null"
+    );
+
+    // 4. write_bytes_if_requested refuses to overwrite a symlink.
+    #[cfg(unix)]
+    {
+        let target_path = work.path().join("real-target.json");
+        std::fs::write(&target_path, b"untouched").unwrap();
+        let link_path = work.path().join("symlink-out.json");
+        std::os::unix::fs::symlink(&target_path, &link_path).unwrap();
+        let m1_u = m1.unsigned();
+        let m1_u_path = work.path().join("m1.unsigned.json");
+        let m1_sig_path = work.path().join("m1.sig.json");
+        write_json(&m1_u_path, &m1_u);
+        write_json(&m1_sig_path, &m1.sigs[0]);
+        let sym_res = run(
+            root_dir.path(),
+            &[
+                "group",
+                "v2",
+                "assemble-manifest",
+                "--proposal-file",
+                m1_u_path.to_str().unwrap(),
+                "--share-file",
+                m1_sig_path.to_str().unwrap(),
+                "--out",
+                link_path.to_str().unwrap(),
+            ],
+        );
+        assert!(
+            !sym_res.status.success(),
+            "assemble-manifest --out must refuse symlink overwrite"
+        );
+        assert_eq!(std::fs::read(&target_path).unwrap(), b"untouched");
+    }
+
+    // 5. Advance to seq=2 with inline mesh B, then test revoking CRL & revoking manifest on push-admin --send-secrets.
+    let rv_key_2 = random_bytes::<32>().unwrap();
+    let edge_key_2 = *derive_edge_bootstrap(&rv_key_2, &gh, &gid).unwrap();
+    let mut members_2 = vec![
+        member_of(
+            &root_id,
+            "root",
+            GroupMemberMode::Root,
+            &gid,
+            vec![format!("direct:{root_addr}")],
+        ),
+        member_of(
+            &b_id,
+            "mesh-b",
+            GroupMemberMode::Mesh,
+            &gid,
+            vec![format!("direct:{b_addr}")],
+        ),
+    ];
+    members_2.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    let m2_body = GroupManifestV2Unsigned {
+        v: GROUP_V2_VERSION,
+        group_id: gid.clone(),
+        genesis_hash: gh_b64.clone(),
+        name: "sec".to_owned(),
+        seq: 2,
+        root_epoch: 1,
+        rv_seq: 2,
+        min_wire_version: 2,
+        ts: rfc3339(now + 1),
+        expires_at: m1.expires_at.clone(),
+        sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+        threshold: 1,
+        roots: vec![GroupRootV2 {
+            device_id: root_id.device_id(),
+            votes: 1,
+        }],
+        genesis: None,
+        prev_epoch_hash: None,
+        root_signing_pubs: None,
+        recovery_commitment: None,
+        recovery: None,
+        rendezvous_key_hash: Some(rendezvous_key_hash_b64url(&gid, &rv_key_2).unwrap()),
+        edge_bootstrap_hash: Some(edge_bootstrap_hash_b64url(&gid, &edge_key_2).unwrap()),
+        members: members_2,
+        revoked_members: Vec::new(),
+    };
+    let m2_u_path = work.path().join("sec.m2.unsigned.json");
+    let m2_sig_path = work.path().join("sec.m2.sig.json");
+    let m2_path = work.path().join("sec.m2.signed.json");
+    write_json(&m2_u_path, &m2_body);
+    run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "prepare-sign",
+            "--proposal-file",
+            m2_u_path.to_str().unwrap(),
+            "--out",
+            m2_sig_path.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "assemble-manifest",
+            "--proposal-file",
+            m2_u_path.to_str().unwrap(),
+            "--share-file",
+            m2_sig_path.to_str().unwrap(),
+            "--out",
+            m2_path.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "ingest-manifest",
+            "--file",
+            m2_path.to_str().unwrap(),
+        ],
+    );
+    let root_store = StateStore::open_or_create(root_dir.path()).unwrap();
+    group_v2_install_secrets(
+        &root_store,
+        &gid,
+        &root_id.device_id(),
+        &root_id.device_id(),
+        root_id.static_key().public_bytes(),
+        V2GroupSecrets::new(rv_key_2, 2),
+        now + 1,
+    )
+    .unwrap();
+
+    // 5a. Forged/tampered --grant-file claiming mode="spoke" for Roster-paired operator must fail closed.
+    let op_grant_u = QuorumGrantUnsigned {
+        v: GROUP_V2_VERSION,
+        group_id: gid.clone(),
+        genesis_hash: gh_b64.clone(),
+        root_epoch: 1,
+        subject: op_id.device_id(),
+        mode: GroupMemberMode::Operator,
+        subject_static_pub: b64url_encode(op_id.static_key().public_bytes()),
+        caps: default_group_caps(&gid),
+        not_before: rfc3339(now.saturating_sub(10)),
+        not_after: rfc3339(now + 3600),
+        nonce: b64url_encode(&random_bytes::<16>().unwrap()),
+    };
+    let op_grant_u_path = work.path().join("op.grant.unsigned.json");
+    let op_grant_sig_path = work.path().join("op.grant.sig.json");
+    let op_grant_path = work.path().join("op.grant.signed.json");
+    write_json(&op_grant_u_path, &op_grant_u);
+    run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "sign-grant",
+            "--proposal-file",
+            op_grant_u_path.to_str().unwrap(),
+            "--out",
+            op_grant_sig_path.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "assemble-grant",
+            "--proposal-file",
+            op_grant_u_path.to_str().unwrap(),
+            "--share-file",
+            op_grant_sig_path.to_str().unwrap(),
+            "--out",
+            op_grant_path.to_str().unwrap(),
+        ],
+    );
+    let mut forged_grant: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&op_grant_path).unwrap()).unwrap();
+    forged_grant["mode"] = serde_json::Value::String("spoke".to_owned());
+    let forged_grant_path = work.path().join("op.grant.forged.json");
+    write_json(&forged_grant_path, &forged_grant);
+    let forged_push = run(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "push-admin",
+            "--peer",
+            &op_id.device_id(),
+            "--grant-file",
+            forged_grant_path.to_str().unwrap(),
+            "--send-secrets",
+            "--endpoint",
+            &format!("direct:{b_addr}"),
+        ],
+    );
+    assert!(
+        !forged_push.status.success(),
+        "forged grant claiming mode=spoke must fail closed before sending 0x0F"
+    );
+    let forged_err = String::from_utf8_lossy(&forged_push.stderr).to_lowercase();
+    assert!(
+        forged_err.contains("signature") || forged_err.contains("grant"),
+        "expected grant verification refusal, got: {forged_err}"
+    );
+
+    // 5b. Un-ingested revoking --crl-file passed with --send-secrets must fail closed.
+    let crl_u = QuorumRevocationListUnsigned {
+        v: GROUP_V2_VERSION,
+        group_id: gid.clone(),
+        genesis_hash: gh_b64.clone(),
+        root_epoch: 1,
+        seq: 1,
+        revoked_devices: vec![b_id.device_id()],
+        revoked_nonces: Vec::new(),
+        ts: rfc3339(now + 2),
+    };
+    let crl_u_path = work.path().join("revoke-b.crl.unsigned.json");
+    let crl_sig_path = work.path().join("revoke-b.crl.sig.json");
+    let crl_path = work.path().join("revoke-b.crl.signed.json");
+    write_json(&crl_u_path, &crl_u);
+    run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "sign-crl",
+            "--proposal-file",
+            crl_u_path.to_str().unwrap(),
+            "--out",
+            crl_sig_path.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "assemble-crl",
+            "--proposal-file",
+            crl_u_path.to_str().unwrap(),
+            "--share-file",
+            crl_sig_path.to_str().unwrap(),
+            "--out",
+            crl_path.to_str().unwrap(),
+        ],
+    );
+    let rev_crl_push = run(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "push-admin",
+            "--peer",
+            &b_id.device_id(),
+            "--crl-file",
+            crl_path.to_str().unwrap(),
+            "--send-secrets",
+            "--endpoint",
+            &format!("direct:{b_addr}"),
+        ],
+    );
+    assert!(
+        !rev_crl_push.status.success(),
+        "un-ingested revoking CRL with --send-secrets must fail closed"
+    );
+    let rev_crl_err = String::from_utf8_lossy(&rev_crl_push.stderr);
+    assert!(
+        rev_crl_err.contains("revokes target peer"),
+        "expected revoking CRL refusal, got: {rev_crl_err}"
+    );
+
+    // 5c. Un-ingested revoking --manifest-file passed with --send-secrets must fail closed.
+    let rv_key_3 = random_bytes::<32>().unwrap();
+    let edge_key_3 = *derive_edge_bootstrap(&rv_key_3, &gh, &gid).unwrap();
+    let mut m3_body = m2_body;
+    m3_body.seq = 3;
+    m3_body.rv_seq = 3;
+    m3_body.rendezvous_key_hash = Some(rendezvous_key_hash_b64url(&gid, &rv_key_3).unwrap());
+    m3_body.edge_bootstrap_hash = Some(edge_bootstrap_hash_b64url(&gid, &edge_key_3).unwrap());
+    m3_body.revoked_members = vec![b_id.device_id()];
+    m3_body.members.retain(|m| m.device_id != b_id.device_id());
+    let m3_u_path = work.path().join("sec.m3.unsigned.json");
+    let m3_sig_path = work.path().join("sec.m3.sig.json");
+    let m3_path = work.path().join("sec.m3.signed.json");
+    write_json(&m3_u_path, &m3_body);
+    run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "prepare-sign",
+            "--proposal-file",
+            m3_u_path.to_str().unwrap(),
+            "--out",
+            m3_sig_path.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "assemble-manifest",
+            "--proposal-file",
+            m3_u_path.to_str().unwrap(),
+            "--share-file",
+            m3_sig_path.to_str().unwrap(),
+            "--out",
+            m3_path.to_str().unwrap(),
+        ],
+    );
+    let rev_m_push = run(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "push-admin",
+            "--peer",
+            &b_id.device_id(),
+            "--manifest-file",
+            m3_path.to_str().unwrap(),
+            "--send-secrets",
+            "--endpoint",
+            &format!("direct:{b_addr}"),
+        ],
+    );
+    assert!(
+        !rev_m_push.status.success(),
+        "un-ingested revoking manifest with --send-secrets must fail closed"
+    );
+    let rev_m_err = String::from_utf8_lossy(&rev_m_push.stderr);
+    assert!(
+        rev_m_err.contains("refusing --send-secrets"),
+        "expected revoking manifest refusal, got: {rev_m_err}"
+    );
+
+    // 6. push-admin without --p2p skips stored iroh:// route.
+    let fake_iroh = format!("iroh://{}", "00".repeat(32));
+    root_store
+        .update_roster_with_state(|roster| {
+            let key = roster
+                .entries()
+                .find(|(_, e)| e.device_id == b_id.device_id())
+                .expect("b roster entry")
+                .0
+                .clone();
+            roster.clear_routes(&key, None)?;
+            roster.set_routes(
+                &key,
+                vec![OperatorEndpoint {
+                    hint: fake_iroh.clone(),
+                    relay_key: None,
+                }],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let skip_p2p = run(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "push-admin",
+            "--peer",
+            &b_id.device_id(),
+            "--manifest-file",
+            m2_path.to_str().unwrap(),
+            "--timeout",
+            "2",
+        ],
+    );
+    assert!(
+        !skip_p2p.status.success(),
+        "stored iroh:// route without --p2p must fail"
+    );
+    let skip_err = String::from_utf8_lossy(&skip_p2p.stderr);
+    assert!(
+        skip_err.contains("--p2p is not enabled"),
+        "expected p2p gate message, got: {skip_err}"
+    );
+
+    // 7. Expired local manifest refuses push-admin --send-secrets.
+    let exp_dir = TempDir::new().expect("exp dir");
+    let exp_info = run_ok(exp_dir.path(), &["init"]);
+    let exp_root_id = load_id(exp_dir.path());
+    let exp_serve = Serve::start(exp_dir.path(), &free_addr(), &["--allow-enroll"]);
+    let exp_peer = TempDir::new().expect("exp peer");
+    enroll_with_root(exp_dir.path(), &exp_info, &exp_serve, exp_peer.path());
+    exp_serve.stop();
+    let exp_peer_id = load_id(exp_peer.path());
+    let exp_init = run_ok(
+        exp_dir.path(),
+        &[
+            "group",
+            "v2",
+            "init-single",
+            "--name",
+            "expiring",
+            "--wire-v2",
+            "--ttl-secs",
+            "1",
+        ],
+    );
+    let exp_gid = exp_init["group_id"].as_str().unwrap().to_owned();
+    let exp_m_path = work.path().join("exp.m1.json");
+    write_json(&exp_m_path, &exp_init["manifest"]);
+    std::thread::sleep(Duration::from_millis(2100));
+    let exp_push = run(
+        exp_dir.path(),
+        &[
+            "group",
+            "v2",
+            "push-admin",
+            "--peer",
+            &exp_peer_id.device_id(),
+            "--manifest-file",
+            exp_m_path.to_str().unwrap(),
+            "--send-secrets",
+            "--endpoint",
+            &format!("direct:{b_addr}"),
+        ],
+    );
+    assert!(
+        !exp_push.status.success(),
+        "expired local manifest ({exp_gid} owned by {}) must refuse --send-secrets",
+        exp_root_id.device_id()
+    );
+    let exp_err = String::from_utf8_lossy(&exp_push.stderr).to_lowercase();
+    assert!(
+        exp_err.contains("expired"),
+        "expected expired manifest refusal, got: {exp_err}"
+    );
+}
+
+#[tokio::test]
+async fn group_v2_push_admin_does_not_leak_relay_auth_to_stored_routes() {
+    let work = TempDir::new().expect("work dir");
+    let root_dir = TempDir::new().expect("root dir");
+    let b_dir = TempDir::new().expect("b dir");
+
+    let secret_bytes = b"s7-v2-relay-hmac-secret";
+    let secret_path = work.path().join("relay-hmac.secret");
+    std::fs::write(&secret_path, secret_bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let root_info = run_ok(root_dir.path(), &["init"]);
+    let enroll_addr = free_addr();
+    let enroll_serve = Serve::start(root_dir.path(), &enroll_addr, &["--allow-enroll"]);
+    enroll_with_root(root_dir.path(), &root_info, &enroll_serve, b_dir.path());
+    enroll_serve.stop();
+
+    let root_id = load_id(root_dir.path());
+    let b_id = load_id(b_dir.path());
+    let shared_v2 = V2PeerSecrets::new([0x31; 32], [0x32; 32]);
+    let root_store = StateStore::open_or_create(root_dir.path()).unwrap();
+    let b_store = StateStore::open_or_create(b_dir.path()).unwrap();
+
+    let relay = RelayServer::bind(RelayConfig {
+        host: "127.0.0.1".to_owned(),
+        auth_secret: Some(Zeroizing::new(secret_bytes.to_vec())),
+        auth_scope: RelayAuthScope::All,
+        ..RelayConfig::default()
+    })
+    .await
+    .expect("bind gated relay");
+    let relay_handle = relay.spawn();
+    let relay_v1_url = relay_handle.ws_url();
+    let relay_v2_url = relay_handle.ws_v2_url();
+    let relay_origin = relay_v2_url
+        .strip_suffix("/v2/relay")
+        .expect("v2 relay url suffix")
+        .to_owned();
+
+    let route_now = now_unix();
+    let signed_relay_set = RouteSet::sign(&b_id, 1, route_now, vec![relay_v2_url.clone()])
+        .expect("sign b relay route set");
+    root_store
+        .update_roster_with_state(|roster| {
+            let b_key = roster
+                .entries()
+                .find(|(_, e)| e.device_id == b_id.device_id())
+                .expect("b entry on root")
+                .0
+                .clone();
+            roster.upgrade_peer_to_v2(&b_key, shared_v2.clone())?;
+            roster.clear_routes(&b_key, None)?;
+            roster.apply_route_announcement(&b_key, &signed_relay_set, route_now)?;
+            Ok(())
+        })
+        .unwrap();
+    b_store
+        .update_roster_with_state(|roster| {
+            let root_key = roster
+                .entries()
+                .find(|(_, e)| e.device_id == root_id.device_id())
+                .expect("root entry on b")
+                .0
+                .clone();
+            roster.upgrade_peer_to_v2(&root_key, shared_v2)?;
+            Ok(())
+        })
+        .unwrap();
+
+    let init_out = run_ok(
+        root_dir.path(),
+        &[
+            "group",
+            "v2",
+            "init-single",
+            "--name",
+            "relay-auth-gate",
+            "--wire-v2",
+        ],
+    );
+    let gid = init_out["group_id"].as_str().unwrap().to_owned();
+    let m1_path = work.path().join("relay.m1.json");
+    write_json(&m1_path, &init_out["manifest"]);
+
+    let b_dir_path = b_dir.path().to_path_buf();
+    let root_dir_path = root_dir.path().to_path_buf();
+    let secret_path_c = secret_path.clone();
+    let m1_path_c = m1_path.clone();
+    let b_dev_id = b_id.device_id();
+    let b_listen = free_addr();
+
+    tokio::task::spawn_blocking(move || {
+        let b_serve = Serve::start(
+            &b_dir_path,
+            &b_listen,
+            &[
+                "--wire-v2",
+                "--relay",
+                &relay_v1_url,
+                "--relay-host",
+                "127.0.0.1",
+                "--relay-v2",
+                "--relay-auth-secret-file",
+                secret_path_c.to_str().unwrap(),
+            ],
+        );
+        // Wait for /v2/relay listener registration before dialing.
+        std::thread::sleep(Duration::from_millis(400));
+
+        // Stored peer route without --endpoint or --relay-auth-origin must NOT receive relay_auth.
+        let leaked_attempt = run(
+            &root_dir_path,
+            &[
+                "group",
+                "v2",
+                "push-admin",
+                "--peer",
+                &b_dev_id,
+                "--manifest-file",
+                m1_path_c.to_str().unwrap(),
+                "--relay-auth-secret-file",
+                secret_path_c.to_str().unwrap(),
+                "--timeout",
+                "5",
+            ],
+        );
+        assert!(
+            !leaked_attempt.status.success(),
+            "stored peer route must not receive relay_auth credentials"
+        );
+        let err_text = String::from_utf8_lossy(&leaked_attempt.stderr);
+        assert!(
+            err_text.contains("relay_auth") || err_text.contains("auth"),
+            "expected relay auth refusal, got: {err_text}"
+        );
+
+        // Passing explicit --relay-auth-origin allows stored peer route to use relay_auth.
+        let allowed_origin = run_ok(
+            &root_dir_path,
+            &[
+                "group",
+                "v2",
+                "push-admin",
+                "--peer",
+                &b_dev_id,
+                "--manifest-file",
+                m1_path_c.to_str().unwrap(),
+                "--relay-auth-secret-file",
+                secret_path_c.to_str().unwrap(),
+                "--relay-auth-origin",
+                &relay_origin,
+                "--timeout",
+                "5",
+            ],
+        );
+        assert_eq!(allowed_origin["delivered"], true);
+
+        // Passing explicit --endpoint also succeeds.
+        let allowed_ep = run_ok(
+            &root_dir_path,
+            &[
+                "group",
+                "v2",
+                "push-admin",
+                "--peer",
+                &b_dev_id,
+                "--manifest-file",
+                m1_path_c.to_str().unwrap(),
+                "--relay-auth-secret-file",
+                secret_path_c.to_str().unwrap(),
+                "--endpoint",
+                &relay_v2_url,
+                "--timeout",
+                "5",
+            ],
+        );
+        assert_eq!(allowed_ep["delivered"], true);
+        let _ = gid;
+        b_serve.stop();
+    })
+    .await
+    .expect("relay auth gate task");
+}
+
+fn run_ok_with_stderr(state_dir: &Path, args: &[&str]) -> (serde_json::Value, serde_json::Value) {
+    let out = run(state_dir, args);
+    assert!(
+        out.status.success(),
+        "{args:?} failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout_json = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "{args:?} stdout not json ({e}): {}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    });
+    let stderr_json = serde_json::from_slice(&out.stderr).unwrap_or_else(|e| {
+        panic!(
+            "{args:?} stderr not json ({e}): {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    (stdout_json, stderr_json)
+}
+
+#[test]
+fn group_v2_multi_root_derive_recovery_ceremony_and_signer_checks() {
+    let work = TempDir::new().expect("work dir");
+    let r1_dir = TempDir::new().expect("r1 dir");
+    let r2_dir = TempDir::new().expect("r2 dir");
+    let r3_dir = TempDir::new().expect("r3 dir");
+    let r4_dir = TempDir::new().expect("r4 dir");
+    let rec1_dir = TempDir::new().expect("rec1 dir");
+    let rec2_dir = TempDir::new().expect("rec2 dir");
+    let rec3_dir = TempDir::new().expect("rec3 dir");
+
+    for dir in [
+        r1_dir.path(),
+        r2_dir.path(),
+        r3_dir.path(),
+        r4_dir.path(),
+        rec1_dir.path(),
+        rec2_dir.path(),
+        rec3_dir.path(),
+    ] {
+        run_ok(dir, &["init"]);
+    }
+
+    let r1 = load_id(r1_dir.path());
+    let r2 = load_id(r2_dir.path());
+    let r3 = load_id(r3_dir.path());
+    let r4 = load_id(r4_dir.path());
+    let rec1 = load_id(rec1_dir.path());
+    let rec2 = load_id(rec2_dir.path());
+    let rec3 = load_id(rec3_dir.path());
+
+    // 1. Derive recovery commitment and genesis hash through CLI subcommands.
+    let mut rec_roots_1: Vec<GenesisRoot> = [&rec1, &rec2, &rec3]
+        .into_iter()
+        .map(|id| GenesisRoot {
+            device_id: id.device_id(),
+            signing_pub_hash: b64url_encode(&id.signing_key().signing_pub_hash()),
+            votes: 1,
+        })
+        .collect();
+    rec_roots_1.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    let rec_anchor_1 = RecoveryAnchor {
+        v: GROUP_V2_VERSION,
+        salt: b64url_encode(&random_bytes::<16>().expect("rec salt 1")),
+        threshold: 2,
+        recovery_roots: rec_roots_1,
+    };
+    let rec_anchor_1_path = work.path().join("recovery.anchor.1.json");
+    write_json(&rec_anchor_1_path, &rec_anchor_1);
+
+    let derived_rec_1 = run_ok(
+        r1_dir.path(),
+        &[
+            "group",
+            "v2",
+            "derive-recovery",
+            "--anchor-file",
+            rec_anchor_1_path.to_str().unwrap(),
+        ],
+    );
+    let rc1_b64 = derived_rec_1["recovery_commitment"]
+        .as_str()
+        .expect("rc1")
+        .to_owned();
+    assert_eq!(
+        rc1_b64,
+        b64url_encode(&derive_recovery_commitment(&rec_anchor_1).expect("core rc1"))
+    );
+
+    // Invalid recovery anchor (threshold not strict majority) must fail validation.
+    let mut bad_rec_anchor = rec_anchor_1.clone();
+    bad_rec_anchor.threshold = 1;
+    let bad_rec_path = work.path().join("recovery.anchor.bad.json");
+    write_json(&bad_rec_path, &bad_rec_anchor);
+    assert!(
+        !run(
+            r1_dir.path(),
+            &[
+                "group",
+                "v2",
+                "derive-recovery",
+                "--anchor-file",
+                bad_rec_path.to_str().unwrap(),
+            ],
+        )
+        .status
+        .success(),
+        "derive-recovery must reject non-majority threshold"
+    );
+
+    let mut initial_roots: Vec<GenesisRoot> = [&r1, &r2, &r3]
+        .into_iter()
+        .map(|id| GenesisRoot {
+            device_id: id.device_id(),
+            signing_pub_hash: b64url_encode(&id.signing_key().signing_pub_hash()),
+            votes: 1,
+        })
+        .collect();
+    initial_roots.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    let genesis_anchor = GenesisAnchor {
+        v: GROUP_V2_VERSION,
+        salt: b64url_encode(&random_bytes::<16>().expect("gen salt")),
+        threshold: 2,
+        initial_roots,
+        recovery_commitment: Some(rc1_b64.clone()),
+    };
+    let genesis_anchor_path = work.path().join("genesis.anchor.json");
+    write_json(&genesis_anchor_path, &genesis_anchor);
+
+    let derived_gen = run_ok(
+        r1_dir.path(),
+        &[
+            "group",
+            "v2",
+            "derive-genesis",
+            "--anchor-file",
+            genesis_anchor_path.to_str().unwrap(),
+        ],
+    );
+    let gh_b64 = derived_gen["genesis_hash"]
+        .as_str()
+        .expect("gh_b64")
+        .to_owned();
+    let gid = derived_gen["group_id"].as_str().expect("gid").to_owned();
+    let gh = derive_genesis_hash(&genesis_anchor).expect("core gh");
+    assert_eq!(gh_b64, b64url_encode(&gh));
+    assert_eq!(gid, group_id_from_genesis_hash(&gh));
+
+    // Invalid genesis anchor (bad salt length) must fail validation.
+    let mut bad_gen_anchor = genesis_anchor.clone();
+    bad_gen_anchor.salt = b64url_encode(&[1u8; 8]);
+    let bad_gen_path = work.path().join("genesis.anchor.bad.json");
+    write_json(&bad_gen_path, &bad_gen_anchor);
+    assert!(
+        !run(
+            r1_dir.path(),
+            &[
+                "group",
+                "v2",
+                "derive-genesis",
+                "--anchor-file",
+                bad_gen_path.to_str().unwrap(),
+            ],
+        )
+        .status
+        .success(),
+        "derive-genesis must reject invalid salt"
+    );
+
+    for dir in [r1_dir.path(), r2_dir.path(), r3_dir.path(), r4_dir.path()] {
+        run_ok(
+            dir,
+            &["group", "v2", "pin-genesis", "--genesis-hash", &gh_b64],
+        );
+    }
+
+    // 2. Build, validate, sign, assemble, and ingest epoch-1 manifest (r4 inline mesh).
+    let now = now_unix();
+    let rv_key_1 = random_bytes::<32>().expect("rv key 1");
+    let edge_key_1 = *derive_edge_bootstrap(&rv_key_1, &gh, &gid).expect("edge key 1");
+    let mut roots_e1: Vec<GroupRootV2> = [&r1, &r2, &r3]
+        .into_iter()
+        .map(|id| GroupRootV2 {
+            device_id: id.device_id(),
+            votes: 1,
+        })
+        .collect();
+    roots_e1.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    let mut members_e1 = vec![
+        member_of(&r1, "r1", GroupMemberMode::Root, &gid, Vec::new()),
+        member_of(&r2, "r2", GroupMemberMode::Root, &gid, Vec::new()),
+        member_of(&r3, "r3", GroupMemberMode::Root, &gid, Vec::new()),
+        member_of(&r4, "r4", GroupMemberMode::Mesh, &gid, Vec::new()),
+    ];
+    members_e1.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    let root_pubs_e1: BTreeMap<String, String> = [&r1, &r2, &r3]
+        .into_iter()
+        .map(|id| (id.device_id(), id.signing_key().public_key().to_b64url()))
+        .collect();
+
+    let m1_body = GroupManifestV2Unsigned {
+        v: GROUP_V2_VERSION,
+        group_id: gid.clone(),
+        genesis_hash: gh_b64.clone(),
+        name: "recovery-council".to_owned(),
+        seq: 1,
+        root_epoch: 1,
+        rv_seq: 1,
+        min_wire_version: 2,
+        ts: rfc3339(now),
+        expires_at: rfc3339(now + 86_400),
+        sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+        threshold: 2,
+        roots: roots_e1,
+        genesis: Some(genesis_anchor),
+        prev_epoch_hash: None,
+        root_signing_pubs: Some(root_pubs_e1),
+        recovery_commitment: Some(rc1_b64),
+        recovery: None,
+        rendezvous_key_hash: Some(rendezvous_key_hash_b64url(&gid, &rv_key_1).expect("rv hash 1")),
+        edge_bootstrap_hash: Some(edge_bootstrap_hash_b64url(&gid, &edge_key_1).expect("edge 1")),
+        members: members_e1,
+        revoked_members: Vec::new(),
+    };
+    let m1_path = work.path().join("rec.m1.unsigned.json");
+    write_json(&m1_path, &m1_body);
+
+    let m1_bytes = manifest_v2_signed_bytes(&m1_body).expect("m1 signed bytes");
+    let m1_hash_hex = hex_lower(&epoch_hash_from_signed_bytes(&m1_bytes));
+    let val_e1 = run_ok(
+        r1_dir.path(),
+        &[
+            "group",
+            "v2",
+            "validate-proposal",
+            "--proposal-file",
+            m1_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(val_e1["proposal_hash"], m1_hash_hex);
+    assert_eq!(val_e1["group_id"], gid);
+    assert_eq!(val_e1["root_epoch"], 1);
+    assert_eq!(val_e1["seq"], 1);
+
+    let r1_sig1 = work.path().join("rec.r1.e1.sig.json");
+    let r2_sig1 = work.path().join("rec.r2.e1.sig.json");
+    let (r1_share_out, r1_digest) = run_ok_with_stderr(
+        r1_dir.path(),
+        &[
+            "group",
+            "v2",
+            "prepare-sign",
+            "--proposal-file",
+            m1_path.to_str().unwrap(),
+            "--out",
+            r1_sig1.to_str().unwrap(),
+        ],
+    );
+    let _: QuorumSignature =
+        serde_json::from_value(r1_share_out).expect("pure QuorumSignature stdout");
+    let _: QuorumSignature =
+        serde_json::from_slice(&std::fs::read(&r1_sig1).unwrap()).expect("pure QuorumSignature");
+    assert_eq!(r1_digest["proposal_hash"], m1_hash_hex);
+    assert_eq!(r1_digest["group_id"], gid);
+    assert_eq!(r1_digest["root_epoch"], 1);
+    assert_eq!(r1_digest["seq"], 1);
+
+    run_ok_with_stderr(
+        r2_dir.path(),
+        &[
+            "group",
+            "v2",
+            "prepare-sign",
+            "--proposal-file",
+            m1_path.to_str().unwrap(),
+            "--out",
+            r2_sig1.to_str().unwrap(),
+        ],
+    );
+
+    let m1_signed_path = work.path().join("rec.m1.signed.json");
+    run_ok(
+        r1_dir.path(),
+        &[
+            "group",
+            "v2",
+            "assemble-manifest",
+            "--proposal-file",
+            m1_path.to_str().unwrap(),
+            "--share-file",
+            r1_sig1.to_str().unwrap(),
+            "--share-file",
+            r2_sig1.to_str().unwrap(),
+            "--out",
+            m1_signed_path.to_str().unwrap(),
+        ],
+    );
+    for dir in [r1_dir.path(), r2_dir.path(), r3_dir.path(), r4_dir.path()] {
+        let ing = run_ok(
+            dir,
+            &[
+                "group",
+                "v2",
+                "ingest-manifest",
+                "--file",
+                m1_signed_path.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(ing["status"], "created");
+        assert_eq!(ing["root_epoch"], 1);
+    }
+
+    // 3. Derive fresh recovery commitment for epoch 2 and run R7 break-glass recovery.
+    let mut rec_anchor_2 = rec_anchor_1.clone();
+    rec_anchor_2.salt = b64url_encode(&random_bytes::<16>().expect("rec salt 2"));
+    let rec_anchor_2_path = work.path().join("recovery.anchor.2.json");
+    write_json(&rec_anchor_2_path, &rec_anchor_2);
+    let rc2_b64 = run_ok(
+        r1_dir.path(),
+        &[
+            "group",
+            "v2",
+            "derive-recovery",
+            "--anchor-file",
+            rec_anchor_2_path.to_str().unwrap(),
+        ],
+    )["recovery_commitment"]
+        .as_str()
+        .expect("rc2")
+        .to_owned();
+
+    let rv_key_2 = random_bytes::<32>().expect("rv key 2");
+    let edge_key_2 = *derive_edge_bootstrap(&rv_key_2, &gh, &gid).expect("edge key 2");
+    let mut roots_e2 = vec![
+        GroupRootV2 {
+            device_id: r1.device_id(),
+            votes: 1,
+        },
+        GroupRootV2 {
+            device_id: r4.device_id(),
+            votes: 1,
+        },
+    ];
+    roots_e2.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    let mut members_e2 = vec![
+        member_of(&r1, "r1", GroupMemberMode::Root, &gid, Vec::new()),
+        member_of(&r4, "r4", GroupMemberMode::Root, &gid, Vec::new()),
+    ];
+    members_e2.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    let mut revoked_e2 = vec![r2.device_id(), r3.device_id()];
+    revoked_e2.sort();
+
+    let recovery_signing_pubs = BTreeMap::from([
+        (
+            rec1.device_id(),
+            rec1.signing_key().public_key().to_b64url(),
+        ),
+        (
+            rec2.device_id(),
+            rec2.signing_key().public_key().to_b64url(),
+        ),
+    ]);
+    let m2_body = GroupManifestV2Unsigned {
+        v: GROUP_V2_VERSION,
+        group_id: gid.clone(),
+        genesis_hash: gh_b64.clone(),
+        name: "recovery-council".to_owned(),
+        seq: 2,
+        root_epoch: 2,
+        rv_seq: 2,
+        min_wire_version: 2,
+        ts: rfc3339(now + 1),
+        expires_at: rfc3339(now + 86_400),
+        sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+        threshold: 2,
+        roots: roots_e2,
+        genesis: None,
+        prev_epoch_hash: Some(b64url_encode(&epoch_hash_from_signed_bytes(&m1_bytes))),
+        root_signing_pubs: Some(BTreeMap::from([(
+            r4.device_id(),
+            r4.signing_key().public_key().to_b64url(),
+        )])),
+        recovery_commitment: Some(rc2_b64),
+        recovery: Some(GroupRecoveryV2Unsigned {
+            anchor: rec_anchor_1,
+            signing_pubs: recovery_signing_pubs,
+        }),
+        rendezvous_key_hash: Some(rendezvous_key_hash_b64url(&gid, &rv_key_2).expect("rv hash 2")),
+        edge_bootstrap_hash: Some(edge_bootstrap_hash_b64url(&gid, &edge_key_2).expect("edge 2")),
+        members: members_e2,
+        revoked_members: revoked_e2,
+    };
+    let m2_path = work.path().join("rec.m2.unsigned.json");
+    write_json(&m2_path, &m2_body);
+
+    let m2_bytes = manifest_v2_signed_bytes(&m2_body).expect("m2 signed bytes");
+    let m2_hash_hex = hex_lower(&epoch_hash_from_signed_bytes(&m2_bytes));
+    let m2_rec_hash_hex = hex_lower(&epoch_hash_from_signed_bytes(
+        &recovery_signed_bytes_from_manifest(&m2_bytes),
+    ));
+
+    let val_e2 = run_ok(
+        r1_dir.path(),
+        &[
+            "group",
+            "v2",
+            "validate-proposal",
+            "--proposal-file",
+            m2_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(val_e2["proposal_hash"], m2_hash_hex);
+    assert_eq!(val_e2["group_id"], gid);
+    assert_eq!(val_e2["root_epoch"], 2);
+    assert_eq!(val_e2["seq"], 2);
+
+    // sign-recovery rejects non-recovery proposals and signers outside recovery_roots.
+    assert!(
+        !run(
+            rec1_dir.path(),
+            &[
+                "group",
+                "v2",
+                "sign-recovery",
+                "--proposal-file",
+                m1_path.to_str().unwrap(),
+            ],
+        )
+        .status
+        .success(),
+        "sign-recovery must reject non-recovery proposal"
+    );
+    assert!(
+        !run(
+            r3_dir.path(),
+            &[
+                "group",
+                "v2",
+                "sign-recovery",
+                "--proposal-file",
+                m2_path.to_str().unwrap(),
+            ],
+        )
+        .status
+        .success(),
+        "sign-recovery must reject device not in recovery anchor"
+    );
+
+    let r1_sig2 = work.path().join("rec.r1.e2.sig.json");
+    let r4_sig2 = work.path().join("rec.r4.e2.sig.json");
+    let rec1_sig = work.path().join("rec.rec1.e2.sig.json");
+    let rec2_sig = work.path().join("rec.rec2.e2.sig.json");
+    run_ok_with_stderr(
+        r1_dir.path(),
+        &[
+            "group",
+            "v2",
+            "prepare-sign",
+            "--proposal-file",
+            m2_path.to_str().unwrap(),
+            "--out",
+            r1_sig2.to_str().unwrap(),
+        ],
+    );
+    run_ok_with_stderr(
+        r4_dir.path(),
+        &[
+            "group",
+            "v2",
+            "prepare-sign",
+            "--proposal-file",
+            m2_path.to_str().unwrap(),
+            "--out",
+            r4_sig2.to_str().unwrap(),
+        ],
+    );
+    let (rec1_share_out, rec1_digest) = run_ok_with_stderr(
+        rec1_dir.path(),
+        &[
+            "group",
+            "v2",
+            "sign-recovery",
+            "--proposal-file",
+            m2_path.to_str().unwrap(),
+            "--out",
+            rec1_sig.to_str().unwrap(),
+        ],
+    );
+    let _: QuorumSignature =
+        serde_json::from_value(rec1_share_out).expect("pure QuorumSignature stdout");
+    let _: QuorumSignature =
+        serde_json::from_slice(&std::fs::read(&rec1_sig).unwrap()).expect("pure QuorumSignature");
+    assert_eq!(rec1_digest["proposal_hash"], m2_rec_hash_hex);
+    assert_eq!(rec1_digest["manifest_proposal_hash"], m2_hash_hex);
+    assert_eq!(rec1_digest["group_id"], gid);
+    assert_eq!(rec1_digest["root_epoch"], 2);
+    assert_eq!(rec1_digest["seq"], 2);
+
+    run_ok_with_stderr(
+        rec2_dir.path(),
+        &[
+            "group",
+            "v2",
+            "sign-recovery",
+            "--proposal-file",
+            m2_path.to_str().unwrap(),
+            "--out",
+            rec2_sig.to_str().unwrap(),
+        ],
+    );
+
+    let m2_signed_path = work.path().join("rec.m2.signed.json");
+    run_ok(
+        r1_dir.path(),
+        &[
+            "group",
+            "v2",
+            "assemble-manifest",
+            "--proposal-file",
+            m2_path.to_str().unwrap(),
+            "--share-file",
+            r1_sig2.to_str().unwrap(),
+            "--share-file",
+            r4_sig2.to_str().unwrap(),
+            "--recovery-share-file",
+            rec1_sig.to_str().unwrap(),
+            "--recovery-share-file",
+            rec2_sig.to_str().unwrap(),
+            "--out",
+            m2_signed_path.to_str().unwrap(),
+        ],
+    );
+
+    for dir in [r1_dir.path(), r2_dir.path(), r3_dir.path(), r4_dir.path()] {
+        let ing = run_ok(
+            dir,
+            &[
+                "group",
+                "v2",
+                "ingest-manifest",
+                "--file",
+                m2_signed_path.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(ing["status"], "updated");
+        assert_eq!(ing["root_epoch"], 2);
+        assert_eq!(ing["seq"], 2);
+    }
+
+    // 4. Verify sign-grant / sign-crl GroupBook checks, --offline bypass, and digest summaries.
+    let stale_grant = QuorumGrantUnsigned {
+        v: GROUP_V2_VERSION,
+        group_id: gid.clone(),
+        genesis_hash: gh_b64.clone(),
+        root_epoch: 1,
+        subject: r3.device_id(),
+        mode: GroupMemberMode::Observer,
+        subject_static_pub: b64url_encode(r3.static_key().public_bytes()),
+        caps: default_group_caps(&gid),
+        not_before: rfc3339(now.saturating_sub(10)),
+        not_after: rfc3339(now + 3600),
+        nonce: b64url_encode(&random_bytes::<16>().expect("grant nonce")),
+    };
+    let stale_grant_path = work.path().join("stale.grant.unsigned.json");
+    write_json(&stale_grant_path, &stale_grant);
+    let stale_grant_hash = hex_lower(&epoch_hash_from_signed_bytes(
+        &quorum_grant_signed_bytes(&stale_grant).unwrap(),
+    ));
+
+    assert!(
+        !run(
+            r1_dir.path(),
+            &[
+                "group",
+                "v2",
+                "sign-grant",
+                "--proposal-file",
+                stale_grant_path.to_str().unwrap(),
+            ],
+        )
+        .status
+        .success(),
+        "sign-grant must reject stale root_epoch by default"
+    );
+
+    let (off_grant_share, off_grant_digest) = run_ok_with_stderr(
+        r1_dir.path(),
+        &[
+            "group",
+            "v2",
+            "sign-grant",
+            "--proposal-file",
+            stale_grant_path.to_str().unwrap(),
+            "--offline",
+        ],
+    );
+    let _: QuorumSignature =
+        serde_json::from_value(off_grant_share).expect("pure QuorumSignature stdout");
+    assert_eq!(off_grant_digest["proposal_hash"], stale_grant_hash);
+    assert_eq!(off_grant_digest["group_id"], gid);
+    assert_eq!(off_grant_digest["root_epoch"], 1);
+
+    let mut wrong_group_grant = stale_grant.clone();
+    wrong_group_grant.group_id = "grp_0000000000000000".to_owned();
+    wrong_group_grant.root_epoch = 2;
+    let wrong_group_grant_path = work.path().join("wrong.grant.unsigned.json");
+    write_json(&wrong_group_grant_path, &wrong_group_grant);
+    assert!(
+        !run(
+            r1_dir.path(),
+            &[
+                "group",
+                "v2",
+                "sign-grant",
+                "--proposal-file",
+                wrong_group_grant_path.to_str().unwrap(),
+            ],
+        )
+        .status
+        .success(),
+        "sign-grant must reject unknown group_id by default"
+    );
+
+    let mut current_grant = stale_grant;
+    current_grant.root_epoch = 2;
+    let current_grant_path = work.path().join("current.grant.unsigned.json");
+    write_json(&current_grant_path, &current_grant);
+    assert!(
+        !run(
+            r2_dir.path(),
+            &[
+                "group",
+                "v2",
+                "sign-grant",
+                "--proposal-file",
+                current_grant_path.to_str().unwrap(),
+            ],
+        )
+        .status
+        .success(),
+        "sign-grant must reject revoked former root by default"
+    );
+
+    let stale_crl = QuorumRevocationListUnsigned {
+        v: GROUP_V2_VERSION,
+        group_id: gid.clone(),
+        genesis_hash: gh_b64,
+        root_epoch: 1,
+        seq: 1,
+        revoked_devices: vec![r3.device_id()],
+        revoked_nonces: Vec::new(),
+        ts: rfc3339(now + 2),
+    };
+    let stale_crl_path = work.path().join("stale.crl.unsigned.json");
+    write_json(&stale_crl_path, &stale_crl);
+    let stale_crl_hash = hex_lower(&epoch_hash_from_signed_bytes(
+        &quorum_crl_signed_bytes(&stale_crl).unwrap(),
+    ));
+
+    assert!(
+        !run(
+            r1_dir.path(),
+            &[
+                "group",
+                "v2",
+                "sign-crl",
+                "--proposal-file",
+                stale_crl_path.to_str().unwrap(),
+            ],
+        )
+        .status
+        .success(),
+        "sign-crl must reject stale root_epoch by default"
+    );
+
+    let (off_crl_share, off_crl_digest) = run_ok_with_stderr(
+        r1_dir.path(),
+        &[
+            "group",
+            "v2",
+            "sign-crl",
+            "--proposal-file",
+            stale_crl_path.to_str().unwrap(),
+            "--offline",
+        ],
+    );
+    let _: QuorumSignature =
+        serde_json::from_value(off_crl_share).expect("pure QuorumSignature stdout");
+    assert_eq!(off_crl_digest["proposal_hash"], stale_crl_hash);
+    assert_eq!(off_crl_digest["group_id"], gid);
+    assert_eq!(off_crl_digest["root_epoch"], 1);
+    assert_eq!(off_crl_digest["seq"], 1);
+
+    let mut wrong_group_crl = stale_crl;
+    wrong_group_crl.group_id = "grp_0000000000000000".to_owned();
+    wrong_group_crl.root_epoch = 2;
+    let wrong_group_crl_path = work.path().join("wrong.crl.unsigned.json");
+    write_json(&wrong_group_crl_path, &wrong_group_crl);
+    assert!(
+        !run(
+            r1_dir.path(),
+            &[
+                "group",
+                "v2",
+                "sign-crl",
+                "--proposal-file",
+                wrong_group_crl_path.to_str().unwrap(),
+            ],
+        )
+        .status
+        .success(),
+        "sign-crl must reject unknown group_id by default"
+    );
+}

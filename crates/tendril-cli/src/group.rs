@@ -14,10 +14,11 @@ use tendril_core::group::{GroupBook, GroupManifest, V2GroupSecrets};
 use tendril_core::identity::EndpointIdentity;
 use tendril_runtime::{
     BroadcastReport, BrokerDialer, DirectDialer, GroupEvent, GroupFrameKind, GroupHub, GroupPool,
-    GroupPoolConfig, HalfOpenGuard, InboundSession, LocalDialer, OverlayDialer, P2pDialer,
-    P2pOptions, PathDialer, PathStream, PowerProfile, PreAuthRateLimiter, RelayClientAuth,
-    RelayDialer, SessionEvent, StateStore, V2ResponderState, group_add_member, group_create,
-    group_remove_member, handle_session_group_frame,
+    GroupPoolConfig, GroupPoolV2, GroupV2Event, GroupV2FrameKind, HalfOpenGuard, InboundSession,
+    LocalDialer, OverlayDialer, P2pDialer, P2pOptions, PathDialer, PathStream, PowerProfile,
+    PreAuthRateLimiter, RelayClientAuth, RelayDialer, SessionEvent, StateStore, V2ResponderState,
+    group_add_member, group_create, group_remove_member, group_v2_install_secrets,
+    handle_session_group_frame, handle_session_group_v2_frame,
 };
 use tokio::task::JoinHandle;
 
@@ -32,16 +33,16 @@ const DEFAULT_SYNC_TIMEOUT_SECS: u64 = 10;
 #[derive(Debug, Clone, Args)]
 pub struct GroupDialArgs {
     #[command(flatten)]
-    relay_auth: RelayAuthArgs,
+    pub(crate) relay_auth: RelayAuthArgs,
     /// Enable the p2p (iroh) dialer for `iroh://` member endpoints.
     #[arg(long)]
     p2p: bool,
     #[command(flatten)]
-    p2p_args: P2pTransportArgs,
+    pub(crate) p2p_args: P2pTransportArgs,
 }
 
 impl GroupDialArgs {
-    fn p2p_enabled(&self) -> bool {
+    pub(crate) fn p2p_enabled(&self) -> bool {
         self.p2p
             || self.p2p_args.p2p_local
             || !self.p2p_args.p2p_relay.is_empty()
@@ -102,6 +103,11 @@ pub enum GroupCommand {
     List,
     /// Show one stored group manifest without secrets.
     Show { group_id: String },
+    /// Operate multi-root quorum groups v2 (`spec/groups-v2.md`).
+    V2 {
+        #[command(subcommand)]
+        cmd: crate::group_v2::GroupV2Command,
+    },
 }
 
 fn load_identity(store: &StateStore) -> Result<EndpointIdentity, Box<dyn Error>> {
@@ -143,13 +149,11 @@ pub(crate) async fn build_dialers(
     Ok(dialers)
 }
 
-async fn open_pool(
-    store: &StateStore,
-    identity: EndpointIdentity,
-    group_id: &str,
+pub(crate) async fn build_pool_config(
     dial: &GroupDialArgs,
     timeout_secs: u64,
-) -> Result<GroupPool, Box<dyn Error>> {
+    mesh_routes_edges: bool,
+) -> Result<GroupPoolConfig, Box<dyn Error>> {
     validate_explicit_p2p_args(&dial.p2p_args)?;
     let auth = resolve_relay_auth(&dial.relay_auth)?;
     let dialers = build_dialers(
@@ -160,13 +164,25 @@ async fn open_pool(
     .await?;
     let mut config = GroupPoolConfig::new(dialers)
         .with_dial_budget(Duration::from_secs(timeout_secs.max(1)))
-        .with_relay_auth(auth);
+        .with_relay_auth(auth)
+        .with_mesh_routes_edges(mesh_routes_edges);
     if dial.p2p_enabled() {
         let p2p_auth = resolve_p2p_relay_auth(&dial.p2p_args)?;
         config = config
             .with_p2p_options(build_p2p_group_dialer_options(&dial.p2p_args, p2p_auth)?)
             .with_p2p_listener_port_mapping(listener_port_mapping_override(&dial.p2p_args));
     }
+    Ok(config)
+}
+
+async fn open_pool(
+    store: &StateStore,
+    identity: EndpointIdentity,
+    group_id: &str,
+    dial: &GroupDialArgs,
+    timeout_secs: u64,
+) -> Result<GroupPool, Box<dyn Error>> {
+    let config = build_pool_config(dial, timeout_secs, false).await?;
     Ok(GroupPool::open(
         store.clone(),
         Arc::new(identity),
@@ -239,6 +255,7 @@ pub async fn run(store: Arc<StateStore>, cmd: GroupCommand) -> Result<(), Box<dy
         }
         GroupCommand::List => list(&store),
         GroupCommand::Show { group_id } => show(&store, &group_id),
+        GroupCommand::V2 { cmd } => crate::group_v2::run(store, cmd).await,
     }
 }
 
@@ -325,9 +342,12 @@ fn list(store: &StateStore) -> Result<(), Box<dyn Error>> {
 fn show(store: &StateStore, group_id: &str) -> Result<(), Box<dyn Error>> {
     let identity = load_identity(store)?;
     let book = store.load_group_book()?;
-    let manifest = book
-        .manifest(group_id)
-        .ok_or_else(|| CoreError::GroupNotFound(group_id.to_owned()))?;
+    let Some(manifest) = book.manifest(group_id) else {
+        if book.manifest_v2(group_id).is_some() {
+            return crate::group_v2::show(store, group_id);
+        }
+        return Err(CoreError::GroupNotFound(group_id.to_owned()).into());
+    };
     print_json_line(&serde_json::json!({
         "group_id": manifest.group_id,
         "role": role_of(&book, manifest, &identity),
@@ -370,6 +390,94 @@ pub fn handle_group_frame(
     outcome.ingested
 }
 
+/// Dispatches v1 `0x0A`/`0x0B` and v2 `0x0B`/`0x0E`/`0x0F` frames received on an ordinary session
+/// during `serve`, printing a redacted outcome without secret bytes.
+pub fn handle_group_or_v2_frame(
+    store: &StateStore,
+    local_id: &str,
+    local_static_pub: &[u8; 32],
+    peer_id: &str,
+    event: &SessionEvent,
+) -> bool {
+    match event {
+        SessionEvent::GroupRendezvousReceived(frame) => {
+            let is_v2 = match store.load_group_book() {
+                Ok(book) => book.manifest_v2(&frame.group_id).is_some(),
+                Err(err) => {
+                    print_json_line(&serde_json::json!({
+                        "event": "group_v2_rendezvous_rejected",
+                        "group_id": frame.group_id,
+                        "seq": frame.seq,
+                        "peer_device_id": peer_id,
+                        "error": err.to_string(),
+                    }));
+                    return false;
+                }
+            };
+            if !is_v2 {
+                return handle_group_frame(store, local_id, peer_id, event);
+            }
+            let now = crate::now_unix();
+            let res = group_v2_install_secrets(
+                store,
+                &frame.group_id,
+                peer_id,
+                local_id,
+                local_static_pub,
+                frame.secrets(),
+                now,
+            );
+            let ingested = res.is_ok();
+            let verdict = if ingested { "ingested" } else { "rejected" };
+            let mut line = serde_json::json!({
+                "event": format!("group_v2_rendezvous_{verdict}"),
+                "group_id": frame.group_id,
+                "seq": frame.seq,
+                "peer_device_id": peer_id,
+            });
+            if let Err(err) = res {
+                line["error"] = serde_json::Value::String(err.to_string());
+            }
+            print_json_line(&line);
+            ingested
+        }
+        SessionEvent::GroupBundleReceived(_) | SessionEvent::GroupEdgeBootstrapReceived(_) => {
+            let Some(outcome) =
+                handle_session_group_v2_frame(store, local_id, local_static_pub, peer_id, event)
+            else {
+                return false;
+            };
+            let kind = match outcome.kind {
+                GroupV2FrameKind::ManifestV2 => "manifest_v2",
+                GroupV2FrameKind::EpochBatch => "epoch_batch",
+                GroupV2FrameKind::QuorumCrl => "quorum_crl",
+                GroupV2FrameKind::QuorumGrant => "quorum_grant",
+                GroupV2FrameKind::GroupSyncSummary => "sync_summary",
+                GroupV2FrameKind::EdgeBootstrap => "edge_bootstrap",
+            };
+            let verdict = if outcome.ingested {
+                "ingested"
+            } else {
+                "rejected"
+            };
+            let mut line = serde_json::json!({
+                "event": format!("group_v2_{kind}_{verdict}"),
+                "group_id": outcome.group_id,
+                "peer_device_id": peer_id,
+            });
+            if let Some(error) = outcome.error {
+                line["error"] = serde_json::Value::String(error);
+            }
+            print_json_line(&line);
+            outcome.ingested
+        }
+        SessionEvent::GroupManifestReceived(_) => {
+            handle_group_frame(store, local_id, peer_id, event)
+        }
+        _ => false,
+    }
+}
+
 /// `serve` glue around the runtime [`GroupHub`]: keeps pools in sync with the stored book and
 /// prints each pool's events. `serve` refreshes it at startup, on its 250 ms tick, after each
 /// ingested group frame, and before routing an inbound session, so a relay-only member opens its
@@ -400,13 +508,15 @@ impl ServeGroups {
         p2p: ServeP2pConfig,
         redact_logs: bool,
         power_profile: PowerProfile,
+        mesh_routes_edges: bool,
     ) -> Arc<Self> {
         let mut config = GroupPoolConfig::new(dialers)
             .with_relay_auth(relay_auth)
             .with_relay_listen(true)
             .with_served_v1_relays(served_v1_relay.into_iter().collect())
             .with_power_profile(power_profile)
-            .with_p2p_listener_port_mapping(p2p.listener_port_mapping);
+            .with_p2p_listener_port_mapping(p2p.listener_port_mapping)
+            .with_mesh_routes_edges(mesh_routes_edges);
         if let Some(opts) = p2p.dialer_options {
             config = config.with_p2p_options(opts);
         }
@@ -417,7 +527,7 @@ impl ServeGroups {
         })
     }
 
-    /// Syncs pools with the stored book and reports whether any group pool is open.
+    /// Syncs v1 and v2 pools with the stored book and reports whether any pool is open.
     pub fn refresh(&self) -> bool {
         match self.hub.sync() {
             Ok(opened) => {
@@ -429,7 +539,17 @@ impl ServeGroups {
             }
             Err(err) => tracing::debug!(error = %err, "group pools not synced"),
         }
-        !self.hub.pools().is_empty()
+        match self.hub.sync_v2() {
+            Ok(opened) => {
+                let mut printers = self.printers.lock().unwrap_or_else(|e| e.into_inner());
+                printers.retain(|p| !p.is_finished());
+                for pool in opened {
+                    printers.push(spawn_v2_event_printer(pool, self.redact_logs));
+                }
+            }
+            Err(err) => tracing::debug!(error = %err, "group v2 pools not synced"),
+        }
+        !self.hub.pools().is_empty() || !self.hub.pools_v2().is_empty()
     }
 
     /// Authenticates and routes one inbound session through the hub. Ordinary sessions are
@@ -525,6 +645,78 @@ fn print_group_event(group_id: &str, event: &GroupEvent, redact_logs: bool) {
         })),
         GroupEvent::Audit(audit) => print_json_line(&serde_json::json!({
             "event": "group_audit",
+            "group_id": group_id,
+            "subject": audit.subject,
+            "cap": audit.cap,
+            "allow": audit.allow,
+            "reason": audit.reason,
+        })),
+    }
+}
+
+fn spawn_v2_event_printer(pool: GroupPoolV2, redact_logs: bool) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let group_id = pool.group_id().to_owned();
+        loop {
+            let Some(event) = pool.poll_event(Duration::from_millis(500)).await else {
+                if pool.is_closed() {
+                    return;
+                }
+                continue;
+            };
+            print_group_v2_event(&group_id, &event, redact_logs);
+        }
+    })
+}
+
+fn print_group_v2_event(group_id: &str, event: &GroupV2Event, redact_logs: bool) {
+    match event {
+        GroupV2Event::AppData {
+            sender_device_id,
+            payload,
+        } => {
+            let shown = if redact_logs {
+                "<redacted>".to_owned()
+            } else {
+                String::from_utf8_lossy(payload).into_owned()
+            };
+            print_json_line(&serde_json::json!({
+                "event": "group_v2_data",
+                "group_id": group_id,
+                "sender_device_id": sender_device_id,
+                "len": payload.len(),
+                "utf8": shown,
+            }));
+        }
+        GroupV2Event::ManifestUpdated { root_epoch, seq } => print_json_line(&serde_json::json!({
+            "event": "group_v2_manifest_updated",
+            "group_id": group_id,
+            "root_epoch": root_epoch,
+            "seq": seq,
+        })),
+        GroupV2Event::CrlUpdated { root_epoch, seq } => print_json_line(&serde_json::json!({
+            "event": "group_v2_crl_updated",
+            "group_id": group_id,
+            "root_epoch": root_epoch,
+            "seq": seq,
+        })),
+        GroupV2Event::GrantUpdated { mode } => print_json_line(&serde_json::json!({
+            "event": "group_v2_grant_updated",
+            "group_id": group_id,
+            "mode": mode,
+        })),
+        GroupV2Event::MemberJoined { device_id } => print_json_line(&serde_json::json!({
+            "event": "group_v2_member_joined",
+            "group_id": group_id,
+            "device_id": device_id,
+        })),
+        GroupV2Event::MemberRevoked { device_id } => print_json_line(&serde_json::json!({
+            "event": "group_v2_member_revoked",
+            "group_id": group_id,
+            "device_id": device_id,
+        })),
+        GroupV2Event::Audit(audit) => print_json_line(&serde_json::json!({
+            "event": "group_v2_audit",
             "group_id": group_id,
             "subject": audit.subject,
             "cap": audit.cap,

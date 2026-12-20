@@ -1,6 +1,7 @@
 //! Tendril reference CLI (`tendril`) for identity, pairing, grants, serving, and dialing.
 
 mod group;
+mod group_v2;
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -206,11 +207,11 @@ struct RelayAuthArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-struct RelayOriginArgs {
+pub(crate) struct RelayOriginArgs {
     /// Relay origin (`scheme://host:port`) that may receive relay admission material
     /// (repeatable). An explicit `--endpoint` is always allowed.
     #[arg(long = "relay-auth-origin", value_name = "ORIGIN")]
-    relay_auth_origins: Vec<String>,
+    pub(crate) relay_auth_origins: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Args)]
@@ -360,6 +361,9 @@ enum Command {
         allow_enroll: bool,
         #[arg(long)]
         redact_logs: bool,
+        /// Allow this node to route edge sessions when acting as a v2 group `mesh` hub.
+        #[arg(long)]
+        group_mesh_routes_edges: bool,
         #[arg(long, value_enum, default_value_t)]
         power_profile: PowerProfileArg,
         /// Open a meeting on `--relay`: print a typed code that pairs a client holding only the
@@ -1082,7 +1086,9 @@ fn redacted_error<E: std::error::Error + 'static>(err: E) -> Box<dyn std::error:
     }
 }
 
-fn validate_relay_auth_origins(origins: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn validate_relay_auth_origins(
+    origins: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
     for origin in origins {
         if !origin_allowed(origin, std::slice::from_ref(origin)) {
             return Err(format!(
@@ -1482,7 +1488,10 @@ fn resolve_pair_code(
     Err("pairing code (--code, --code-stdin, --code-file, TENDRIL_PAIR_CODE, or --pairing-uri) is required".into())
 }
 
-fn write_private_token_file(path: &Path, content: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn write_private_file_bytes(
+    path: &Path,
+    content: &[u8],
+) -> Result<(), Box<dyn std::error::Error>> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
             return Err(format!(
@@ -1513,7 +1522,7 @@ fn write_private_token_file(path: &Path, content: &str) -> Result<(), Box<dyn st
                 .create_new(true)
                 .mode(0o600)
                 .open(&tmp_path)?;
-            f.write_all(content.as_bytes())?;
+            f.write_all(content)?;
             f.sync_all()?;
             drop(f);
             std::fs::rename(&tmp_path, path)?;
@@ -1529,6 +1538,13 @@ fn write_private_token_file(path: &Path, content: &str) -> Result<(), Box<dyn st
         std::fs::write(path, content)?;
         Ok(())
     }
+}
+
+pub(crate) fn write_private_token_file(
+    path: &Path,
+    content: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    write_private_file_bytes(path, content.as_bytes())
 }
 
 fn resolve_enroll_token(
@@ -2079,11 +2095,14 @@ async fn run_v1_session(
             }
             Ok(Some(
                 event @ (SessionEvent::GroupManifestReceived(_)
-                | SessionEvent::GroupRendezvousReceived(_)),
+                | SessionEvent::GroupRendezvousReceived(_)
+                | SessionEvent::GroupBundleReceived(_)
+                | SessionEvent::GroupEdgeBootstrapReceived(_)),
             )) => {
-                if group::handle_group_frame(
+                if group::handle_group_or_v2_frame(
                     store.as_ref(),
                     &identity.device_id(),
+                    identity.static_key().public_bytes(),
                     &peer_id,
                     &event,
                 ) {
@@ -2397,11 +2416,14 @@ async fn run_v2_session(
             }
             Ok(Some(
                 event @ (SessionEvent::GroupManifestReceived(_)
-                | SessionEvent::GroupRendezvousReceived(_)),
+                | SessionEvent::GroupRendezvousReceived(_)
+                | SessionEvent::GroupBundleReceived(_)
+                | SessionEvent::GroupEdgeBootstrapReceived(_)),
             )) => {
-                if group::handle_group_frame(
+                if group::handle_group_or_v2_frame(
                     store.as_ref(),
                     &identity.device_id(),
+                    identity.static_key().public_bytes(),
                     &peer_id,
                     &event,
                 ) {
@@ -2891,6 +2913,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             no_route_signature,
             allow_enroll,
             redact_logs,
+            group_mesh_routes_edges,
             power_profile,
             meeting,
             meeting_ttl,
@@ -3296,6 +3319,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 redact_logs,
                 serve_power_profile,
+                group_mesh_routes_edges,
             );
             group_hub.refresh();
 
