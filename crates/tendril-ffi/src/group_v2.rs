@@ -1374,6 +1374,7 @@ pub unsafe extern "C" fn tendril_group_v2_set_mesh_routes_edges(
             Ok(g) => g,
             Err(rc) => return rc,
         };
+        let _guard = group.rt.enter();
         match group
             .hub
             .set_mesh_routes_edges(group.pool.group_id(), enabled != 0)
@@ -1402,6 +1403,7 @@ pub unsafe extern "C" fn tendril_group_v2_verified_member_pins_json(
             Ok(g) => g,
             Err(rc) => return rc,
         };
+        let _guard = group.rt.enter();
         let verified = match group.pool.verified_member_pins() {
             Ok(v) => v,
             Err(e) => return fail_group(&e),
@@ -1638,6 +1640,7 @@ pub unsafe extern "C" fn tendril_group_v2_authorize_peer(
             Ok(v) => v,
             Err(rc) => return rc,
         };
+        let _guard = group.rt.enter();
         match group.pool.authorize_peer(peer_id, cap) {
             Ok(()) => TENDRIL_OK,
             Err(e) => fail_group(&e),
