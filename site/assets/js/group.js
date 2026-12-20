@@ -184,7 +184,7 @@
       }]);
     });
     ev.push([P + 5200, function () {
-      status(2, "the root signs the list", "list v1 · 5 of 32");
+      status(2, "the root signs the list", "list v1 · 5 members");
       pillText.textContent = "list v1 · signed";
       off(pill, false);
       marker("root", true);

@@ -17,7 +17,7 @@ Tendril is a reusable SDK for establishing private, end-to-end encrypted links b
 | Trust boundary | One Rust core owns keys, roster, sessions, grants, and path policy |
 | Network paths | Providers are untrusted byte pipes ranked by locality and reliability |
 | Authority | Confirmation of identity and minting of capabilities are distinct steps; default deny |
-| Groups | A signed manifest names up to 32 devices; every sibling link is its own pairwise hybrid PQ session |
+| Groups | Single-root v1 groups (up to 32 devices) and opt-in multi-root quorum v2 groups (up to 9 roots, 256 inline members plus quorum-signed edge grants and five member modes); every link is its own pairwise hybrid PQ session |
 | Packaging | Thin bindings for Rust, Go, Python, TypeScript (Node and Web WASM), Swift, and Kotlin |
 | Relay model | Public relay out of the box, with self-hosted and embedded relays on the same protocol |
 
@@ -30,7 +30,7 @@ In scope:
 - One pairing QR code that carries several host-signed routes (LAN, overlay, relay), automatic fallback between them on later connects, and signed route updates when a host's addresses change (see [Seamless pairing defaults](usage/seamless-pairing.md))
 - Signed, expiring, revocable capability grants checked on connection and on every authorized action
 - Pluggable providers spanning local, direct, overlay, peer-to-peer, relay, and broker paths
-- Small peer mesh groups of up to 32 devices: a signed membership manifest over independent pairwise sessions, with revocation and rendezvous-key rotation (see [Small peer mesh groups](design/groups.md))
+- Small peer mesh groups (v1, up to 32 devices, single root; see [Small peer mesh groups](design/groups.md)) and opt-in multi-root quorum groups (v2, up to 9 roots, epoch-chained root rotation, five member modes, up to 256 inline members plus quorum-signed edge grants; see [ADR 0007](adr/0007-groups-v2-quorum.md)), over independent pairwise sessions with revocation and rendezvous-key rotation
 
 Out of scope for v1 (tracked in [ADR 0003](adr/0003-v2-privacy-profile.md) for v2):
 

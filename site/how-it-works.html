@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>How Tendril works</title>
-<meta name="description" content="How Tendril links two devices: keys made on each device, pairing with a code and a check string, default-deny grants, revocation, groups of up to 32 devices, a hybrid post-quantum handshake, enrolling machines with no screen, six network paths, one QR code with signed routes, blind relays, and the limits of what it protects.">
+<meta name="description" content="How Tendril links two devices: keys made on each device, pairing with a code and a check string, default-deny grants, revocation, peer groups with single-root or multi-root quorum governance, a hybrid post-quantum handshake, enrolling machines with no screen, six network paths, one QR code with signed routes, blind relays, and the limits of what it protects.">
 <link rel="canonical" href="{{SITE_URL}}/how-it-works">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="Tendril">
@@ -45,7 +45,7 @@
       <a href="/docs/">Docs</a>
       <a class="nav-mid" href="https://github.com/agync/tendril">GitHub</a>
     </nav>
-    <span class="tag">v0.3</span>
+    <span class="tag">v0.5</span>
     <button class="theme-toggle" type="button" aria-label="Switch colour theme" data-theme-toggle>
       <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M8 1.75a6.25 6.25 0 0 1 0 12.5z" fill="currentColor"/></svg>
     </button>
@@ -453,8 +453,8 @@
     </div>
   </details>
   <div class="sub-part" id="groups">
-    <h3>Groups of up to 32 devices</h3>
-    <p class="part-lead">Say the Mac mini has enrolled a NAS and a server, and the server should back up to the NAS without going through the Mac mini. Without a group, the two would have to enroll with each other too, and every new machine with every other one. Instead, the Mac mini can root a group. It signs a list of the members and what each may do, and every member checks the others against that list.</p>
+    <h3>Peer groups, single root or quorum</h3>
+    <p class="part-lead">Say the Mac mini has enrolled a NAS and a server, and the server should back up to the NAS without going through the Mac mini. Without a group, the two would have to enroll with each other too, and every new machine with every other one. Instead, the Mac mini can root a group (v1, up to 32 devices), or several roots can share control under a strict-majority quorum (groups v2). They sign a list of who is in and what each may do, and members check each other against it.</p>
     <p class="part-lead">A group is not group encryption. Each pair of members still runs its own handshake, so what passes between two of them is sealed with keys only those two hold.</p>
     <figure class="fig">
       <svg class="dia" viewBox="0 0 400 224" role="img" aria-label="The Mac mini, as root, signs the membership list, which every member holds. The Mac mini, a NAS and a server are each linked to the other two by their own session, three sessions in all.">
@@ -476,22 +476,36 @@
         <text class="t-xs t-mut" x="200" y="125" text-anchor="middle">held by every member</text>
         <text class="t-xs t-mut" x="200" y="218" text-anchor="middle">three pairs, three sessions, each with its own keys</text>
       </svg>
-      <figcaption>Illustrative. A group links up to 32 devices the same way.</figcaption>
+      <figcaption>Illustrative. A single-root group (v1) links up to 32 devices this way; groups v2 add multi-root quorums and member modes.</figcaption>
     </figure>
     <ul class="gains" aria-label="What this means">
-      <li>Each device enrolls once, with the root, not with every other member.</li>
+      <li>Each device enrolls once with the root (or quorum), not with every other member.</li>
       <li>Removing a member from the list cuts it off from all the others.</li>
+      <li>With groups v2, no single root holds unilateral control or a shared CA private key, and roots can rotate without re-pairing members.</li>
       <li>A relay learns nothing about the group.</li>
     </ul>
     <details class="more">
       <summary><svg class="chev" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M4 2.5 7.5 6 4 9.5"/></svg>The details</summary>
       <div class="more-body">
-        <p><strong>The list.</strong> A signed manifest names up to 32 members, each with its keys, where to reach it and what it may do. Every capability in it must name this group, such as <code>group.send:&lt;group_id&gt;</code>, so the list cannot grant anything outside the group. The root signs it with Ed25519 and ML-DSA-65 together, and each new version carries a higher number, so an older list cannot undo a newer one. A list lasts 30 days by default and never more than 90. Once it expires, members refuse group traffic until the root signs a new one.</p>
-        <p><strong>Who can join.</strong> A member must already be an active peer of the root whose signing key the root knows, as a machine that enrolled with a token is. A device paired by code can join too, once the operator has confirmed its check string, because pairing by code gives the root its signing key. A device paired by code on an older version must pair again once. Members stay off each other's rosters, so one member cannot open an ordinary session with another, or get a grant from it, without pairing.</p>
+        <p><strong>The list (v1).</strong> A signed manifest names up to 32 members (32 KiB limit), each with its keys, where to reach it and what it may do. Every capability in it must name this group, such as <code>group.send:&lt;group_id&gt;</code>, so the list cannot grant anything outside the group. The root signs it with Ed25519 and ML-DSA-65 together, and each new version carries a higher number, so an older list cannot undo a newer one. A list lasts 30 days by default and never more than 90. Once it expires, members refuse group traffic until the root signs a new one.</p>
+        <p><strong>Who can join (v1).</strong> A member must already be an active peer of the root whose signing key the root knows, as a machine that enrolled with a token is. A device paired by code can join too, once the operator has confirmed its check string, because pairing by code gives the root its signing key. A device paired by code on an older version must pair again once. Members stay off each other's rosters, so one member cannot open an ordinary session with another, or get a grant from it, without pairing.</p>
         <p><strong>Sending.</strong> Members dial each other only when there is something to send, at most 8 at a time and each within 5 seconds, and send to each member over its own session. A member that is offline is reported back and never holds up the rest. The root's <code>sync</code> pushes the latest list to every member, and members that connect pass a newer list on.</p>
-        <p><strong>Removing a member.</strong> Removal is permanent: the device goes on a revoked list that only grows, and cannot be added back. Members that get the new list close their links to it and drop the secrets they shared with it. The root also makes a new first-contact key, which members use with Wire v2 to admit each other the first time they connect. A member that is offline learns of the removal when it next gets the list.</p>
-        <p><strong>Where it runs.</strong> <code>tendril group</code> in the CLI, and Rust, Go, Python and Node. Swift and Kotlin have the same calls, and endpoints that seal their keys with the Keychain or Android Keystore can hold a group. A browser can be a member, but cannot create a group, run <code>sync</code> or listen. Members can link through <code>/v1/relay</code>, and in a group on Wire v2 through <code>/v2/relay</code>, the hourly mailbox relay. The other paths work too.</p>
-        <p class="more-link">Read more: <a href="/docs/design/groups.html">Small peer mesh groups design</a></p>
+        <p><strong>Removing a member (v1).</strong> Removal is permanent: the device goes on a revoked list (up to 256 entries) that only grows, and cannot be added back. Members that get the new list close their links to it and drop the secrets they shared with it. The root also makes a new first-contact key, which members use with Wire v2 to admit each other the first time they connect. A member that is offline learns of the removal when it next gets the list.</p>
+        <p><strong>Quorum groups (v2).</strong> Opt-in groups v2 replace the single founding root with a weighted strict-majority quorum (<code>2 * threshold &gt; total_votes</code>, up to 9 roots). Each root holds only its own signing key, so a <code>1-of-1</code> group can grow to <code>2-of-3</code> or <code>3-of-5</code> without re-pairing members. An immutable <code>GenesisAnchor</code> keeps the 20-byte <code>grp_</code> id format while <code>GroupBook</code> pins the full 32-byte <code>genesis_hash</code>. Changing roots, weights, threshold or <code>recovery_commitment</code> increments <code>root_epoch</code> by 1 and requires dual-quorum approval from both old and new roots, with <code>EpochBatch</code> catch-up (up to 128 epochs) from genesis or an out-of-band checkpoint and an optional offline <code>RecoveryAnchor</code> (co-signed with new roots) for break-glass reset if quorum is permanently lost.</p>
+        <p><strong>Equivocation guard and size (v2).</strong> <code>tendril-runtime</code> <code>fsync</code>s a root's last signed sequence and any pending epoch opening before signing, blocking double-signing across crashes on single-host storage (not against backup rollback or state-directory deletion); <code>tendril-core</code> stays Sans-I/O and runs no consensus protocol. Manifests hold up to 256 inline members (256 KiB authoritative cap, up to 1024 permanent revocations, up to 90 days validity) and travel over chunked <code>0x0E GROUP_BUNDLE</code> frames (up to 512 KiB, wrapped in <code>0x09 PADDED</code> on Wire v2).</p>
+        <table class="spec">
+          <thead><tr><th scope="col">Mode</th><th scope="col">Carried in</th><th scope="col">Links</th></tr></thead>
+          <tbody>
+            <tr><td class="nowrap"><code>root</code></td><td>Inline <code class="nowrap">members</code></td><td>Active quorum root; links with all active modes</td></tr>
+            <tr><td class="nowrap"><code>mesh</code></td><td>Inline <code class="nowrap">members</code></td><td>Direct links with <code>root</code> and <code>mesh</code>; accepts routed edge dials</td></tr>
+            <tr><td class="nowrap"><code>spoke</code></td><td>Inline or <code class="nowrap">QuorumGrant</code></td><td>Accepts <code>root</code> dials when inline; dials <code>root</code> and explicit <code>mesh</code> hubs (outbound-only for grant spokes and to <code>mesh</code>)</td></tr>
+            <tr><td class="nowrap"><code>observer</code></td><td>Inline or <code class="nowrap">QuorumGrant</code></td><td>Pulls from <code>root</code> and <code>mesh</code> hubs; no inbound listener (used by browser WASM)</td></tr>
+            <tr><td class="nowrap"><code>operator</code></td><td><code class="nowrap">QuorumGrant</code> only</td><td>Short-lived outbound client to <code>root</code> and <code>mesh</code>; no inbound listener</td></tr>
+          </tbody>
+        </table>
+        <p><strong>Edge credentials and isolation (v2).</strong> A <code>QuorumGrant</code> (up to 30 days) lets <code>spoke</code>, <code>observer</code> and <code>operator</code> peers join without growing the inline manifest or permanent <code>revoked_members</code>. Prior-epoch grants survive routine rotations while surviving signers still meet the new threshold, and cut off immediately on quorum-breaking rotations. A <code>QuorumRevocationList</code> revokes edge devices or nonces under the current epoch. On Wire v2, <code>0x0B</code> rendezvous secrets stay with <code>root</code> and <code>mesh</code>, while edge modes (except <code>Roster</code>-paired <code>operator</code>s) receive separate <code>0x0F</code> edge bootstrap secrets. Active <code>root</code> and routed <code>mesh</code> hubs (and inline <code>spoke</code>s with <code>relay_listen</code> and matching hints) bind <code>group_edge_mailbox</code> on separate <code>/v2/relay</code> and <code>iroh://v2</code> listeners; <code>observer</code>, <code>operator</code> and grant-backed <code>spoke</code> peers never listen. Responders cap cached edge secrets at 1024 per endpoint.</p>
+        <p><strong>Where it runs.</strong> Both v1 and v2 run in <code>tendril group</code> (<code>tendril group v2</code> in the CLI), Rust (where <code>tendril-runtime</code> also provides <code>TendrilStream</code> for <code>AsyncRead</code> and <code>AsyncWrite</code> over <code>0x01 DATA</code> and <code>subscribe_member_pins()</code> for out-of-band data planes), Go, Python, Node, Swift and Kotlin (including Keychain and Keystore sealed endpoints). In the browser, v1 supports member-side ingest and app-supplied relay or broadcast without listening or <code>sync</code>, while v2 is strictly <code>observer</code>-only (<code>TendrilWebGroupV2Observer</code>, with no listening, signing or outbound send). Members can link through <code>/v1/relay</code>, and on Wire v2 through <code>/v2/relay</code>, as well as the other paths.</p>
+        <p class="more-link">Read more: <a href="/docs/design/groups.html">Small peer mesh groups design</a> and <a href="/docs/adr/0007-groups-v2-quorum.html">groups v2 quorum decision</a></p>
       </div>
     </details>
   </div>
@@ -527,7 +541,7 @@
         <tbody>
           <tr><td>0</td><td><code>local</code></td><td>A Unix socket, or a named pipe on Windows, that only your user can open, for two apps on one machine</td></tr>
           <tr><td>1</td><td><code>direct</code></td><td>TCP on a local network or to a reachable address, or opt-in WebTransport, which a browser can dial</td></tr>
-          <tr><td>2</td><td><code>overlay</code></td><td>An existing tailnet</td></tr>
+          <tr><td>2</td><td><code>overlay</code></td><td>An existing tailnet, directly or through a helper over a Unix socket or Windows named pipe</td></tr>
           <tr><td>3</td><td><code>p2p</code></td><td>QUIC with hole punching, through iroh</td></tr>
           <tr><td>4</td><td><code>relay</code></td><td>A WebSocket relay, described below</td></tr>
           <tr><td>5</td><td><code>broker</code></td><td>A WebSocket through an authenticated reverse proxy</td></tr>
@@ -717,8 +731,8 @@
           <tr><td>Peer-to-peer identity</td><td>The same every time</td><td>New every hour for each paired device, if the host serves it, and new for every dial</td></tr>
         </tbody>
       </table>
-      <p>Wire v2 still leaves IP addresses, when devices send and roughly how much in view. Both devices must turn it on. A host with it on still answers version 1 for older peers, so a stranger can still learn its id that way. Two devices that have used Wire v2 refuse to fall back. Padding frames that hide idle time exist, but your app has to send them. <code>tendril serve --redact-logs</code> keeps pairing codes, payloads and token nonces out of the CLI's own logs, and error text never echoes codes, tokens or full route addresses.</p>
-      <p>Hosted accounts and replacing TLS for the web are out of scope for v1. So is group encryption, where one key seals messages for a whole group, as in MLS. A <a href="#groups">group</a> of up to 32 devices gives each pair of members its own session instead.</p>
+      <p>Wire v2 still leaves IP addresses, when devices send and roughly how much in view. Both devices must turn it on. A host with it on still answers version 1 for older peers, so a stranger can still learn its id that way. Two devices that have used Wire v2 refuse to fall back. Padding frames that hide idle time exist, but your app has to send them. <code>tendril serve --redact-logs</code> keeps pairing codes, payloads and token nonces out of the CLI's own logs (with <code>--issue-code</code>, use <code>--pairing-out</code> to write the pairing payload to a <code>0600</code> file), and error text never echoes codes, tokens or full route addresses.</p>
+      <p>Hosted accounts and replacing TLS for the web are out of scope for v1. So is group encryption, where one key seals messages for a whole group, as in MLS. A <a href="#groups">group</a> gives each pair of members its own session instead, scaling to 32 devices in v1 or 256 inline members plus quorum-signed edge grants in opt-in groups v2.</p>
       <p class="more-link">Read more: <a href="/docs/overview.html">Scope and explicit limits</a>, <a href="/docs/adr/0004-hybrid-post-quantum-v1.html">the hybrid post-quantum decision</a>, <a href="/docs/design/wire-v2-privacy.html">Wire v2 privacy</a> and <a href="/docs/design/wake-providers.html">wake hints</a>. Found a problem? <a href="https://github.com/agync/tendril/security">Report it privately</a> on GitHub.</p>
     </div>
   </details>
@@ -753,7 +767,7 @@
       <p><strong>The core.</strong> <code>tendril-core</code> holds identity, pairing, the roster, grants, the session state machine and path ranking. It does no network or file I/O. The caller feeds it bytes and the time, and it returns actions. <code>tendril-runtime</code> adds sockets, the six paths and state on disk.</p>
       <p><strong>Unsafe code.</strong> The workspace forbids unsafe Rust. The one exception is the C ABI crate, <code>tendril-ffi</code>, because a C boundary cannot be written without it.</p>
       <p><strong>Bindings.</strong> Go and Swift link the C ABI, and Kotlin reaches it through a small JNI layer. Python uses PyO3 and Node.js uses N-API. The browser runs the core as WebAssembly. Events are polled, not called back, so nothing re-enters your event loop.</p>
-      <p><strong>Test vectors.</strong> Every binding checks five shared vector files: fingerprints, code proof, key rotation, grants and signed routes. Rust and Go also check the handshake, refusal, machine enrollment and Wire v2 vectors. The Go checker is a separate implementation, with its own Noise code, and shares no code with the Rust core. The Swift suite runs in CI on macOS and the Kotlin JNI suite on a desktop JVM. Tests on an Android device do not run in CI.</p>
+      <p><strong>Test vectors.</strong> Every binding checks six shared vector files: fingerprints, code proof, key rotation, grants, signed routes and meeting pairing. Rust and Go also check the handshake, refusal, machine enrollment, Wire v2, groups v1 and groups v2 (82 vectors) suites. The Go checker is a separate implementation, with its own Noise code, and shares no code with the Rust core. The Swift suite runs in CI on macOS and the Kotlin JNI suite on a desktop JVM. Tests on an Android device do not run in CI.</p>
       <p class="more-link">Read more: <a href="/docs/design/sans-io-core.html">The sans-I/O core</a> and <a href="/docs/reference/ffi-and-bindings.html">FFI and bindings</a></p>
     </div>
   </details>

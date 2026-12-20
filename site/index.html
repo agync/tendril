@@ -47,7 +47,7 @@
       <a href="/docs/">Docs</a>
       <a class="nav-mid" href="https://github.com/agync/tendril">GitHub</a>
     </nav>
-    <span class="tag">v0.3</span>
+    <span class="tag">v0.5</span>
     <button class="theme-toggle" type="button" aria-label="Switch colour theme" data-theme-toggle>
       <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M8 1.75a6.25 6.25 0 0 1 0 12.5z" fill="currentColor"/></svg>
     </button>
@@ -307,8 +307,8 @@
 </section>
 
 <section id="groups" class="band wrap" aria-labelledby="h-groups">
-  <h2 id="h-groups">Up to 32 devices, each paired once.</h2>
-  <p class="sub">One device roots the group and signs a list of who is in and what each may do. Members check each other against it and link directly, each pair with its own keys.</p>
+  <h2 id="h-groups">Groups, from one root to a quorum.</h2>
+  <p class="sub">Start with one root for up to 32 devices, or opt into groups v2 for a multi-root quorum, root rotation, member modes and up to 256 inline members plus quorum-signed edge grants. Every link stays pairwise, each pair with its own keys.</p>
   <figure class="grp" data-grp>
     <div class="grp-stage">
       <p class="grp-status" aria-hidden="true"><span class="grp-n" data-grp-n>04</span><span class="grp-l" data-grp-l>one is removed</span><span class="grp-s" data-grp-s>server cut off from every member</span></p>
@@ -371,12 +371,12 @@
       <button class="play grp-play" type="button" data-grp-play hidden>Pause</button>
     </div>
     <div class="grp-after">
-      <div><p class="grp-after-h"><span class="grp-big">31</span> pairings, not <span class="grp-big">496</span></p><p>At 32 devices, each pairs once with the root, not with every other member.</p></div>
-      <div><p class="grp-after-h">No group key</p><p>Each pair runs its own handshake. A relay learns nothing about the group.</p></div>
-      <div><p class="grp-after-h">Lists only move forward</p><p>Each new list carries a higher number. A removed device cannot come back.</p></div>
+      <div><p class="grp-after-h">Single root or quorum</p><p>Groups v1 anchor up to 32 devices to one root. Opt-in groups v2 use a strict-majority quorum of up to 9 roots with epoch-chained root rotation and optional break-glass recovery.</p></div>
+      <div><p class="grp-after-h">Modes and edge grants</p><p>Groups v2 split members into root, mesh, spoke, observer and operator modes, with up to 256 inline members and expiring quorum grants (up to 30 days) for edge fleets.</p></div>
+      <div><p class="grp-after-h">Pairwise, never backward</p><p>Each pair still runs its own handshake with no shared group key. Lists only move forward, a relay learns nothing about the group, and a browser joins v2 only as an observer.</p></div>
     </div>
   </figure>
-  <a class="more" href="/how-it-works#groups">How groups work</a>
+  <p class="more-row"><a class="more" href="/how-it-works#groups">How groups work</a><a class="more" href="/docs/adr/0007-groups-v2-quorum.html">Groups v2 quorum decision</a></p>
 </section>
 
 <section id="uses" class="band wrap" aria-labelledby="h-uses">
@@ -509,7 +509,7 @@ session = host.accept_session(5000)
 session.authorize(&quot;notes.sync&quot;)                   # True</code></pre>
 </div>
 <div class="code-panel" role="tabpanel" id="panel-typescript" aria-labelledby="tab-typescript" data-lang="typescript">
-<div class="install"><code><span class="c-p" aria-hidden="true">$ </span>npm install ./tendril-node-0.3.0-&lt;platform&gt;.tar.gz</code><button type="button" class="copy" data-copy="npm install ./tendril-node-0.3.0-&lt;platform&gt;.tar.gz">Copy</button></div>
+<div class="install"><code><span class="c-p" aria-hidden="true">$ </span>npm install ./tendril-node-0.5.0-&lt;platform&gt;.tar.gz</code><button type="button" class="copy" data-copy="npm install ./tendril-node-0.5.0-&lt;platform&gt;.tar.gz">Copy</button></div>
 <pre tabindex="0" aria-label="TypeScript example"><code>import tendril from &quot;@tendril-sdk/node&quot;;
 
 const host = new tendril.Endpoint(&quot;./laptop-state&quot;, &quot;laptop&quot;);
@@ -546,7 +546,7 @@ if err != nil { return err }
 ok, err := sess.Authorize(&quot;notes.sync&quot;) // true</code></pre>
 </div>
 <div class="code-panel" role="tabpanel" id="panel-swift" aria-labelledby="tab-swift" data-lang="swift">
-<div class="install"><code><span class="c-p" aria-hidden="true"></span>.package(url: &quot;https://github.com/agync/tendril&quot;, from: &quot;0.3.0&quot;)</code><button type="button" class="copy" data-copy=".package(url: &quot;https://github.com/agync/tendril&quot;, from: &quot;0.3.0&quot;)">Copy</button></div>
+<div class="install"><code><span class="c-p" aria-hidden="true"></span>.package(url: &quot;https://github.com/agync/tendril&quot;, from: &quot;0.5.0&quot;)</code><button type="button" class="copy" data-copy=".package(url: &quot;https://github.com/agync/tendril&quot;, from: &quot;0.5.0&quot;)">Copy</button></div>
 <pre tabindex="0" aria-label="Swift example"><code>import Foundation
 import Tendril
 
@@ -564,7 +564,7 @@ let session = try host.acceptSession(timeoutMs: 5000)
 let ok = try session.authorize(&quot;notes.sync&quot;) // true</code></pre>
 </div>
 <div class="code-panel" role="tabpanel" id="panel-kotlin" aria-labelledby="tab-kotlin" data-lang="kotlin">
-<div class="install"><code><span class="c-p" aria-hidden="true"></span>implementation(&quot;dev.agync:tendril-android:0.3.0&quot;)</code><button type="button" class="copy" data-copy="implementation(&quot;dev.agync:tendril-android:0.3.0&quot;)">Copy</button></div>
+<div class="install"><code><span class="c-p" aria-hidden="true"></span>implementation(&quot;dev.agync:tendril-android:0.5.0&quot;)</code><button type="button" class="copy" data-copy="implementation(&quot;dev.agync:tendril-android:0.5.0&quot;)">Copy</button></div>
 <pre tabindex="0" aria-label="Kotlin example"><code>import dev.tendril.TendrilEndpoint
 import org.json.JSONObject
 
@@ -627,7 +627,7 @@ tendril --state-dir ./nas-state enroll --endpoint 192.168.1.20:7000 --host-id ma
 tendril --state-dir ./mac-mini-state mint &lt;device_id&gt; --cap backup.write</code></pre>
 </div>
   </div>
-  <p class="small muted code-foot">Events are polled, not called back, so nothing re-enters your event loop. In the browser, install <code>@tendril-sdk/web</code> from npm to join as a client through a relay or a broker. Prebuilt <code>tendril-node</code> tarballs, <code>tendril-ffi</code> archives for Go, and the <code>TendrilFFI.xcframework</code> that the Swift package fetches ship on <a href="https://github.com/agync/tendril/releases">GitHub Releases</a>; <code>dev.agync:tendril-android</code> is published on GitHub Packages Maven.</p>
+  <p class="small muted code-foot">Events are polled, not called back, so nothing re-enters your event loop. In the browser, install <code>@tendril-sdk/web</code> from npm to join as a client through a relay or a broker. Prebuilt <code>tendril-node</code> tarballs and <code>tendril-ffi</code> archives for Go (Linux, macOS and Windows), plus the <code>TendrilFFI.xcframework</code> that the Swift package fetches, ship on <a href="https://github.com/agync/tendril/releases">GitHub Releases</a>; <code>dev.agync:tendril-android</code> is published on GitHub Packages Maven.</p>
 </section>
 
 <section id="trust" class="band wrap" aria-labelledby="h-trust">
@@ -654,6 +654,7 @@ tendril --state-dir ./mac-mini-state mint &lt;device_id&gt; --cap backup.write</
         <div><dt>Confirm, then grant</dt><dd>Approving a device and granting it anything are separate steps</dd></div>
         <div><dt>Grants</dt><dd>Default deny. Exact names or a prefix, no patterns</dd></div>
         <div><dt>Revocation</dt><dd>Signed lists that only move forward and only grow, pushed into live sessions</dd></div>
+        <div><dt>Quorum groups</dt><dd>Opt-in groups v2: weighted strict-majority root quorum (up to 9 roots), dual-quorum epoch rotation, durable pre-sign equivocation guards, five member modes, and chunked <code>0x0E</code> bundles</dd></div>
         <div><dt>Refusals</dt><dd>A host tells a revoked or pending device why it was turned away, in a message only that device can read. A stranger sees no change</dd></div>
         <div><dt>Wire v2</dt><dd>An opt-in privacy mode: hourly mailbox keys and peer-to-peer identities, padded sizes, and a decoy reply for strangers who probe a host</dd></div>
       </dl>
