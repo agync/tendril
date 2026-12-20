@@ -235,4 +235,69 @@ final class TendrilNative {
   public static native void groupClose(long ptr);
 
   public static native void groupFree(long ptr);
+
+  public static native String groupV2DeriveGenesisJson(String genesisAnchorJson);
+
+  public static native String groupV2InitSingle(
+      long epPtr, String name, int minWireVersion, String endpointsJson, long ttlSecs);
+
+  public static native String groupV2ValidateProposal(
+      long epPtr, String proposalJson, String preSignedSharesJson);
+
+  public static native String groupV2PrepareAndSignManifest(
+      long epPtr, String proposalJson, String preSignedSharesJson);
+
+  public static native String groupV2AssembleManifest(String proposalJson, String sharesJson);
+
+  public static native String groupV2SignGrant(long epPtr, String grantUnsignedJson);
+
+  public static native String groupV2AssembleGrant(String grantUnsignedJson, String sharesJson);
+
+  public static native String groupV2SignCrl(long epPtr, String crlUnsignedJson);
+
+  public static native String groupV2AssembleCrl(String crlUnsignedJson, String sharesJson);
+
+  public static native String groupV2RegisterPinnedGenesis(
+      long epPtr, String genesisHashB64, long checkpointEpoch, String checkpointHashB64);
+
+  public static native String groupV2IngestManifest(
+      long epPtr, String manifestJson, String boundGroupId, String pairedSenderId);
+
+  public static native String groupV2IngestEpochBatch(
+      long epPtr, String batchJson, String boundGroupId, String pairedSenderId);
+
+  public static native String groupV2IngestCrl(long epPtr, String crlJson);
+
+  public static native String groupV2IngestLocalGrant(
+      long epPtr, String grantJson, String senderPeerId, int senderKind);
+
+  public static native void groupV2Forget(long epPtr, String groupId);
+
+  public static native String groupV2ListJson(long epPtr);
+
+  public static native long groupV2Open(
+      long epPtr, String groupId, String listenAddr, boolean meshRoutesEdges);
+
+  public static native String groupV2LocalEndpoint(long ptr);
+
+  public static native void groupV2SetMeshRoutesEdges(long ptr, boolean enabled);
+
+  public static native String groupV2VerifiedMemberPinsJson(long ptr);
+
+  public static native String groupV2Sync(long ptr);
+
+  public static native void groupV2SendTo(
+      long ptr, String peerId, String requiredCap, byte[] data);
+
+  public static native String groupV2Broadcast(long ptr, String requiredCap, byte[] data);
+
+  public static native void groupV2PushQuorumGrant(long ptr, String peerId, String grantJson);
+
+  public static native String groupV2PollEvent(long ptr, long timeoutMs);
+
+  public static native void groupV2AuthorizePeer(long ptr, String peerId, String cap);
+
+  public static native void groupV2Close(long ptr);
+
+  public static native void groupV2Free(long ptr);
 }

@@ -1031,6 +1031,95 @@ class TendrilEndpoint private constructor(handle: Long) : Closeable {
   fun openGroup(groupId: String, listenAddr: String? = null): TendrilGroup =
     withHandle { TendrilGroup(TendrilNative.groupOpen(it, groupId, listenAddr)) }
 
+  fun groupV2InitSingle(
+    name: String,
+    minWireVersion: Int = 2,
+    endpointsJson: String? = null,
+    ttlSecs: Long = 2_592_000L,
+  ): String =
+    withHandle {
+      TendrilNative.groupV2InitSingle(it, name, minWireVersion, endpointsJson, ttlSecs)
+    }
+
+  fun groupV2ValidateProposal(
+    proposalJson: String,
+    preSignedSharesJson: String? = null,
+  ): String =
+    withHandle { TendrilNative.groupV2ValidateProposal(it, proposalJson, preSignedSharesJson) }
+
+  fun groupV2PrepareAndSignManifest(
+    proposalJson: String,
+    preSignedSharesJson: String? = null,
+  ): String =
+    withHandle {
+      TendrilNative.groupV2PrepareAndSignManifest(it, proposalJson, preSignedSharesJson)
+    }
+
+  fun groupV2SignGrant(grantUnsignedJson: String): String =
+    withHandle { TendrilNative.groupV2SignGrant(it, grantUnsignedJson) }
+
+  fun groupV2SignCrl(crlUnsignedJson: String): String =
+    withHandle { TendrilNative.groupV2SignCrl(it, crlUnsignedJson) }
+
+  fun groupV2RegisterPinnedGenesis(
+    genesisHashB64: String,
+    checkpointEpoch: Long = 0L,
+    checkpointHashB64: String? = null,
+  ): String =
+    withHandle {
+      TendrilNative.groupV2RegisterPinnedGenesis(
+        it,
+        genesisHashB64,
+        checkpointEpoch,
+        checkpointHashB64,
+      )
+    }
+
+  fun groupV2IngestManifest(
+    manifestJson: String,
+    boundGroupId: String? = null,
+    pairedSenderId: String? = null,
+  ): String =
+    withHandle {
+      TendrilNative.groupV2IngestManifest(it, manifestJson, boundGroupId, pairedSenderId)
+    }
+
+  fun groupV2IngestEpochBatch(
+    batchJson: String,
+    boundGroupId: String? = null,
+    pairedSenderId: String? = null,
+  ): String =
+    withHandle {
+      TendrilNative.groupV2IngestEpochBatch(it, batchJson, boundGroupId, pairedSenderId)
+    }
+
+  fun groupV2IngestCrl(crlJson: String): String =
+    withHandle { TendrilNative.groupV2IngestCrl(it, crlJson) }
+
+  fun groupV2IngestLocalGrant(
+    grantJson: String,
+    senderPeerId: String,
+    senderKind: Int,
+  ): String =
+    withHandle {
+      TendrilNative.groupV2IngestLocalGrant(it, grantJson, senderPeerId, senderKind)
+    }
+
+  fun groupV2Forget(groupId: String) =
+    withHandle { TendrilNative.groupV2Forget(it, groupId) }
+
+  fun groupV2ListJson(): String =
+    withHandle { TendrilNative.groupV2ListJson(it) }
+
+  fun openGroupV2(
+    groupId: String,
+    listenAddr: String? = null,
+    meshRoutesEdges: Boolean = false,
+  ): TendrilGroupV2 =
+    withHandle {
+      TendrilGroupV2(TendrilNative.groupV2Open(it, groupId, listenAddr, meshRoutesEdges))
+    }
+
   override fun close() {
     lock.read {
       val ptr = handleValue
@@ -1169,6 +1258,71 @@ class TendrilGroup internal constructor(handle: Long) : Closeable {
       if (ptr != 0L) {
         handleValue = 0L
         TendrilNative.groupFree(ptr)
+      }
+    }
+  }
+}
+
+fun groupV2DeriveGenesis(genesisAnchorJson: String): String =
+  TendrilNative.groupV2DeriveGenesisJson(genesisAnchorJson)
+
+fun groupV2AssembleManifest(proposalJson: String, sharesJson: String): String =
+  TendrilNative.groupV2AssembleManifest(proposalJson, sharesJson)
+
+fun groupV2AssembleGrant(grantUnsignedJson: String, sharesJson: String): String =
+  TendrilNative.groupV2AssembleGrant(grantUnsignedJson, sharesJson)
+
+fun groupV2AssembleCrl(crlUnsignedJson: String, sharesJson: String): String =
+  TendrilNative.groupV2AssembleCrl(crlUnsignedJson, sharesJson)
+
+class TendrilGroupV2 internal constructor(handle: Long) : Closeable {
+  private val lock = ReentrantReadWriteLock()
+  private var handleValue: Long = handle
+
+  private inline fun <T> withHandle(fn: (Long) -> T): T =
+    lock.read {
+      val ptr = handleValue
+      check(ptr != 0L) { "TendrilGroupV2 is closed" }
+      fn(ptr)
+    }
+
+  fun localEndpoint(): String? = withHandle { TendrilNative.groupV2LocalEndpoint(it) }
+
+  fun setMeshRoutesEdges(enabled: Boolean) =
+    withHandle { TendrilNative.groupV2SetMeshRoutesEdges(it, enabled) }
+
+  fun verifiedMemberPinsJson(): String =
+    withHandle { TendrilNative.groupV2VerifiedMemberPinsJson(it) }
+
+  fun sync(): String = withHandle { TendrilNative.groupV2Sync(it) }
+
+  fun sendTo(peerId: String, data: ByteArray, requiredCap: String? = null) =
+    withHandle { TendrilNative.groupV2SendTo(it, peerId, requiredCap, data) }
+
+  fun broadcast(data: ByteArray, requiredCap: String? = null): String =
+    withHandle { TendrilNative.groupV2Broadcast(it, requiredCap, data) }
+
+  fun pushQuorumGrant(peerId: String, grantJson: String) =
+    withHandle { TendrilNative.groupV2PushQuorumGrant(it, peerId, grantJson) }
+
+  fun pollEvent(timeoutMs: Long): String? =
+    withHandle { TendrilNative.groupV2PollEvent(it, timeoutMs) }
+
+  fun authorizePeer(peerId: String, cap: String) =
+    withHandle { TendrilNative.groupV2AuthorizePeer(it, peerId, cap) }
+
+  override fun close() {
+    lock.read {
+      val ptr = handleValue
+      if (ptr != 0L) {
+        TendrilNative.groupV2Close(ptr)
+      }
+    }
+    lock.write {
+      val ptr = handleValue
+      if (ptr != 0L) {
+        handleValue = 0L
+        TendrilNative.groupV2Free(ptr)
       }
     }
   }

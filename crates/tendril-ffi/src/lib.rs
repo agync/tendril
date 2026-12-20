@@ -1,6 +1,9 @@
 //! Polled C ABI (callback-free except optional external ML-DSA-65 custody callbacks) over `tendril-core` and `tendril-runtime`.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod group_v2;
+pub use group_v2::*;
+
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -65,9 +68,9 @@ use tendril_runtime::{
     drive_pair_responder_with_store, drive_v2_pake_pair_initiator_with_timeout,
     drive_v2_pake_pair_responder_with_options, drive_v2_pake_pair_responder_with_store,
     group_add_member, group_create, group_ingest_manifest, group_remove_member,
-    handle_session_group_frame, lookup_v2_mailbox_secret_for_pair,
-    lookup_v2_mailbox_secret_for_target, pairing_path_kind_for_stream, pinned_pairing_floor,
-    recv_routed, serialize_identity_json, verify_epoch_wake_tag_window,
+    lookup_v2_mailbox_secret_for_pair, lookup_v2_mailbox_secret_for_target,
+    pairing_path_kind_for_stream, pinned_pairing_floor, recv_routed, serialize_identity_json,
+    verify_epoch_wake_tag_window,
 };
 #[cfg(feature = "p2p-iroh")]
 use tendril_runtime::{
@@ -1654,6 +1657,7 @@ impl TendrilEndpoint {
             // already queued is never handled by a hub with no pools.
             let _guard = self.rt.enter();
             let _ = hub.sync();
+            let _ = hub.sync_v2();
         }
         let (v1_tx, v1_rx) = mpsc::channel(GROUP_ORDINARY_QUEUE_CAP);
         let (v2_tx, v2_rx) = mpsc::channel(GROUP_ORDINARY_QUEUE_CAP);
@@ -2000,6 +2004,7 @@ pub struct TendrilSession {
     /// The endpoint's roster handle over `store` and `roster`.
     route_access: RosterAccess,
     local_device_id: String,
+    local_static_pub: [u8; 32],
     /// `true` for a session this endpoint dialed: only an initiator maps a refusal close.
     initiator: bool,
     #[cfg(feature = "p2p-iroh")]
@@ -2008,8 +2013,8 @@ pub struct TendrilSession {
 }
 
 impl TendrilSession {
-    /// Hands an ordinary-session `0x0A`/`0x0B` to the runtime when the endpoint has a state
-    /// store and reports the redacted outcome. Store-less endpoints surface the unverified
+    /// Hands an ordinary-session `0x0A`/`0x0B`/`0x0E`/`0x0F` to the runtime when the endpoint has
+    /// a state store and reports the redacted outcome. Store-less endpoints surface the unverified
     /// event instead.
     fn group_frame_json(&self, ev: &SessionEvent) -> Result<serde_json::Value, String> {
         if let Some(store) = self.store.as_ref() {
@@ -2019,10 +2024,14 @@ impl TendrilSession {
                 .session
                 .peer_device_id()
                 .ok_or_else(|| "session peer is not authenticated".to_owned())?;
-            if let Some(outcome) =
-                handle_session_group_frame(store, &self.local_device_id, &peer, ev)
-            {
-                return Ok(group_frame_outcome_json(&outcome));
+            if let Some(val) = route_session_group_frame(
+                store,
+                &self.local_device_id,
+                &self.local_static_pub,
+                &peer,
+                ev,
+            ) {
+                return Ok(val);
             }
         }
         match ev {
@@ -4482,6 +4491,7 @@ fn connect_session(ep: &TendrilEndpoint, req: ConnectRequest<'_>) -> *mut Tendri
                 roster: Arc::clone(&ep.roster),
                 route_access: ep.route_access.clone(),
                 local_device_id: ep.identity.device_id(),
+                local_static_pub: *ep.identity.static_key().public_bytes(),
                 initiator: true,
                 #[cfg(feature = "p2p-iroh")]
                 p2p_v2_sync: Arc::clone(&ep.p2p_v2_sync),
@@ -4699,6 +4709,7 @@ pub unsafe extern "C" fn tendril_session_accept(
                     roster: Arc::clone(&ep.roster),
                     route_access: ep.route_access.clone(),
                     local_device_id: ep.identity.device_id(),
+                    local_static_pub: *ep.identity.static_key().public_bytes(),
                     initiator: false,
                     #[cfg(feature = "p2p-iroh")]
                     p2p_v2_sync: Arc::clone(&ep.p2p_v2_sync),
@@ -6306,6 +6317,7 @@ pub unsafe extern "C" fn tendril_session_accept_v2(
                     roster: Arc::clone(&ep.roster),
                     route_access: ep.route_access.clone(),
                     local_device_id: ep.identity.device_id(),
+                    local_static_pub: *ep.identity.static_key().public_bytes(),
                     initiator: false,
                     #[cfg(feature = "p2p-iroh")]
                     p2p_v2_sync: Arc::clone(&ep.p2p_v2_sync),
@@ -7328,7 +7340,11 @@ fn group_error_code(err: &RuntimeError) -> i32 {
 }
 
 fn fail_group(err: &RuntimeError) -> i32 {
-    set_last_error(err.to_string());
+    match err {
+        RuntimeError::Core(core_err) => set_last_typed_error(err.to_string(), core_err.code()),
+        RuntimeError::Closed => set_last_typed_error(err.to_string(), "closed"),
+        _ => set_last_error(err.to_string()),
+    }
     group_error_code(err)
 }
 

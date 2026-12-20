@@ -1,5 +1,6 @@
 //! Node.js N-API native addon over `tendril-core` and `tendril-runtime`.
 
+pub mod group_v2;
 pub mod meeting;
 pub mod route_set;
 
@@ -57,13 +58,13 @@ use tendril_runtime::v2_driver::drive_v2_pair_initiator_with_policy;
 use tendril_runtime::{
     ApnsPushMode, BroadcastReport, BrokerDialer, ConcurrentSession, ConcurrentV2Session,
     DEFAULT_PRE_AUTH_TIMEOUT, DEFAULT_WRITE_TIMEOUT, DirectDialer, DirectListener, GroupEvent,
-    GroupFrameKind, GroupFrameOutcome, GroupPool, GroupPoolConfig, InboundRouter, LocalDialer,
-    LocalReachability, M2mEnrollOptions, MAX_OUTER_FRAME_LEN, OverlayDialer, P2pDialer,
-    P2pListener, P2pOptions, P2pRelayAuth, P2pRelayMode, P2pV2RosterSync, PathDialer, PathListener,
-    PathStream, PowerProfile, RelayClientAuth, RelayDialer, RelayListener, RelayListenerConfig,
-    RelayV2Dialer, RelayV2Listener, RelayV2ListenerConfig, RuntimeError, SessionDriver,
-    SessionEvent, StateStore, V2ResponderState, V2SessionDriver, WakeAdapterKind, WakeConfigSpec,
-    WakeTag, WakeTransportSettings, active_v2_mailbox_secrets, build_wake_provider,
+    GroupFrameKind, GroupFrameOutcome, GroupPool, GroupPoolConfig, GroupPoolV2, InboundRouter,
+    LocalDialer, LocalReachability, M2mEnrollOptions, MAX_OUTER_FRAME_LEN, OverlayDialer,
+    P2pDialer, P2pListener, P2pOptions, P2pRelayAuth, P2pRelayMode, P2pV2RosterSync, PathDialer,
+    PathListener, PathStream, PowerProfile, RelayClientAuth, RelayDialer, RelayListener,
+    RelayListenerConfig, RelayV2Dialer, RelayV2Listener, RelayV2ListenerConfig, RuntimeError,
+    SessionDriver, SessionEvent, StateStore, V2ResponderState, V2SessionDriver, WakeAdapterKind,
+    WakeConfigSpec, WakeTag, WakeTransportSettings, active_v2_mailbox_secrets, build_wake_provider,
     connect_with_wake_policy, default_p2p_dialer_port_mapping, default_p2p_listener_port_mapping,
     dial_endpoint_with_auth, drive_m2m_enroll_initiator_with_floor,
     drive_m2m_enroll_initiator_with_routes, drive_pair_initiator_with_store,
@@ -1538,6 +1539,7 @@ pub struct Endpoint {
     self_m2m_enabled: AtomicBool,
     m2m_enabled: AtomicBool,
     groups: StdMutex<Vec<Weak<GroupPool>>>,
+    groups_v2: StdMutex<Vec<Weak<GroupPoolV2>>>,
     /// URLs bound by `serveRelay`, so a group pool never displaces their identity mailbox.
     served_v1_relays: StdMutex<Vec<String>>,
     /// Store-or-memory roster handle shared by the policy drivers, the route setter and the
@@ -1944,6 +1946,7 @@ impl Endpoint {
             self_m2m_enabled: AtomicBool::new(false),
             m2m_enabled: AtomicBool::new(has_active_anchor),
             groups: StdMutex::new(Vec::new()),
+            groups_v2: StdMutex::new(Vec::new()),
             served_v1_relays: StdMutex::new(Vec::new()),
             access,
             announce,
@@ -2103,6 +2106,256 @@ impl Endpoint {
             groups.push(Arc::downgrade(&pool));
         }
         Ok(Group {
+            pool,
+            local_endpoint,
+        })
+    }
+
+    #[napi]
+    pub async fn group_v2_init_single(
+        &self,
+        name: String,
+        min_wire_version: f64,
+        endpoints: Option<Vec<String>>,
+        ttl_secs: Option<f64>,
+    ) -> Result<String> {
+        let store = self.group_store()?;
+        let wire = f64_to_u8(min_wire_version, "minWireVersion")?;
+        let ttl = group_v2::parse_ttl_secs(ttl_secs)?;
+        self.sync_roster_from_store().await?;
+        let identity = Arc::clone(&self.identity);
+        let endpoints = endpoints.unwrap_or_default();
+        tokio::task::spawn_blocking(move || {
+            group_v2::init_single(&store, &identity, &name, wire, endpoints, ttl)
+        })
+        .await
+        .map_err(to_generic_err)?
+    }
+
+    #[napi]
+    pub async fn group_v2_validate_proposal(
+        &self,
+        proposal_json: String,
+        pre_signed_shares_json: Option<String>,
+    ) -> Result<String> {
+        let store = self.group_store()?;
+        self.sync_roster_from_store().await?;
+        let identity = Arc::clone(&self.identity);
+        tokio::task::spawn_blocking(move || {
+            group_v2::validate_proposal(
+                &store,
+                &identity,
+                &proposal_json,
+                pre_signed_shares_json.as_deref(),
+            )
+        })
+        .await
+        .map_err(to_generic_err)?
+    }
+
+    #[napi]
+    pub async fn group_v2_prepare_and_sign_manifest(
+        &self,
+        proposal_json: String,
+        pre_signed_shares_json: Option<String>,
+    ) -> Result<String> {
+        let store = self.group_store()?;
+        self.sync_roster_from_store().await?;
+        let identity = Arc::clone(&self.identity);
+        tokio::task::spawn_blocking(move || {
+            group_v2::prepare_and_sign_manifest(
+                &store,
+                &identity,
+                &proposal_json,
+                pre_signed_shares_json.as_deref(),
+            )
+        })
+        .await
+        .map_err(to_generic_err)?
+    }
+
+    #[napi]
+    pub async fn group_v2_sign_grant(&self, grant_unsigned_json: String) -> Result<String> {
+        let _store = self.group_store()?;
+        self.sync_roster_from_store().await?;
+        let identity = Arc::clone(&self.identity);
+        tokio::task::spawn_blocking(move || group_v2::sign_grant(&identity, &grant_unsigned_json))
+            .await
+            .map_err(to_generic_err)?
+    }
+
+    #[napi]
+    pub async fn group_v2_sign_crl(&self, crl_unsigned_json: String) -> Result<String> {
+        let _store = self.group_store()?;
+        self.sync_roster_from_store().await?;
+        let identity = Arc::clone(&self.identity);
+        tokio::task::spawn_blocking(move || group_v2::sign_crl(&identity, &crl_unsigned_json))
+            .await
+            .map_err(to_generic_err)?
+    }
+
+    #[napi]
+    pub async fn group_v2_register_pinned_genesis(
+        &self,
+        genesis_hash_b64: String,
+        checkpoint_epoch: Option<f64>,
+        checkpoint_hash_b64: Option<String>,
+    ) -> Result<String> {
+        let store = self.group_store()?;
+        let epoch = match checkpoint_epoch {
+            Some(v) => f64_to_u64(v, "checkpointEpoch")?,
+            None => 0,
+        };
+        self.sync_roster_from_store().await?;
+        tokio::task::spawn_blocking(move || {
+            group_v2::register_pinned_genesis(
+                &store,
+                &genesis_hash_b64,
+                epoch,
+                checkpoint_hash_b64.as_deref(),
+            )
+        })
+        .await
+        .map_err(to_generic_err)?
+    }
+
+    #[napi]
+    pub async fn group_v2_ingest_manifest(
+        &self,
+        manifest_json: String,
+        bound_group_id: Option<String>,
+        paired_sender_id: Option<String>,
+    ) -> Result<String> {
+        let store = self.group_store()?;
+        self.sync_roster_from_store().await?;
+        let identity = Arc::clone(&self.identity);
+        tokio::task::spawn_blocking(move || {
+            group_v2::ingest_manifest(
+                &store,
+                &identity,
+                &manifest_json,
+                bound_group_id.as_deref(),
+                paired_sender_id.as_deref(),
+            )
+        })
+        .await
+        .map_err(to_generic_err)?
+    }
+
+    #[napi]
+    pub async fn group_v2_ingest_epoch_batch(
+        &self,
+        batch_json: String,
+        bound_group_id: Option<String>,
+        paired_sender_id: Option<String>,
+    ) -> Result<String> {
+        let store = self.group_store()?;
+        self.sync_roster_from_store().await?;
+        let identity = Arc::clone(&self.identity);
+        tokio::task::spawn_blocking(move || {
+            group_v2::ingest_epoch_batch(
+                &store,
+                &identity,
+                &batch_json,
+                bound_group_id.as_deref(),
+                paired_sender_id.as_deref(),
+            )
+        })
+        .await
+        .map_err(to_generic_err)?
+    }
+
+    #[napi]
+    pub async fn group_v2_ingest_crl(&self, crl_json: String) -> Result<String> {
+        let store = self.group_store()?;
+        self.sync_roster_from_store().await?;
+        let identity = Arc::clone(&self.identity);
+        tokio::task::spawn_blocking(move || group_v2::ingest_crl(&store, &identity, &crl_json))
+            .await
+            .map_err(to_generic_err)?
+    }
+
+    #[napi]
+    pub async fn group_v2_ingest_local_grant(
+        &self,
+        grant_json: String,
+        sender_peer_id: String,
+        sender_kind: f64,
+    ) -> Result<String> {
+        let store = self.group_store()?;
+        let kind = f64_to_u8(sender_kind, "senderKind")?;
+        self.sync_roster_from_store().await?;
+        let identity = Arc::clone(&self.identity);
+        tokio::task::spawn_blocking(move || {
+            group_v2::ingest_local_grant(&store, &identity, &grant_json, &sender_peer_id, kind)
+        })
+        .await
+        .map_err(to_generic_err)?
+    }
+
+    #[napi]
+    pub async fn group_v2_forget(&self, group_id: String) -> Result<()> {
+        let store = self.group_store()?;
+        self.sync_roster_from_store().await?;
+        let identity = Arc::clone(&self.identity);
+        tokio::task::spawn_blocking(move || group_v2::forget(&store, &identity, &group_id))
+            .await
+            .map_err(to_generic_err)?
+    }
+
+    #[napi]
+    pub async fn group_v2_list_json(&self) -> Result<String> {
+        let store = self.group_store()?;
+        self.sync_roster_from_store().await?;
+        tokio::task::spawn_blocking(move || group_v2::list_json(&store))
+            .await
+            .map_err(to_generic_err)?
+    }
+
+    #[napi]
+    pub async fn group_v2_open(
+        &self,
+        group_id: String,
+        listen_addr: Option<String>,
+        relay_listen: Option<bool>,
+        mesh_routes_edges: Option<bool>,
+    ) -> Result<group_v2::GroupV2> {
+        let store = self.group_store()?;
+        let addr: Option<SocketAddr> = listen_addr
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.parse()
+                    .map_err(|e| to_invalid_arg(format!("invalid address: {e}")))
+            })
+            .transpose()?;
+        self.sync_roster_from_store().await?;
+        let transport_cfg = self.snapshot_transport_cfg();
+        let p2p_opts = transport_cfg.build_p2p_group_options();
+        let served_v1_relays = self
+            .served_v1_relays
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let (pool, local_endpoint) = group_v2::open_pool_v2(
+            store,
+            Arc::clone(&self.identity),
+            group_id,
+            addr,
+            relay_listen.unwrap_or(false),
+            mesh_routes_edges.unwrap_or(false),
+            transport_cfg.relay_auth.clone(),
+            p2p_opts,
+            transport_cfg.p2p_port_mapping,
+            transport_cfg.power_profile,
+            served_v1_relays,
+        )
+        .await?;
+        {
+            let mut groups = self.groups_v2.lock().unwrap_or_else(|e| e.into_inner());
+            groups.retain(|w| w.upgrade().is_some_and(|p| !p.is_closed()));
+            groups.push(Arc::downgrade(&pool));
+        }
+        Ok(group_v2::GroupV2 {
             pool,
             local_endpoint,
         })
@@ -3549,8 +3802,18 @@ impl Endpoint {
             .drain(..)
             .filter_map(|w| w.upgrade())
             .collect();
+        let pools_v2: Vec<Arc<GroupPoolV2>> = self
+            .groups_v2
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .filter_map(|w| w.upgrade())
+            .collect();
         within_runtime_if_available(|| {
             for pool in pools {
+                pool.close();
+            }
+            for pool in pools_v2 {
                 pool.close();
             }
         });
@@ -3645,9 +3908,9 @@ pub struct Session {
 }
 
 impl Session {
-    /// Hands an ordinary-session `0x0A`/`0x0B` to the runtime when the endpoint has a state
-    /// store and reports the redacted outcome. Store-less endpoints surface the unverified
-    /// event instead.
+    /// Hands an ordinary-session `0x0A`/`0x0B`/`0x0E`/`0x0F` to the runtime when the endpoint
+    /// has a state store and reports the redacted outcome. Store-less endpoints surface the
+    /// unverified event instead.
     async fn group_frame_json(&self, ev: SessionEvent) -> Result<serde_json::Value> {
         if let Some(store) = self.store.as_ref() {
             // The runtime reads the stored roster: commit held revocations first.
@@ -3664,14 +3927,25 @@ impl Session {
             })?;
             let store = Arc::clone(store);
             let local_id = self.identity.device_id();
+            let local_static = *self.identity.static_key().public_bytes();
             let probe = ev.clone();
             let outcome = tokio::task::spawn_blocking(move || {
+                if let Some(val) = group_v2::handle_v2_session_event(
+                    &store,
+                    &local_id,
+                    &local_static,
+                    &peer,
+                    &probe,
+                ) {
+                    return Some(val);
+                }
                 handle_session_group_frame(&store, &local_id, &peer, &probe)
+                    .map(|o| group_frame_outcome_json(&o))
             })
             .await
             .map_err(to_generic_err)?;
             if let Some(outcome) = outcome {
-                return Ok(group_frame_outcome_json(&outcome));
+                return Ok(outcome);
             }
         }
         match &ev {

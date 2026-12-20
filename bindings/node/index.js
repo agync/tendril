@@ -50,8 +50,66 @@ function wrap(proto, names) {
   }
 }
 
-wrap(native.Endpoint.prototype, ["connect", "connectV2", "connectWithOptions"]);
+wrap(native.Endpoint.prototype, [
+  "connect",
+  "connectV2",
+  "connectWithOptions",
+  "groupV2InitSingle",
+  "groupV2ValidateProposal",
+  "groupV2PrepareAndSignManifest",
+  "groupV2SignGrant",
+  "groupV2SignCrl",
+  "groupV2RegisterPinnedGenesis",
+  "groupV2IngestManifest",
+  "groupV2IngestEpochBatch",
+  "groupV2IngestCrl",
+  "groupV2IngestLocalGrant",
+  "groupV2Forget",
+  "groupV2ListJson",
+  "groupV2Open",
+]);
 wrap(native.Session.prototype, ["sendData", "pollEvent", "rekey", "close"]);
+wrap(native.GroupV2.prototype, [
+  "sync",
+  "sendTo",
+  "broadcast",
+  "pushQuorumGrant",
+  "pollEvent",
+]);
+for (const name of ["setMeshRoutesEdges", "verifiedMemberPinsJson", "authorizePeer"]) {
+  const original = native.GroupV2.prototype[name];
+  Object.defineProperty(native.GroupV2.prototype, name, {
+    value: {
+      [name](...args) {
+        try {
+          return original.apply(this, args);
+        } catch (err) {
+          throw typed(err);
+        }
+      },
+    }[name],
+    writable: true,
+    configurable: true,
+    enumerable: false,
+  });
+}
+for (const name of [
+  "groupV2DeriveGenesis",
+  "groupV2AssembleManifest",
+  "groupV2AssembleGrant",
+  "groupV2AssembleCrl",
+]) {
+  const original = native[name];
+  native[name] = {
+    [name](...args) {
+      try {
+        return original(...args);
+      } catch (err) {
+        throw typed(err);
+      }
+    },
+  }[name];
+}
 
 function abortReason(signal) {
   const reason = signal.reason;
