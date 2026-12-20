@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.5.0](https://github.com/agync/tendril/compare/v0.4.1...v0.5.0) (2026-12-20)
+
+
+### Features
+
+* **cli:** add groups-v2 commands and peer ops ([3d6861a](https://github.com/agync/tendril/commit/3d6861a4cedf452aad0880af4b72c1c076fe0e9e))
+* **core:** add 0x0E/0x0F frames and SessionHello ([64e679c](https://github.com/agync/tendril/commit/64e679c8ffd1e634eece79bc0f6a862ce30e9ff7))
+* **core:** add groups-v2 book, grants, and CRL ([aee495f](https://github.com/agync/tendril/commit/aee495ffdcfaef588cb0ab921e04a38b28779a7e))
+* **core:** add groups-v2 types, quorum, and epochs ([255d004](https://github.com/agync/tendril/commit/255d0049ea2604c4c98e43e6935ead9887ea7cc7))
+* **ffi,bindings:** add groups-v2 native bindings ([371344b](https://github.com/agync/tendril/commit/371344b4e2392005def36586ec5f64e326e64c39))
+* **runtime:** add dual relay/P2P and streams ([f9527c9](https://github.com/agync/tendril/commit/f9527c97e851adef61458dc58cfc24ebdd27584f))
+* **runtime:** add GroupBook v2 store and secrets ([f9ed233](https://github.com/agync/tendril/commit/f9ed233328b5f8d68716f92640ab166656e1ee1f))
+* **runtime:** add GroupPool/Hub v2 admission ([4bd65e2](https://github.com/agync/tendril/commit/4bd65e2081be2866c18c7c041d1c5f15adbcf187))
+* **wasm,web:** add observer-only groups-v2 ([3bd5489](https://github.com/agync/tendril/commit/3bd54891176bd5a8d4ea5d0d002b43680ec6c5de))
+
 ## [0.4.1](https://github.com/agync/tendril/compare/v0.4.0...v0.4.1) (2026-12-04)
 
 
