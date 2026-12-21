@@ -729,6 +729,7 @@ impl GroupV2 {
 
     fn set_mesh_routes_edges(&self, enabled: bool) -> PyResult<()> {
         self.ensure_open()?;
+        let _guard = self.rt.enter();
         self.pool
             .set_mesh_routes_edges(enabled)
             .map_err(|e| runtime_err_v2(&e))
@@ -736,10 +737,12 @@ impl GroupV2 {
 
     fn verified_member_pins_json(&self) -> PyResult<String> {
         self.ensure_open()?;
-        let verified = self
-            .pool
-            .verified_member_pins()
-            .map_err(|e| runtime_err_v2(&e))?;
+        let verified = {
+            let _guard = self.rt.enter();
+            self.pool
+                .verified_member_pins()
+                .map_err(|e| runtime_err_v2(&e))?
+        };
         let pins: Vec<serde_json::Value> = verified
             .into_iter()
             .map(|pin| {
@@ -845,10 +848,12 @@ impl GroupV2 {
 
     fn authorize_peer(&self, py: Python<'_>, peer_id: &str, cap: &str) -> PyResult<bool> {
         self.ensure_open()?;
+        let rt = Arc::clone(&self.rt);
         let pool = Arc::clone(&self.pool);
         let peer_id = peer_id.to_owned();
         let cap = cap.to_owned();
         py.detach(move || {
+            let _guard = rt.enter();
             pool.authorize_peer(&peer_id, &cap)
                 .map(|()| true)
                 .map_err(|e| runtime_err_v2(&e))
