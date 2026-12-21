@@ -715,17 +715,14 @@ impl GroupV2 {
     #[napi]
     pub fn set_mesh_routes_edges(&self, enabled: bool) -> Result<()> {
         self.ensure_open()?;
-        self.pool
-            .set_mesh_routes_edges(enabled)
+        within_runtime_if_available(|| self.pool.set_mesh_routes_edges(enabled))
             .map_err(|e| runtime_err_v2(&e))
     }
 
     #[napi]
     pub fn verified_member_pins_json(&self) -> Result<String> {
         self.ensure_open()?;
-        let verified = self
-            .pool
-            .verified_member_pins()
+        let verified = within_runtime_if_available(|| self.pool.verified_member_pins())
             .map_err(|e| runtime_err_v2(&e))?;
         let pins: Vec<serde_json::Value> = verified
             .into_iter()
@@ -805,8 +802,7 @@ impl GroupV2 {
     #[napi]
     pub fn authorize_peer(&self, peer_id: String, cap: String) -> Result<bool> {
         self.ensure_open()?;
-        self.pool
-            .authorize_peer(&peer_id, &cap)
+        within_runtime_if_available(|| self.pool.authorize_peer(&peer_id, &cap))
             .map(|()| true)
             .map_err(|e| runtime_err_v2(&e))
     }
