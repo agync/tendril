@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.6.0](https://github.com/agync/tendril/compare/v0.5.0...v0.6.0) (2026-12-22)
+
+
+### Features
+
+* **site:** refresh for 0.5 and groups v2 ([#144](https://github.com/agync/tendril/issues/144)) ([1e00fd7](https://github.com/agync/tendril/commit/1e00fd7729497b5711877edd453e86f94cc13d74))
+
+
+### Bug Fixes
+
+* **bindings:** enter runtime in v2 sync calls ([ebc6bc6](https://github.com/agync/tendril/commit/ebc6bc63f00c36a622eeea4baa22197fddbd476a))
+* **ci:** fail gate closed on abandoned jobs ([4cbe103](https://github.com/agync/tendril/commit/4cbe103c3967942390d9f78463fcba3595bcac24))
+* **group:** use link runtime in v2 close_transport ([ac889f2](https://github.com/agync/tendril/commit/ac889f2f9ae4a20ae77ad9b715fdf6876825b96f))
+* **tls:** pass explicit rustls ring provider ([193378f](https://github.com/agync/tendril/commit/193378f736b5b263d3e15bb5cc6f49fd34200e29))
+
 ## [0.5.0](https://github.com/agync/tendril/compare/v0.4.1...v0.5.0) (2026-12-20)
 
 
