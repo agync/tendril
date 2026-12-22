@@ -9,17 +9,27 @@ export LC_ALL=C
 
 everything='^(\.github/(workflows|actions)/|Makefile$|rust-toolchain\.toml$|scripts/ci-areas\.sh$)'
 core_manifests='Cargo\.(toml|lock)$'
-ffi_upstream='^(crates/tendril-(core|relay|runtime|ffi|cli)/|'"$core_manifests"'|spec/vectors/)'
-py_node_upstream='^(crates/tendril-(core|relay|runtime|cli)/|'"$core_manifests"'|spec/vectors/)'
+ffi_upstream='^(crates/tendril-(core|relay|runtime|ffi|cli)/|'"$core_manifests"')'
+py_node_upstream='^(crates/tendril-(core|relay|runtime|cli)/|'"$core_manifests"')'
 
 names=(rust rust-platforms vectors-go python node web android apple site container scripts)
+declare -A uses_shared_vectors=(
+    [rust]=true
+    [rust-platforms]=true
+    [vectors-go]=true
+    [python]=true
+    [node]=true
+    [web]=true
+    [android]=true
+    [apple]=true
+)
 declare -A areas=(
-    [rust]="^(crates/|${core_manifests}|spec/vectors/)"
-    [rust-platforms]="^(crates/|${core_manifests}|spec/vectors/)"
-    [vectors-go]="(${ffi_upstream}|^bindings/go/)"
+    [rust]="^(crates/|${core_manifests})"
+    [rust-platforms]="^(crates/|${core_manifests})"
+    [vectors-go]="(${ffi_upstream}|^bindings/go/|^spec/vectors/)"
     [python]="(${py_node_upstream}|^bindings/python/)"
     [node]="(${py_node_upstream}|^bindings/node/)"
-    [web]="^(crates/tendril-(core|relay|runtime|cli|wasm)/|${core_manifests}|spec/vectors/|bindings/web/|deploy/cloudflare/)"
+    [web]="^(crates/tendril-(core|relay|runtime|cli|wasm)/|${core_manifests}|bindings/web/|deploy/cloudflare/)"
     [android]="(${ffi_upstream}|^bindings/kotlin/)"
     [apple]="(${ffi_upstream}|^bindings/swift/|^Package\.swift$|^scripts/build-xcframework\.sh$)"
     [site]='^(site/|docs/)'
@@ -50,8 +60,23 @@ case "$#:${1:-}" in
         ;;
 esac
 
+shared_vectors=false
+if [ "$all" = false ]; then
+    awk_status=0
+    awk '/^spec\/vectors\// && !/^spec\/vectors\/verify_go\// { found=1; exit } END { exit !found }' "$changed" || awk_status=$?
+    [ "$awk_status" -le 1 ] || exit "$awk_status"
+    if [ "$awk_status" -eq 0 ]; then
+        shared_vectors=true
+    fi
+fi
+
 for area in "${names[@]}"; do
     run=$all
-    if [ "$run" = false ] && matches "${areas[$area]}" "$changed"; then run=true; fi
+    if [ "$run" = false ] && [ "$shared_vectors" = true ] && [ "${uses_shared_vectors[$area]:-false}" = true ]; then
+        run=true
+    fi
+    if [ "$run" = false ] && matches "${areas[$area]}" "$changed"; then
+        run=true
+    fi
     echo "$area=$run"
 done
