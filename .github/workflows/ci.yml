@@ -697,11 +697,74 @@ jobs:
       - name: Verify required checks
         env:
           RESULTS: ${{ toJSON(needs) }}
-          PASSED: >-
-            ${{ needs.changes.result == 'success'
-            && !contains(needs.*.result, 'failure')
-            && !contains(needs.*.result, 'cancelled') }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REF: ${{ github.head_ref }}
+          RES_CHANGES: ${{ needs.changes.result }}
+          RES_HYGIENE: ${{ needs.hygiene.result }}
+          RES_SCRIPTS: ${{ needs.scripts.result }}
+          RES_RUST: ${{ needs.rust.result }}
+          RES_VECTORS_GO: ${{ needs.vectors-go.result }}
+          RES_PYTHON: ${{ needs.bindings-python.result }}
+          RES_NODE: ${{ needs.bindings-node.result }}
+          RES_WEB: ${{ needs.bindings-web.result }}
+          RES_ANDROID: ${{ needs.bindings-android.result }}
+          RES_APPLE: ${{ needs.bindings-apple.result }}
+          RES_RUST_PLATFORMS: ${{ needs.rust-platforms.result }}
+          RES_SITE: ${{ needs.site.result }}
+          RES_CONTAINER: ${{ needs.container.result }}
+          AREA_SCRIPTS: ${{ needs.changes.outputs.scripts }}
+          AREA_RUST: ${{ needs.changes.outputs.rust }}
+          AREA_VECTORS_GO: ${{ needs.changes.outputs.vectors-go }}
+          AREA_PYTHON: ${{ needs.changes.outputs.python }}
+          AREA_NODE: ${{ needs.changes.outputs.node }}
+          AREA_WEB: ${{ needs.changes.outputs.web }}
+          AREA_ANDROID: ${{ needs.changes.outputs.android }}
+          AREA_APPLE: ${{ needs.changes.outputs.apple }}
+          AREA_RUST_PLATFORMS: ${{ needs.changes.outputs.rust-platforms }}
+          AREA_SITE: ${{ needs.changes.outputs.site }}
+          AREA_CONTAINER: ${{ needs.changes.outputs.container }}
         run: |
           set -euo pipefail
           echo "$RESULTS"
-          test "$PASSED" = "true"
+          check_job() {
+            local name=$1 result=$2 required=$3
+            if [ "$required" = "true" ]; then
+              if [ "$result" != "success" ]; then
+                printf 'gate: required job %s did not succeed (result=%s)\n' "$name" "$result" >&2
+                return 1
+              fi
+            else
+              if [ "$result" != "skipped" ] && [ "$result" != "success" ]; then
+                printf 'gate: unselected job %s had unexpected result=%s\n' "$name" "$result" >&2
+                return 1
+              fi
+            fi
+          }
+          area_required() {
+            if [ "$1" != "false" ]; then
+              echo true
+            else
+              echo false
+            fi
+          }
+          apple_required=$(area_required "$AREA_APPLE")
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            case "$HEAD_REF" in
+              release-please--*) apple_required=true ;;
+            esac
+          fi
+          status=0
+          check_job changes "$RES_CHANGES" true || status=1
+          check_job hygiene "$RES_HYGIENE" true || status=1
+          check_job scripts "$RES_SCRIPTS" "$(area_required "$AREA_SCRIPTS")" || status=1
+          check_job rust "$RES_RUST" "$(area_required "$AREA_RUST")" || status=1
+          check_job vectors-go "$RES_VECTORS_GO" "$(area_required "$AREA_VECTORS_GO")" || status=1
+          check_job bindings-python "$RES_PYTHON" "$(area_required "$AREA_PYTHON")" || status=1
+          check_job bindings-node "$RES_NODE" "$(area_required "$AREA_NODE")" || status=1
+          check_job bindings-web "$RES_WEB" "$(area_required "$AREA_WEB")" || status=1
+          check_job bindings-android "$RES_ANDROID" "$(area_required "$AREA_ANDROID")" || status=1
+          check_job bindings-apple "$RES_APPLE" "$apple_required" || status=1
+          check_job rust-platforms "$RES_RUST_PLATFORMS" "$(area_required "$AREA_RUST_PLATFORMS")" || status=1
+          check_job site "$RES_SITE" "$(area_required "$AREA_SITE")" || status=1
+          check_job container "$RES_CONTAINER" "$(area_required "$AREA_CONTAINER")" || status=1
+          exit "$status"

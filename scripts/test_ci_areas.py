@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/ci-areas.sh and scripts/build-xcframework.sh."""
+"""Unit tests for scripts/ci-areas.sh, scripts/build-xcframework.sh, and ci.yml gate."""
 
 import hashlib
 import os
+import re
 import stat
 import subprocess
 import tempfile
+import textwrap
 import unittest
 import zipfile
 from pathlib import Path
@@ -13,6 +15,88 @@ from pathlib import Path
 SCRIPTS_DIR = Path(__file__).resolve().parent
 SCRIPT = SCRIPTS_DIR / "ci-areas.sh"
 BUILD_XCFRAMEWORK = SCRIPTS_DIR / "build-xcframework.sh"
+CI_WORKFLOW = SCRIPTS_DIR.parent / ".github" / "workflows" / "ci.yml"
+
+
+def parse_ci_gate(path: Path = CI_WORKFLOW):
+    """Extract job IDs, gate.needs, gate step env, and gate script using stdlib."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    jobs = []
+    gate_lines = []
+    in_jobs = False
+    in_gate = False
+    for line in lines:
+        if line == "jobs:":
+            in_jobs = True
+            continue
+        if in_jobs and line and not line.startswith(" "):
+            break
+        if not in_jobs:
+            continue
+        m = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+        if m:
+            job_id = m.group(1)
+            jobs.append(job_id)
+            in_gate = job_id == "gate"
+            continue
+        if in_gate:
+            gate_lines.append(line)
+
+    needs = []
+    in_needs = False
+    for line in gate_lines:
+        if line == "    needs:":
+            in_needs = True
+            continue
+        if in_needs:
+            m = re.match(r"^      - ([A-Za-z0-9_-]+)\s*$", line)
+            if m:
+                needs.append(m.group(1))
+                continue
+            in_needs = False
+
+    step_start = None
+    for idx, line in enumerate(gate_lines):
+        if line == "      - name: Verify required checks":
+            step_start = idx + 1
+            break
+    if step_start is None:
+        raise AssertionError("Verify required checks step not found in ci.yml")
+
+    step_lines = []
+    for line in gate_lines[step_start:]:
+        if line.startswith("      - "):
+            break
+        step_lines.append(line)
+
+    env_map = {}
+    in_env = False
+    for line in step_lines:
+        if line == "        env:":
+            in_env = True
+            continue
+        if in_env:
+            m = re.match(r"^          ([A-Z0-9_]+): (.+)$", line)
+            if m:
+                env_map[m.group(1)] = m.group(2).strip()
+                continue
+            in_env = False
+
+    run_start = None
+    for idx, line in enumerate(step_lines):
+        if line == "        run: |":
+            run_start = idx + 1
+            break
+    if run_start is None:
+        raise AssertionError("gate run block not found in ci.yml")
+
+    script_lines = []
+    for line in step_lines[run_start:]:
+        if line and not line.startswith("          "):
+            break
+        script_lines.append(line)
+    script = textwrap.dedent("\n".join(script_lines)) + "\n"
+    return jobs, needs, env_map, script
 
 
 def classify(paths, *args):
@@ -240,6 +324,178 @@ class BuildXcframeworkTests(unittest.TestCase):
                 capture_output=True,
             )
             self.assertEqual(bad_args.returncode, 2)
+
+
+class CiGateTests(unittest.TestCase):
+    AREA_ENV_BY_JOB = {
+        "scripts": "AREA_SCRIPTS",
+        "rust": "AREA_RUST",
+        "vectors-go": "AREA_VECTORS_GO",
+        "bindings-python": "AREA_PYTHON",
+        "bindings-node": "AREA_NODE",
+        "bindings-web": "AREA_WEB",
+        "bindings-android": "AREA_ANDROID",
+        "bindings-apple": "AREA_APPLE",
+        "rust-platforms": "AREA_RUST_PLATFORMS",
+        "site": "AREA_SITE",
+        "container": "AREA_CONTAINER",
+    }
+    RES_ENV_BY_JOB = {
+        "changes": "RES_CHANGES",
+        "hygiene": "RES_HYGIENE",
+        "scripts": "RES_SCRIPTS",
+        "rust": "RES_RUST",
+        "vectors-go": "RES_VECTORS_GO",
+        "bindings-python": "RES_PYTHON",
+        "bindings-node": "RES_NODE",
+        "bindings-web": "RES_WEB",
+        "bindings-android": "RES_ANDROID",
+        "bindings-apple": "RES_APPLE",
+        "rust-platforms": "RES_RUST_PLATFORMS",
+        "site": "RES_SITE",
+        "container": "RES_CONTAINER",
+    }
+
+    AREA_OUTPUT_BY_JOB = {
+        "scripts": "scripts",
+        "rust": "rust",
+        "vectors-go": "vectors-go",
+        "bindings-python": "python",
+        "bindings-node": "node",
+        "bindings-web": "web",
+        "bindings-android": "android",
+        "bindings-apple": "apple",
+        "rust-platforms": "rust-platforms",
+        "site": "site",
+        "container": "container",
+    }
+
+    def setUp(self):
+        self.jobs, self.needs, self.env_map, self.script = parse_ci_gate()
+
+    def _base_env(self, selected="all", event_name="pull_request", head_ref="chore/test"):
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "RESULTS": "{}",
+            "EVENT_NAME": event_name,
+            "HEAD_REF": head_ref,
+            "RES_CHANGES": "success",
+            "RES_HYGIENE": "success",
+        }
+        selected_set = set(self.AREA_ENV_BY_JOB) if selected == "all" else set(selected)
+        for job, area_var in self.AREA_ENV_BY_JOB.items():
+            is_selected = job in selected_set
+            env[area_var] = "true" if is_selected else "false"
+            env[self.RES_ENV_BY_JOB[job]] = "success" if is_selected else "skipped"
+        return env
+
+    def _run_gate(self, env):
+        return subprocess.run(
+            ["bash", "-ec", self.script],
+            env=env,
+            text=True,
+            capture_output=True,
+        )
+
+    def test_gate_checks_every_other_job(self):
+        expected = [job for job in self.jobs if job != "gate"]
+        self.assertEqual(len(self.needs), len(expected))
+        self.assertEqual(set(self.needs), set(expected))
+
+        expected_env = {
+            "RESULTS": "${{ toJSON(needs) }}",
+            "EVENT_NAME": "${{ github.event_name }}",
+            "HEAD_REF": "${{ github.head_ref }}",
+        }
+        for job in expected:
+            expected_env[self.RES_ENV_BY_JOB[job]] = f"${{{{ needs.{job}.result }}}}"
+        for job, area_out in self.AREA_OUTPUT_BY_JOB.items():
+            expected_env[self.AREA_ENV_BY_JOB[job]] = f"${{{{ needs.changes.outputs.{area_out} }}}}"
+        self.assertEqual(self.env_map, expected_env)
+
+        script_lines = self.script.splitlines()
+        for job in ("changes", "hygiene"):
+            self.assertIn(f'check_job {job} "${self.RES_ENV_BY_JOB[job]}" true || status=1', script_lines)
+        for job, area_var in self.AREA_ENV_BY_JOB.items():
+            res_var = self.RES_ENV_BY_JOB[job]
+            if job == "bindings-apple":
+                self.assertIn(f'check_job {job} "${res_var}" "$apple_required" || status=1', script_lines)
+            else:
+                self.assertIn(
+                    f'check_job {job} "${res_var}" "$(area_required "${area_var}")" || status=1',
+                    script_lines,
+                )
+
+    def test_gate_allows_full_green_run(self):
+        proc = self._run_gate(self._base_env(selected="all"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_gate_allows_scoped_vectors_go_run(self):
+        proc = self._run_gate(self._base_env(selected=["vectors-go"]))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_gate_rejects_non_success_required_job(self):
+        for job, res_var in self.RES_ENV_BY_JOB.items():
+            env = self._base_env(selected="all")
+            env[res_var] = "abandoned"
+            proc = self._run_gate(env)
+            self.assertNotEqual(proc.returncode, 0, job)
+            self.assertIn(job, proc.stderr, job)
+
+        for bad_result in ("abandoned", "failure", "cancelled", "timed_out", "action_required", "", "skipped"):
+            env = self._base_env(selected="all")
+            env["RES_RUST_PLATFORMS"] = bad_result
+            proc = self._run_gate(env)
+            self.assertNotEqual(proc.returncode, 0, bad_result)
+            self.assertIn("rust-platforms", proc.stderr, bad_result)
+
+    def test_gate_rejects_non_success_changes_or_hygiene(self):
+        for job in ("changes", "hygiene"):
+            for bad_result in ("skipped", "abandoned", "failure", "cancelled"):
+                env = self._base_env(selected=["vectors-go"])
+                env[self.RES_ENV_BY_JOB[job]] = bad_result
+                proc = self._run_gate(env)
+                self.assertNotEqual(proc.returncode, 0, f"{job}={bad_result}")
+                self.assertIn(job, proc.stderr, f"{job}={bad_result}")
+
+    def test_gate_fails_closed_when_area_output_is_empty(self):
+        env = self._base_env(selected=["vectors-go"])
+        env["AREA_SITE"] = ""
+        env["RES_SITE"] = "skipped"
+        proc = self._run_gate(env)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("site", proc.stderr)
+
+    def test_gate_enforces_apple_job_on_release_please_prs(self):
+        head_ref = "release-please--branches--main--components--tendril"
+        for bad_result in ("abandoned", "skipped", "failure", "cancelled"):
+            env = self._base_env(selected=["rust"], event_name="pull_request", head_ref=head_ref)
+            env["AREA_APPLE"] = "false"
+            env["RES_APPLE"] = bad_result
+            proc = self._run_gate(env)
+            self.assertNotEqual(proc.returncode, 0, bad_result)
+            self.assertIn("bindings-apple", proc.stderr, bad_result)
+
+        env = self._base_env(selected=["rust"], event_name="pull_request", head_ref=head_ref)
+        env["AREA_APPLE"] = "false"
+        env["RES_APPLE"] = "success"
+        proc = self._run_gate(env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        env = self._base_env(selected=["rust"], event_name="push", head_ref=head_ref)
+        env["AREA_APPLE"] = "false"
+        env["RES_APPLE"] = "skipped"
+        proc = self._run_gate(env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_gate_rejects_abandoned_or_failed_unselected_job(self):
+        for bad_result in ("abandoned", "failure", "cancelled", "timed_out", ""):
+            env = self._base_env(selected=["vectors-go"])
+            env["AREA_SITE"] = "false"
+            env["RES_SITE"] = bad_result
+            proc = self._run_gate(env)
+            self.assertNotEqual(proc.returncode, 0, bad_result)
+            self.assertIn("site", proc.stderr, bad_result)
 
 
 if __name__ == "__main__":
