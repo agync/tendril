@@ -185,6 +185,39 @@ class CiAreasTests(unittest.TestCase):
         nested_areas = classify(["examples/Package.swift"])
         self.assertFalse(nested_areas["apple"])
 
+    def test_verify_go_only_change_runs_only_vectors_go(self):
+        for changed in (
+            ["spec/vectors/verify_go/go.mod", "spec/vectors/verify_go/go.sum"],
+            ["spec/vectors/verify_go/vectors_test.go"],
+        ):
+            areas = classify(changed)
+            self.assertTrue(areas["vectors-go"], changed)
+            for other in areas:
+                if other != "vectors-go":
+                    self.assertFalse(areas[other], f"{changed}: {other}")
+
+    def test_shared_vectors_fan_out_to_rust_and_bindings(self):
+        for changed in (
+            ["spec/vectors/routes.json"],
+            ["spec/vectors/groups_v2.json", "spec/vectors/verify_go/groups_v2_test.go"],
+            ["spec/vectors/verify_go_extra/foo.json"],
+            ["spec/vectors/verify_go"],
+        ):
+            areas = classify(changed)
+            for expected in (
+                "rust",
+                "rust-platforms",
+                "vectors-go",
+                "python",
+                "node",
+                "web",
+                "android",
+                "apple",
+            ):
+                self.assertTrue(areas[expected], f"{changed}: {expected}")
+            for excluded in ("site", "container", "scripts"):
+                self.assertFalse(areas[excluded], f"{changed}: {excluded}")
+
 
 class BuildXcframeworkTests(unittest.TestCase):
     def _populate_fixture(
