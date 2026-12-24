@@ -166,6 +166,23 @@ For weighted multi-root quorum governance (`v: 2`), epoch-chained root rotation,
 
 Every manifest expires, 30 days after signing by default and 90 days at most, and an expired group authorizes nothing. Expiry bounds how long a device that missed a removal keeps trusting the removed one. Renewing signs the same members again with a higher `seq` and a new expiry: `tendril group renew` for v1, `tendril group v2 renew` for v2 (same epoch and roots), or `group_renew` and `group_v2_renew` in `tendril-runtime`. Renew well before `expires_at`, for example at half of the lifetime. A v2 renewal leaves the revocation list in place. It does not overtake a change the root has signed but not stored unless asked to. The [CLI reference](../usage/cli-demo.md#peer-groups) shows the steps.
 
+A v2 member that was off when the manifest expired comes back by itself. Its pool opens as usual and asks the roots and mesh members it can dial for the newer manifest, in the background and before each send, `sync` or stream.
+
+| While its manifest is expired | |
+|---|---|
+| Takes in | A newer manifest, epoch batches and revocation lists. A quorum signed each of them, and each is verified on arrival. A device that holds the group through a grant takes a list only after the manifest is stored. |
+| Refuses, both ways | Data, streams, group secrets, grants, member pins, capability checks and inbound group sessions. |
+| Gets no answer | A member that was removed, is on the revocation list, or is revoked on the device it asks. |
+
+- A device it asks cannot tell that its manifest is expired. Data which that device sends before the renewal is stored can be reported there as delivered, and the member drops it.
+- Once the renewal is stored, the same pool works fully, and a rotated group key follows from a root.
+- The member has to reach one root or mesh member that has the renewal. After a root change only a root can help, because mesh members do not keep the epoch opening the member needs. On Wire v2 it needs to have paired with that device or had a group session with it before; a spoke or observer can also use the edge key until it rotates. A group mailbox on `/v2/relay` moves with each manifest, so over a relay the pairing is what helps.
+- When the first try brings nothing, the pool emits one `Audit` event that names the expiry date, so that an app that only receives learns of it.
+- Failed rounds are retried after a few seconds, then at growing intervals up to a few minutes, or an hour or more in the low power profile.
+- If every device has lapsed, there is no renewal to fetch: a root has to renew first.
+
+A v1 member with an expired manifest does not ask by itself. Its own `sync` brings the renewal only from a member it is not paired with (on Wire v2, one it had a group session with before), because `sync` to a paired member only sends. From a paired root it gets the renewal when the root runs `sync` while the member runs `tendril serve`; otherwise load the signed manifest with `group_ingest_manifest`.
+
 ### Unfinished root changes
 
 A root signs one body per `seq`. After it signs an epoch change (a change to the roots, the threshold or the recovery commitment) it signs no other body until a quorum commits a manifest.

@@ -9,23 +9,27 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tempfile::TempDir;
-use tendril_core::crypto::{b64url_encode, random_bytes};
+use tendril_core::crypto::{b64url_decode_array, b64url_encode, random_bytes};
 use tendril_core::group::V2GroupSecrets;
 use tendril_core::group_v2::{
     GROUP_V2_VERSION, GenesisAnchor, GenesisRoot, GroupManifestV2, GroupManifestV2Unsigned,
     GroupMemberMode, GroupMemberV2, GroupRecoveryV2Unsigned, GroupRootV2, QuorumGrantUnsigned,
     QuorumRevocationListUnsigned, QuorumSignature, RecoveryAnchor, SIG_SCHEME_HYBRID_V1,
-    derive_edge_bootstrap, derive_genesis_hash, derive_recovery_commitment,
-    edge_bootstrap_hash_b64url, epoch_hash_from_signed_bytes, group_id_from_genesis_hash,
-    manifest_v2_signed_bytes, quorum_crl_signed_bytes, quorum_grant_signed_bytes,
-    recovery_signed_bytes_from_manifest, rendezvous_key_hash_b64url,
+    assemble_quorum_manifest, derive_edge_bootstrap, derive_genesis_hash,
+    derive_recovery_commitment, edge_bootstrap_hash_b64url, epoch_hash_from_signed_bytes,
+    group_id_from_genesis_hash, manifest_v2_signed_bytes, quorum_crl_signed_bytes,
+    quorum_grant_signed_bytes, recovery_signed_bytes_from_manifest, rendezvous_key_hash_b64url,
+    sign_manifest_share_deterministic,
 };
 use tendril_core::identity::EndpointIdentity;
 use tendril_core::relay_auth::RelayAuthScope;
 use tendril_core::roster::{OperatorEndpoint, V2PeerSecrets};
 use tendril_core::routes::RouteSet;
 use tendril_relay::{RelayConfig, RelayServer};
-use tendril_runtime::{StateStore, default_group_caps, group_v2_install_secrets};
+use tendril_runtime::{
+    StateStore, default_group_caps, group_v2_ingest_manifest, group_v2_install_secrets,
+    group_v2_register_pinned_genesis,
+};
 use zeroize::Zeroizing;
 
 const EVENT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -3354,4 +3358,63 @@ fn group_v2_renew_signs_alone_with_one_root_and_proposes_with_more() {
     );
     let next = stale["next"].as_str().expect("next");
     assert!(next.contains("sign-crl"), "{next}");
+}
+
+/// A call that runs out of time on an expired group says that the group expired.
+#[test]
+fn group_v2_calls_name_an_expired_manifest() {
+    let group = TwoRoots::new();
+    let (a, b) = (load_id(group.a.path()), load_id(group.b.path()));
+    let dir = TempDir::new().expect("member dir");
+    run_ok(dir.path(), &["init"]);
+    let member = load_id(dir.path());
+    let gid = group.gid.as_str();
+    // Accepts connections and never answers.
+    let silent = TcpListener::bind("127.0.0.1:0").expect("bind silent root");
+    let hint = format!("direct:{}", silent.local_addr().expect("silent addr"));
+    let then = now_unix() - 86_400;
+    let mut body = group.opening.clone();
+    body.ts = rfc3339(then);
+    body.expires_at = rfc3339(then + 3600);
+    body.members = vec![
+        member_of(&a, "a", GroupMemberMode::Root, gid, vec![hint]),
+        member_of(&b, "b", GroupMemberMode::Root, gid, Vec::new()),
+        member_of(&member, "c", GroupMemberMode::Mesh, gid, Vec::new()),
+    ];
+    body.members.sort_by(|x, y| x.device_id.cmp(&y.device_id));
+    let mut shares: Vec<QuorumSignature> = [&a, &b]
+        .into_iter()
+        .map(|id| {
+            sign_manifest_share_deterministic(&body, &id.device_id(), id.signing_key())
+                .expect("share")
+        })
+        .collect();
+    shares.sort_by(|x, y| x.device_id.cmp(&y.device_id));
+    let expired = assemble_quorum_manifest(body, shares).expect("assemble");
+    let store = StateStore::open_or_create(dir.path()).expect("member store");
+    let genesis = b64url_decode_array::<32>(&expired.genesis_hash).expect("genesis hash");
+    group_v2_register_pinned_genesis(&store, genesis, None).expect("pin genesis");
+    group_v2_ingest_manifest(
+        &store,
+        &expired,
+        &member.device_id(),
+        member.static_key().public_bytes(),
+        then,
+        None,
+        None,
+    )
+    .expect("store the manifest while it was live");
+
+    let a_id = a.device_id();
+    for call in [
+        &["sync", gid][..],
+        &["broadcast", gid, "--message", "hi"],
+        &["send", gid, "--peer", &a_id, "--message", "hi"],
+    ] {
+        let args = [&["group", "v2"], call, &["--timeout", "1"]].concat();
+        let out = run(dir.path(), &args);
+        assert!(!out.status.success(), "{args:?}");
+        let why = String::from_utf8_lossy(&out.stderr);
+        assert!(why.contains(&expired.expires_at), "{args:?}: {why}");
+    }
 }

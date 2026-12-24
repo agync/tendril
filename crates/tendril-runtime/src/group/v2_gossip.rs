@@ -173,31 +173,57 @@ pub(crate) fn local_group_mode(
         .map(|()| (vg.grant().mode, false))
 }
 
-/// Sorted v2 group IDs held by `local_id` within the shared `MAX_LOCAL_GROUPS` cap across v1 & v2.
+/// Resolves `(local_mode, is_inline)` if the stored manifest has expired and is all that keeps
+/// `local_id` from holding `group_id`. Such a device may fetch a newer manifest, nothing else.
+pub(crate) fn lapsed_group_mode(
+    book: &GroupBook,
+    group_id: &str,
+    local_id: &str,
+    local_static_pub: &[u8; 32],
+    now_unix: u64,
+) -> Option<(GroupMemberMode, bool)> {
+    let expires = book.manifest_v2_expires_at_unix(group_id)?;
+    if now_unix < expires {
+        return None;
+    }
+    let last_valid = expires.saturating_sub(1);
+    let (mode, is_inline) =
+        local_group_mode(book, group_id, local_id, local_static_pub, last_valid)?;
+    let grant_live = || {
+        book.verified_local_grant_v2(group_id)
+            .is_some_and(|g| now_unix < g.not_after_unix())
+    };
+    (is_inline || grant_live()).then_some((mode, is_inline))
+}
+
+/// V2 group IDs held by `local_id` within the shared `MAX_LOCAL_GROUPS` cap across v1 & v2. Groups
+/// whose manifest has expired come last and only take slots that no other group needs.
 pub(crate) fn local_v2_groups(
     book: &GroupBook,
     local_id: &str,
     local_static_pub: &[u8; 32],
     now_unix: u64,
 ) -> Vec<String> {
-    let mut all: Vec<(String, bool)> = book
+    let mut all: Vec<(bool, String, bool)> = book
         .group_ids()
         .into_iter()
         .filter(|id| {
             book.manifest(id)
                 .is_some_and(|m| tendril_core::group::is_active_member(m, local_id))
         })
-        .map(|id| (id, false))
+        .map(|id| (false, id, false))
         .collect();
     for id in book.group_v2_ids() {
         if book.holds_group_v2_live(&id, local_id, local_static_pub, now_unix) {
-            all.push((id, true));
+            all.push((false, id, true));
+        } else if lapsed_group_mode(book, &id, local_id, local_static_pub, now_unix).is_some() {
+            all.push((true, id, true));
         }
     }
-    all.sort_by(|a, b| a.0.cmp(&b.0));
+    all.sort();
     all.truncate(MAX_LOCAL_GROUPS);
     all.into_iter()
-        .filter_map(|(id, is_v2)| is_v2.then_some(id))
+        .filter_map(|(_, id, is_v2)| is_v2.then_some(id))
         .collect()
 }
 

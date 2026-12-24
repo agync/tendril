@@ -3,6 +3,9 @@
 //! Lock order: `LinkV2::bundle_tx` -> driver writer lock -> `InnerV2::state` -> `edge_cache`.
 //! Store file locks (`.roster.lock` and `.groups.lock`) are never nested: roster reads always
 //! complete before locking `InnerV2::state` or invoking `StateStore::update_group_book`.
+//!
+//! A pool whose stored manifest has expired is lapsed: it dials roots and mesh members on
+//! catch-up links that only take in a newer manifest, epoch batches, and revocation lists.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -38,7 +41,7 @@ use super::v2_gossip::{
     BundlePacer, PlannedBundle, V2AdmitKind, build_group_v2_msg1_candidates, candidate_revoked,
     direction_allows_connect, find_clean_roster_entry, find_roster_v2_secret_match,
     group_seq_v2_for, has_active_roster_pair, is_edge_mode,
-    is_syntactically_valid_superseded_grant, local_group_mode, local_v2_groups,
+    is_syntactically_valid_superseded_grant, lapsed_group_mode, local_group_mode, local_v2_groups,
     member_static_matches_v2, peer_revoked_here, plan_responder_gossip, plan_summary_reply,
     roster_revokes,
 };
@@ -65,6 +68,7 @@ use crate::driver::{
     current_unix_secs, dial_with_policy_verified,
 };
 use crate::error::RuntimeError;
+use crate::power::PowerProfile;
 use crate::provider::{PathDialer, PathListener, PathStream, PrefixedPathStream, peek_exact};
 #[cfg(feature = "p2p-iroh")]
 use crate::providers::relay_v2::MailboxSecretSource;
@@ -80,6 +84,15 @@ use crate::v2_driver::{
     V2SessionDriver,
 };
 use crate::wake::{DEFAULT_WAKE_TIMEOUT, WakeProvider};
+
+/// How long a catch-up link may stay silent. Paced bundles are at most 11 s apart.
+const CATCH_UP_IDLE: Duration = Duration::from_secs(30);
+/// How long one catch-up link may stay open without bringing a live manifest.
+const CATCH_UP_LIMIT: Duration = Duration::from_secs(300);
+/// Wait after the first background catch-up round that failed. Each further one doubles it.
+const CATCH_UP_RETRY_MIN: Duration = Duration::from_secs(5);
+const CATCH_UP_RETRY_MAX: Duration = Duration::from_secs(300);
+const CATCH_UP_RETRY_MAX_LOW_POWER: Duration = Duration::from_secs(3_600);
 
 /// Unified inbound event surfaced by [`GroupPoolV2::poll_event`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,6 +294,8 @@ pub(crate) struct LinkV2 {
     bundle_tx: AsyncMutex<BundlePacer>,
     stream_attach: Mutex<Option<Arc<StreamReadAttach>>>,
     rt: Option<tokio::runtime::Handle>,
+    /// Set while the local manifest is expired: the link only takes in what replaces it.
+    catch_up: AtomicBool,
     closed: AtomicBool,
     cancel: Notify,
 }
@@ -296,6 +311,10 @@ impl LinkV2 {
 
     pub(super) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    fn is_catch_up(&self) -> bool {
+        self.catch_up.load(Ordering::Acquire)
     }
 
     fn lock_meta(&self) -> MutexGuard<'_, LinkMeta> {
@@ -612,6 +631,13 @@ pub(super) struct InnerV2 {
     closed: AtomicBool,
     close_notify: Arc<Notify>,
     watcher_started: AtomicBool,
+    catch_up_started: AtomicBool,
+    /// The hubs with a catch-up dial or link in flight, at most one each.
+    catch_up_asked: watch::Sender<BTreeSet<String>>,
+    /// Keeps dials to mesh members from taking every dial slot while a root waits for one.
+    catch_up_mesh: Semaphore,
+    /// Bumped for each frame on a catch-up link that changed the stored or staged state.
+    catch_up_progress: watch::Sender<u64>,
     tasks: Mutex<Vec<AbortHandle>>,
 }
 
@@ -647,12 +673,27 @@ impl Drop for InnerV2 {
     }
 }
 
+/// One hub in `InnerV2::catch_up_asked`. It leaves the set on drop, however its task ends.
+struct AskedHub {
+    inner: Arc<InnerV2>,
+    peer_id: String,
+}
+
+impl Drop for AskedHub {
+    fn drop(&mut self) {
+        self.inner
+            .catch_up_asked
+            .send_if_modified(|asked| asked.remove(&self.peer_id));
+    }
+}
+
 /// Verified admission facts returned before staging or installing an inbound/outbound link.
 struct AdmissionOutcome {
     local_mode: GroupMemberMode,
     peer_mode: GroupMemberMode,
     peer_is_inline: bool,
     session_grant: Option<VerifiedQuorumGrant>,
+    catch_up: bool,
 }
 
 enum DialError {
@@ -685,6 +726,11 @@ pub struct GroupPoolV2 {
 
 impl GroupPoolV2 {
     /// Opens a v2 pool with a fresh endpoint-local [`EdgePeerSecretCache`].
+    ///
+    /// A device whose stored manifest has expired may open its pool too. The pool then asks the
+    /// roots and mesh members it can dial for a newer manifest, in the background and before
+    /// each send, sync, or stream, and refuses everything else until one is stored. When the
+    /// first background try brings none, one [`GroupV2Event::Audit`] says so.
     pub fn open(
         store: StateStore,
         identity: Arc<EndpointIdentity>,
@@ -714,7 +760,9 @@ impl GroupPoolV2 {
         if book.manifest_v2(group_id).is_none() {
             return Err(CoreError::GroupNotFound(group_id.to_owned()).into());
         }
-        if local_group_mode(&book, group_id, &local_id, &local_static, now).is_none() {
+        if local_group_mode(&book, group_id, &local_id, &local_static, now).is_none()
+            && lapsed_group_mode(&book, group_id, &local_id, &local_static, now).is_none()
+        {
             return Err(CoreError::GroupUnauthorized(format!(
                 "{local_id} does not hold an active v2 membership or valid grant for {group_id}"
             ))
@@ -784,6 +832,10 @@ impl GroupPoolV2 {
                 closed: AtomicBool::new(false),
                 close_notify: Arc::new(Notify::new()),
                 watcher_started: AtomicBool::new(false),
+                catch_up_started: AtomicBool::new(false),
+                catch_up_asked: watch::channel(BTreeSet::new()).0,
+                catch_up_mesh: Semaphore::new((dials / 2).max(1)),
+                catch_up_progress: watch::channel(0).0,
                 tasks: Mutex::new(Vec::new()),
             }),
         };
@@ -811,7 +863,8 @@ impl GroupPoolV2 {
             .ok_or_else(|| CoreError::GroupNotFound(self.inner.group_id.clone()).into())
     }
 
-    /// Returns sorted device IDs with live sessions.
+    /// Returns sorted device IDs with live sessions. A link that only fetches the manifest which
+    /// replaces an expired one does not count.
     #[must_use]
     pub fn connected_peers(&self) -> Vec<String> {
         let mut ids: Vec<String> = self
@@ -819,7 +872,7 @@ impl GroupPoolV2 {
             .lock_state()
             .slots
             .iter()
-            .filter(|(_, l)| !l.is_closed())
+            .filter(|(_, l)| !l.is_closed() && !l.is_catch_up())
             .map(|(id, _)| id.clone())
             .collect();
         ids.sort();
@@ -903,6 +956,7 @@ impl GroupPoolV2 {
     ) -> Result<TendrilStream, RuntimeError> {
         self.inner.ensure_open()?;
         self.ensure_book_watcher();
+        self.inner.ensure_current().await?;
         let send_cap = cfg
             .cap
             .clone()
@@ -1026,6 +1080,7 @@ impl GroupPoolV2 {
                 max: MAX_PADDED_PAYLOAD_LEN,
             });
         }
+        self.inner.ensure_current().await?;
         let gid = self.inner.group_id.clone();
         let send_cap = cap
             .map(ToOwned::to_owned)
@@ -1062,6 +1117,7 @@ impl GroupPoolV2 {
                 max: MAX_PADDED_PAYLOAD_LEN,
             });
         }
+        self.inner.ensure_current().await?;
         let gid = self.inner.group_id.clone();
         let send_cap = cap
             .map(ToOwned::to_owned)
@@ -1180,6 +1236,7 @@ impl GroupPoolV2 {
     pub async fn sync(&self) -> Result<BroadcastReport, RuntimeError> {
         self.inner.ensure_open()?;
         self.ensure_book_watcher();
+        self.inner.ensure_current().await?;
         let gid = self.inner.group_id.clone();
         let now = current_unix_secs();
         let targets: Vec<String> = self.inner.refresh_with_state(|st| {
@@ -1470,6 +1527,9 @@ impl GroupPoolV2 {
         self.inner.ensure_open()?;
         self.ensure_book_watcher();
         self.inner.ensure_listener_allowed()?;
+        if self.inner.is_lapsed() {
+            return Err(CoreError::GroupUnauthorized("manifest expired".to_owned()).into());
+        }
         let guard = self.inner.admission.try_acquire_for_stream(
             stream.provider_id(),
             stream.peer_ip(),
@@ -1479,6 +1539,9 @@ impl GroupPoolV2 {
     }
 
     /// Spawns an accept loop over `listener`. Fails closed if local mode forbids listeners.
+    ///
+    /// While the stored manifest is expired the loop runs and refuses every session, so the same
+    /// listener serves once a newer manifest is stored.
     pub fn serve(&self, listener: Box<dyn PathListener>) -> Result<(), RuntimeError> {
         self.inner.ensure_open()?;
         self.ensure_book_watcher();
@@ -1639,7 +1702,7 @@ impl GroupPoolV2 {
                             })
                             .collect();
                         let has_active_state = listeners_active
-                            || !st.slots.is_empty()
+                            || st.slots.values().any(|l| !l.is_catch_up())
                             || !inner.pins_tx.borrow().is_empty();
                         let delay = next_expiry_delay_v2(
                             &st.book,
@@ -1703,6 +1766,7 @@ impl GroupPoolV2 {
                 };
                 inner.persist_migrated_inline(migrated);
                 inner.reconcile_listeners(plan);
+                inner.start_catch_up();
             }
         });
         self.inner.track(task.abort_handle());
@@ -1762,12 +1826,13 @@ impl InnerV2 {
     fn ensure_listener_allowed(&self) -> Result<(), RuntimeError> {
         let now = current_unix_secs();
         let book = self.view_book()?;
-        match local_group_mode(&book, &self.group_id, &self.local_id, &self.local_static, now) {
+        match self.local_standing(&book, now) {
             Some((
                 GroupMemberMode::Root | GroupMemberMode::Mesh | GroupMemberMode::Spoke,
                 true,
+                _,
             )) => Ok(()),
-            Some((mode, is_inline)) => Err(CoreError::GroupModeDenied(format!(
+            Some((mode, is_inline, _)) => Err(CoreError::GroupModeDenied(format!(
                 "local mode {mode:?} (inline={is_inline}) cannot accept inbound group v2 connections"
             ))
             .into()),
@@ -1776,6 +1841,204 @@ impl InnerV2 {
             )
             .into()),
         }
+    }
+
+    /// Resolves `(local_mode, is_inline, lapsed)`. A lapsed device may dial for a newer manifest;
+    /// it admits no one and authorizes nothing.
+    fn local_standing(&self, book: &GroupBook, now: u64) -> Option<(GroupMemberMode, bool, bool)> {
+        let (gid, id, key) = (&self.group_id, &self.local_id, &self.local_static);
+        local_group_mode(book, gid, id, key, now)
+            .map(|(mode, is_inline)| (mode, is_inline, false))
+            .or_else(|| {
+                lapsed_group_mode(book, gid, id, key, now)
+                    .map(|(mode, is_inline)| (mode, is_inline, true))
+            })
+    }
+
+    /// The `expires_at` of the manifest this pool last read, if it has expired and may be replaced
+    /// by a newer one.
+    fn lapsed_since(&self) -> Option<String> {
+        let (gid, id, key) = (&self.group_id, &self.local_id, &self.local_static);
+        let st = self.lock_state();
+        lapsed_group_mode(&st.book, gid, id, key, current_unix_secs())?;
+        st.book.manifest_v2(gid).map(|m| m.expires_at.clone())
+    }
+
+    fn is_lapsed(&self) -> bool {
+        self.lapsed_since().is_some()
+    }
+
+    /// Returns at once for a pool with a live manifest. A lapsed one first asks for a newer
+    /// manifest, for as long as one dial and one write may take.
+    async fn ensure_current(self: &Arc<Self>) -> Result<(), RuntimeError> {
+        if !self.is_lapsed() {
+            return Ok(());
+        }
+        self.ask_hubs();
+        self.await_renewal().await;
+        self.ensure_open()?;
+        match self.lapsed_since() {
+            Some(since) => Err(CoreError::GroupUnauthorized(lapse_reason(&since)).into()),
+            None => Ok(()),
+        }
+    }
+
+    /// Waits for a live manifest for as long as one dial and one write may take, or until no hub
+    /// is being asked any more.
+    async fn await_renewal(&self) {
+        let mut progress = self.catch_up_progress.subscribe();
+        let mut asked = self.catch_up_asked.subscribe();
+        let wait = async {
+            while self.is_lapsed() && !asked.borrow_and_update().is_empty() {
+                tokio::select! {
+                    _ = progress.changed() => {}
+                    _ = asked.changed() => {}
+                }
+            }
+        };
+        let limit = self.cfg.dial_budget.saturating_add(self.cfg.write_timeout);
+        let _ = timeout(limit, wait).await;
+    }
+
+    /// Keeps asking for a newer manifest in the background while the pool is lapsed.
+    fn start_catch_up(self: &Arc<Self>) {
+        if !self.is_lapsed() || self.catch_up_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let retry_max = match self.cfg.power_profile {
+            PowerProfile::LowPower => CATCH_UP_RETRY_MAX_LOW_POWER,
+            PowerProfile::Standard => CATCH_UP_RETRY_MAX,
+        };
+        // Members lapse at the same second; spread their retries.
+        let spread = 1.0 + f64::from(self.local_static[0]) / 512.0;
+        let task = tokio::spawn(async move {
+            let mut retry = CATCH_UP_RETRY_MIN;
+            let mut reported = None;
+            loop {
+                {
+                    let Some(inner) = weak.upgrade() else {
+                        return;
+                    };
+                    inner.ask_hubs();
+                    inner.await_renewal().await;
+                    let Some(since) = inner.lapsed_since() else {
+                        inner.catch_up_started.store(false, Ordering::Release);
+                        return;
+                    };
+                    if reported.as_ref() != Some(&since) {
+                        let reason = lapse_reason(&since);
+                        inner.emit_control(inner.audit(
+                            &inner.local_id,
+                            "group.manifest_v2",
+                            reason,
+                        ));
+                        reported = Some(since);
+                        retry = CATCH_UP_RETRY_MIN;
+                    }
+                }
+                tokio::time::sleep(retry.mul_f64(spread)).await;
+                retry = (retry * 2).min(retry_max);
+            }
+        });
+        self.track(task.abort_handle());
+    }
+
+    /// Asks every root and mesh member that is not being asked already for a newer manifest. Each
+    /// is asked in a task of its own, so a slow or unhelpful one holds back no other.
+    fn ask_hubs(self: &Arc<Self>) {
+        let targets = self.refresh_with_state(|st| {
+            let now = current_unix_secs();
+            let (Some((mode, is_inline, true)), Some(manifest)) = (
+                self.local_standing(&st.book, now),
+                st.book.manifest_v2(&self.group_id),
+            ) else {
+                return Ok(Vec::new());
+            };
+            let mut hubs: Vec<(bool, String)> = manifest
+                .members
+                .iter()
+                .filter(|m| m.device_id != self.local_id && m.mode.is_hub())
+                .filter(|m| {
+                    let routes = st.mesh_routes_edges;
+                    direction_allows_connect(mode, is_inline, m.mode, true, true, routes).is_ok()
+                })
+                .map(|m| (m.mode != GroupMemberMode::Root, m.device_id.clone()))
+                .collect();
+            hubs.sort();
+            Ok(hubs)
+        });
+        let mut targets = match targets {
+            Ok(targets) => targets,
+            Err(err) => {
+                tracing::debug!(error = %err, "group v2 catch-up could not read state");
+                return;
+            }
+        };
+        self.catch_up_asked.send_if_modified(|asked| {
+            targets.retain(|(_, peer_id)| asked.insert(peer_id.clone()));
+            !targets.is_empty()
+        });
+        for (is_mesh, peer_id) in targets {
+            let asked = AskedHub {
+                inner: Arc::clone(self),
+                peer_id,
+            };
+            let task = tokio::spawn(async move {
+                asked.inner.catch_up_from(&asked.peer_id, is_mesh).await;
+            });
+            self.track(task.abort_handle());
+        }
+    }
+
+    /// Holds a link to `peer_id` until a live manifest is stored, or the peer has nothing more.
+    async fn catch_up_from(self: &Arc<Self>, peer_id: &str, is_mesh: bool) {
+        let mut progress = self.catch_up_progress.subscribe();
+        let dialed = {
+            let _mesh_slot = if is_mesh {
+                self.catch_up_mesh.acquire().await.ok()
+            } else {
+                None
+            };
+            if !self.is_lapsed() {
+                return;
+            }
+            self.link_for(peer_id).await
+        };
+        let link = match dialed {
+            Ok(link) => link,
+            Err(DialError::Offline(reason) | DialError::Failed(reason)) => {
+                tracing::debug!(peer = %peer_id, %reason, "group v2 catch-up found no session");
+                return;
+            }
+        };
+        let wait = async {
+            while self.is_lapsed() {
+                tokio::select! {
+                    () = link.cancelled() => return,
+                    next = timeout(CATCH_UP_IDLE, progress.changed()) => {
+                        if next.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+        let _ = timeout(CATCH_UP_LIMIT, wait).await;
+        if link.is_catch_up() {
+            self.remove_slot_and_close(&link);
+        }
+    }
+
+    /// What a frame on the catch-up link `link` can move: the stored versions, and the epoch
+    /// openings staged from it.
+    fn catch_up_mark(&self, link: &LinkV2) -> (Option<GroupSeqV2>, usize) {
+        let st = self.lock_state();
+        let staged = st.staged_catchups.get(&link.id);
+        (
+            group_seq_v2_for(&st.book, &self.group_id),
+            staged.map_or(0, |c| c.pages.len()),
+        )
     }
 
     fn lock_state(&self) -> MutexGuard<'_, PoolStateV2> {
@@ -2104,6 +2367,11 @@ impl InnerV2 {
         send_cap: String,
         recv_cap: String,
     ) -> Result<TendrilStream, RuntimeError> {
+        if link.is_catch_up() {
+            return Err(
+                CoreError::GroupUnauthorized("group manifest has expired".to_owned()).into(),
+            );
+        }
         let session_padding = link.io.padding_policy();
         let padding = session_padding.as_ref().unwrap_or(&self.cfg.padding);
         let max_chunk_len = compute_max_chunk_len(link.wire, padding)?;
@@ -2472,14 +2740,7 @@ impl InnerV2 {
             self.publish_pins_locked(st, now);
             return migrated;
         };
-        if st.book.verified_member_pins_v2(gid, now).is_err() {
-            self.close_all_slots_locked(st);
-            self.publish_pins_locked(st, now);
-            return migrated;
-        }
-        let Some((local_mode, local_is_inline)) =
-            local_group_mode(&st.book, gid, &self.local_id, &self.local_static, now)
-        else {
+        let Some((local_mode, local_is_inline, lapsed)) = self.local_standing(&st.book, now) else {
             self.close_all_slots_locked(st);
             self.publish_pins_locked(st, now);
             return migrated;
@@ -2487,7 +2748,7 @@ impl InnerV2 {
         let active_crl = st.book.active_crl_v2(gid);
         let mut doomed = Vec::new();
         for (peer_id, link) in &st.slots {
-            if link.is_closed() {
+            if link.is_closed() || (lapsed && !link.is_catch_up()) {
                 doomed.push(peer_id.clone());
                 continue;
             }
@@ -2590,6 +2851,12 @@ impl InnerV2 {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .purge_peer(gid, &id);
+            }
+        }
+        if !lapsed {
+            // The checks above passed under a live manifest, so these are full links now.
+            for link in st.slots.values() {
+                link.catch_up.store(false, Ordering::Release);
             }
         }
         self.publish_pins_locked(st, now);
@@ -2895,13 +3162,9 @@ impl InnerV2 {
         let persisted_roster = self.store.load_roster().map_err(failed)?;
         let (member, group_seq, local_grant, plans) = self
             .refresh_with_state(|st| {
-                let Some((local_mode, local_is_inline)) = local_group_mode(
-                    &st.book,
-                    &self.group_id,
-                    &self.local_id,
-                    &self.local_static,
-                    now,
-                ) else {
+                let Some((local_mode, local_is_inline, lapsed)) =
+                    self.local_standing(&st.book, now)
+                else {
                     return Err(RuntimeError::Protocol("local membership missing".to_owned()));
                 };
                 let manifest = st
@@ -2927,6 +3190,7 @@ impl InnerV2 {
                             "cannot dial un-membered QuorumGrant peer".to_owned(),
                         )
                     })?;
+                check_catch_up_peer(lapsed, member.mode)?;
                 direction_allows_connect(
                     local_mode,
                     local_is_inline,
@@ -3878,7 +4142,8 @@ impl InnerV2 {
             .genesis_hash_v2(gid)
             .ok_or_else(|| CoreError::GroupNotFound(gid.clone()))?;
         let active_crl = st.book.active_crl_v2(gid);
-        if st.book.verified_member_pins_v2(gid, now_unix).is_err() {
+        let standing = self.local_standing(&st.book, now_unix);
+        if !is_local_initiator && standing.is_some_and(|(_, _, lapsed)| lapsed) {
             return Err(CoreError::GroupUnauthorized("manifest expired".to_owned()).into());
         }
         if wire < manifest.min_wire_version {
@@ -3888,9 +4153,7 @@ impl InnerV2 {
             }
             .into());
         }
-        let Some((local_mode, local_is_inline)) =
-            local_group_mode(&st.book, gid, &self.local_id, &self.local_static, now_unix)
-        else {
+        let Some((local_mode, local_is_inline, lapsed)) = standing else {
             return Err(CoreError::GroupUnauthorized(
                 "local device lacks active group membership".to_owned(),
             )
@@ -3928,6 +4191,7 @@ impl InnerV2 {
                     .into());
                 }
             }
+            check_catch_up_peer(lapsed, member.mode)?;
             direction_allows_connect(
                 local_mode,
                 local_is_inline,
@@ -3956,6 +4220,7 @@ impl InnerV2 {
                 peer_mode: member.mode,
                 peer_is_inline: true,
                 session_grant: None,
+                catch_up: lapsed,
             });
         }
 
@@ -4030,6 +4295,7 @@ impl InnerV2 {
             peer_mode: verified.grant().mode,
             peer_is_inline: false,
             session_grant: Some(verified),
+            catch_up: false,
         })
     }
 
@@ -4320,6 +4586,7 @@ impl InnerV2 {
             bundle_tx: AsyncMutex::new(BundlePacer::default()),
             stream_attach: Mutex::new(None),
             rt: tokio::runtime::Handle::try_current().ok(),
+            catch_up: AtomicBool::new(outcome.catch_up),
             closed: AtomicBool::new(false),
             cancel: Notify::new(),
         });
@@ -4506,7 +4773,7 @@ impl InnerV2 {
         is_initiator: bool,
         force_full_sync: bool,
     ) -> Result<(), RuntimeError> {
-        if link.is_push_held() {
+        if link.is_push_held() || link.is_catch_up() {
             return Ok(());
         }
         let now = current_unix_secs();
@@ -4982,6 +5249,22 @@ impl InnerV2 {
             if link.is_closed() {
                 return false;
             }
+            if link.is_catch_up() {
+                if self.is_catch_up_event(&event) {
+                    if let SessionEvent::GroupBundleReceived(artifact) = event {
+                        let before = self.catch_up_mark(link);
+                        self.handle_bundle(link, *artifact).await;
+                        if self.catch_up_mark(link) != before {
+                            self.catch_up_progress
+                                .send_modify(|n| *n = n.wrapping_add(1));
+                        }
+                    }
+                } else {
+                    let reason = "group manifest has expired".to_owned();
+                    self.emit_control(self.audit(&link.peer_id, cap, reason));
+                }
+                return !link.is_closed();
+            }
         }
         match event {
             SessionEvent::AppData(payload) => {
@@ -5130,6 +5413,22 @@ impl InnerV2 {
             }
             SessionEvent::Closed { .. } => false,
             _ => !link.is_closed(),
+        }
+    }
+
+    /// Whether a lapsed pool takes in `event`: only what a quorum signed and core verifies.
+    fn is_catch_up_event(&self, event: &SessionEvent) -> bool {
+        let SessionEvent::GroupBundleReceived(artifact) = event else {
+            return false;
+        };
+        match **artifact {
+            GroupBundleArtifact::ManifestV2(_) | GroupBundleArtifact::EpochBatch(_) => true,
+            // Storing a list re-checks a local grant against the expired manifest and drops it,
+            // so a grant holder takes the list after the renewal.
+            GroupBundleArtifact::QuorumCrl(_) => self
+                .local_standing(&self.lock_state().book, current_unix_secs())
+                .is_some_and(|(_, is_inline, _)| is_inline),
+            GroupBundleArtifact::QuorumGrant(_) | GroupBundleArtifact::GroupSyncSummary(_) => false,
         }
     }
 
@@ -5430,6 +5729,20 @@ impl InnerV2 {
         self.reconcile_listeners(plan);
         Ok(())
     }
+}
+
+fn lapse_reason(since: &str) -> String {
+    format!("group manifest expired at {since} and no newer one was reached")
+}
+
+/// A lapsed device only asks roots and mesh members, which hold and serve the manifest.
+fn check_catch_up_peer(lapsed: bool, peer_mode: GroupMemberMode) -> Result<(), CoreError> {
+    if lapsed && !peer_mode.is_hub() {
+        return Err(CoreError::GroupUnauthorized(
+            "group manifest has expired".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// The verified member pins of `group_id` without the members the local roster revokes.
@@ -5941,6 +6254,76 @@ mod round1_tests {
         .unwrap();
         let resp = acc.await.unwrap();
         (init, resp)
+    }
+
+    /// A peer cannot keep a catch-up link, or a caller, waiting with frames that change nothing.
+    #[tokio::test]
+    async fn only_a_frame_that_is_stored_counts_as_catch_up_progress() {
+        let now = now_secs();
+        let then = now - 2 * 86_400;
+        let (_da, _store_a, id_a) = make_node(61);
+        let (_db, store_b, id_b) = make_node(62);
+        let rv = [0x61; 32];
+        let list = [
+            (&id_a, GroupMemberMode::Root),
+            (&id_b, GroupMemberMode::Mesh),
+        ];
+        let list = list.map(|(id, mode)| (id.as_ref(), mode, "direct:127.0.0.1:1".to_owned()));
+        let (gh, gid, m1) = build_m1(&id_a, &list, rv, then);
+        let m2 = build_m2(&m1, &id_a, &gh, rv, m1.members.clone(), now);
+        let (local, key) = (id_b.device_id(), id_b.static_key().public_bytes());
+        group_v2_register_pinned_genesis(&store_b, gh, None).unwrap();
+        group_v2_ingest_manifest(&store_b, &m1, &local, key, then, None, None).unwrap();
+        let secret = [0x62; 32];
+        store_b
+            .update_group_book(|book| {
+                let pair = V2PeerSecrets::new(secret, [0x22; 32]);
+                Ok(book.set_pairwise_secrets_v2(&gid, &id_a.device_id(), pair)?)
+            })
+            .unwrap();
+        let config = GroupPoolConfig::new(vec![Arc::new(DirectDialer::new())]);
+        let pool = GroupPoolV2::open(store_b, Arc::clone(&id_b), &gid, config, None).unwrap();
+        let (init, _resp) = make_raw_v2_pair(&id_b, &id_a, secret, &gid, now).await;
+        let seq = GroupSeqV2 {
+            group_id: gid.clone(),
+            seq: 1,
+            root_epoch: 1,
+            crl_epoch: None,
+            crl_seq: None,
+        };
+        let accepted = AcceptedV2 {
+            io: AcceptedV2Io::V2(init),
+            peer_id: id_a.device_id(),
+            peer_static: *id_a.static_key().public_bytes(),
+            peer_group_v2: Some(true),
+            peer_groups_v2: Some(vec![seq.clone()]),
+            peer_quorum_grant: None,
+            peer_v1_groups_present: false,
+            has_v1_grant: false,
+            exported: None,
+            matched: Some(Zeroizing::new(secret)),
+        };
+        let kind = V2AdmitKind::WireV2InlinePairwise {
+            peer_device_id: id_a.device_id(),
+        };
+        let (link, kept) = pool
+            .inner
+            .install(accepted, local, true, kind, seq, None)
+            .unwrap();
+        assert!(kept && link.is_catch_up());
+
+        let progress = pool.inner.catch_up_progress.subscribe();
+        let bundle = |m: &GroupManifestV2| {
+            let artifact = GroupBundleArtifact::ManifestV2(Box::new(m.clone()));
+            SessionEvent::GroupBundleReceived(Box::new(artifact))
+        };
+        assert!(pool.inner.handle_event(&link, bundle(&m1)).await);
+        assert!(!progress.has_changed().unwrap(), "the manifest it has");
+        assert!(link.is_catch_up());
+        assert!(pool.inner.handle_event(&link, bundle(&m2)).await);
+        assert!(progress.has_changed().unwrap(), "the renewal");
+        assert!(!link.is_catch_up());
+        pool.close();
     }
 
     #[test]

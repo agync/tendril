@@ -528,6 +528,33 @@ async fn open_pool_v2(
     )?)
 }
 
+/// Waits for one pool call for `--timeout`. When it runs out and the stored manifest has expired,
+/// the error says so.
+async fn within<T>(
+    store: &StateStore,
+    group_id: &str,
+    what: &str,
+    pool_args: &GroupV2PoolArgs,
+    call: impl Future<Output = T>,
+) -> Result<T, String> {
+    let limit = Duration::from_secs(pool_args.timeout.max(1));
+    if let Ok(outcome) = tokio::time::timeout(limit, call).await {
+        return Ok(outcome);
+    }
+    let expired_at = store
+        .load_group_book()
+        .ok()
+        .and_then(|book| book.manifest_v2_expires_at_unix(group_id))
+        .filter(|at| *at <= now_unix());
+    Err(match expired_at {
+        Some(at) => format!(
+            "group v2 {what}: group manifest expired at {} and no newer one was reached",
+            tendril_runtime::format_rfc3339_utc(at)
+        ),
+        None => format!("group v2 {what} timed out"),
+    })
+}
+
 pub async fn run(store: Arc<StateStore>, cmd: GroupV2Command) -> Result<(), Box<dyn Error>> {
     match cmd {
         GroupV2Command::InitSingle {
@@ -690,10 +717,7 @@ pub async fn run(store: Arc<StateStore>, cmd: GroupV2Command) -> Result<(), Box<
         GroupV2Command::Sync { group_id, pool } => {
             let identity = load_identity(&store)?;
             let handle = open_pool_v2(&store, identity, &group_id, &pool).await?;
-            let outcome =
-                tokio::time::timeout(Duration::from_secs(pool.timeout.max(1)), handle.sync())
-                    .await
-                    .map_err(|_| "group v2 sync timed out")?;
+            let outcome = within(&store, &group_id, "sync", &pool, handle.sync()).await?;
             let tip = handle.manifest_v2();
             handle.close();
             let report = outcome?;
@@ -715,12 +739,8 @@ pub async fn run(store: Arc<StateStore>, cmd: GroupV2Command) -> Result<(), Box<
         } => {
             let identity = load_identity(&store)?;
             let handle = open_pool_v2(&store, identity, &group_id, &pool).await?;
-            let outcome = tokio::time::timeout(
-                Duration::from_secs(pool.timeout.max(1)),
-                handle.broadcast(cap.as_deref(), message.as_bytes()),
-            )
-            .await
-            .map_err(|_| "group v2 broadcast timed out")?;
+            let call = handle.broadcast(cap.as_deref(), message.as_bytes());
+            let outcome = within(&store, &group_id, "broadcast", &pool, call).await?;
             handle.close();
             print_json_line(&outcome?);
             Ok(())
@@ -734,12 +754,8 @@ pub async fn run(store: Arc<StateStore>, cmd: GroupV2Command) -> Result<(), Box<
         } => {
             let identity = load_identity(&store)?;
             let handle = open_pool_v2(&store, identity, &group_id, &pool).await?;
-            let outcome = tokio::time::timeout(
-                Duration::from_secs(pool.timeout.max(1)),
-                handle.send_to(&peer, cap.as_deref(), message.as_bytes()),
-            )
-            .await
-            .map_err(|_| "group v2 send timed out")?;
+            let call = handle.send_to(&peer, cap.as_deref(), message.as_bytes());
+            let outcome = within(&store, &group_id, "send", &pool, call).await?;
             handle.close();
             outcome?;
             print_json_line(&serde_json::json!({

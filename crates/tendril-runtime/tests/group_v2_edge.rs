@@ -2498,14 +2498,19 @@ async fn handle_grant_bundle_refreshes_and_idempotent_batch_syncs_and_expiry_clo
         pool_r3.connected_peers().is_empty(),
         "expired manifest must sweep live links with unchanged stamp"
     );
-    let tmp_l = DirectListener::bind("127.0.0.1:0".parse().unwrap(), None)
+    let mut tmp_l = DirectListener::bind("127.0.0.1:0".parse().unwrap(), None)
         .await
         .unwrap();
-    let serve_err = pool_r3.serve(Box::new(tmp_l)).unwrap_err();
+    let tmp_addr = tmp_l.local_addr();
+    let _dialed = tokio::net::TcpStream::connect(tmp_addr).await.unwrap();
+    let inbound = tmp_l.accept().await.unwrap();
+    let accept_err = pool_r3.accept(inbound).await.unwrap_err();
     assert!(matches!(
-        serve_err,
+        accept_err,
         RuntimeError::Core(CoreError::GroupUnauthorized(_))
     ));
+    // The listener may open for the time after a renewal; `accept` still admits no one.
+    pool_r3.serve(Box::new(tmp_l)).unwrap();
     pool_r3.close();
     pool_e3.close();
 }
