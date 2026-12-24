@@ -140,6 +140,14 @@ tendril --state-dir ./host-state serve \
 
 For Cloudflare Tunnel (`cloudflared`), route your subdomain to `http://127.0.0.1:8443` and start `tendril-relay` with `--host <your-subdomain.example> --trusted-proxy 127.0.0.1/32`. See [Stateless relay v1 and async runtime providers](../design/relay-and-runtime.md) for trusted-proxy header rules.
 
+## Sockets per client address
+
+`tendril-relay` caps the sockets one client address holds at once, at `64` by default. IPv6 addresses share a cap per `/64`. A host that serves many peers over Wire v2 parks five sockets per peer.
+
+With admission on (a secret, an issuer or an allowlist), `register` and `standby` sockets stop counting once admitted, so this cap does not limit how many peers a host serves. `--max-mailboxes` and the connection rate per address (`60` at once, then `20` per second) still apply. On an open relay every socket counts. All sockets count toward `--max-connections`.
+
+Change the cap with `--max-conns-per-ip <n>` or `TENDRIL_RELAY_MAX_CONNS_PER_IP`. On Cloudflare Workers the same cap is `TENDRIL_RELAY_MAX_CONNS_PER_IP`, and every socket counts.
+
 ## Relay admission control
 
 Always configure at least one admission rule on a public HTTPS endpoint so unauthenticated callers cannot fill mailbox tables or burn egress quota.

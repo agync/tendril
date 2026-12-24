@@ -2,6 +2,7 @@
 
 use std::io::Read;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -87,6 +88,10 @@ struct Args {
     trusted_proxies: Vec<IpCidr>,
     #[arg(long = "trusted-proxy-header", value_enum, default_value_t = CliTrustedProxyHeader::Xff)]
     trusted_proxy_header: CliTrustedProxyHeader,
+    /// Sockets one client address may hold at once (falls back to TENDRIL_RELAY_MAX_CONNS_PER_IP,
+    /// or 64). With admission on, admitted register and standby sockets do not count.
+    #[arg(long = "max-conns-per-ip")]
+    max_conns_per_ip: Option<NonZeroUsize>,
     #[arg(long = "allow-mailbox", allow_hyphen_values = true)]
     allow_mailboxes: Vec<String>,
     #[arg(long = "allow-mailboxes-file")]
@@ -285,6 +290,25 @@ where
         .map_err(|err| format!("invalid relay host '{candidate}': {err}"))
 }
 
+fn resolve_max_conns_per_ip<F>(
+    cli_cap: Option<NonZeroUsize>,
+    mut get_env: F,
+) -> Result<usize, String>
+where
+    F: FnMut(&str) -> Result<Option<String>, String>,
+{
+    if let Some(cap) = cli_cap {
+        return Ok(cap.get());
+    }
+    let Some(raw) = get_env("TENDRIL_RELAY_MAX_CONNS_PER_IP")? else {
+        return Ok(RelayConfig::default().max_active_per_ip);
+    };
+    raw.trim()
+        .parse::<NonZeroUsize>()
+        .map(NonZeroUsize::get)
+        .map_err(|err| format!("invalid TENDRIL_RELAY_MAX_CONNS_PER_IP '{raw}': {err}"))
+}
+
 fn build_relay_config_with_env<F>(
     args: Args,
     auth_secret: Option<Zeroizing<Vec<u8>>>,
@@ -301,6 +325,7 @@ where
     };
     let listen_addr = resolve_listen_addr(args.listen, &mut get_env)?;
     let host = resolve_relay_host(args.host, &mut get_env)?;
+    let max_active_per_ip = resolve_max_conns_per_ip(args.max_conns_per_ip, &mut get_env)?;
 
     let mut allowed_mailboxes = Vec::with_capacity(args.allow_mailboxes.len());
     for raw in &args.allow_mailboxes {
@@ -338,6 +363,7 @@ where
         host,
         max_pending_per_mailbox: args.max_pending,
         max_total_connections: args.max_connections,
+        max_active_per_ip,
         max_mailboxes: args.max_mailboxes,
         idle_timeout: Duration::from_secs(args.idle_secs),
         accept_timeout: Duration::from_secs(args.accept_timeout_secs),

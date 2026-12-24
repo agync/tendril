@@ -317,3 +317,5 @@ Once `ready` has been sent:
 | `meeting_stream_max_bytes` | `262144` bytes | Close both halves instead of forwarding the exceeding frame (Section 2.5.1) |
 
 A relay whose platform cannot time a write MAY instead bound the bytes queued for slow readers in total, and close both halves of a stream to stay within that bound.
+
+A relay with register admission MAY stop counting a socket toward `max_active_per_ip` once its `register` or `standby` is admitted. The socket still counts toward `max_total_connections`. A relay without register admission MUST keep counting it.

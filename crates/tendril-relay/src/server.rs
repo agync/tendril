@@ -701,7 +701,7 @@ type RelayWsStream = WebSocketStream<PrefixedStream<RelayTcpStream>>;
 struct AcceptorTransfer {
     ws: RelayWsStream,
     _global_guard: GlobalConnGuard,
-    _ip_guard: IpConnGuard,
+    _ip_guard: Option<IpConnGuard>,
     _stream_guard: MailboxStreamGuard,
     /// Present when the stream belongs to a delegated meeting registration.
     meeting: Option<MeetingStream>,
@@ -1035,6 +1035,12 @@ impl RelayState {
             state: Arc::clone(self),
             ip: key,
         })
+    }
+
+    /// The address slot of a `register` or `standby` that passed admission: released on a relay
+    /// with admission, so only an open relay keeps counting it.
+    fn admitted_slot(&self, slot: Option<IpConnGuard>) -> Option<IpConnGuard> {
+        slot.filter(|_| !self.config.requires_register_admission())
     }
 }
 
@@ -2093,6 +2099,8 @@ async fn handle_connection(
         }
     };
 
+    let ip_guard = Some(ip_guard);
+
     if version == RelayProtocolVersion::V2 {
         handle_v2_connection(ws, global_guard, ip_guard, state).await;
         return;
@@ -2346,7 +2354,7 @@ fn register_v1_mailbox(
 async fn handle_register(
     mut ws: RelayWsStream,
     _global_guard: GlobalConnGuard,
-    _ip_guard: IpConnGuard,
+    ip_guard: Option<IpConnGuard>,
     state: Arc<RelayState>,
     nonce: &[u8; 32],
     pub_key_b64: String,
@@ -2424,6 +2432,7 @@ async fn handle_register(
         mailbox_pub,
         reg_id,
     };
+    let _ip_guard = state.admitted_slot(ip_guard);
 
     if !send_json(
         &mut ws,
@@ -2513,7 +2522,7 @@ async fn handle_register(
 async fn park_standby_socket<N, AckMsg, IncMsg>(
     mut ws: RelayWsStream,
     global_guard: GlobalConnGuard,
-    ip_guard: IpConnGuard,
+    ip_guard: Option<IpConnGuard>,
     state: Arc<RelayState>,
     standby_guard: StandbySlotGuard,
     mut dispatch_rx: oneshot::Receiver<StandbyDispatch<N>>,
@@ -2600,7 +2609,7 @@ async fn park_standby_socket<N, AckMsg, IncMsg>(
 async fn handle_standby(
     mut ws: RelayWsStream,
     global_guard: GlobalConnGuard,
-    ip_guard: IpConnGuard,
+    ip_guard: Option<IpConnGuard>,
     state: Arc<RelayState>,
     nonce: &[u8; 32],
     pub_key_b64: String,
@@ -2670,6 +2679,7 @@ async fn handle_standby(
         standby_id,
         is_v2: false,
     };
+    let ip_guard = state.admitted_slot(ip_guard);
 
     park_standby_socket(
         ws,
@@ -2743,7 +2753,7 @@ async fn deliver_ready_and_bridge<R: Serialize>(
 async fn handle_dial(
     mut ws: RelayWsStream,
     _global_guard: GlobalConnGuard,
-    _ip_guard: IpConnGuard,
+    _ip_guard: Option<IpConnGuard>,
     state: Arc<RelayState>,
     nonce: &[u8; 32],
     target_pub_b64: String,
@@ -3010,7 +3020,7 @@ async fn handle_dial(
 async fn handle_accept(
     mut ws: RelayWsStream,
     global_guard: GlobalConnGuard,
-    ip_guard: IpConnGuard,
+    ip_guard: Option<IpConnGuard>,
     state: Arc<RelayState>,
     nonce: &[u8; 32],
     pub_key_b64: String,
@@ -3190,7 +3200,7 @@ async fn handle_accept(
 async fn handle_v2_connection(
     mut ws: RelayWsStream,
     global_guard: GlobalConnGuard,
-    ip_guard: IpConnGuard,
+    ip_guard: Option<IpConnGuard>,
     state: Arc<RelayState>,
 ) {
     let Ok(canonical_host) = canonical_relay_host(&state.config.host) else {
@@ -3331,7 +3341,7 @@ async fn handle_v2_connection(
 async fn handle_v2_register(
     mut ws: RelayWsStream,
     _global_guard: GlobalConnGuard,
-    _ip_guard: IpConnGuard,
+    ip_guard: Option<IpConnGuard>,
     state: Arc<RelayState>,
     canonical_host: &str,
     server_epoch: u64,
@@ -3425,6 +3435,7 @@ async fn handle_v2_register(
         mailbox_id,
         reg_id,
     };
+    let _ip_guard = state.admitted_slot(ip_guard);
 
     if !send_json(
         &mut ws,
@@ -3517,7 +3528,7 @@ async fn handle_v2_register(
 async fn handle_v2_standby(
     mut ws: RelayWsStream,
     global_guard: GlobalConnGuard,
-    ip_guard: IpConnGuard,
+    ip_guard: Option<IpConnGuard>,
     state: Arc<RelayState>,
     canonical_host: &str,
     server_epoch: u64,
@@ -3598,6 +3609,7 @@ async fn handle_v2_standby(
         standby_id,
         is_v2: true,
     };
+    let ip_guard = state.admitted_slot(ip_guard);
 
     park_standby_socket(
         ws,
@@ -3627,7 +3639,7 @@ async fn handle_v2_standby(
 async fn handle_v2_dial(
     mut ws: RelayWsStream,
     _global_guard: GlobalConnGuard,
-    _ip_guard: IpConnGuard,
+    _ip_guard: Option<IpConnGuard>,
     state: Arc<RelayState>,
     server_epoch: u64,
     dial_nonce: &[u8; 32],
@@ -3915,7 +3927,7 @@ async fn handle_v2_dial(
 async fn handle_v2_accept(
     mut ws: RelayWsStream,
     global_guard: GlobalConnGuard,
-    ip_guard: IpConnGuard,
+    ip_guard: Option<IpConnGuard>,
     state: Arc<RelayState>,
     canonical_host: &str,
     server_epoch: u64,
