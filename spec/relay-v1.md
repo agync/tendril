@@ -315,3 +315,5 @@ Once `ready` has been sent:
 | `meeting_issuer_window_admits` | `16` per `900 s` | Return `"rate_limited"` above cap, on both `register` admissions and claimed streams (Section 2.5.1) |
 | `meeting_stream_max_secs` | `60 s` | Close both halves of a delegated meeting stream (Section 2.5.1) |
 | `meeting_stream_max_bytes` | `262144` bytes | Close both halves instead of forwarding the exceeding frame (Section 2.5.1) |
+
+A relay whose platform cannot time a write MAY instead bound the bytes queued for slow readers in total, and close both halves of a stream to stay within that bound.

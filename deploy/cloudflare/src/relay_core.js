@@ -25,6 +25,17 @@ const DEFAULT_MAX_ACTIVE_PER_MAILBOX = 64;
 const DEFAULT_CONTROL_MAX_BYTES = 131_072;
 const DEFAULT_ACCEPT_TIMEOUT_MS = 15_000;
 const DEFAULT_IDLE_TIMEOUT_MS = 300_000;
+// Workers cannot hold a sender back, so what queues for slow readers is bounded instead, in the
+// 128 MB isolate that every mailbox shares. Closing a stream keeps its queue, hence two bounds.
+// Above this much for open streams, the reader furthest behind is closed.
+const MAX_OPEN_BACKLOG_BYTES = 48 * 1024 * 1024;
+// Above this much counting closed streams too, any reader still behind is closed as it receives.
+const MAX_BACKLOG_BYTES = 64 * 1024 * 1024;
+// A reader no further behind than four frames is keeping up: not counted and never cut.
+const KEEPING_UP_BACKLOG_BYTES = 256 * 1024;
+// A connection that was reset or lost reports `1006`, not clean. Its queue is gone although
+// `bufferedAmount` still shows it, so it stops counting soon.
+const DROPPED_BACKLOG_MS = 30_000;
 const ACTIVITY_PERSIST_INTERVAL_MS = 15_000;
 // Ticket clock skew tolerance from spec/relay-v1.md Section 2.5.
 const RELAY_TICKET_CLOCK_SKEW_SECS = 30;
@@ -492,6 +503,8 @@ export class TendrilRelayCore {
 
     this.bridges = new Map();
     this.cleanedSockets = new WeakSet();
+    // Sockets that may hold a queue: slow readers, and closed streams that still do.
+    this.backlogs = new Map();
 
     this.ready = this.ctx.blockConcurrencyWhile(async () => {
       this.sql.exec(
@@ -899,7 +912,10 @@ export class TendrilRelayCore {
       return;
     }
 
-    this._decrementIp(typeof att.ip === "string" ? att.ip : "local");
+    const ip = typeof att.ip === "string" ? att.ip : "local";
+    if (att.state !== "bridged") {
+      this._decrementIp(ip);
+    }
 
     switch (att.state) {
       case "awaiting_cmd": {
@@ -943,6 +959,7 @@ export class TendrilRelayCore {
       }
       case "bridged": {
         const bridge = this.bridges.get(att.bridgeId);
+        this._releaseSlot(att.bridgeId, ws, ip);
         if (bridge) {
           this.bridges.delete(att.bridgeId);
           const maps = this._getMaps(bridge.isV2);
@@ -951,16 +968,97 @@ export class TendrilRelayCore {
           const peerAtt = ws === bridge.dialerWs ? bridge.acceptorAtt : bridge.dialerAtt;
           if (!this.cleanedSockets.has(peerWs)) {
             this.cleanedSockets.add(peerWs);
-            this._decrementIp(peerAtt.ip);
+            this._releaseSlot(att.bridgeId, peerWs, peerAtt.ip);
             this._setAttachment(peerWs, null);
             this._safeClose(peerWs, peerCloseCode, peerReason);
           }
+          this._backlog();
         }
         break;
       }
       default:
         break;
     }
+  }
+
+  _holdBacklog(bridgeId, ws) {
+    let held = this.backlogs.get(ws);
+    if (!held) {
+      held = { bridgeId, expiresMs: null, ip: null };
+      this.backlogs.set(ws, held);
+    }
+    return held;
+  }
+
+  /**
+   * Gives back the address slot of a bridged socket that is closing. `close()` does not drop
+   * what is queued, so a socket that holds a queue keeps both until its entry goes away.
+   */
+  _releaseSlot(bridgeId, ws, ip) {
+    if (ws.bufferedAmount > 0) {
+      this._holdBacklog(bridgeId, ws).ip = ip;
+    } else {
+      this._decrementIp(ip);
+    }
+  }
+
+  /**
+   * A close event does not prove that a queue was dropped (a reader may send a close and go on
+   * holding the connection), so after a clean one it counts as long as an idle stream may live.
+   */
+  _expireBacklog(ws, ttlMs) {
+    const held = this.backlogs.get(ws);
+    if (held) {
+      held.expiresMs ??= this._now() + ttlMs;
+    }
+  }
+
+  /** Drops drained entries; returns the bytes queued and the slowest open reader. */
+  _backlog() {
+    const nowMs = this._now();
+    let total = 0;
+    let openTotal = 0;
+    let slowest = null;
+    let most = 0;
+    for (const [ws, { bridgeId, expiresMs, ip }] of this.backlogs) {
+      const queued = ws.bufferedAmount;
+      const open = this.bridges.has(bridgeId);
+      const done = open ? queued <= KEEPING_UP_BACKLOG_BYTES : queued === 0;
+      if (done || (expiresMs !== null && nowMs >= expiresMs)) {
+        this.backlogs.delete(ws);
+        if (ip !== null) {
+          this._decrementIp(ip);
+        }
+        continue;
+      }
+      total += queued;
+      if (open) {
+        openTotal += queued;
+        if (queued > most) {
+          slowest = ws;
+          most = queued;
+        }
+      }
+    }
+    return { total, openTotal, slowest };
+  }
+
+  /**
+   * After a frame for `readerWs`, returns the reader whose stream must close, or null. A runtime
+   * without `bufferedAmount` always gets null, so its queues are not bounded.
+   */
+  _readerToCut(bridgeId, readerWs) {
+    const queued = readerWs.bufferedAmount;
+    if (!(queued > KEEPING_UP_BACKLOG_BYTES)) {
+      return null;
+    }
+    this._holdBacklog(bridgeId, readerWs);
+    const { total, openTotal, slowest } = this._backlog();
+    // Closing frees nothing, so here only the stream that is still adding is closed.
+    if (total > MAX_BACKLOG_BYTES) {
+      return readerWs;
+    }
+    return openTotal > MAX_OPEN_BACKLOG_BYTES ? slowest : null;
   }
 
   _nextDeadlineMs() {
@@ -1250,6 +1348,8 @@ export class TendrilRelayCore {
 
     const [client, server] = this._newWebSocketPair();
 
+    // Frees the slots of closed sockets whose queues have since gone.
+    this._backlog();
     if (this.totalSockets >= this.config.maxConnections) {
       server.accept();
       this._sendJson(server, { op: "error", code: "capacity_exceeded" });
@@ -1369,6 +1469,16 @@ export class TendrilRelayCore {
         this._safeClose(ws, 1001, "peer send failed");
         await this._rescheduleAlarm();
         return;
+      }
+      const cut = this._readerToCut(att.bridgeId, peerWs);
+      if (cut !== null) {
+        // The reader to cut may belong to another stream than the one that sent this frame.
+        this._cleanupSocket(cut, 1001, "slow reader");
+        this._safeClose(cut, 1001, "slow reader");
+        await this._rescheduleAlarm();
+        if (!this.bridges.has(att.bridgeId)) {
+          return;
+        }
       }
       const nowMs = this._now();
       // The bridge holds the single in-memory attachment of each socket, so a lazy activity
@@ -2219,15 +2329,18 @@ export class TendrilRelayCore {
     }
   }
 
-  async webSocketClose(ws) {
+  async webSocketClose(ws, code, _reason, wasClean) {
     await this.ready;
     this._cleanupSocket(ws);
+    const dropped = code === 1006 && wasClean === false;
+    this._expireBacklog(ws, dropped ? DROPPED_BACKLOG_MS : this.config.idleTimeoutMs);
     await this._rescheduleAlarm();
   }
 
   async webSocketError(ws) {
     await this.ready;
     this._cleanupSocket(ws, 1011, "websocket error");
+    this._expireBacklog(ws, DROPPED_BACKLOG_MS);
     await this._rescheduleAlarm();
   }
 

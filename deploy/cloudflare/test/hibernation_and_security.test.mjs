@@ -906,3 +906,220 @@ test("expired registrations do not count against mailbox capacity", async () => 
   assert.deepEqual(oldA.client.drainJson(), []);
   assert.notEqual(oldA.client.closed, null);
 });
+
+async function bridgePair(h, id) {
+  const connId = b64url(randomBytes(16));
+  const dialer = await h.connect("/v1/relay");
+  await dialer.sendJson({ op: "dial", target_pub: id.pubB64, conn_id: connId });
+  const acceptor = await h.connect("/v1/relay");
+  await acceptor.sendJson({
+    op: "accept",
+    pub: id.pubB64,
+    conn_id: connId,
+    sig: signV1Accept(id, "relay.example", acceptor.challenge.nonce, connId),
+  });
+  dialer.client.drainJson();
+  acceptor.client.drainJson();
+  return { dialer, acceptor };
+}
+
+test("one stream may queue 48 MiB for either reader, and is closed above that", async () => {
+  const limit = 48 * 1024 * 1024;
+  const h = createHibernatingHarness();
+  const listener = genEd25519Identity();
+  const l = await h.connect("/v1/relay");
+  await l.sendJson({
+    op: "register",
+    pub: listener.pubB64,
+    sig: signV1Register(listener, "relay.example", l.challenge.nonce),
+  });
+  const frame = Uint8Array.from([1]);
+  const slow = [await bridgePair(h, listener), await bridgePair(h, listener)];
+  const healthy = await bridgePair(h, listener);
+  await h.evictAndRecreate();
+
+  for (const [from, to] of [["dialer", "acceptor"], ["acceptor", "dialer"]]) {
+    const stream = slow.shift();
+    stream[to].server.bufferedAmount = limit;
+    await stream[from].sendRaw(frame);
+    assert.equal(stream[to].client.closed, null);
+
+    stream[to].server.bufferedAmount = limit + 1;
+    await stream[from].sendRaw(frame);
+    const closed = { code: 1001, reason: "slow reader" };
+    assert.deepEqual(stream.dialer.client.closed, closed);
+    assert.deepEqual(stream.acceptor.client.closed, closed);
+    stream[to].server.bufferedAmount = 0;
+  }
+
+  await healthy.dialer.sendRaw(frame);
+  assert.deepEqual(healthy.acceptor.client.drainAll(), [frame]);
+  assert.equal(healthy.dialer.client.closed, null);
+  assert.equal(l.client.closed, null);
+});
+
+async function slowStreams(mibs) {
+  const h = createHibernatingHarness();
+  const listener = genEd25519Identity();
+  const l = await h.connect("/v1/relay");
+  await l.sendJson({
+    op: "register",
+    pub: listener.pubB64,
+    sig: signV1Register(listener, "relay.example", l.challenge.nonce),
+  });
+  const frame = Uint8Array.from([1]);
+  const open = async (mib) => {
+    const stream = await bridgePair(h, listener);
+    stream.acceptor.server.bufferedAmount = mib * 1024 * 1024;
+    return stream;
+  };
+  const streams = [];
+  for (const mib of mibs) {
+    streams.push(await open(mib));
+  }
+  const push = (stream) => stream.dialer.sendRaw(frame);
+  const cut = (all) => all.map((s) => s.acceptor.client.closed?.reason ?? null);
+  return { h, open, streams, push, cut };
+}
+
+test("the reader furthest behind is cut, and that ends the excess", async () => {
+  const { open, streams, push, cut } = await slowStreams([12, 30, 5]);
+  for (const stream of streams) {
+    await push(stream);
+  }
+  assert.deepEqual(cut(streams), [null, null, null]);
+
+  const fourth = await open(4);
+  await push(fourth);
+  assert.deepEqual(cut([...streams, fourth]), [null, "slow reader", null, null]);
+  assert.deepEqual(streams[1].dialer.client.closed, { code: 1001, reason: "slow reader" });
+
+  // The closed stream still holds its 30 MiB, which costs no open reader its stream.
+  const keepingUp = await open(0.25);
+  for (const stream of [streams[0], streams[2], fourth, keepingUp]) {
+    await push(stream);
+  }
+  assert.deepEqual(cut([streams[0], streams[2], fourth, keepingUp]), [null, null, null, null]);
+});
+
+test("with queues left behind, an open reader is cut only when it adds past 64 MiB", async () => {
+  const { open, push, cut } = await slowStreams([]);
+  for (const mib of [30, 25]) {
+    const gone = await open(mib);
+    await push(gone);
+    await gone.dialer.disconnect();
+  }
+  const steady = await open(6);
+  await push(steady);
+  const growing = await open(3);
+  await push(growing);
+  await push(steady);
+  assert.deepEqual(cut([steady, growing]), [null, null]);
+
+  growing.acceptor.server.bufferedAmount = 4 * 1024 * 1024;
+  await push(growing);
+  assert.deepEqual(cut([steady, growing]), [null, "slow reader"]);
+});
+
+test("a queue left behind counts past the close event, for the idle timeout", async () => {
+  const { h, open, push, cut } = await slowStreams([]);
+  for (let i = 0; i < 4; i += 1) {
+    const stream = await open(15);
+    await push(stream);
+    await stream.dialer.disconnect();
+    await stream.acceptor.disconnect();
+  }
+  h.advanceMs(30_000);
+  const refused = await open(5);
+  await push(refused);
+  assert.deepEqual(cut([refused]), ["slow reader"]);
+
+  refused.acceptor.server.bufferedAmount = 0;
+  h.advanceMs(300_000);
+  const admitted = await open(5);
+  await push(admitted);
+  assert.deepEqual(cut([admitted]), [null]);
+});
+
+/** The peer resets its connection, or its network goes: the runtime reports `1006`, not clean. */
+async function drop(h, connection) {
+  connection.server.close();
+  await h.core.webSocketClose(connection.server, 1006, "", false);
+}
+
+test("a dropped connection stops counting after 30 s, so a retry is not cut", async () => {
+  const { h, open, push, cut } = await slowStreams([]);
+  const first = await open(45);
+  await push(first);
+  await drop(h, first.acceptor);
+
+  h.advanceMs(30_000);
+  const retry = await open(45);
+  await push(retry);
+  assert.deepEqual(cut([retry]), [null]);
+});
+
+test("an address keeps its slot while a closed stream holds its queue", async () => {
+  const h = createHibernatingHarness({ TENDRIL_RELAY_MAX_CONNS_PER_IP: "2" });
+  const listener = genEd25519Identity();
+  const l = await h.connect("/v1/relay", { ip: "v4:192.0.2.1" });
+  await l.sendJson({
+    op: "register",
+    pub: listener.pubB64,
+    sig: signV1Register(listener, "relay.example", l.challenge.nonce),
+  });
+  const parked = "v4:203.0.113.9";
+  const connect = () => h.connect("/v1/relay", { ip: parked });
+  // A reader at `parked` whose sender leaves while less than the floor is still queued.
+  const park = async () => {
+    const connId = b64url(randomBytes(16));
+    const dialer = await h.connect("/v1/relay", { ip: "v4:192.0.2.2" });
+    await dialer.sendJson({ op: "dial", target_pub: listener.pubB64, conn_id: connId });
+    const acceptor = await connect();
+    await acceptor.sendJson({
+      op: "accept",
+      pub: listener.pubB64,
+      conn_id: connId,
+      sig: signV1Accept(listener, "relay.example", acceptor.challenge.nonce, connId),
+    });
+    acceptor.server.bufferedAmount = 200 * 1024;
+    await dialer.sendRaw(Uint8Array.from([1]));
+    await dialer.disconnect();
+    return acceptor;
+  };
+  const readers = [await park(), await park()];
+  assert.equal((await connect()).challenge.code, "rate_limited");
+
+  // Draining frees a slot with no traffic on any stream.
+  readers[0].server.bufferedAmount = 0;
+  const next = await connect();
+  assert.equal(next.challenge.op, "challenge");
+  await next.disconnect();
+
+  // So does 30 s after the connection drops.
+  await drop(h, readers[1]);
+  h.advanceMs(30_000);
+  const last = await connect();
+  assert.equal(last.challenge.op, "challenge");
+  await last.disconnect();
+  assert.equal(h.core.ipConns.get(parked), undefined);
+  assert.equal(h.core.totalSockets, 1);
+
+  await park();
+  await h.evictAndRecreate();
+  assert.equal(h.core.ipConns.get(parked), undefined);
+  assert.equal(h.core.totalSockets, 1);
+});
+
+test("a stream cut while its sender is the reader furthest behind stays closed", async () => {
+  const { h, open, push, cut } = await slowStreams([]);
+  const stream = await open(20);
+  stream.dialer.server.bufferedAmount = 30 * 1024 * 1024;
+  await stream.acceptor.sendRaw(Uint8Array.from([1]));
+
+  // Long enough for the sender's next frame to persist its activity.
+  h.advanceMs(20_000);
+  await push(stream);
+  assert.deepEqual(cut([stream]), ["slow reader"]);
+  assert.equal(stream.dialer.server.deserializeAttachment(), null);
+});
