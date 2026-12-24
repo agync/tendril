@@ -7,6 +7,7 @@ Kotlin and JNI bindings over the `tendril-ffi` C ABI. Android 8 (API 26) or late
 The library is published to GitHub Packages, which needs a token with `read:packages` even for
 public packages.
 
+<!-- x-release-please-start-version -->
 ```kotlin
 repositories {
   maven("https://maven.pkg.github.com/agync/tendril") {
@@ -20,6 +21,7 @@ dependencies {
   implementation("dev.agync:tendril-android:0.5.0")
 }
 ```
+<!-- x-release-please-end -->
 
 ## Your app's manifest
 

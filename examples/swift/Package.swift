@@ -1,6 +1,6 @@
 // swift-tools-version: 5.9
 // Builds against the local binding. Apps depend on the released package instead:
-//   .package(url: "https://github.com/agync/tendril", from: "0.5.0")
+//   .package(url: "https://github.com/agync/tendril", from: "0.5.0") // x-release-please-version
 import PackageDescription
 
 let tendril: Target.Dependency = .product(name: "Tendril", package: "swift")

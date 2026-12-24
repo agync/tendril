@@ -15,6 +15,7 @@ Tendril extracts the pairing ceremony, sealed session protocol, capability grant
 
 ## Install
 
+<!-- x-release-please-start-version -->
 | Language | Install | Needs | Guide |
 |---|---|---|---|
 | Python | `pip install tendril-sdk` | Python 3.9+ | [bindings/python](bindings/python/README.md) |
@@ -25,6 +26,7 @@ Tendril extracts the pairing ceremony, sealed session protocol, capability grant
 | Swift | `.package(url: "https://github.com/agync/tendril", from: "0.5.0")` | iOS 16+, macOS 13+ | [bindings/swift](bindings/swift/README.md) |
 | Android | `implementation("dev.agync:tendril-android:0.5.0")`, from GitHub Packages | API 26+, arm64, and x86_64 from 0.6 | [bindings/kotlin](bindings/kotlin/README.md) |
 | Command line | `cargo install tendril-cli` | Rust 1.91+ | [CLI guide](docs/usage/cli-demo.md) |
+<!-- x-release-please-end -->
 
 ## Quick start
 

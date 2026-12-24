@@ -216,6 +216,7 @@ session.close()
 Node 18 or later. The package is a release tarball. Verify it before you install it, with `gh`
 (after `gh auth login`) as below or with `cosign` as in `bindings/node/README.md`:
 
+<!-- x-release-please-start-version -->
 ```bash
 cd examples/node
 v=0.5.0 p=linux-x86_64              # or linux-arm64, darwin-arm64
@@ -228,6 +229,7 @@ node host.mjs
 # second terminal, in examples/node
 node client.mjs 'tendril://pair?...'
 ```
+<!-- x-release-please-end -->
 
 `host.mjs`:
 
@@ -349,6 +351,7 @@ cannot verify.
 Start a module outside the clone and copy the two programs into it. As above, copy them from the
 tag of the version you use; with 0.5.0, from `main`.
 
+<!-- x-release-please-start-version -->
 ```bash
 mkdir ../tendril-go && cd ../tendril-go
 go mod init example.com/quickstart
@@ -361,6 +364,7 @@ go run ./host
 eval "$(sh fetch-ffi.sh ./tendril-ffi)"
 go run ./client 'tendril://pair?...'
 ```
+<!-- x-release-please-end -->
 
 `host/main.go`:
 
@@ -887,7 +891,7 @@ async fn main() -> Result<()> {
 
 ## Kotlin
 
-On Android, add `implementation("dev.agync:tendril-android:0.5.0")` and call the functions of
+On Android, add `implementation("dev.agync:tendril-android:0.5.0")` and call the functions of <!-- x-release-please-version -->
 `Quickstart.kt` off the main thread. `examples/android` is a small app that does this: the host
 prints a QR code, the phone scans or pastes the URI and shows the host's message.
 
@@ -1069,7 +1073,7 @@ app.
 
 ## Swift
 
-Add `.package(url: "https://github.com/agync/tendril", from: "0.5.0")` to your app. From the
+Add `.package(url: "https://github.com/agync/tendril", from: "0.5.0")` to your app. From the <!-- x-release-please-version -->
 checkout, on macOS, `examples/swift` builds against the local library:
 
 ```bash

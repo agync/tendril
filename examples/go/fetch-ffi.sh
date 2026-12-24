@@ -13,7 +13,7 @@
 # archive can replace it too.
 set -eu
 
-version="${TENDRIL_VERSION:-0.5.0}"
+version="${TENDRIL_VERSION:-0.5.0}" # x-release-please-version
 dir="${1:?usage: fetch-ffi.sh DIR [ARCHIVE]}"
 source="${2:-}"
 repo=agync/tendril

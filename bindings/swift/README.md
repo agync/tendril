@@ -4,9 +4,11 @@ Swift package over the `tendril-ffi` C ABI for iOS 16 and macOS 13 or later.
 
 ## Install
 
+<!-- x-release-please-start-version -->
 ```swift
 .package(url: "https://github.com/agync/tendril", from: "0.5.0")
 ```
+<!-- x-release-please-end -->
 
 The package at the repository root fetches `TendrilFFI.xcframework` from the release. The package in
 this directory links a locally built library, for work on the SDK itself:

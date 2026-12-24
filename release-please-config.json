@@ -60,6 +60,54 @@
         {
           "type": "generic",
           "path": "bindings/kotlin/build.gradle.kts"
+        },
+        {
+          "type": "generic",
+          "path": "README.md"
+        },
+        {
+          "type": "generic",
+          "path": "bindings/go/README.md"
+        },
+        {
+          "type": "generic",
+          "path": "bindings/kotlin/README.md"
+        },
+        {
+          "type": "generic",
+          "path": "bindings/swift/README.md"
+        },
+        {
+          "type": "generic",
+          "path": "crates/tendril-ffi/README.md"
+        },
+        {
+          "type": "generic",
+          "path": "docs/usage/quick-start.md"
+        },
+        {
+          "type": "generic",
+          "path": "examples/go/fetch-ffi.sh"
+        },
+        {
+          "type": "generic",
+          "path": "examples/swift/Package.swift"
+        },
+        {
+          "type": "generic",
+          "path": "site/index.html"
+        },
+        {
+          "type": "generic",
+          "path": "site/for-users.html"
+        },
+        {
+          "type": "generic",
+          "path": "site/how-it-works.html"
+        },
+        {
+          "type": "generic",
+          "path": "site/use-cases.html"
         }
       ]
     }

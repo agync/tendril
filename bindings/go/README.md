@@ -5,9 +5,11 @@ devices.
 
 ## Install
 
+<!-- x-release-please-start-version -->
 ```bash
 go get github.com/agync/tendril/bindings/go@v0.5.0
 ```
+<!-- x-release-please-end -->
 
 The Go module does not contain the native library. Download the `tendril-ffi` archive of the same
 version from [GitHub Releases](https://github.com/agync/tendril/releases), verify it and point cgo at
@@ -26,6 +28,7 @@ in `TENDRIL_SHA256`.
 By hand, verify before you unpack. A checksum file from the same release proves nothing, because
 whoever can replace the archive can replace it too.
 
+<!-- x-release-please-start-version -->
 ```bash
 gh attestation verify tendril-ffi-0.5.0-<platform>.tar.gz --repo agync/tendril \
   --signer-workflow agync/tendril/.github/workflows/release.yml --source-ref refs/tags/v0.5.0
@@ -35,6 +38,7 @@ cosign verify-blob --bundle tendril-ffi-0.5.0-<platform>.tar.gz.sigstore.json \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   tendril-ffi-0.5.0-<platform>.tar.gz
 ```
+<!-- x-release-please-end -->
 
 Then unpack it into `<dir>`:
 

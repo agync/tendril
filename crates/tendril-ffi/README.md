@@ -8,6 +8,7 @@ The header is `include/tendril.h`. Release archives named
 [GitHub Releases](https://github.com/agync/tendril/releases) hold the header and the shared library.
 Verify an archive before you unpack it:
 
+<!-- x-release-please-start-version -->
 ```bash
 gh attestation verify tendril-ffi-0.5.0-<platform>.tar.gz --repo agync/tendril \
   --signer-workflow agync/tendril/.github/workflows/release.yml --source-ref refs/tags/v0.5.0
@@ -17,6 +18,7 @@ cosign verify-blob --bundle tendril-ffi-0.5.0-<platform>.tar.gz.sigstore.json \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   tendril-ffi-0.5.0-<platform>.tar.gz
 ```
+<!-- x-release-please-end -->
 
 ```bash
 cargo build -p tendril-ffi --release
