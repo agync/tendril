@@ -176,7 +176,10 @@ pub enum CoreError {
     #[error("rotation chain does not reach presented host keys")]
     RotationEndpointMismatch,
 
-    #[error("host key could not be verified against pin or rotation chain")]
+    #[error(
+        "the other device did not prove its identity: the two clocks may differ by more than \
+         5 minutes, it may no longer know this device, or something else answered"
+    )]
     HostKeyUnverified,
 
     #[error("invalid capability syntax: {0}")]

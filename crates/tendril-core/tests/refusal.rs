@@ -11,6 +11,7 @@ use tendril_core::error::{AdmissionRefusalCode, CoreError, RefusalReason};
 use tendril_core::grants::{RevocationListUnsigned, sign_crl};
 use tendril_core::identity::EndpointIdentity;
 use tendril_core::noise::{MSG1_LEN, NoiseHfsHandshake, NoiseHfsHandshakeBuilder};
+use tendril_core::redact::redact_text;
 use tendril_core::refusal::{
     MAX_REFUSAL_REPLAY_ENTRIES, RefusalLimiter, RefusalMode, RefusalReplayCache,
 };
@@ -902,6 +903,30 @@ fn ref09_v2_old_initiator_reads_a_refusal_as_host_key_unverified() {
             &raw.remote_static
         ),
         Ok(RefusalReason::Pending)
+    );
+}
+
+#[test]
+fn v2_clock_off_by_more_than_300s_reads_as_an_unproven_host_and_names_the_clock() {
+    let (host, cli) = identities();
+    let mut roster = v2_host_roster(&cli, true, &secrets(0x66));
+    let attempt = |ts: u64, roster: &mut Roster| {
+        let mut caches = Caches::default();
+        v2_attempt(&host, &cli, SECRET, roster, &mut caches, None, ts, NOW).1
+    };
+    assert!(attempt(NOW - 300, &mut roster).is_ok());
+    let err = attempt(NOW - 301, &mut roster).unwrap_err();
+    assert_eq!(err, CoreError::HostKeyUnverified);
+    assert_eq!(err.code(), "host_key_unverified");
+    assert_eq!(
+        redact_text(&err.to_string()),
+        err.to_string(),
+        "the redacted surfaces print the whole text"
+    );
+    assert_eq!(
+        err.to_string(),
+        "the other device did not prove its identity: the two clocks may differ by more than \
+         5 minutes, it may no longer know this device, or something else answered"
     );
 }
 

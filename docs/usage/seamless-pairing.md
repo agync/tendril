@@ -179,6 +179,8 @@ Matching is byte-equal on scheme, host and port, with default ports made explici
 | An endpoint | Dials that one operator endpoint alone, after normalization. |
 | A recovery URI | Adds a fresh URI's signed hints and checks its keys before the client commits. |
 
+A connect that fails with "the other device did not prove its identity" does not always mean an impostor. Check that the two clocks are within 5 minutes of each other, and that the other device still knows this one, before you pair again. SDK users see this as the error code `host_key_unverified`; the CLI reports `unauthorized` as the `error_code`.
+
 If the roster holds no dialable route, the error names the skipped routes and both ways out: a fresh signed QR, or an explicit endpoint. Failure text shows every route as `scheme://host[:port]` or `<redacted>`, never the credentials, tokens or codes a hint can carry.
 
 A connect with an explicit endpoint, Wire v2 and a configured wake target can also wake a sleeping peer first. That connect runs these same rules (route sequence, route sets, recovery URI); see [Opaque wake providers](../design/wake-providers.md#wake-around-a-connect).

@@ -571,7 +571,7 @@ function isFatalUpgradeError(err, persistFailedErr = null) {
   ) {
     return true;
   }
-  return /locked after roster persistence failure|failed to persist|host key could not be verified|rotation_fork_detected|peer_revoked/i.test(
+  return /locked after roster persistence failure|failed to persist|rotation_fork_detected|peer_revoked/i.test(
     errorText(err)
   );
 }
@@ -3276,7 +3276,8 @@ export class TendrilWebClient {
     if (!keysRaw) {
       throw codedError(
         "host_key_unverified",
-        "host key could not be verified against pin or rotation chain"
+        "the other device did not prove its identity: the two clocks may differ by more than " +
+          "5 minutes, it may no longer know this device, or something else answered"
       );
     }
     const keys = JSON.parse(keysRaw);
