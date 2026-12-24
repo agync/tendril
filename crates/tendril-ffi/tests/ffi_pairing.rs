@@ -125,9 +125,9 @@ impl Host {
     }
 
     /// Runs one accept call on its own thread.
-    fn accept(&self, v2: bool, timeout_ms: u64) -> JoinHandle<Accepted> {
+    fn accept(&self, v2: bool, timeout_ms: u64) -> Accepting<'_> {
         let ep = self.ep.0 as usize;
-        thread::spawn(move || {
+        let thread = thread::spawn(move || {
             let ep = ep as *mut TendrilEndpoint;
             let started = Instant::now();
             let mut out = ptr::null_mut();
@@ -145,7 +145,33 @@ impl Host {
                 value: (rc == TENDRIL_OK).then(|| json(rc, out)),
                 took: started.elapsed(),
             }
-        })
+        });
+        Accepting {
+            host: self,
+            thread: Some(thread),
+        }
+    }
+}
+
+/// One accept call on its own thread. The borrow keeps the host alive until the call is joined,
+/// and dropping this first, as a failing test does, closes the endpoint so it returns at once.
+struct Accepting<'a> {
+    host: &'a Host,
+    thread: Option<JoinHandle<Accepted>>,
+}
+
+impl Accepting<'_> {
+    fn join(mut self) -> thread::Result<Accepted> {
+        self.thread.take().expect("accept thread").join()
+    }
+}
+
+impl Drop for Accepting<'_> {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            unsafe { tendril_endpoint_close(self.host.ep.0) };
+            let _ = thread.join();
+        }
     }
 }
 

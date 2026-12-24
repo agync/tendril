@@ -1,10 +1,13 @@
 //! Group mesh C ABI: admin calls, manifest ingestion, open, broadcast, poll, authorize, close.
 
+mod common;
+
 use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::while_blocked;
 use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
@@ -183,42 +186,47 @@ fn pair(host: &Node, peer: &Node) {
     );
     let token = cstr(&unsafe { take_cstr(token) });
     let host_ep = host.ep as usize;
-    let accept = thread::spawn(move || {
+    let accept = move || {
         let mut out = ptr::null_mut();
         let rc = unsafe {
             tendril_endpoint_pair_accept(host_ep as *mut TendrilEndpoint, 10_000, &raw mut out)
         };
         assert_eq!(rc, TENDRIL_OK, "enroll accept: {}", last_err());
         unsafe { take_cstr(out) };
-    });
-    let addr = cstr(&host.addr);
-    let name = cstr("peer");
-    let kind = cstr("machine");
-    let mut out = ptr::null_mut();
-    assert_eq!(
-        unsafe {
-            tendril_endpoint_enroll_initiate(
-                peer.ep,
-                addr.as_ptr(),
-                ptr::null(),
-                host_id.as_ptr(),
-                host.static_pub.as_ptr(),
-                host.signing_pub.as_ptr(),
-                host.signing_pub.len(),
-                0,
-                token.as_ptr(),
-                name.as_ptr(),
-                kind.as_ptr(),
-                &raw mut out,
-            )
+    };
+    while_blocked(
+        || unsafe { tendril_endpoint_close(host_ep as *mut TendrilEndpoint) },
+        accept,
+        || {
+            let addr = cstr(&host.addr);
+            let name = cstr("peer");
+            let kind = cstr("machine");
+            let mut out = ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    tendril_endpoint_enroll_initiate(
+                        peer.ep,
+                        addr.as_ptr(),
+                        ptr::null(),
+                        host_id.as_ptr(),
+                        host.static_pub.as_ptr(),
+                        host.signing_pub.as_ptr(),
+                        host.signing_pub.len(),
+                        0,
+                        token.as_ptr(),
+                        name.as_ptr(),
+                        kind.as_ptr(),
+                        &raw mut out,
+                    )
+                },
+                TENDRIL_OK,
+                "enroll initiate: {}",
+                last_err()
+            );
+            let enrolled: Value = serde_json::from_str(&unsafe { take_cstr(out) }).unwrap();
+            assert_eq!(enrolled["status"], "active");
         },
-        TENDRIL_OK,
-        "enroll initiate: {}",
-        last_err()
     );
-    let enrolled: Value = serde_json::from_str(&unsafe { take_cstr(out) }).unwrap();
-    assert_eq!(enrolled["status"], "active");
-    accept.join().unwrap();
 }
 
 fn create_group(root: &Node, name: &str) -> (String, Value) {
@@ -605,24 +613,31 @@ fn ordinary_sessions_still_arrive_while_groups_are_open() {
     let group = open(&a, &gid);
 
     let a_ep = a.ep as usize;
-    let accept = thread::spawn(move || {
+    let accept = move || {
         let sess = unsafe { tendril_session_accept(a_ep as *mut TendrilEndpoint, 10_000) };
         assert!(!sess.is_null(), "accept: {}", last_err());
         sess as usize
-    });
-    let addr = cstr(&a.addr);
-    let target = cstr(&a.id);
-    let client = unsafe {
-        tendril_session_connect(
-            b.ep,
-            addr.as_ptr(),
-            ptr::null(),
-            target.as_ptr(),
-            ptr::null(),
-        )
     };
-    assert!(!client.is_null(), "connect: {}", last_err());
-    let server = accept.join().unwrap() as *mut tendril_ffi::TendrilSession;
+    let (server, client) = while_blocked(
+        || unsafe { tendril_endpoint_close(a_ep as *mut TendrilEndpoint) },
+        accept,
+        || {
+            let addr = cstr(&a.addr);
+            let target = cstr(&a.id);
+            let client = unsafe {
+                tendril_session_connect(
+                    b.ep,
+                    addr.as_ptr(),
+                    ptr::null(),
+                    target.as_ptr(),
+                    ptr::null(),
+                )
+            };
+            assert!(!client.is_null(), "connect: {}", last_err());
+            client
+        },
+    );
+    let server = server as *mut tendril_ffi::TendrilSession;
     unsafe {
         tendril_session_shutdown(client);
         tendril_session_shutdown(server);
@@ -751,7 +766,7 @@ fn push_group_over_session(a: &Node, b: &Node) -> (String, GroupManifest, Vec<Va
     let manifest = GroupManifest::from_wire_bytes(manifest_json.as_bytes()).unwrap();
 
     let b_ep = b.ep as usize;
-    let accept = thread::spawn(move || {
+    let accept = move || {
         let sess = unsafe { tendril_session_accept(b_ep as *mut TendrilEndpoint, 10_000) };
         assert!(!sess.is_null(), "accept: {}", last_err());
         let mut events = Vec::new();
@@ -774,26 +789,32 @@ fn push_group_over_session(a: &Node, b: &Node) -> (String, GroupManifest, Vec<Va
             tendril_session_free(sess);
         }
         events
-    });
-
-    let store = StateStore::open_or_create(a.dir.path()).unwrap();
-    let identity = store.load_or_generate_identity(None).unwrap();
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(async {
-        let stream = DirectDialer::new().dial(&b.addr).await.unwrap();
-        let mut roster = store.load_roster().unwrap();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let mut session = SessionDriver::connect(stream, &identity, &b.id, None, &mut roster, now)
-            .await
-            .unwrap();
-        session.send_group_manifest(&manifest).await.unwrap();
-        session.send_group_rendezvous(&secrets, &gid).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    });
-    (gid, manifest, accept.join().unwrap())
+    };
+    let (events, ()) = while_blocked(
+        || unsafe { tendril_endpoint_close(b_ep as *mut TendrilEndpoint) },
+        accept,
+        || {
+            let store = StateStore::open_or_create(a.dir.path()).unwrap();
+            let identity = store.load_or_generate_identity(None).unwrap();
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                let stream = DirectDialer::new().dial(&b.addr).await.unwrap();
+                let mut roster = store.load_roster().unwrap();
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                let mut session =
+                    SessionDriver::connect(stream, &identity, &b.id, None, &mut roster, now)
+                        .await
+                        .unwrap();
+                session.send_group_manifest(&manifest).await.unwrap();
+                session.send_group_rendezvous(&secrets, &gid).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            });
+        },
+    );
+    (gid, manifest, events)
 }
 
 #[test]
@@ -1071,13 +1092,7 @@ fn parked_session_accept_does_not_steal_group_streams() {
     let manifest = add_member(&a, &gid, &b);
     assert_eq!(ingest(&b, &manifest, &a.id).unwrap(), gid);
 
-    let a_ep = a.ep as usize;
-    let parked = thread::spawn(move || {
-        let sess = unsafe { tendril_session_accept(a_ep as *mut TendrilEndpoint, 20_000) };
-        if !sess.is_null() {
-            unsafe { tendril_session_free(sess) };
-        }
-    });
+    let parked = AcceptThread::spawn(a.ep, false, 20_000);
     thread::sleep(Duration::from_millis(300));
 
     let ga = open(&a, &gid);
@@ -1088,8 +1103,9 @@ fn parked_session_accept_does_not_steal_group_streams() {
     assert_eq!(ev["sender_device_id"], b.id.as_str());
 
     assert_eq!(unsafe { tendril_endpoint_close(a.ep) }, TENDRIL_OK);
-    parked.join().unwrap();
+    let sess = parked.join();
     unsafe {
+        tendril_session_free(sess);
         tendril_group_free(ga);
         tendril_group_free(gb);
     }
@@ -1102,13 +1118,8 @@ fn parked_accept_switches_to_group_channels_when_the_runtime_starts() {
     pair(&a, &b);
     let (gid, _) = create_group(&a, "parked-switch");
 
-    let a_ep = a.ep as usize;
     let started = Instant::now();
-    let parked = thread::spawn(move || {
-        let sess = unsafe { tendril_session_accept(a_ep as *mut TendrilEndpoint, 30_000) };
-        assert!(!sess.is_null(), "parked accept: {}", last_err());
-        (sess as usize, started.elapsed())
-    });
+    let parked = AcceptThread::spawn(a.ep, false, 30_000);
     thread::sleep(Duration::from_millis(300));
 
     let group = open(&a, &gid);
@@ -1124,12 +1135,13 @@ fn parked_accept_switches_to_group_channels_when_the_runtime_starts() {
         )
     };
     assert!(!client.is_null(), "connect: {}", last_err());
-    let (server, elapsed) = parked.join().unwrap();
+    let (server, err) = parked.join_with_err();
+    let elapsed = started.elapsed();
+    assert!(!server.is_null(), "parked accept: {err:?}");
     assert!(
         elapsed < Duration::from_secs(10),
         "parked accept waited {elapsed:?}"
     );
-    let server = server as *mut tendril_ffi::TendrilSession;
     unsafe {
         tendril_session_shutdown(client);
         tendril_session_shutdown(server);

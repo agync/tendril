@@ -1,5 +1,7 @@
 //! Pairing URIs, stored routes and signed route announcements through the C ABI.
 
+mod common;
+
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char};
 use std::ptr;
@@ -10,6 +12,7 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use common::while_blocked;
 use rcgen::{
     CertificateParams, ExtendedKeyUsagePurpose, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
 };
@@ -306,7 +309,7 @@ fn new_ep(kind: Kind, tmp: &TempDir, name: &str, host_id: Option<&str>) -> Ep {
 /// the client's pair result.
 fn pair(host: &Ep, client: &Ep, uri: &str, wire: u8, options: Option<&Value>) -> Value {
     let host_addr = host.addr();
-    let acceptor = thread::spawn(move || {
+    let acceptor = move || {
         let mut out = ptr::null_mut();
         let ep = host_addr as *mut TendrilEndpoint;
         let rc = if wire == 2 {
@@ -316,28 +319,35 @@ fn pair(host: &Ep, client: &Ep, uri: &str, wire: u8, options: Option<&Value>) ->
         };
         assert_eq!(rc, TENDRIL_OK, "pair accept failed: {}", last_err());
         serde_json::from_str::<Value>(&unsafe { take_cstr(out) }).unwrap()
-    });
-    let u = cs(uri);
-    let o = options.map(|v| cs(&v.to_string()));
-    let mut out = ptr::null_mut();
-    let rc = unsafe {
-        let f = if wire == 2 {
-            tendril_endpoint_pair_v2_uri
-        } else {
-            tendril_endpoint_pair_uri
-        };
-        f(
-            client.raw(),
-            u.as_ptr(),
-            ptr::null(),
-            ptr::null(),
-            o.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
-            &raw mut out,
-        )
     };
-    assert_eq!(rc, TENDRIL_OK, "pair_uri failed: {}", last_err());
-    let res: Value = serde_json::from_str(&unsafe { take_cstr(out) }).unwrap();
-    let host_res = acceptor.join().unwrap();
+    let (host_res, res) = while_blocked(
+        || unsafe { tendril_endpoint_close(host_addr as *mut TendrilEndpoint) },
+        acceptor,
+        || {
+            let u = cs(uri);
+            let o = options.map(|v| cs(&v.to_string()));
+            let mut out = ptr::null_mut();
+            let rc = unsafe {
+                let f = if wire == 2 {
+                    tendril_endpoint_pair_v2_uri
+                } else {
+                    tendril_endpoint_pair_uri
+                };
+                f(
+                    client.raw(),
+                    u.as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    o.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+                    &raw mut out,
+                )
+            };
+            assert_eq!(rc, TENDRIL_OK, "pair_uri failed: {}", last_err());
+            let res: Value = serde_json::from_str(&unsafe { take_cstr(out) }).unwrap();
+            res
+        },
+    );
+
     assert_eq!(res["sas"], host_res["sas"]);
     let dev = cs(host_res["device_id"].as_str().unwrap());
     let sas = cs(host_res["sas"].as_str().unwrap());
@@ -355,7 +365,7 @@ fn connect_pair(
     connect: impl FnOnce() -> *mut TendrilSession,
 ) -> Result<(Sess, Sess), String> {
     let host_addr = host.addr();
-    let acceptor = thread::spawn(move || {
+    let accept = move || {
         let ep = host_addr as *mut TendrilEndpoint;
         let s = if wire == 2 {
             unsafe { tendril_session_accept_v2(ep, 8_000) }
@@ -363,10 +373,16 @@ fn connect_pair(
             unsafe { tendril_session_accept(ep, 8_000) }
         };
         s as usize
-    });
-    let client = connect();
-    let err = client.is_null().then(last_err);
-    let host_sess = acceptor.join().unwrap() as *mut TendrilSession;
+    };
+    let (host_sess, (client, err)) = while_blocked(
+        || unsafe { tendril_endpoint_close(host_addr as *mut TendrilEndpoint) },
+        accept,
+        || {
+            let client = connect();
+            (client, client.is_null().then(last_err))
+        },
+    );
+    let host_sess = host_sess as *mut TendrilSession;
     if let Some(err) = err {
         if !host_sess.is_null() {
             drop(Sess(host_sess));
@@ -1191,13 +1207,33 @@ fn last_error_redacts_quoted_kind_and_json_input() {
     }
 }
 
+struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Lets a detached server thread call into an endpoint only while the test still owns it:
+/// dropping this waits for a call under way and refuses later ones. Declare it after the `Ep`.
+struct Retire(std::sync::Arc<Mutex<bool>>);
+
+impl Drop for Retire {
+    fn drop(&mut self) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+    }
+}
+
 /// Lock order: a pairing claim takes the
 /// roster file lock, then the pairing manager; URI issuance must publish before it takes the
 /// manager. Issuing URIs in a loop while Wire v1 and v2 pairings complete on a state-dir host
 /// must not deadlock.
 #[test]
 fn issuing_uris_while_pair_accept_runs_on_a_state_dir_host_completes() {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let (tx, rx) = std::sync::mpsc::channel();
     // A deadlock leaves this thread blocked; the test fails on the timeout instead of hanging.
@@ -1208,12 +1244,13 @@ fn issuing_uris_while_pair_accept_runs_on_a_state_dir_host_completes() {
         let uris: Vec<String> = (0..4)
             .map(|_| host.issue(None)["uri"].as_str().unwrap().to_owned())
             .collect();
-        let stop = Arc::new(AtomicBool::new(false));
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let issuer = {
-            let (stop, attempts, host_addr) =
-                (Arc::clone(&stop), Arc::clone(&attempts), host.addr());
-            thread::spawn(move || {
+        let stop = AtomicBool::new(false);
+        let attempts = AtomicUsize::new(0);
+        // Scoped: a failing pairing stops and joins the issuer before `host` is freed.
+        let host_addr = host.addr();
+        thread::scope(|scope| {
+            let _stop = StopOnDrop(&stop);
+            scope.spawn(|| {
                 while !stop.load(Ordering::Acquire) {
                     let mut out = ptr::null_mut();
                     let rc = unsafe {
@@ -1229,15 +1266,13 @@ fn issuing_uris_while_pair_accept_runs_on_a_state_dir_host_completes() {
                     }
                     attempts.fetch_add(1, Ordering::Relaxed);
                 }
-            })
-        };
-        for (i, uri) in uris.iter().enumerate() {
-            let client = new_ep(Kind::StateDir, &tmp, &format!("client{i}"), None);
-            let wire = if i % 2 == 0 { 1 } else { 2 };
-            pair(&host, &client, uri, wire, None);
-        }
-        stop.store(true, Ordering::Release);
-        issuer.join().unwrap();
+            });
+            for (i, uri) in uris.iter().enumerate() {
+                let client = new_ep(Kind::StateDir, &tmp, &format!("client{i}"), None);
+                let wire = if i % 2 == 0 { 1 } else { 2 };
+                pair(&host, &client, uri, wire, None);
+            }
+        });
         let _ = tx.send(attempts.load(Ordering::Relaxed));
     });
     let attempts = rx
@@ -1891,6 +1926,8 @@ fn low_power_stored_v2_wake_idle_timeout_and_external_monitor() {
     let hits_ref = Arc::clone(&wake_hits);
     let host_addr = host.addr();
     let sleep_c = CString::new(sleeping_addr.clone()).unwrap();
+    let alive = Arc::new(Mutex::new(true));
+    let _retire = Retire(Arc::clone(&alive));
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -1898,7 +1935,10 @@ fn low_power_stored_v2_wake_idle_timeout_and_external_monitor() {
             let mut buf = vec![0u8; 8192];
             let n = stream.read(&mut buf).unwrap_or(0);
             if buf[..n].starts_with(b"POST /wake") {
-                if hits_ref.fetch_add(1, Ordering::SeqCst) == 0 {
+                let alive = alive
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if hits_ref.fetch_add(1, Ordering::SeqCst) == 0 && *alive {
                     let ep = host_addr as *mut TendrilEndpoint;
                     let mut out = ptr::null_mut();
                     let rc = unsafe {

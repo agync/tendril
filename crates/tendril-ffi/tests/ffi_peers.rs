@@ -1,14 +1,16 @@
 //! The C ABI peer list, the path of a session, and path-scoped authorization.
 
+mod common;
+
 use std::ffi::{CStr, CString, c_char};
 use std::ptr;
-use std::thread;
 
+use common::while_blocked;
 use serde_json::Value;
 use tempfile::TempDir;
 use tendril_core::grants::{GrantUnsigned, sign_grant};
 use tendril_ffi::{
-    TENDRIL_ERR_INVALID_ARG, TENDRIL_OK, TendrilEndpoint, TendrilSession,
+    TENDRIL_ERR_INVALID_ARG, TENDRIL_OK, TendrilEndpoint, TendrilSession, tendril_endpoint_close,
     tendril_endpoint_confirm_peer, tendril_endpoint_export_identity_json, tendril_endpoint_free,
     tendril_endpoint_info_json, tendril_endpoint_issue_pairing_uri, tendril_endpoint_mint_grant,
     tendril_endpoint_new, tendril_endpoint_pair_accept, tendril_endpoint_pair_uri,
@@ -101,7 +103,7 @@ impl Ep {
         let rc = unsafe { tendril_endpoint_issue_pairing_uri(self.ptr, ptr::null(), &raw mut out) };
         let uri = cs(json(rc, out)["uri"].as_str().expect("uri"));
         let host = self.ptr as usize;
-        let accept = thread::spawn(move || {
+        let accept = move || {
             let host = host as *mut TendrilEndpoint;
             let mut out = ptr::null_mut();
             let rc = unsafe {
@@ -112,29 +114,32 @@ impl Ep {
                 }
             };
             json(rc, out)
-        });
-        let pair = if wire == 2 {
-            tendril_endpoint_pair_v2_uri
-        } else {
-            tendril_endpoint_pair_uri
         };
-        let mut out = ptr::null_mut();
-        let rc = unsafe {
-            pair(
-                client.ptr,
-                uri.as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                ptr::null(),
-                &raw mut out,
-            )
-        };
-        assert_eq!(rc, TENDRIL_OK, "{}", last_error());
-        unsafe { tendril_string_free(out) };
-        accept.join().expect("accept thread")["sas"]
-            .as_str()
-            .expect("sas")
-            .to_owned()
+        let (accepted, ()) = while_blocked(
+            || unsafe { tendril_endpoint_close(host as *mut TendrilEndpoint) },
+            accept,
+            || {
+                let pair = if wire == 2 {
+                    tendril_endpoint_pair_v2_uri
+                } else {
+                    tendril_endpoint_pair_uri
+                };
+                let mut out = ptr::null_mut();
+                let rc = unsafe {
+                    pair(
+                        client.ptr,
+                        uri.as_ptr(),
+                        ptr::null(),
+                        ptr::null(),
+                        ptr::null(),
+                        &raw mut out,
+                    )
+                };
+                assert_eq!(rc, TENDRIL_OK, "{}", last_error());
+                unsafe { tendril_string_free(out) };
+            },
+        );
+        accepted["sas"].as_str().expect("sas").to_owned()
     }
 
     fn confirm(&self, peer: &str, sas: &str) {
@@ -246,7 +251,7 @@ fn peers_lists_states_in_order_without_secrets() {
 /// Connects `client` to `host` and returns the client and host sessions.
 fn connect(host: &Ep, client: &Ep, grant: &str, at: Option<&str>, wire: u8) -> (Sess, Sess) {
     let listener = host.ptr as usize;
-    let accept = thread::spawn(move || {
+    let accept = move || {
         let host = listener as *mut TendrilEndpoint;
         let s = unsafe {
             if wire == 2 {
@@ -257,28 +262,35 @@ fn connect(host: &Ep, client: &Ep, grant: &str, at: Option<&str>, wire: u8) -> (
         };
         assert!(!s.is_null(), "accept: {}", last_error());
         s as usize
-    });
-    let target = cs("path-host");
-    let grant = cs(grant);
-    let at = at.map(cs);
-    let at = at.as_ref().map_or(ptr::null(), |c| c.as_ptr());
-    let relay_host = cs("localhost");
-    let connect = if wire == 2 {
-        tendril_session_connect_v2
-    } else {
-        tendril_session_connect
     };
-    let s = unsafe {
-        connect(
-            client.ptr,
-            at,
-            relay_host.as_ptr(),
-            target.as_ptr(),
-            grant.as_ptr(),
-        )
-    };
-    assert!(!s.is_null(), "connect: {}", last_error());
-    let host_sess = Sess(accept.join().expect("accept thread") as *mut TendrilSession);
+    let (accepted, s) = while_blocked(
+        || unsafe { tendril_endpoint_close(listener as *mut TendrilEndpoint) },
+        accept,
+        || {
+            let target = cs("path-host");
+            let grant = cs(grant);
+            let at = at.map(cs);
+            let at = at.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+            let relay_host = cs("localhost");
+            let connect = if wire == 2 {
+                tendril_session_connect_v2
+            } else {
+                tendril_session_connect
+            };
+            let s = unsafe {
+                connect(
+                    client.ptr,
+                    at,
+                    relay_host.as_ptr(),
+                    target.as_ptr(),
+                    grant.as_ptr(),
+                )
+            };
+            assert!(!s.is_null(), "connect: {}", last_error());
+            s
+        },
+    );
+    let host_sess = Sess(accepted as *mut TendrilSession);
     (Sess(s), host_sess)
 }
 

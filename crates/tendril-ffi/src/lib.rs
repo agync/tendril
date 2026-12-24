@@ -8070,6 +8070,10 @@ pub unsafe extern "C" fn tendril_group_free(group: *mut TendrilGroup) {
     }
 }
 
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_threads;
+
 #[cfg(all(test, feature = "p2p-iroh"))]
 mod p2p_dialer_option_tests {
     use super::*;
@@ -8697,7 +8701,7 @@ mod enroll_route_tests {
         );
         let token = cs(&unsafe { take(tok) });
         let host_addr = host.0 as usize;
-        let accept = std::thread::spawn(move || {
+        let accept = move || {
             let mut out = ptr::null_mut();
             let rc = unsafe {
                 tendril_endpoint_pair_accept(host_addr as *mut TendrilEndpoint, 5_000, &raw mut out)
@@ -8706,27 +8710,34 @@ mod enroll_route_tests {
                 unsafe { tendril_string_free(out) };
             }
             rc
-        });
-        let endpoint_c = cs(endpoint);
-        let mut out = ptr::null_mut();
-        let rc = unsafe {
-            tendril_endpoint_enroll_initiate(
-                client.0,
-                endpoint_c.as_ptr(),
-                ptr::null(),
-                host_id_c.as_ptr(),
-                static_pub.as_ptr(),
-                signing_pub.as_ptr(),
-                signing_pub.len(),
-                0,
-                token.as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                &raw mut out,
-            )
         };
-        assert_eq!(rc, TENDRIL_OK, "enroll failed");
-        assert_eq!(accept.join().expect("accept thread"), TENDRIL_OK);
+        let (accepted, out) = test_threads::while_blocked(
+            || unsafe { tendril_endpoint_close(host_addr as *mut TendrilEndpoint) },
+            accept,
+            || {
+                let endpoint_c = cs(endpoint);
+                let mut out = ptr::null_mut();
+                let rc = unsafe {
+                    tendril_endpoint_enroll_initiate(
+                        client.0,
+                        endpoint_c.as_ptr(),
+                        ptr::null(),
+                        host_id_c.as_ptr(),
+                        static_pub.as_ptr(),
+                        signing_pub.as_ptr(),
+                        signing_pub.len(),
+                        0,
+                        token.as_ptr(),
+                        ptr::null(),
+                        ptr::null(),
+                        &raw mut out,
+                    )
+                };
+                assert_eq!(rc, TENDRIL_OK, "enroll failed");
+                out
+            },
+        );
+        assert_eq!(accepted, TENDRIL_OK);
         let result: serde_json::Value = serde_json::from_str(&unsafe { take(out) }).expect("json");
         let mut routes = ptr::null_mut();
         assert_eq!(
@@ -9362,7 +9373,7 @@ mod route_state_tests {
         );
         let issued: serde_json::Value = serde_json::from_str(&unsafe { take(out) }).unwrap();
         let host_addr = host.0 as usize;
-        let acceptor = thread::spawn(move || {
+        let acceptor = move || {
             let mut out = ptr::null_mut();
             let rc = unsafe {
                 tendril_endpoint_pair_accept(
@@ -9373,22 +9384,28 @@ mod route_state_tests {
             };
             assert_eq!(rc, TENDRIL_OK, "{}", last_err());
             serde_json::from_str::<serde_json::Value>(&unsafe { take(out) }).unwrap()
-        });
-        let uri = cs(issued["uri"].as_str().unwrap());
-        let mut out = ptr::null_mut();
-        let rc = unsafe {
-            tendril_endpoint_pair_uri(
-                client.0,
-                uri.as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                ptr::null(),
-                &raw mut out,
-            )
         };
-        assert_eq!(rc, TENDRIL_OK, "{}", last_err());
-        drop(unsafe { take(out) });
-        let accepted = acceptor.join().unwrap();
+        let (accepted, ()) = test_threads::while_blocked(
+            || unsafe { tendril_endpoint_close(host_addr as *mut TendrilEndpoint) },
+            acceptor,
+            || {
+                let uri = cs(issued["uri"].as_str().unwrap());
+                let mut out = ptr::null_mut();
+                let rc = unsafe {
+                    tendril_endpoint_pair_uri(
+                        client.0,
+                        uri.as_ptr(),
+                        ptr::null(),
+                        ptr::null(),
+                        ptr::null(),
+                        &raw mut out,
+                    )
+                };
+                assert_eq!(rc, TENDRIL_OK, "{}", last_err());
+                drop(unsafe { take(out) });
+            },
+        );
+
         let device = cs(accepted["device_id"].as_str().unwrap());
         let sas = cs(accepted["sas"].as_str().unwrap());
         assert_eq!(
@@ -9415,23 +9432,30 @@ mod route_state_tests {
     /// Connects `client` to `host` over its stored routes; returns (client, host) sessions.
     fn connect(host: &Ep, client: &Ep, host_id: &str, grant: &str) -> (Sess, Sess) {
         let host_addr = host.0 as usize;
-        let acceptor = thread::spawn(move || {
+        let acceptor = move || {
             let sess = unsafe { tendril_session_accept(host_addr as *mut TendrilEndpoint, 10_000) };
             sess as usize
-        });
-        let target = cs(host_id);
-        let g = cs(grant);
-        let c = unsafe {
-            tendril_session_connect(
-                client.0,
-                ptr::null(),
-                ptr::null(),
-                target.as_ptr(),
-                g.as_ptr(),
-            )
         };
-        assert!(!c.is_null(), "{}", last_err());
-        let h = acceptor.join().unwrap() as *mut TendrilSession;
+        let (h, c) = test_threads::while_blocked(
+            || unsafe { tendril_endpoint_close(host_addr as *mut TendrilEndpoint) },
+            acceptor,
+            || {
+                let target = cs(host_id);
+                let g = cs(grant);
+                let c = unsafe {
+                    tendril_session_connect(
+                        client.0,
+                        ptr::null(),
+                        ptr::null(),
+                        target.as_ptr(),
+                        g.as_ptr(),
+                    )
+                };
+                assert!(!c.is_null(), "{}", last_err());
+                c
+            },
+        );
+        let h = h as *mut TendrilSession;
         assert!(!h.is_null(), "host accept failed");
         (Sess(c), Sess(h))
     }
@@ -10530,8 +10554,9 @@ mod route_state_tests {
         );
         let code_c = cs(&unsafe { take(code_p) });
 
+        let dep_c = cs(&listen_ep);
         let host_addr = host.0 as usize;
-        let acc_thr = thread::spawn(move || {
+        let acc_thr = move || {
             let mut out: *mut c_char = ptr::null_mut();
             let rc = unsafe {
                 tendril_endpoint_pair_v2_accept(
@@ -10542,30 +10567,34 @@ mod route_state_tests {
             };
             assert_eq!(rc, TENDRIL_OK, "{}", last_err());
             serde_json::from_str::<serde_json::Value>(&unsafe { take(out) }).unwrap()
-        });
-        let dep_c = cs(&listen_ep);
-        let cli_name_c = cs("h2-wake-cli");
-        let dev_kind_c = cs("ios");
-        let mut pair_p: *mut c_char = ptr::null_mut();
-        assert_eq!(
-            unsafe {
-                tendril_endpoint_pair_v2_initiate(
-                    client.0,
-                    dep_c.as_ptr(),
-                    ptr::null(),
-                    code_c.as_ptr(),
-                    cli_name_c.as_ptr(),
-                    dev_kind_c.as_ptr(),
-                    ptr::null(),
-                    &raw mut pair_p,
-                )
+        };
+        let (acc_val, ()) = test_threads::while_blocked(
+            || unsafe { tendril_endpoint_close(host_addr as *mut TendrilEndpoint) },
+            acc_thr,
+            || {
+                let cli_name_c = cs("h2-wake-cli");
+                let dev_kind_c = cs("ios");
+                let mut pair_p: *mut c_char = ptr::null_mut();
+                assert_eq!(
+                    unsafe {
+                        tendril_endpoint_pair_v2_initiate(
+                            client.0,
+                            dep_c.as_ptr(),
+                            ptr::null(),
+                            code_c.as_ptr(),
+                            cli_name_c.as_ptr(),
+                            dev_kind_c.as_ptr(),
+                            ptr::null(),
+                            &raw mut pair_p,
+                        )
+                    },
+                    TENDRIL_OK,
+                    "{}",
+                    last_err()
+                );
+                drop(unsafe { take(pair_p) });
             },
-            TENDRIL_OK,
-            "{}",
-            last_err()
         );
-        drop(unsafe { take(pair_p) });
-        let acc_val = acc_thr.join().unwrap();
 
         let cli_dev_c = cs(acc_val["device_id"].as_str().unwrap());
         let sas_c = cs(acc_val["sas"].as_str().unwrap());
@@ -10598,21 +10627,27 @@ mod route_state_tests {
         let grant_c = cs(&unsafe { take(grant_p) });
 
         for _ in 0..2 {
-            let sess_acc = thread::spawn(move || unsafe {
+            let accept = move || unsafe {
                 tendril_session_accept_v2(host_addr as *mut TendrilEndpoint, 5_000) as usize
-            });
-            let cs_raw = unsafe {
-                tendril_session_connect_v2(
-                    client.0,
-                    dep_c.as_ptr(),
-                    ptr::null(),
-                    host_name_c.as_ptr(),
-                    grant_c.as_ptr(),
-                )
             };
-            assert!(!cs_raw.is_null(), "{}", last_err());
-            let _cs = Sess(cs_raw);
-            let hs_raw = sess_acc.join().unwrap() as *mut TendrilSession;
+            let (hs_raw, _cs) = test_threads::while_blocked(
+                || unsafe { tendril_endpoint_close(host_addr as *mut TendrilEndpoint) },
+                accept,
+                || {
+                    let cs_raw = unsafe {
+                        tendril_session_connect_v2(
+                            client.0,
+                            dep_c.as_ptr(),
+                            ptr::null(),
+                            host_name_c.as_ptr(),
+                            grant_c.as_ptr(),
+                        )
+                    };
+                    assert!(!cs_raw.is_null(), "{}", last_err());
+                    Sess(cs_raw)
+                },
+            );
+            let hs_raw = hs_raw as *mut TendrilSession;
             assert!(!hs_raw.is_null());
             let _hs = Sess(hs_raw);
         }
@@ -10760,8 +10795,8 @@ mod roster_lookup_tests {
 #[cfg(test)]
 mod direct_pair_classification_tests {
     use super::*;
+
     use std::net::IpAddr;
-    use std::thread;
     use tendril_runtime::{
         PathReader, PathWriter, drive_pair_initiator_with_floor, split_path_stream_fallback,
     };
@@ -10969,7 +11004,7 @@ mod direct_pair_classification_tests {
             let ep_addr = ep as usize;
             // A refused attempt leaves the accept call waiting until its time is used up. An
             // attempt that has started finishes even when that is longer.
-            let acc_thr = thread::spawn(move || {
+            let acc_thr = move || {
                 let mut out: *mut c_char = ptr::null_mut();
                 let rc = unsafe {
                     if v2 {
@@ -10990,46 +11025,52 @@ mod direct_pair_classification_tests {
                     let _ = take_str(out);
                 }
                 rc
-            });
-            let rt = Arc::clone(&unsafe { &*ep }.rt);
-            let tx_c = tx.clone();
-            let refused = rt.block_on(async move {
-                tx_c.send(srv_stream).await.unwrap();
-                let cli_id = EndpointIdentity::generate().unwrap();
-                if v2 {
-                    drive_v2_pake_pair_initiator_with_timeout(
-                        &mut cli_stream,
-                        &cli_id,
-                        "cli".to_owned(),
-                        "ffi-test".to_owned(),
-                        code,
-                        None,
-                        Duration::from_secs(30),
-                    )
-                    .await
-                    .map_or_else(|e| e.code().to_owned(), |_| String::new())
-                } else {
-                    drive_pair_initiator_with_floor(
-                        &mut cli_stream,
-                        &cli_id,
-                        "cli".to_owned(),
-                        "ffi-test".to_owned(),
-                        code,
-                        None,
-                        tendril_core::WIRE_VERSION,
-                        Duration::from_secs(30),
-                    )
-                    .await
-                    .map_or_else(
-                        |e| e.code().to_owned(),
-                        |done| match done.outcome {
-                            PairOutcome::Rejected { error } => error,
-                            _ => String::new(),
-                        },
-                    )
-                }
-            });
-            (acc_thr.join().unwrap(), refused)
+            };
+            let (rc, refused) = test_threads::while_blocked(
+                || unsafe { tendril_endpoint_close(ep_addr as *mut TendrilEndpoint) },
+                acc_thr,
+                || {
+                    let rt = Arc::clone(&unsafe { &*ep }.rt);
+                    let tx_c = tx.clone();
+                    rt.block_on(async move {
+                        tx_c.send(srv_stream).await.unwrap();
+                        let cli_id = EndpointIdentity::generate().unwrap();
+                        if v2 {
+                            drive_v2_pake_pair_initiator_with_timeout(
+                                &mut cli_stream,
+                                &cli_id,
+                                "cli".to_owned(),
+                                "ffi-test".to_owned(),
+                                code,
+                                None,
+                                Duration::from_secs(30),
+                            )
+                            .await
+                            .map_or_else(|e| e.code().to_owned(), |_| String::new())
+                        } else {
+                            drive_pair_initiator_with_floor(
+                                &mut cli_stream,
+                                &cli_id,
+                                "cli".to_owned(),
+                                "ffi-test".to_owned(),
+                                code,
+                                None,
+                                tendril_core::WIRE_VERSION,
+                                Duration::from_secs(30),
+                            )
+                            .await
+                            .map_or_else(
+                                |e| e.code().to_owned(),
+                                |done| match done.outcome {
+                                    PairOutcome::Rejected { error } => error,
+                                    _ => String::new(),
+                                },
+                            )
+                        }
+                    })
+                },
+            );
+            (rc, refused)
         };
 
         let public_ip: IpAddr = "203.0.113.10".parse().unwrap();

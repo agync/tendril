@@ -1,26 +1,29 @@
 //! Authenticated refusal through the C ABI: typed last-error code, `TENDRIL_ERR_REFUSED`,
 //! the closed-event `refusal` field and the refusal endpoint calls.
 
+mod common;
+
 use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::while_blocked;
 use serde_json::Value;
 use tempfile::TempDir;
 use tendril_ffi::{
     TENDRIL_ERR_INVALID_ARG, TENDRIL_ERR_NOT_FOUND, TENDRIL_ERR_REFUSED, TENDRIL_OK,
     TENDRIL_WOULD_BLOCK, TendrilEndpoint, TendrilSession, tendril_endpoint_clear_refusal_notice,
-    tendril_endpoint_confirm_peer, tendril_endpoint_export_roster_json, tendril_endpoint_free,
-    tendril_endpoint_info_json, tendril_endpoint_issue_pairing_uri, tendril_endpoint_mint_grant,
-    tendril_endpoint_new, tendril_endpoint_pair_accept, tendril_endpoint_pair_uri,
-    tendril_endpoint_pair_v2_accept, tendril_endpoint_pair_v2_uri, tendril_endpoint_revoke_peer,
-    tendril_endpoint_revoke_peer_with_options, tendril_endpoint_serve_direct,
-    tendril_endpoint_set_refusal_policy_json, tendril_last_error, tendril_last_error_code,
-    tendril_session_accept, tendril_session_accept_v2, tendril_session_close,
-    tendril_session_connect, tendril_session_connect_v2, tendril_session_free,
-    tendril_session_poll_event, tendril_session_rekey, tendril_session_send_data,
-    tendril_string_free,
+    tendril_endpoint_close, tendril_endpoint_confirm_peer, tendril_endpoint_export_roster_json,
+    tendril_endpoint_free, tendril_endpoint_info_json, tendril_endpoint_issue_pairing_uri,
+    tendril_endpoint_mint_grant, tendril_endpoint_new, tendril_endpoint_pair_accept,
+    tendril_endpoint_pair_uri, tendril_endpoint_pair_v2_accept, tendril_endpoint_pair_v2_uri,
+    tendril_endpoint_revoke_peer, tendril_endpoint_revoke_peer_with_options,
+    tendril_endpoint_serve_direct, tendril_endpoint_set_refusal_policy_json, tendril_last_error,
+    tendril_last_error_code, tendril_session_accept, tendril_session_accept_v2,
+    tendril_session_close, tendril_session_connect, tendril_session_connect_v2,
+    tendril_session_free, tendril_session_poll_event, tendril_session_rekey,
+    tendril_session_send_data, tendril_string_free,
 };
 
 fn cs(s: &str) -> CString {
@@ -198,7 +201,7 @@ fn world(wire: u8) -> World {
         .unwrap()
         .to_owned();
     let host_addr = host.0 as usize;
-    let acceptor = thread::spawn(move || {
+    let acceptor = move || {
         let mut out = ptr::null_mut();
         let ep = host_addr as *mut TendrilEndpoint;
         let rc = if wire == 2 {
@@ -208,27 +211,33 @@ fn world(wire: u8) -> World {
         };
         assert_eq!(rc, TENDRIL_OK, "pair accept failed: {}", last_err());
         serde_json::from_str::<Value>(&unsafe { take_cstr(out) }).unwrap()
-    });
-    let u = cs(&uri);
-    let mut out = ptr::null_mut();
-    let rc = unsafe {
-        let f = if wire == 2 {
-            tendril_endpoint_pair_v2_uri
-        } else {
-            tendril_endpoint_pair_uri
-        };
-        f(
-            client.0,
-            u.as_ptr(),
-            ptr::null(),
-            ptr::null(),
-            ptr::null(),
-            &raw mut out,
-        )
     };
-    assert_eq!(rc, TENDRIL_OK, "pair failed: {}", last_err());
-    unsafe { tendril_string_free(out) };
-    let host_res = acceptor.join().unwrap();
+    let (host_res, ()) = while_blocked(
+        || unsafe { tendril_endpoint_close(host_addr as *mut TendrilEndpoint) },
+        acceptor,
+        || {
+            let u = cs(&uri);
+            let mut out = ptr::null_mut();
+            let rc = unsafe {
+                let f = if wire == 2 {
+                    tendril_endpoint_pair_v2_uri
+                } else {
+                    tendril_endpoint_pair_uri
+                };
+                f(
+                    client.0,
+                    u.as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    &raw mut out,
+                )
+            };
+            assert_eq!(rc, TENDRIL_OK, "pair failed: {}", last_err());
+            unsafe { tendril_string_free(out) };
+        },
+    );
+
     let dev = cs(host_res["device_id"].as_str().unwrap());
     let sas = cs(host_res["sas"].as_str().unwrap());
     assert_eq!(

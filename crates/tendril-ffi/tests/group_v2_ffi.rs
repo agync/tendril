@@ -1,5 +1,7 @@
 //! Multi-root quorum groups v2 C ABI end-to-end tests (`spec/groups-v2.md`).
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char};
 use std::net::TcpListener;
@@ -7,6 +9,7 @@ use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use common::while_blocked;
 use serde_json::Value;
 use tempfile::TempDir;
 use tendril_core::crypto::{
@@ -583,7 +586,7 @@ fn enroll(host: &Node, peer: &Node) {
     );
     let token = unsafe { take_cstr(tok) };
     let host_ptr = host.ep as usize;
-    let accept_t = thread::spawn(move || {
+    let accept_t = move || {
         let mut out = ptr::null_mut();
         assert_eq!(
             unsafe {
@@ -594,35 +597,40 @@ fn enroll(host: &Node, peer: &Node) {
             last_err()
         );
         unsafe { take_cstr(out) }
-    });
-    let c_ep = cstr(&host.addr);
-    let c_tok = cstr(&token);
-    let c_name = cstr("peer");
-    let c_kind = cstr("machine");
-    let mut out = ptr::null_mut();
-    assert_eq!(
-        unsafe {
-            tendril_endpoint_enroll_initiate(
-                peer.ep,
-                c_ep.as_ptr(),
-                ptr::null(),
-                c_host_id.as_ptr(),
-                host.static_pub.as_ptr(),
-                host.signing_pub_bytes.as_ptr(),
-                host.signing_pub_bytes.len(),
-                0,
-                c_tok.as_ptr(),
-                c_name.as_ptr(),
-                c_kind.as_ptr(),
-                &raw mut out,
-            )
+    };
+    let (_, ()) = while_blocked(
+        || unsafe { tendril_endpoint_close(host_ptr as *mut TendrilEndpoint) },
+        accept_t,
+        || {
+            let c_ep = cstr(&host.addr);
+            let c_tok = cstr(&token);
+            let c_name = cstr("peer");
+            let c_kind = cstr("machine");
+            let mut out = ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    tendril_endpoint_enroll_initiate(
+                        peer.ep,
+                        c_ep.as_ptr(),
+                        ptr::null(),
+                        c_host_id.as_ptr(),
+                        host.static_pub.as_ptr(),
+                        host.signing_pub_bytes.as_ptr(),
+                        host.signing_pub_bytes.len(),
+                        0,
+                        c_tok.as_ptr(),
+                        c_name.as_ptr(),
+                        c_kind.as_ptr(),
+                        &raw mut out,
+                    )
+                },
+                TENDRIL_OK,
+                "{}",
+                last_err()
+            );
+            let _ = unsafe { take_cstr(out) };
         },
-        TENDRIL_OK,
-        "{}",
-        last_err()
     );
-    let _ = unsafe { take_cstr(out) };
-    let _ = accept_t.join().unwrap();
 }
 
 fn assemble_manifest(proposal: &str, shares: &[String]) -> String {
@@ -1175,8 +1183,14 @@ fn ordinary_session_routes_0x0e_0x0f_and_0x0b_v2_frames_and_storeless_stays_unve
     };
     let batch_wire = batch.to_wire_bytes().unwrap();
 
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let r2_addr = r2.addr.clone();
+    let r1_roster = std::sync::Mutex::new(r1_store.load_roster().unwrap());
+    let r2_key = r2.id.clone();
+    let gid_for_send = gid.clone();
+
     let r2_ptr = r2.ep as usize;
-    let accept_t = thread::spawn(move || {
+    let accept_t = move || {
         let sess = unsafe { tendril_session_accept(r2_ptr as *mut TendrilEndpoint, 10_000) };
         assert!(!sess.is_null(), "{}", last_err());
         let mut events = Vec::new();
@@ -1205,42 +1219,43 @@ fn ordinary_session_routes_0x0e_0x0f_and_0x0b_v2_frames_and_storeless_stays_unve
             tendril_session_free(sess);
         }
         events
-    });
+    };
+    let (events, ()) = while_blocked(
+        || unsafe { tendril_endpoint_close(r2_ptr as *mut TendrilEndpoint) },
+        accept_t,
+        || {
+            rt.block_on(async {
+                let stream = DirectDialer::new().dial(&r2_addr).await.unwrap();
+                let mut driver = SessionDriver::connect_with_group_v2(
+                    stream,
+                    &r1_identity,
+                    &r2_key,
+                    &r1_roster,
+                    V1GroupV2Init::opt_in(),
+                    now,
+                )
+                .await
+                .unwrap();
+                driver
+                    .send_group_bundle_authorized(GroupBundleKind::EpochBatch, &batch_wire, || {
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                driver
+                    .send_group_rendezvous(&r1_secrets_e2, &gid_for_send)
+                    .await
+                    .unwrap();
+                driver
+                    .send_group_edge_bootstrap_authorized(&edge_frame, || Ok(()))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let _ = driver.send_close(1000, "done").await;
+            });
+        },
+    );
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let r2_addr = r2.addr.clone();
-    let r1_roster = std::sync::Mutex::new(r1_store.load_roster().unwrap());
-    let r2_key = r2.id.clone();
-    let gid_for_send = gid.clone();
-    rt.block_on(async {
-        let stream = DirectDialer::new().dial(&r2_addr).await.unwrap();
-        let mut driver = SessionDriver::connect_with_group_v2(
-            stream,
-            &r1_identity,
-            &r2_key,
-            &r1_roster,
-            V1GroupV2Init::opt_in(),
-            now,
-        )
-        .await
-        .unwrap();
-        driver
-            .send_group_bundle_authorized(GroupBundleKind::EpochBatch, &batch_wire, || Ok(()))
-            .await
-            .unwrap();
-        driver
-            .send_group_rendezvous(&r1_secrets_e2, &gid_for_send)
-            .await
-            .unwrap();
-        driver
-            .send_group_edge_bootstrap_authorized(&edge_frame, || Ok(()))
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        let _ = driver.send_close(1000, "done").await;
-    });
-
-    let events = accept_t.join().unwrap();
     let names: Vec<&str> = events
         .iter()
         .map(|e| e["event"].as_str().unwrap())
@@ -1736,11 +1751,18 @@ fn null_invalid_args_and_use_after_close_are_safe() {
     // Confirm parked poll returns TENDRIL_EOF when closed concurrently.
     let g2 = node.open_v2(&gid, None, false);
     let g2_ptr = g2.0 as usize;
-    let poll_t = thread::spawn(move || {
-        let mut ev = ptr::null_mut();
-        unsafe { tendril_group_v2_poll_event(g2_ptr as *mut TendrilGroupV2, 30_000, &raw mut ev) }
+    // Scoped: `g2` is freed only after the poll has returned.
+    let (polled, closed) = thread::scope(|scope| {
+        let poll = scope.spawn(move || {
+            let mut ev = ptr::null_mut();
+            unsafe {
+                tendril_group_v2_poll_event(g2_ptr as *mut TendrilGroupV2, 30_000, &raw mut ev)
+            }
+        });
+        thread::sleep(Duration::from_millis(150));
+        let closed = unsafe { tendril_group_v2_close(g2.0) };
+        (poll.join().unwrap(), closed)
     });
-    thread::sleep(Duration::from_millis(150));
-    assert_eq!(unsafe { tendril_group_v2_close(g2.0) }, TENDRIL_OK);
-    assert_eq!(poll_t.join().unwrap(), TENDRIL_EOF);
+    assert_eq!(closed, TENDRIL_OK);
+    assert_eq!(polled, TENDRIL_EOF);
 }

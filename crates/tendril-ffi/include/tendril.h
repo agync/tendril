@@ -146,7 +146,11 @@ TendrilEndpoint *tendril_endpoint_new_sealed_with_options(
 );
 int32_t tendril_endpoint_close(TendrilEndpoint *ep);
 /* Frees ep after closing its inbound router, stopping hosting and the route announcer, and
- * shutting down the group hub. Any already-opened sessions remain valid independently. */
+ * shutting down the group hub. Any already-opened sessions remain valid independently.
+ * No other call on ep may be running or start. tendril_endpoint_close ends the calls that wait
+ * for a peer (tendril_session_accept[_v2], tendril_endpoint_pair[_v2]_accept and
+ * tendril_endpoint_meeting_wait); it does not cut short a call that is dialing or in a
+ * handshake. Close, wait until every call has returned, then free. */
 void tendril_endpoint_free(TendrilEndpoint *ep);
 
 int32_t tendril_endpoint_export_identity_json(const TendrilEndpoint *ep, char **out_json);
@@ -386,6 +390,8 @@ TendrilSession *tendril_session_connect_with_options(
 int32_t tendril_session_shutdown(TendrilSession *sess);
 int32_t tendril_session_export_roster_json(const TendrilSession *sess, char **out_json);
 int32_t tendril_session_peer_id(const TendrilSession *sess, char **out_peer_id);
+/* No other call on sess may be running or start. tendril_session_shutdown ends a waiting
+ * tendril_session_poll_event. Wait until every call has returned, then free. */
 void tendril_session_free(TendrilSession *sess);
 
 int32_t tendril_session_send_data(TendrilSession *sess, const uint8_t *data, size_t len);
