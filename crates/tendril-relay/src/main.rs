@@ -76,6 +76,9 @@ struct Args {
     idle_secs: u64,
     #[arg(long, default_value_t = 15)]
     accept_timeout_secs: u64,
+    /// Longest wait to forward one frame to a slow receiver before the stream ends (1..=120).
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=120))]
+    write_timeout_secs: u64,
     #[arg(long)]
     tls_cert: Option<PathBuf>,
     #[arg(long)]
@@ -338,6 +341,7 @@ where
         max_mailboxes: args.max_mailboxes,
         idle_timeout: Duration::from_secs(args.idle_secs),
         accept_timeout: Duration::from_secs(args.accept_timeout_secs),
+        bridge_write_timeout: Duration::from_secs(args.write_timeout_secs),
         tls_cert_path: args.tls_cert,
         tls_key_path: args.tls_key,
         trusted_proxies: args.trusted_proxies,
@@ -757,5 +761,15 @@ mod tests {
         assert!(
             resolve_relay_host(Some("bad.example/path".to_owned()), map_lookup(&empty)).is_err()
         );
+    }
+
+    #[test]
+    fn write_timeout_flag_defaults_to_30_seconds_and_is_bounded() {
+        let args = Args::try_parse_from(["tendril-relay"]).unwrap();
+        assert_eq!(args.write_timeout_secs, 30);
+        for (secs, ok) in [("0", false), ("1", true), ("120", true), ("121", false)] {
+            let parsed = Args::try_parse_from(["tendril-relay", "--write-timeout-secs", secs]);
+            assert_eq!(parsed.is_ok(), ok, "{secs}");
+        }
     }
 }

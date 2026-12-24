@@ -307,8 +307,9 @@ Once `ready` has been sent:
 | `max_active_per_ip` | `64` active connections | Reject above cap before holding state |
 | `max_active_per_mailbox` | `64` active bridged streams | Reject above cap |
 | `accept_timeout` | `15 s` | Fail pending dial with `"timeout"` if unaccepted |
-| `idle_timeout` | `300 s` | Close idle streams without activity |
-| `write_timeout` | `1 s` | Terminate slow-reader sink without unbounded buffering |
+| `idle_timeout` | `300 s` | Close idle streams without activity. MUST be greater than `bridge_write_timeout`; a relay refuses to start otherwise |
+| `write_timeout` | `1 s` | Terminate a socket that does not drain a control message (`challenge`, `ready`, `error`, an injected initial frame) |
+| `bridge_write_timeout` | `30 s` (`1..=120`) | Terminate a bridged socket that does not drain one forwarded frame. Both halves close; the relay buffers nothing beyond that frame |
 | `max_meeting_ttl` | `1200 s` (`1140..=86400`) | Refuse a longer delegated meeting ticket with `"unauthorized"` (Section 2.5.1) |
 | `meeting_issuer_live_quota` | `12` | Return `"rate_limited"` above cap (Section 2.5.1) |
 | `meeting_issuer_window_admits` | `16` per `900 s` | Return `"rate_limited"` above cap, on both `register` admissions and claimed streams (Section 2.5.1) |

@@ -820,7 +820,9 @@ async fn relay_v2_short_timeout_idle_ping_pong_watchdog_reaps_silent_client_and_
     use std::time::Duration;
 
     let server = RelayServer::bind(RelayConfig {
-        idle_timeout: Duration::from_millis(120),
+        // The shortest the relay takes: above the 1 s bridge write limit.
+        idle_timeout: Duration::from_millis(1100),
+        bridge_write_timeout: Duration::from_secs(1),
         pong_timeout: Duration::from_millis(120),
         ..RelayConfig::default()
     })
@@ -881,10 +883,10 @@ async fn relay_v2_short_timeout_idle_ping_pong_watchdog_reaps_silent_client_and_
         Some(RelayV2ServerMsg::Registered { .. })
     ));
 
-    // Spawn a task that drives live_ws.next() so Ping -> automatic Pong is flushed for 450 ms.
+    // Spawn a task that drives live_ws.next() so Ping -> automatic Pong is flushed for 1.8 s.
     let live_task = tokio::spawn(async move {
         let mut saw_ping = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(450);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1800);
         while tokio::time::Instant::now() < deadline {
             match tokio::time::timeout(Duration::from_millis(60), live_ws.next()).await {
                 Ok(Some(Ok(Message::Ping(_)))) => {
@@ -898,8 +900,8 @@ async fn relay_v2_short_timeout_idle_ping_pong_watchdog_reaps_silent_client_and_
         (live_ws, saw_ping)
     });
 
-    // Wait past idle_timeout + pong_timeout (240 ms) without polling dead_ws.
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    // Wait past idle_timeout + pong_timeout (1.22 s) without polling dead_ws.
+    tokio::time::sleep(Duration::from_millis(1800)).await;
     let (_live_ws, saw_ping) = live_task.await.unwrap();
     assert!(saw_ping, "expected watchdog to send Ping to live client");
 

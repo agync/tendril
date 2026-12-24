@@ -246,7 +246,7 @@ Registration of a `mailbox_id` is last writer wins with the same effects as `spe
 
 ## 4. Binary Bridge, Abuse Bounds, and Privacy Guarantees
 
-Once `ready` has been sent, binary forwarding and abuse limits (`max_frame = 65521`, `max_tracked_ips = 4096`, `max_total_connections = 4096`, `max_mailboxes = 1024`, `max_standby_per_mailbox = 4`, `max_pending_per_mailbox = 8`, `max_active_per_ip = 64`, `max_active_per_mailbox = 64`, `accept_timeout = 15 s`, `idle_timeout = 300 s`, `write_timeout = 1 s`) match `spec/relay-v1.md` Section 3.
+Once `ready` has been sent, binary forwarding and abuse limits (`max_frame = 65521`, `max_tracked_ips = 4096`, `max_total_connections = 4096`, `max_mailboxes = 1024`, `max_standby_per_mailbox = 4`, `max_pending_per_mailbox = 8`, `max_active_per_ip = 64`, `max_active_per_mailbox = 64`, `accept_timeout = 15 s`, `idle_timeout = 300 s`, `write_timeout = 1 s`, `bridge_write_timeout = 30 s`) match `spec/relay-v1.md` Section 3.
 
 ### 4.1 Privacy Properties and Epoch Connection Isolation
 

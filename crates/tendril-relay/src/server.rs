@@ -4,6 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::Read;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::str::FromStr;
@@ -327,6 +328,9 @@ impl Default for MeetingTicketConfig {
     }
 }
 
+const BRIDGE_WRITE_TIMEOUT_RANGE: RangeInclusive<Duration> =
+    Duration::from_secs(1)..=Duration::from_secs(120);
+
 /// Configuration for [`RelayServer`].
 #[derive(Clone)]
 pub struct RelayConfig {
@@ -343,7 +347,11 @@ pub struct RelayConfig {
     pub accept_timeout: Duration,
     pub idle_timeout: Duration,
     pub pong_timeout: Duration,
+    /// Limit of one control or handshake write.
     pub write_timeout: Duration,
+    /// Limit of one forwarded frame on a bridged stream (1..=120 s). A receiver that takes
+    /// longer ends the stream.
+    pub bridge_write_timeout: Duration,
     pub tls_cert_path: Option<PathBuf>,
     pub tls_key_path: Option<PathBuf>,
     pub trusted_proxies: Vec<IpCidr>,
@@ -407,6 +415,7 @@ impl fmt::Debug for RelayConfig {
             .field("idle_timeout", &self.idle_timeout)
             .field("pong_timeout", &self.pong_timeout)
             .field("write_timeout", &self.write_timeout)
+            .field("bridge_write_timeout", &self.bridge_write_timeout)
             .field("tls_cert_path", &self.tls_cert_path)
             .field("tls_key_path", &self.tls_key_path)
             .field("trusted_proxies", &self.trusted_proxies)
@@ -444,6 +453,7 @@ impl Default for RelayConfig {
             idle_timeout: Duration::from_secs(300),
             pong_timeout: Duration::from_secs(15),
             write_timeout: Duration::from_secs(1),
+            bridge_write_timeout: Duration::from_secs(30),
             tls_cert_path: None,
             tls_key_path: None,
             trusted_proxies: Vec::new(),
@@ -1270,6 +1280,19 @@ impl RelayServer {
                  alone admits only register"
                     .to_owned(),
             ));
+        }
+        if !BRIDGE_WRITE_TIMEOUT_RANGE.contains(&config.bridge_write_timeout) {
+            return Err(RelayError::InvalidConfig(
+                "bridge_write_timeout must be 1..=120 s".to_owned(),
+            ));
+        }
+        // The idle watchdog counts from the last frame, so a shorter one cuts a waiting write.
+        if config.idle_timeout <= config.bridge_write_timeout {
+            return Err(RelayError::InvalidConfig(format!(
+                "idle_timeout (--idle-secs, {:?}) must be greater than bridge_write_timeout \
+                 (--write-timeout-secs, {:?})",
+                config.idle_timeout, config.bridge_write_timeout
+            )));
         }
         if let Some(secret) = &config.auth_secret {
             validate_relay_auth_secret(secret)
@@ -2702,7 +2725,14 @@ async fn deliver_ready_and_bridge<R: Serialize>(
             .saturating_add(MEETING_STREAM_MAX_SECS)
             .min(stream.registration_deadline_unix),
     });
-    bridge_streams(dialer_ws, acceptor.ws, write_timeout, idle_timeout, cap).await;
+    bridge_streams(
+        dialer_ws,
+        acceptor.ws,
+        config.bridge_write_timeout,
+        idle_timeout,
+        cap,
+    )
+    .await;
     drop(acceptor._global_guard);
     drop(acceptor._ip_guard);
     drop(acceptor._stream_guard);

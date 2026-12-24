@@ -5,8 +5,8 @@ use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt, StreamExt};
 use tendril_core::crypto::{b64url_decode_array, b64url_encode};
 use tendril_relay::{
-    MAX_RELAY_FRAME_LEN, RelayClientMsg, RelayConfig, RelayServer, RelayServerMsg, RelayTestHook,
-    RelayTestPoint, sign_relay_accept, sign_relay_register,
+    MAX_RELAY_FRAME_LEN, RelayClientMsg, RelayConfig, RelayError, RelayServer, RelayServerMsg,
+    RelayTestHook, RelayTestPoint, sign_relay_accept, sign_relay_register,
 };
 use tokio::sync::Notify;
 use tokio_tungstenite::connect_async;
@@ -1144,4 +1144,37 @@ async fn v1_standby_hit_without_fast_open_omits_incoming_init_frame_and_injects_
     );
 
     handle.stop().await.expect("stop relay");
+}
+
+#[tokio::test]
+async fn relay_refuses_a_bridge_write_timeout_out_of_bounds() {
+    for limit in [Duration::from_millis(999), Duration::from_secs(121)] {
+        let bound = RelayServer::bind(RelayConfig {
+            bridge_write_timeout: limit,
+            ..RelayConfig::default()
+        })
+        .await;
+        assert!(
+            matches!(bound, Err(RelayError::InvalidConfig(_))),
+            "{limit:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn relay_refuses_an_idle_timeout_within_the_bridge_write_timeout() {
+    for idle in [Duration::from_secs(10), Duration::from_secs(30)] {
+        let err = RelayServer::bind(RelayConfig {
+            idle_timeout: idle,
+            bridge_write_timeout: Duration::from_secs(30),
+            ..RelayConfig::default()
+        })
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("{idle:?} was accepted"));
+        assert!(
+            matches!(err, RelayError::InvalidConfig(_)) && err.to_string().contains("--idle-secs"),
+            "{idle:?}: {err}"
+        );
+    }
 }
