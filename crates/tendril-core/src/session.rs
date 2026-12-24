@@ -2261,11 +2261,25 @@ impl SessionMachine {
                         let crl: RevocationList = serde_json::from_slice(payload)
                             .map_err(|err| CoreError::Json(err.to_string()))?;
                         let root_id = self.authoritative_root_id()?.to_string();
+                        // A host with this host's own label: that slot holds the list signed here.
+                        if self.role == SessionRole::Initiator && root_id == self.local_host_id {
+                            return Ok(());
+                        }
                         let root_pub = self
                             .lookup_issuer_key(roster, &root_id)
                             .ok_or_else(|| CoreError::IncompletePin(root_id.clone()))?;
                         let seq = crl.seq;
-                        roster.ingest_crl(crl, &root_id, &root_pub)?;
+                        match self.role {
+                            SessionRole::Initiator => {
+                                if !roster.ingest_received_crl(crl, &root_id, &root_pub)? {
+                                    return Ok(());
+                                }
+                            }
+                            // Signed by this host's own key.
+                            SessionRole::Responder => {
+                                roster.ingest_crl(crl, &root_id, &root_pub)?;
+                            }
+                        }
                         actions.push(SessionAction::RevocationUpdated {
                             issuer: root_id,
                             seq,

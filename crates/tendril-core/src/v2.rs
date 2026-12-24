@@ -2644,6 +2644,7 @@ pub struct V2SessionInitiator {
     reader: ResumableFrameReader,
     #[cfg(any(test, feature = "test-utils"))]
     local_static_priv: Zeroizing<[u8; 32]>,
+    local_host_id: String,
     local_device_id: String,
     target_host_id: String,
     reconnect_secret: Zeroizing<[u8; 32]>,
@@ -2708,6 +2709,7 @@ impl V2SessionInitiator {
             reader: ResumableFrameReader::new(),
             #[cfg(any(test, feature = "test-utils"))]
             local_static_priv: Zeroizing::new(*local_identity.static_key().secret_bytes()),
+            local_host_id: local_identity.host_id().to_string(),
             local_device_id: local_identity.device_id(),
             target_host_id: target_host_id.into(),
             reconnect_secret: Zeroizing::new(reconnect_secret),
@@ -3432,6 +3434,10 @@ impl V2SessionInitiator {
                     }
                 }
                 InnerFrameType::Revocation => {
+                    // A host with this host's own label: that slot holds the list signed here.
+                    if self.target_host_id == self.local_host_id {
+                        return Ok(());
+                    }
                     let crl: RevocationList = serde_json::from_slice(&payload)
                         .map_err(|err| CoreError::Json(err.to_string()))?;
                     let root_id = self.target_host_id.clone();
@@ -3439,7 +3445,9 @@ impl V2SessionInitiator {
                         .lookup_active_signing_key(&root_id)
                         .ok_or_else(|| CoreError::IncompletePin(root_id.clone()))?;
                     let seq = crl.seq;
-                    roster.ingest_crl(crl, &root_id, &root_pub)?;
+                    if !roster.ingest_received_crl(crl, &root_id, &root_pub)? {
+                        return Ok(());
+                    }
                     actions.push(V2SessionAction::RevocationUpdated {
                         issuer: root_id,
                         seq,

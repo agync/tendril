@@ -1965,6 +1965,160 @@ async fn v2_concurrent_revoking_crl_is_kept_after_the_session_fails() {
     revoking_crl_is_kept(Wire::V2, true).await;
 }
 
+/// A list a host sends names another paired host: the list is stored in full in memory and on
+/// disk, and the other host stays usable in both, also after a reload.
+async fn received_crl_leaves_other_hosts_paired(wire: Wire) {
+    let me = Arc::new(identity(0x6B));
+    let (host, mut rx) = Host::new(0x77, wire, &me);
+    let other = identity(0x78);
+    let a = direct(host.serve().await);
+    let mut roster = client_roster(&host);
+    set_operator(&mut roster, &host.id(), std::slice::from_ref(&a));
+    roster
+        .insert_pinned_host(
+            "other-host".into(),
+            "Other".into(),
+            *other.static_key().public_bytes(),
+            Some(other.signing_key().public_key().clone()),
+            0,
+            Vec::new(),
+        )
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(StateStore::open_or_create(dir.path()).unwrap());
+    state.save_roster(&roster).unwrap();
+    let access = RosterAccess::from_store(Arc::clone(&state)).unwrap();
+
+    let mut res = connect(wire, &me, &host.id(), &access, opts())
+        .await
+        .expect("connect");
+    let session = rx.recv().await.expect("host session");
+    let crl = host_crl(&host, 3, "other-host");
+    match &session {
+        HostSession::V1(s) => s.send_revocation(&crl).await.expect("crl"),
+        HostSession::V2(s) => s.send_revocation(&crl).await.expect("crl"),
+    }
+    session.send_data(b"after").await.expect("data");
+    let memory = Arc::clone(access.roster());
+    assert!(matches!(
+        res.session.next_event(&memory).await,
+        Some(SessionEvent::RevocationUpdated { seq: 3, .. })
+    ));
+    assert_eq!(
+        res.session.next_event(&memory).await,
+        Some(SessionEvent::AppData(b"after".to_vec()))
+    );
+    drop(res);
+
+    let fresh = RosterAccess::from_store(Arc::clone(&state)).unwrap();
+    for (place, roster) in [
+        ("memory", access.load().unwrap()),
+        ("disk", state.load_roster().unwrap()),
+        ("fresh handle", fresh.load().unwrap()),
+    ] {
+        assert_eq!(
+            roster.crl(&host.id()).map(|c| c.seq),
+            Some(3),
+            "{place}: the list is stored"
+        );
+        assert!(
+            roster
+                .lookup_active_by_static(other.static_key().public_bytes())
+                .is_ok(),
+            "{place}: the other host stays paired"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v1_received_crl_leaves_other_hosts_paired() {
+    received_crl_leaves_other_hosts_paired(Wire::V1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_received_crl_leaves_other_hosts_paired() {
+    received_crl_leaves_other_hosts_paired(Wire::V2).await;
+}
+
+/// Whose list the label of a paired host already holds.
+#[derive(Clone, Copy)]
+enum Holder {
+    ThisHost,
+    Anchor,
+}
+
+/// A paired host is labelled like this host, or like a trust anchor with another key: its list is
+/// not stored in place of the one already there, and the session goes on.
+async fn namesake_list_leaves_the_stored_list_alone(wire: Wire, holder: Holder) {
+    let me = identity(0x6D);
+    let (host, mut rx) = Host::new(0x79, wire, &me);
+    let me = Arc::new(match holder {
+        Holder::ThisHost => me.with_host_id(host.id()),
+        Holder::Anchor => me,
+    });
+    let a = direct(host.serve().await);
+    let mut roster = client_roster(&host);
+    set_operator(&mut roster, &host.id(), std::slice::from_ref(&a));
+    let anchor = identity(0x7A).with_host_id(host.id());
+    let signer = match holder {
+        Holder::ThisHost => &*me,
+        Holder::Anchor => {
+            let key = anchor.signing_key().public_key().clone();
+            roster.add_trust_anchor(host.id(), key).unwrap();
+            &anchor
+        }
+    };
+    for nonce in ["nonce-1", "nonce-2"] {
+        roster.revoke_nonce(signer, nonce, now()).unwrap();
+    }
+    let own = roster.crl(&host.id()).cloned();
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(StateStore::open_or_create(dir.path()).unwrap());
+    state.save_roster(&roster).unwrap();
+    let access = RosterAccess::from_store(Arc::clone(&state)).unwrap();
+
+    let mut res = connect(wire, &me, &host.id(), &access, opts())
+        .await
+        .expect("connect");
+    let session = rx.recv().await.expect("host session");
+    for seq in [1, 9] {
+        let crl = host_crl(&host, seq, "other-host");
+        match &session {
+            HostSession::V1(s) => s.send_revocation(&crl).await.expect("crl"),
+            HostSession::V2(s) => s.send_revocation(&crl).await.expect("crl"),
+        }
+    }
+    session.send_data(b"after").await.expect("data");
+    let memory = Arc::clone(access.roster());
+    assert_eq!(
+        res.session.next_event(&memory).await,
+        Some(SessionEvent::AppData(b"after".to_vec()))
+    );
+    drop(res);
+    assert_eq!(access.load().unwrap().crl(&host.id()).cloned(), own);
+    assert_eq!(state.load_roster().unwrap().crl(&host.id()).cloned(), own);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v1_list_from_a_host_labelled_like_this_host_is_not_stored() {
+    namesake_list_leaves_the_stored_list_alone(Wire::V1, Holder::ThisHost).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v1_list_from_a_host_labelled_like_an_anchor_is_not_stored() {
+    namesake_list_leaves_the_stored_list_alone(Wire::V1, Holder::Anchor).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_list_from_a_host_labelled_like_this_host_is_not_stored() {
+    namesake_list_leaves_the_stored_list_alone(Wire::V2, Holder::ThisHost).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_list_from_a_host_labelled_like_an_anchor_is_not_stored() {
+    namesake_list_leaves_the_stored_list_alone(Wire::V2, Holder::Anchor).await;
+}
+
 #[test]
 fn roster_load_merges_crls_held_in_memory() {
     let me = identity(0x69);

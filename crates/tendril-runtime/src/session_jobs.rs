@@ -77,8 +77,28 @@ pub(crate) struct Batch {
     pub(crate) events: Vec<SessionEvent>,
 }
 
-/// An accepted revocation list with its issuer and the issuer's key.
-pub(crate) type IngestedCrl = (RevocationList, String, HybridSigningPublicKey);
+/// A revocation list taken from a session, and whether the peer issued it (rather than this
+/// host, whose own list may come back to it).
+pub(crate) struct IngestedCrl {
+    pub(crate) crl: RevocationList,
+    pub(crate) issuer: String,
+    pub(crate) issuer_pub: HybridSigningPublicKey,
+    pub(crate) received: bool,
+}
+
+impl IngestedCrl {
+    /// Returns whether the list was taken ([`Roster::ingest_received_crl`]).
+    pub(crate) fn apply(&self, roster: &mut Roster) -> Result<bool, CoreError> {
+        let crl = self.crl.clone();
+        if self.received {
+            roster.ingest_received_crl(crl, &self.issuer, &self.issuer_pub)
+        } else {
+            roster
+                .ingest_crl(crl, &self.issuer, &self.issuer_pub)
+                .map(|()| true)
+        }
+    }
+}
 
 /// What a core made of the bytes one feed gave it.
 #[derive(Default)]
@@ -1722,15 +1742,13 @@ impl DiskJob {
 /// as new is kept.
 pub(crate) async fn persist_ingested_crl(
     store: StateStore,
-    (crl, issuer, issuer_key): IngestedCrl,
+    list: IngestedCrl,
 ) -> Result<(), RuntimeError> {
     tokio::task::spawn_blocking(move || {
-        store.update_roster(
-            |roster| match roster.ingest_crl(crl, &issuer, &issuer_key) {
-                Ok(()) | Err(CoreError::CrlStaleSeq { .. }) => Ok(()),
-                Err(err) => Err(err.into()),
-            },
-        )
+        store.update_roster(|roster| match list.apply(roster) {
+            Ok(_) | Err(CoreError::CrlStaleSeq { .. }) => Ok(()),
+            Err(err) => Err(err.into()),
+        })
     })
     .await
     .map_err(|err| RuntimeError::Storage(format!("CRL persist task failed: {err}")))??;

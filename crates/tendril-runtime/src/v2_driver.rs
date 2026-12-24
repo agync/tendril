@@ -1257,6 +1257,7 @@ async fn dispatch_v2_pair_actions(
 #[derive(Clone)]
 enum SessionRole {
     Initiator {
+        local_host_id: String,
         local_device_id: String,
         target_host_id: String,
     },
@@ -1385,6 +1386,14 @@ impl V2TransportCore {
         }
     }
 
+    fn peer_has_the_local_label(&self) -> bool {
+        matches!(
+            &self.role,
+            SessionRole::Initiator { local_host_id, target_host_id, .. }
+                if local_host_id == target_host_id
+        )
+    }
+
     fn lookup_issuer_key(
         &self,
         roster: &Roster,
@@ -1428,6 +1437,7 @@ impl V2TransportCore {
             SessionRole::Initiator {
                 local_device_id,
                 target_host_id,
+                ..
             } => (local_device_id, target_host_id),
             SessionRole::Responder {
                 local_host_id,
@@ -1484,6 +1494,7 @@ impl V2TransportCore {
             SessionRole::Initiator {
                 local_device_id,
                 target_host_id,
+                ..
             } => (local_device_id, target_host_id),
             SessionRole::Responder {
                 local_host_id,
@@ -1514,6 +1525,7 @@ impl V2TransportCore {
             SessionRole::Initiator {
                 local_device_id,
                 target_host_id,
+                ..
             } => (local_device_id.as_str(), target_host_id.as_str()),
             SessionRole::Responder {
                 local_host_id,
@@ -1885,6 +1897,7 @@ impl V2TransportCore {
                         SessionRole::Initiator {
                             local_device_id,
                             target_host_id,
+                            ..
                         } => (local_device_id.as_str(), target_host_id.as_str()),
                         SessionRole::Responder {
                             local_host_id,
@@ -1916,6 +1929,8 @@ impl V2TransportCore {
                         }
                     }
                 }
+                // A host with this host's own label: that slot holds the list signed here.
+                InnerFrameType::Revocation if self.peer_has_the_local_label() => {}
                 InnerFrameType::Revocation => {
                     let crl: RevocationList = serde_json::from_slice(&payload)
                         .map_err(|err| CoreError::Json(err.to_string()))?;
@@ -1927,9 +1942,22 @@ impl V2TransportCore {
                         .lookup_issuer_key(roster, &root_id)
                         .ok_or_else(|| CoreError::IncompletePin(root_id.clone()))?;
                     let seq = crl.seq;
-                    roster.ingest_crl(crl.clone(), &root_id, &root_pub)?;
-                    events.push(SessionEvent::RevocationUpdated {
+                    let ingested = IngestedCrl {
+                        crl,
                         issuer: root_id.clone(),
+                        issuer_pub: root_pub,
+                        received: matches!(self.role, SessionRole::Initiator { .. }),
+                    };
+                    if !ingested.apply(roster)? {
+                        return Ok(WireHandleOutcome {
+                            events,
+                            should_close,
+                            ingested_crl: None,
+                            post_verify_err: None,
+                        });
+                    }
+                    events.push(SessionEvent::RevocationUpdated {
+                        issuer: root_id,
                         seq,
                     });
                     let post_verify_err = self.verify_peer_and_active_grant(now_unix, roster).err();
@@ -1941,7 +1969,7 @@ impl V2TransportCore {
                     return Ok(WireHandleOutcome {
                         events,
                         should_close,
-                        ingested_crl: Some((crl, root_id, root_pub)),
+                        ingested_crl: Some(ingested),
                         post_verify_err,
                     });
                 }
@@ -2117,7 +2145,7 @@ impl SessionCore for V2TransportCore {
         let crls = out
             .ingested_crl
             .iter()
-            .map(|(crl, issuer, _)| (issuer.clone(), crl.clone()))
+            .map(|list| (list.issuer.clone(), list.crl.clone()))
             .collect();
         let fed = Fed {
             crls,
@@ -3179,6 +3207,7 @@ impl V2SessionDriver {
                 sealed,
                 intake,
                 role: SessionRole::Initiator {
+                    local_host_id: local_identity.host_id().to_owned(),
                     local_device_id: local_identity.device_id(),
                     target_host_id: target_host_id.to_owned(),
                 },
@@ -4710,7 +4739,7 @@ impl V2SessionDriver {
                     if post_verify_err.is_none() {
                         self.pending_events.extend(events);
                     }
-                    if let Some((crl, issuer, _)) = ingested_crl.as_ref() {
+                    if let Some(IngestedCrl { crl, issuer, .. }) = ingested_crl.as_ref() {
                         self.route_ingest
                             .note_crls(vec![(issuer.clone(), crl.clone())]);
                     }

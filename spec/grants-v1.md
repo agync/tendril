@@ -133,6 +133,13 @@ signed_bytes = "tendril-crl-v1\0" (15 B) || UTF-8(RFC8785_JCS(crl_without_sig))
 
 Verifiers MUST reject any `RevocationList` with a `seq` lower than the highest verified `seq` already persisted for that issuer.
 
+What a list revokes depends on how it reached the verifier (`spec/pairing-v1.md` Section 5.2):
+
+| Source | Revokes on the verifier |
+|---|---|
+| Signed by the verifier itself, or fed in by its application | Every listed device and trust anchor, whoever issued the list |
+| Received from its issuer over a session (`0x03 REVOCATION`) | The issuer itself, the verifier's own access at that issuer, and grants whose chain is rooted at that issuer. No other paired peer and no trust anchor of the verifier |
+
 ---
 
 ## 5. Fail-Closed Evaluation Order

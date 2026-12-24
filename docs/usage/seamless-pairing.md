@@ -127,6 +127,8 @@ A host republishes when a listener starts or stops, when `advertised_endpoints` 
 
 A session can carry a revocation list (CRL) that revokes the host you are connected to, or this device. That evidence is never lost to a route write.
 
+A list your host sends speaks for that host only. It can end your access there, but it does not revoke your other peers or trust anchors. A list your application passes to `ingest_crl` still revokes every device it names.
+
 | Event | Behaviour |
 |---|---|
 | A route write (a route set, `setPeerRoutes`, `clearPeerRoutes`, an offline `applyRouteUri`, a pairing) | CRLs a live session accepted but has not yet persisted are merged into the roster before it is written, so the write never drops them. |

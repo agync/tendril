@@ -1,6 +1,6 @@
 //! Peer roster state machine, pin verification, minting, rotation, and CRL tracking.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -786,6 +786,8 @@ struct StoredRoster {
     pending_hosts: Vec<RosterEntry>,
     #[serde(default)]
     refusal_policy: RefusalPolicy,
+    #[serde(default)]
+    crl_scopes: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl From<StoredRoster> for Roster {
@@ -802,6 +804,7 @@ impl From<StoredRoster> for Roster {
             burned_enrollment_nonces: stored.burned_enrollment_nonces,
             local_routes: stored.local_routes,
             refusal_policy: stored.refusal_policy,
+            crl_scopes: stored.crl_scopes,
             ..Self::default()
         };
         // A notice belongs only to a `Revoked` entry; a stored one anywhere else is dropped.
@@ -863,6 +866,11 @@ pub struct Roster {
     /// Host refusal policy (`spec/pairing-v1.md` Section 5.1); omitted while default.
     #[serde(default, skip_serializing_if = "RefusalPolicy::is_default")]
     refusal_policy: RefusalPolicy,
+    /// Issuers whose stored CRL came from the issuer itself over a session, with the device ids
+    /// in it that a list fed locally also revoked. A received list revokes only its issuer among
+    /// the entries here (`spec/pairing-v1.md` Section 5.2). A list without a record is wide.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    crl_scopes: BTreeMap<String, BTreeSet<String>>,
     #[serde(skip)]
     signing_hash_pins: BTreeMap<String, [u8; 32]>,
     #[serde(skip)]
@@ -1047,18 +1055,124 @@ impl Roster {
     }
 
     /// Returns `true` if any ingested CRL revokes `id`, matching either the supplied roster key or
-    /// device identifier and the canonical `device_id` derived from `static_pub`.
+    /// device identifier and the canonical `device_id` derived from `static_pub`. A list received
+    /// from its issuer ([`Self::ingest_received_crl`]) matches only that issuer.
     #[must_use]
     pub fn crl_revokes_identity(&self, id: &str, static_pub: &[u8; 32]) -> bool {
-        self.crl_revokes_id(id) || self.crl_revokes_id(&device_id(static_pub))
+        let derived = device_id(static_pub);
+        self.crl_revokes_widely(id)
+            || self.crl_revokes_widely(&derived)
+            || self.crls.iter().any(|(issuer, crl)| {
+                let holds_key = |e: &RosterEntry| e.static_pub == *static_pub;
+                // The issuer chose its label, so a key pinned under another label outranks it.
+                // An id derived from this key names the key, not an issuer that took it as label.
+                let pinned = self.entries.get(issuer);
+                let is_issuer = pinned.is_some_and(holds_key)
+                    || (issuer == id
+                        && (pinned.is_none() || id != derived)
+                        && !self.entries.values().any(holds_key));
+                is_issuer
+                    && crl
+                        .revoked_devices
+                        .iter()
+                        .any(|d| d == issuer || d == id || *d == derived)
+            })
     }
 
-    /// Returns `true` if any ingested CRL lists exactly `id` in `revoked_devices`.
+    /// Returns `true` if any ingested CRL lists exactly `id` in `revoked_devices`. A list received
+    /// from its issuer ([`Self::ingest_received_crl`]) matches only that issuer.
     #[must_use]
     pub fn crl_revokes_id(&self, id: &str) -> bool {
+        let holds_id = |e: &RosterEntry| device_id(&e.static_pub) == id;
+        self.crl_revokes_widely(id)
+            || self.crls.iter().any(|(issuer, crl)| {
+                crl.revoked_devices.iter().any(|d| d == id)
+                    && (self.entries.get(issuer).is_some_and(holds_id)
+                        // A label another entry's key derives names that entry, not the issuer.
+                        || (issuer == id && !self.entries.values().any(holds_id)))
+            })
+    }
+
+    /// Whether a list signed here or fed in by the application revokes `id`.
+    fn crl_revokes_widely(&self, id: &str) -> bool {
         self.crls
-            .values()
-            .any(|crl| crl.revoked_devices.iter().any(|d| d == id))
+            .iter()
+            .any(|(issuer, crl)| match self.crl_scopes.get(issuer) {
+                Some(wide) => wide.contains(id),
+                None => crl.revoked_devices.iter().any(|d| d == id),
+            })
+    }
+
+    /// The device ids the list stored for `issuer` revokes for every entry here.
+    fn wide_revocations(&self, issuer: &str) -> BTreeSet<String> {
+        self.crl_scopes.get(issuer).cloned().unwrap_or_else(|| {
+            self.crls
+                .get(issuer)
+                .map(|crl| crl.revoked_devices.iter().cloned().collect())
+                .unwrap_or_default()
+        })
+    }
+
+    /// Records which ids of the list stored for `issuer` stay wide. A list that is wide
+    /// throughout needs no record.
+    fn set_wide_revocations(&mut self, issuer: &str, wide: BTreeSet<String>) {
+        let whole = self.crls.get(issuer).is_none_or(|crl| {
+            crl.revoked_devices.iter().all(|d| wide.contains(d))
+                && wide.iter().all(|d| crl.revoked_devices.contains(d))
+        });
+        if whole {
+            self.crl_scopes.remove(issuer);
+        } else {
+            self.crl_scopes.insert(issuer.to_string(), wide);
+        }
+    }
+
+    /// Whether the `Revoked` entry `entry` was named by a list its own host sent
+    /// ([`Self::ingest_received_crl`]). Such a list speaks for that host's keys only, and the host
+    /// chose its label, so the label must not count against another peer or anchor.
+    fn revoked_by_its_own_list(&self, entry: &RosterEntry) -> bool {
+        let same_host = |a: &RosterEntry, b: &RosterEntry| {
+            a.static_pub == b.static_pub
+                || matches!(
+                    (&a.signing_pub, &b.signing_pub),
+                    (Some(a), Some(b)) if signing_keys_share_identity(a, b)
+                )
+        };
+        self.crl_scopes.iter().any(|(issuer, wide)| {
+            let (Some(host), Some(crl)) = (self.entries.get(issuer), self.crls.get(issuer)) else {
+                return false;
+            };
+            same_host(host, entry)
+                && crl.revoked_devices.iter().any(|d| {
+                    !wide.contains(d)
+                        && self.entries.values().any(|e| {
+                            same_host(host, e)
+                                && (e.device_id == *d || device_id(&e.static_pub) == *d)
+                        })
+                })
+        })
+    }
+
+    /// Adds `ids` to the wide revocations of the received list stored for `issuer` and applies
+    /// them. Returns whether any was new.
+    fn widen_received_crl(
+        &mut self,
+        issuer: &str,
+        ids: &BTreeSet<String>,
+        notify_at: Option<u64>,
+    ) -> bool {
+        let Some(wide) = self.crl_scopes.get(issuer) else {
+            return false;
+        };
+        let added: Vec<String> = ids.difference(wide).cloned().collect();
+        if added.is_empty() {
+            return false;
+        }
+        let mut wide = wide.clone();
+        wide.extend(added.iter().cloned());
+        self.apply_revoked_devices(&added, None, notify_at);
+        self.set_wide_revocations(issuer, wide);
+        true
     }
 
     /// Returns `true` if any ingested CRL revokes `entry` by its stored `device_id` or by the
@@ -1364,6 +1478,7 @@ impl Roster {
         let label = claim.device_id.clone();
         let mut scratch = Self {
             crls: self.crls.clone(),
+            crl_scopes: self.crl_scopes.clone(),
             ..Self::default()
         };
         scratch.entries.insert(label.clone(), claim);
@@ -2263,13 +2378,18 @@ impl Roster {
     ///
     /// Silent: entries it revokes get no refusal notice, and entries it lists that are already
     /// `Revoked` lose theirs. See [`Self::ingest_crl_at`].
+    ///
+    /// For lists signed by this host or fed in by the application: every listed device is
+    /// revoked here, whoever issued the list, also when the same list or a newer one was already
+    /// received from the issuer. A list a peer sends goes to [`Self::ingest_received_crl`].
     pub fn ingest_crl(
         &mut self,
         crl: RevocationList,
         expected_issuer: &str,
         issuer_signing_pub: &HybridSigningPublicKey,
     ) -> Result<(), CoreError> {
-        self.ingest_crl_noticed(crl, expected_issuer, issuer_signing_pub, None)
+        self.ingest_crl_noticed(crl, expected_issuer, issuer_signing_pub, false, None)
+            .map(|_| ())
     }
 
     /// Ingests `crl` as [`Self::ingest_crl`] does. When `notify` is set, each `Active` or
@@ -2288,8 +2408,28 @@ impl Roster {
             crl,
             expected_issuer,
             issuer_signing_pub,
+            false,
             notify.then_some(now_unix),
         )
+        .map(|_| ())
+    }
+
+    /// Ingests a [`RevocationList`] the peer `expected_issuer` sent over a session
+    /// (`spec/pairing-v1.md` Section 5.2).
+    ///
+    /// Validated and stored in full as [`Self::ingest_crl`] does, so it governs this device's
+    /// access at the issuer, the grants the issuer signed and the groups it is the root of. Of
+    /// the entries and trust anchors here it revokes only the issuer's own. Silent.
+    ///
+    /// Returns whether the list was taken. One from a host whose label is also the id of a trust
+    /// anchor with another signing key is not: that slot holds the anchor's own list.
+    pub fn ingest_received_crl(
+        &mut self,
+        crl: RevocationList,
+        expected_issuer: &str,
+        issuer_signing_pub: &HybridSigningPublicKey,
+    ) -> Result<bool, CoreError> {
+        self.ingest_crl_noticed(crl, expected_issuer, issuer_signing_pub, true, None)
     }
 
     fn ingest_crl_noticed(
@@ -2297,8 +2437,9 @@ impl Roster {
         crl: RevocationList,
         expected_issuer: &str,
         issuer_signing_pub: &HybridSigningPublicKey,
+        received: bool,
         notify_at: Option<u64>,
-    ) -> Result<(), CoreError> {
+    ) -> Result<bool, CoreError> {
         if crl.v != 1 {
             return Err(CoreError::CrlUnsupportedVersion(crl.v));
         }
@@ -2309,14 +2450,27 @@ impl Roster {
             });
         }
         verify_crl_signature(&crl, issuer_signing_pub)?;
+        let anchor = self.trust_anchors.get(expected_issuer);
+        if received
+            && anchor
+                .is_some_and(|a| !signing_keys_share_identity(&a.signing_pub, issuer_signing_pub))
+        {
+            return Ok(false);
+        }
 
         if let Some(existing) = self.crls.get(expected_issuer) {
-            if existing == &crl {
-                return Ok(());
-            }
-            if crl.seq <= existing.seq {
+            let identical = existing == &crl;
+            let current = existing.seq;
+            if crl.seq <= current {
+                let widened = !received && {
+                    let listed = crl.revoked_devices.iter().cloned().collect();
+                    self.widen_received_crl(expected_issuer, &listed, notify_at)
+                };
+                if identical || widened {
+                    return Ok(true);
+                }
                 return Err(CoreError::CrlStaleSeq {
-                    current: existing.seq,
+                    current,
                     got: crl.seq,
                 });
             }
@@ -2337,14 +2491,43 @@ impl Roster {
             }
         }
 
+        let mut wide = self.wide_revocations(expected_issuer);
+        if received {
+            let issuer = (expected_issuer, issuer_signing_pub);
+            self.apply_revoked_devices(&crl.revoked_devices, Some(issuer), notify_at);
+        } else {
+            wide.extend(crl.revoked_devices.iter().cloned());
+            self.apply_revoked_devices(&crl.revoked_devices, None, notify_at);
+        }
+        self.crls.insert(expected_issuer.to_string(), crl);
+        self.set_wide_revocations(expected_issuer, wide);
+        Ok(true)
+    }
+
+    /// Revokes the entries and trust anchors `ids` name, with their siblings. With `only`, an
+    /// issuer label and signing key, just those holding that issuer's own static or signing key.
+    fn apply_revoked_devices(
+        &mut self,
+        ids: &[String],
+        only: Option<(&str, &HybridSigningPublicKey)>,
+        notify_at: Option<u64>,
+    ) {
         let policy = self.refusal_policy;
+        let only = only.map(|(label, key)| (self.entries.get(label).map(|e| e.static_pub), key));
         let mut revoked_keys = Vec::new();
-        for revoked_id in &crl.revoked_devices {
+        for revoked_id in ids {
             for (key, entry) in &mut self.entries {
-                if key == revoked_id
+                let named = key == revoked_id
                     || &entry.device_id == revoked_id
-                    || &device_id(&entry.static_pub) == revoked_id
-                {
+                    || &device_id(&entry.static_pub) == revoked_id;
+                let in_scope = only.is_none_or(|(static_pub, signing)| {
+                    static_pub == Some(entry.static_pub)
+                        || entry
+                            .signing_pub
+                            .as_ref()
+                            .is_some_and(|s| signing_keys_share_identity(s, signing))
+                });
+                if named && in_scope {
                     entry.apply_revocation_notice(policy, notify_at);
                     entry.state = PeerState::Revoked;
                     entry.grants.clear();
@@ -2352,7 +2535,11 @@ impl Roster {
                     revoked_keys.push((entry.static_pub, entry.signing_pub.clone()));
                 }
             }
-            if let Some(anchor) = self.trust_anchors.get_mut(revoked_id) {
+            if let Some(anchor) = self.trust_anchors.get_mut(revoked_id)
+                && only.is_none_or(|(_, signing)| {
+                    signing_keys_share_identity(&anchor.signing_pub, signing)
+                })
+            {
                 anchor.state = AnchorState::Revoked;
                 revoked_keys.push(([0u8; 32], Some(anchor.signing_pub.clone())));
             }
@@ -2364,9 +2551,6 @@ impl Roster {
                 notify_at.is_none(),
             );
         }
-
-        self.crls.insert(expected_issuer.to_string(), crl);
-        Ok(())
     }
 
     /// Finds an active peer matching `static_pub`, rejecting unknown, pending, or revoked peers.
@@ -2574,7 +2758,7 @@ impl Roster {
             other.state == PeerState::Revoked
                 && (other.device_id == issuer_id
                     || other.device_id == entry.device_id
-                    || other.device_id == cand_derived_id
+                    || (other.device_id == cand_derived_id && !self.revoked_by_its_own_list(other))
                     || other.static_pub == entry.static_pub
                     || other
                         .signing_pub
@@ -2587,12 +2771,8 @@ impl Roster {
             return None;
         }
 
-        let crl_revoked = self.crls.values().any(|crl| {
-            crl.revoked_devices
-                .iter()
-                .any(|d| d == issuer_id || d == &entry.device_id || d == &cand_derived_id)
-        });
-        if crl_revoked {
+        if self.crl_revokes_identity(issuer_id, &entry.static_pub) || self.crl_revokes_entry(entry)
+        {
             return None;
         }
 
@@ -2618,14 +2798,11 @@ impl Roster {
                     || signing_keys_share_identity(&a.signing_pub, &signing_pub))
         }) || self.entries.values().any(|e| {
             e.state == PeerState::Revoked
-                && (e.device_id == anchor_id
+                && ((e.device_id == anchor_id && !self.revoked_by_its_own_list(e))
                     || e.signing_pub
                         .as_ref()
                         .is_some_and(|s| signing_keys_share_identity(s, &signing_pub)))
-        }) || self
-            .crls
-            .values()
-            .any(|c| c.revoked_devices.iter().any(|d| d == &anchor_id));
+        }) || self.crl_revokes_widely(&anchor_id);
         if sibling_revoked {
             return Err(CoreError::PeerRevoked(anchor_id));
         }
@@ -2690,7 +2867,7 @@ impl Roster {
         }
         let peer_revoked = self.entries.values().any(|other| {
             other.state == PeerState::Revoked
-                && (other.device_id == anchor_id
+                && ((other.device_id == anchor_id && !self.revoked_by_its_own_list(other))
                     || other
                         .signing_pub
                         .as_ref()
@@ -2699,11 +2876,7 @@ impl Roster {
         if peer_revoked {
             return None;
         }
-        let crl_revoked = self
-            .crls
-            .values()
-            .any(|crl| crl.revoked_devices.iter().any(|d| d == anchor_id));
-        if crl_revoked {
+        if self.crl_revokes_widely(anchor_id) {
             return None;
         }
         Some(anchor.signing_pub.clone())
@@ -2794,10 +2967,7 @@ impl Roster {
         }) || self.trust_anchors.values().any(|a| {
             a.state == AnchorState::Revoked
                 && signing_keys_share_identity(&a.signing_pub, &signing_pub)
-        }) || self
-            .crls
-            .values()
-            .any(|c| c.revoked_devices.iter().any(|d| d == &id));
+        }) || self.crl_revokes_identity(&id, &static_pub);
         if sibling_or_crl_revoked {
             return Err(CoreError::PeerRevoked(id));
         }
@@ -3267,19 +3437,21 @@ impl Roster {
         Ok(())
     }
 
-    /// Ingests CRLs a candidate roster clone accepted, verifying each against the issuer key
-    /// this roster holds: an active paired peer's or an active trust anchor's. Unverifiable,
-    /// stale or unknown-issuer lists are skipped. Returns the number ingested.
+    /// Ingests CRLs a candidate roster clone accepted from its peer, verifying each against the
+    /// issuer key this roster holds: an active paired peer's, as [`Self::ingest_received_crl`]
+    /// does, or an active trust anchor's, as [`Self::ingest_crl`] does. Unverifiable, stale or
+    /// unknown-issuer lists are skipped. Returns the number ingested.
     pub fn merge_crl_evidence(&mut self, crls: &[(String, RevocationList)]) -> usize {
         let mut ingested = 0;
         for (issuer, crl) in crls {
-            let Some(key) = self
-                .lookup_active_signing_key(issuer)
-                .or_else(|| self.lookup_active_anchor_key(issuer))
-            else {
+            let outcome = if let Some(key) = self.lookup_active_signing_key(issuer) {
+                self.ingest_received_crl(crl.clone(), issuer, &key)
+            } else if let Some(key) = self.lookup_active_anchor_key(issuer) {
+                self.ingest_crl(crl.clone(), issuer, &key).map(|()| true)
+            } else {
                 continue;
             };
-            if self.ingest_crl(crl.clone(), issuer, &key).is_ok() {
+            if outcome.is_ok_and(|taken| taken) {
                 ingested += 1;
             }
         }
@@ -3297,7 +3469,8 @@ impl Roster {
     /// In order: `Revoked` entries (a record disk rotated or replaced keeps the held keys
     /// revoked through a tombstone), `Revoked` anchors, held CRLs (verified against the keys of
     /// [`Self::crl_issuer_keys`], skipping any `self` already holds at an equal or higher
-    /// `seq`, repeated until none more verifies), and a last, deterministic pass that sets each
+    /// `seq`, repeated until none more verifies, each keeping the scope `held` gives it, and never
+    /// narrowing what `self` already revokes), and a last, deterministic pass that sets each
     /// refusal notice from the pair (`self` before the fold, `held`) alone, so map and replay
     /// order never decide it
     /// (`spec/pairing-v1.md` Section 5.1). Folding the same `held` twice changes nothing.
@@ -3383,21 +3556,25 @@ impl Roster {
     /// Ingests every held CRL a key allowed by [`Self::crl_issuer_keys`] verifies, repeating
     /// until a pass ingests none: one CRL can revoke the issuer of another (a `Pending` entry
     /// has no usable key until it is revoked), so the result never depends on map order.
-    /// Each ingest raises a stored `seq`, which the held `seq` bounds, so the loop ends.
+    /// Each ingest raises a stored `seq` or adds a held wide id, which `held` bounds, so the loop
+    /// ends.
     fn absorb_held_crls(&mut self, held: &Roster, local: Option<(&str, &HybridSigningPublicKey)>) {
         loop {
             let mut ingested = false;
             for (issuer, crl) in &held.crls {
                 if self.crls.get(issuer).is_some_and(|d| d.seq >= crl.seq) {
+                    ingested |=
+                        self.widen_received_crl(issuer, &held.wide_revocations(issuer), None);
                     continue;
                 }
+                let received = held.crl_scopes.contains_key(issuer);
                 for key in self.crl_issuer_keys(issuer, held, local) {
-                    match self.ingest_crl_noticed(crl.clone(), issuer, &key, None) {
-                        Ok(()) => {
+                    match self.ingest_crl_noticed(crl.clone(), issuer, &key, received, None) {
+                        Ok(true) => {
                             ingested = true;
                             break;
                         }
-                        Err(CoreError::CrlStaleSeq { .. }) => break,
+                        Ok(false) | Err(CoreError::CrlStaleSeq { .. }) => break,
                         Err(_) => {}
                     }
                 }

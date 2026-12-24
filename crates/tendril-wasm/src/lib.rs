@@ -7354,7 +7354,8 @@ mod route_tests {
         assert_eq!(exported_json.as_array().unwrap().len(), 1);
         assert_eq!(exported_json[0]["issuer"], json!(rh.host.host_id()));
         assert_eq!(main.merge_crl_evidence_inner(&exported).unwrap(), 1.0);
-        assert_eq!(main.inner.get("victim").unwrap().state, PeerState::Revoked);
+        // A list the host sent says nothing about the other peers of this endpoint.
+        assert_eq!(main.inner.get("victim").unwrap().state, PeerState::Active);
         assert_eq!(main.inner.crl(rh.host.host_id()).unwrap().seq, 1);
 
         // Unknown issuers and malformed JSON ingest nothing.

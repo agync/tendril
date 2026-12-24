@@ -1104,7 +1104,12 @@ fn merge_crl_evidence_verifies_against_this_roster() {
     assert_eq!(roster.get(&peer).unwrap().state, PeerState::Active);
     let crl3 = crl_from(&root, 3, vec![peer.clone()]);
     assert_eq!(roster.merge_crl_evidence(&[("root-id".into(), crl3)]), 1);
-    assert_eq!(roster.get(&peer).unwrap().state, PeerState::Revoked);
+    assert_eq!(roster.crl("root-id").unwrap().seq, 3);
+    assert_eq!(roster.get(&peer).unwrap().state, PeerState::Active);
+    let crl4 = crl_from(&root, 4, vec![peer.clone(), "root-id".into()]);
+    assert_eq!(roster.merge_crl_evidence(&[("root-id".into(), crl4)]), 1);
+    assert_eq!(roster.get("root-id").unwrap().state, PeerState::Revoked);
+    assert_eq!(roster.get(&peer).unwrap().state, PeerState::Active);
 }
 
 #[test]

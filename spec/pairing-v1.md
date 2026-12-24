@@ -213,6 +213,14 @@ Revocation is permanent per static key. A host MUST NOT re-admit a `revoked` sta
 
 A host that keeps roster state both in memory and in storage MUST NOT lose a revocation, revoked trust anchor or CRL when it reloads or commits it, and MUST commit it before admitting or dialing from storage.
 
+**Scope of a received CRL.** A CRL that a paired host sends over a session speaks for that host only. The receiver MUST store the full verified list. It uses the list to check its own access at that host, grants rooted at that host, and groups whose root is that host. Among its own roster entries it MUST revoke only those holding the host's own static key or signing identity, and it MUST NOT revoke another peer or a trust anchor because the list names it. A CRL the receiver signed itself, or one its application feeds in, revokes every device it lists.
+
+- The scope is stored with the list and survives reload, save and merge. Feeding a received list in locally widens it, and a newer received list never narrows what a local list revoked.
+- Hosts choose their `host_id`, so two of them may share one. A receiver MUST ignore a CRL from a host that has the receiver's own `host_id`: that label holds the list the receiver signs. The other host still enforces its list itself. A group whose root has the receiver's `host_id` therefore learns of a revoked member from the root's next manifest, not from its CRL.
+- For the same reason a receiver MUST ignore a CRL from a host whose `host_id` is also the id of a trust anchor with another signing key. When such an anchor is added after the host's CRL was stored, the CRL stays and enrollment tokens of that anchor are refused: use another anchor id.
+- A `host_id` can also equal another peer's `device_id` or a trust anchor's id. A received CRL that revokes its own issuer MUST NOT affect that peer or anchor.
+- A stored CRL without a scope record revokes every device it lists. State written before scopes existed therefore keeps its effect, and peers it already marked `revoked` stay `revoked`.
+
 ---
 
 ## 6. Pairing URI Scheme
