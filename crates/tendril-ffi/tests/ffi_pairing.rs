@@ -560,6 +560,70 @@ fn burned_codes_keep_a_call_once_enrollment_is_turned_on() {
 }
 
 #[test]
+fn codes_burned_over_wire_v1_do_not_end_a_wire_v2_call() {
+    let host = host("both-host");
+    let client_dir = TempDir::new().expect("dir");
+    let client = endpoint(&client_dir, "both-client");
+    let code = host.code();
+    let second = host.accept(true, 30_000);
+    // An answered attempt shows that the Wire v2 call is waiting before any code is burned.
+    let early = initiate(&client, &host.addr, &wrong_code(&code), true);
+    assert_eq!(early.code, "pairing_auth_failed");
+    let first = host.accept(false, 20_000);
+    guess_wrong(&host, &client, &code, 5);
+    let burned = first.join().expect("accept thread");
+    assert_eq!(burned.code, "pairing_code_burned", "{burned:?}");
+
+    let late = initiate(&client, &host.addr, &wrong_code(&code), true);
+    assert_eq!(late.code, "pairing_auth_failed");
+    // Time for that call to look at the codes before there is a live one again.
+    thread::sleep(Duration::from_millis(500));
+    let paired = initiate(&client, &host.addr, &host.code(), true);
+    assert_eq!(paired.rc, TENDRIL_OK, "{}", paired.code);
+    let accepted = second.join().expect("accept thread");
+    assert_eq!(accepted.rc, TENDRIL_OK, "{accepted:?}");
+}
+
+/// The state directory turns read-only, so the store fails on write and not on read.
+#[cfg(unix)]
+#[test]
+fn a_store_that_cannot_write_ends_an_accept_call_as_storage() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for v2 in [false, true] {
+        let host = host("readonly-host");
+        let client_dir = TempDir::new().expect("dir");
+        let client = endpoint(&client_dir, "readonly-client");
+        let code = host.code();
+        let accept = host.accept(v2, 30_000);
+        let wrong = initiate(&client, &host.addr, &wrong_code(&code), v2);
+        assert_eq!(wrong.code, "pairing_auth_failed");
+        let mode = |bits| {
+            std::fs::set_permissions(host.dir.path(), std::fs::Permissions::from_mode(bits))
+                .expect("mode");
+        };
+        mode(0o500);
+        // A privileged user writes anyway, and there is nothing to see.
+        if std::fs::write(host.dir.path().join("probe"), b"").is_ok() {
+            mode(0o700);
+            return;
+        }
+        let _ = initiate(&client, &host.addr, &code, v2);
+        let accepted = accept.join().expect("accept thread");
+        mode(0o700);
+
+        assert_eq!(accepted.rc, TENDRIL_ERR_INTERNAL, "v2={v2}: {accepted:?}");
+        assert_eq!(accepted.code, "storage", "v2={v2}: {accepted:?}");
+
+        // The claim was accepted before it failed to be stored: the code is spent.
+        let accept = host.accept(v2, 3_000);
+        let again = initiate(&client, &host.addr, &code, v2);
+        assert_eq!(again.code, "pairing_auth_failed", "v2={v2}");
+        let _ = accept.join().expect("accept thread");
+    }
+}
+
+#[test]
 fn a_storage_failure_ends_an_accept_call_at_once() {
     for v2 in [false, true] {
         let host = host("broken-host");
