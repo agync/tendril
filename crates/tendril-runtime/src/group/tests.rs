@@ -425,12 +425,20 @@ fn pin_root_with_list(member: &Node, root: &Node, label: &str, list: RevocationL
 }
 
 fn open_pool(node: &Node, gid: &str) -> GroupPool {
+    open_pool_with(node, gid, |config| config)
+}
+
+fn open_pool_with(
+    node: &Node,
+    gid: &str,
+    configure: impl FnOnce(GroupPoolConfig) -> GroupPoolConfig,
+) -> GroupPool {
     let dialers: Vec<Arc<dyn PathDialer>> = vec![Arc::new(DirectDialer::new())];
     GroupPool::open(
         node.store.clone(),
         Arc::clone(&node.identity),
         gid,
-        GroupPoolConfig::new(dialers),
+        configure(GroupPoolConfig::new(dialers)),
         None,
     )
     .unwrap()
@@ -886,6 +894,72 @@ async fn bootstrap_first_data_frame_is_delivered_after_commit() {
             None => panic!("first data frame lost"),
         }
     }
+    pool_c.close();
+}
+
+/// A pool link keeps the pool's write limit, not the longer session default.
+#[tokio::test]
+async fn a_pool_link_keeps_the_pool_write_limit() {
+    let b = Node::new(46).await;
+    let c = Node::new(47).await;
+    let (gid, _, _) = seed(&b, &[&c], 2);
+    let limit = Duration::from_millis(2500);
+    let pool_c = open_pool_with(&c, &gid, |config| config.with_write_timeout(limit));
+    let mut raw = raw_initiator(&b, &c, &pool_c, &bootstrap_of(&b, &c, &gid)).await;
+    raw.driver.send_data(b"first").await.unwrap();
+    assert_eq!(verdict(raw.accept).await.unwrap(), b.id());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match pool_c.poll_event(left).await {
+            Some(GroupEvent::AppData { .. }) => break,
+            Some(_) => {}
+            None => panic!("no data from the link"),
+        }
+    }
+
+    assert_eq!(
+        pool_c.inner.lock_state().slots[&b.id()].io.write_limit(),
+        limit
+    );
+    pool_c.close();
+}
+
+/// A pool shuts a dropped link down and still tells the member why.
+#[tokio::test]
+async fn a_dropped_pool_link_sends_its_close() {
+    let b = Node::new(48).await;
+    let c = Node::new(49).await;
+    let (gid, _, _) = seed(&b, &[&c], 2);
+    let pool_c = open_pool(&c, &gid);
+    let mut raw = raw_initiator(&b, &c, &pool_c, &bootstrap_of(&b, &c, &gid)).await;
+    raw.driver.send_data(b"first").await.unwrap();
+    assert_eq!(verdict(raw.accept).await.unwrap(), b.id());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match pool_c.poll_event(left).await {
+            Some(GroupEvent::AppData { .. }) => break,
+            Some(_) => {}
+            None => panic!("no data from the link"),
+        }
+    }
+
+    let link = Arc::clone(&pool_c.inner.lock_state().slots[&b.id()]);
+    link.close_transport();
+
+    let reason = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match raw.driver.next_event_now(&mut raw.roster).await {
+                Ok(Some(SessionEvent::Closed { reason, .. })) => break reason,
+                Ok(Some(_)) => {}
+                other => panic!("no CLOSE from the pool: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the link ends");
+    assert_eq!(reason, "group member closed");
     pool_c.close();
 }
 

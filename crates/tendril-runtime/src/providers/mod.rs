@@ -707,6 +707,10 @@ where
         let _ = timeout(self.write_timeout, self.sink.close()).await;
         Ok(())
     }
+
+    fn set_write_timeout(&mut self, limit: Duration) {
+        self.write_timeout = limit;
+    }
 }
 
 #[async_trait]
@@ -733,6 +737,10 @@ where
     async fn close(&mut self) -> Result<(), RuntimeError> {
         let _ = timeout(self.write_timeout, self.ws.close(None)).await;
         Ok(())
+    }
+
+    fn set_write_timeout(&mut self, limit: Duration) {
+        self.write_timeout = limit;
     }
 
     fn into_split(self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>) {

@@ -22,7 +22,7 @@ Tendril keeps the cryptographic trust boundary inside [the Sans-I/O core](sans-i
    - **Option 1A (`--auth-scope <all|register-only>`):** Defaults to `all` whenever a shared secret or ticket issuer is configured so both `register` and `dial` require admission (closing `/v1/relay` and `/v2/relay` dial freeloading); under `all`, dial admission validates `auth` right after decode before mailbox lookup or epoch skew checks. With Tier 1 alone the default is `register-only`, which leaves `dial` open because Tier 1 is peer-mailbox allowlisting, and `--auth-scope all` with Tier 1 alone fails closed at startup. Passing `--auth-scope` with no allowlist, secret, or issuer also fails closed.
    - **Registration lifetime:** A registration or standby socket admitted by a `RelayTicket` ends once the relay clock passes `not_after + 30 s`; streams bridged before then run until they close. A later `register` for the same key replaces the earlier one, which fails its pending dials with `offline` and receives the `replaced` error code. `RelayListener::accept` and `RelayV2Listener::accept` then return `Closed` without re-registering, and `was_replaced` on either reports the takeover. `RelayListener` also pings its control socket and ends after `90 s` without traffic, so a relay that goes silent does not leave `accept` waiting forever.
 3. **Opaque binary forwarding:** Once `ready` is emitted to both sides, the relay forwards WebSocket binary frames verbatim. Non-binary frames after `ready` or frames exceeding `65521` bytes terminate both halves immediately without forwarding.
-4. **Bounded resource limits:** An LRU-bounded per-IP/prefix (`/64` IPv6) token bucket (`max_tracked_ips = 4096`, with an eviction-overflow throttle) gates incoming connections. For configured `--trusted-proxy` CIDRs, trusted-proxy peers take a pre-upgrade semaphore permit (`(max_total_connections / 4).max(1)`) and run handshake upgrade under a `min(5s, accept_timeout)` timeout, extracting the client IP right-to-left using the explicitly selected `--trusted-proxy-header` (`xff` default or `forwarded`, preventing `Forwarded` from bypassing `X-Forwarded-For`); per-IP `ip_guard` limits apply to the extracted client IP after upgrade. Active caps enforce `max_total_connections = 4096`, `max_mailboxes = 1024`, `max_standby_per_mailbox = 4`, `max_pending_per_mailbox = 8`, `max_active_per_ip = 64`, `max_active_per_mailbox = 64`, `15 s` accept timeout, `300 s` idle stream timeout, and eager flush with a `1 s` write backpressure timeout.
+4. **Bounded resource limits:** An LRU-bounded per-IP/prefix (`/64` IPv6) token bucket (`max_tracked_ips = 4096`, with an eviction-overflow throttle) gates incoming connections. For configured `--trusted-proxy` CIDRs, trusted-proxy peers take a pre-upgrade semaphore permit (`(max_total_connections / 4).max(1)`) and run handshake upgrade under a `min(5s, accept_timeout)` timeout, extracting the client IP right-to-left using the explicitly selected `--trusted-proxy-header` (`xff` default or `forwarded`, preventing `Forwarded` from bypassing `X-Forwarded-For`); per-IP `ip_guard` limits apply to the extracted client IP after upgrade. Active caps enforce `max_total_connections = 4096`, `max_mailboxes = 1024`, `max_standby_per_mailbox = 4`, `max_pending_per_mailbox = 8`, `max_active_per_ip = 64`, `max_active_per_mailbox = 64`, `15 s` accept timeout, `300 s` idle stream timeout, and eager flush with a `1 s` write timeout for control messages and a `30 s` one (`--write-timeout-secs`, `1..=120`) for bridged frames.
 
 ## Runtime providers and 6-point contract (`tendril-runtime`)
 
@@ -30,18 +30,44 @@ All path implementations expose the `PathStream`, `PathListener`, and `PathDiale
 
 | Provider | Transport | Security and Bounds |
 |---|---|---|
-| `local` | Unix domain sockets (Unix), named pipes (Windows) | `0o600` socket file permissions or an owner-only pipe DACL with a same-user server check, `1 s` write backpressure timeout, `65521 B` outer frame ceiling |
-| `direct` | TCP (`TCP_NODELAY`) | Optional IP allow-list filter, `1 s` write backpressure timeout, `65521 B` outer frame ceiling |
-| `relay` | WebSocket (`/v1/relay`) | `rustls` `ring` TLS provider for `wss://`, verifies `challenge.host` and `max_frame`, signed `register` and `accept`, `1 s` write timeout |
+| `local` | Unix domain sockets (Unix), named pipes (Windows) | `0o600` socket file permissions or an owner-only pipe DACL with a same-user server check, `1 s` default write timeout, `65521 B` outer frame ceiling |
+| `direct` | TCP (`TCP_NODELAY`) | Optional IP allow-list filter, `1 s` default write timeout, `65521 B` outer frame ceiling |
+| `relay` | WebSocket (`/v1/relay`) | `rustls` `ring` TLS provider for `wss://`, verifies `challenge.host` and `max_frame`, signed `register` and `accept`, `1 s` default write timeout |
 
 Every built-in provider passes the 6-point contract suite in `crates/tendril-runtime/tests/provider_contract.rs`:
 
 - `1 B` and `65519 B` (`MAX_FRAME_LEN`) frames round-trip intact.
 - `64` sequential frames preserve strict FIFO order.
 - Peer close is observed within `<= 2 s`.
-- Slow-reader `1 s` backpressure terminates blocked writers cleanly without unbounded buffering.
+- Slow-reader backpressure at the provider default (`1 s`) terminates blocked writers cleanly without unbounded buffering.
 - Oversized `65520 B` outer frame bodies and `65522 B` raw chunks fail closed.
 - Intercepted wire bytes of a real `Noise_XXhfs` session confirm zero plaintext canary leakage.
+
+## Write limits
+
+Each limit applies to one write, so it must cover the slowest link a frame may wait for.
+
+| Writes | Limit | Setting |
+|---|---|---|
+| Handshake, pairing, pre-auth | `1 s` provider default | fixed |
+| Established session | `30 s` (`1..=120`) | `ConnectOpts::with_write_timeout`, `set_write_timeout` on a session, CLI `--write-timeout-ms` |
+| Sequential session drivers built without `ConnectOpts` | `1 s` | `set_write_timeout` on the driver |
+| First route set, written while a session is accepted | `1 s` | fixed |
+| Group pool links | the pool's `write_timeout` | group config |
+| Relay bridged frames | `30 s` (`1..=120`) | `RelayConfig::bridge_write_timeout`, `--write-timeout-secs` |
+| Relay control messages | `1 s` | `RelayConfig::write_timeout` |
+
+`into_concurrent()` applies the session limit through `PathWriter::set_write_timeout`, which a custom provider implements to honour it. A configuration surface validates its own value with `provider::session_write_timeout_from_ms`.
+
+The limit is per write, not counted from the last byte the path accepted: `PathWriter` reports no partial progress, and one timed write is one sealed record (or one bridged frame) of at most `65521 B`, so a write fails only when the path cannot free send buffer for it within the whole limit (Linux wakes a blocked writer once about a third of the buffer has drained).
+
+That sets a floor on the link rate. At the default `30 s` a transfer needs about `0.7 Mbit/s`: in measurements on Linux, a `250 kbit/s` link was cut after `30.0 s` while data was still flowing, and at `500 kbit/s` the longest write took `15.6 s`. A slower link needs a higher limit.
+
+A write that fails, times out, or is dropped part way leaves a broken frame on the stream and a spent nonce, so the write side ends: later sends fail with `closed` and no further record is sealed. The read side drains what the peer had already sent, for at most `1 s`, and then `next_event` reports the peer's own `CLOSE`, or else `Closed` with code `1011` and reason `write failed`. Nothing is sealed after `shutdown()` either, except the `CLOSE` a group pool sends for a link it drops. `shutdown()` also ends a blocked write at once; `send_close` waits at most `1 s` for one. A send to a peer that stopped reading without closing can therefore block for the whole session limit, and a `next_event` that has a frame to answer waits behind it.
+
+A tick checks the peer and the grant before it waits for the writer, so a revoked peer or an expired grant ends the session even while a write is blocked, and the blocked write is aborted after `1 s`, also when the caller drops the tick first. Only a rekey waits for the writer. A rekey that the tick itself writes can hold that call for the whole session limit.
+
+The route announcer writes to each due session on its own, one write per session at a time, and sends only the newest set after a slow one, so a stalled peer delays no other. It checks that the peer is still `Active` under the session's writer lock, right before it seals. Its events arrive in the order the writes end, not the order the sessions registered.
 
 ## Meeting host and client (`tendril_runtime::meeting`)
 

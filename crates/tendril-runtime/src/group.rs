@@ -272,6 +272,30 @@ enum LinkIo {
     V2(ConcurrentV2Session),
 }
 
+impl LinkIo {
+    #[cfg(test)]
+    fn write_limit(&self) -> Duration {
+        match self {
+            Self::V1(s) => s.write_limit(),
+            Self::V2(s) => s.write_limit(),
+        }
+    }
+
+    /// Splits `io` for pool use, with the pool's write limit instead of the session default.
+    fn new(io: AcceptedIo, write_limit: Duration) -> Self {
+        match io {
+            AcceptedIo::V1(mut d) => {
+                d.set_write_timeout_exact(write_limit);
+                Self::V1(d.into_concurrent())
+            }
+            AcceptedIo::V2(mut d) => {
+                d.set_write_timeout_exact(write_limit);
+                Self::V2(d.into_concurrent())
+            }
+        }
+    }
+}
+
 struct Link {
     id: u64,
     peer_id: String,
@@ -314,8 +338,8 @@ impl Link {
         tokio::spawn(async move {
             let _ = timeout(CLOSE_GRACE, async {
                 match &link.io {
-                    LinkIo::V1(s) => s.send_close(1000, "group member closed").await,
-                    LinkIo::V2(s) => s.send_close(1000, "group member closed").await,
+                    LinkIo::V1(s) => s.send_farewell(1000, "group member closed").await,
+                    LinkIo::V2(s) => s.send_farewell(1000, "group member closed").await,
                 }
             })
             .await;
@@ -4044,10 +4068,7 @@ impl Inner {
         )
         .await
         .map_err(|_| RuntimeError::Timeout("admin push dial budget exceeded"))??;
-        let io = match io {
-            AcceptedIo::V1(d) => LinkIo::V1(d.into_concurrent()),
-            AcceptedIo::V2(d) => LinkIo::V2(d.into_concurrent()),
-        };
+        let io = LinkIo::new(io, self.cfg.write_timeout);
         Ok((io, session_roster))
     }
 
@@ -4378,10 +4399,7 @@ impl Inner {
             peer_id,
             peer_static,
             initiator_id,
-            io: match io {
-                AcceptedIo::V1(d) => LinkIo::V1(d.into_concurrent()),
-                AcceptedIo::V2(d) => LinkIo::V2(d.into_concurrent()),
-            },
+            io: LinkIo::new(io, self.cfg.write_timeout),
             roster: Arc::new(Mutex::new(link_roster)),
             peer_groups,
             closed: AtomicBool::new(false),

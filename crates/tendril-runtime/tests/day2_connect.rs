@@ -460,6 +460,47 @@ async fn v2_legacy_relay_hints_are_never_dialed() {
     legacy_relay_hints_are_never_dialed(Wire::V2).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_write_limit_of_the_connect_options_applies() {
+    for wire in [Wire::V1, Wire::V2] {
+        let me = Arc::new(identity(0x53));
+        let (host, mut rx) = Host::new(0x63, wire, &me);
+        let mut roster = client_roster(&host);
+        set_operator(&mut roster, &host.id(), &[direct(host.serve().await)]);
+        let store = RosterAccess::memory(roster);
+        // Neither the 1 s of a driver nor the 30 s of a session.
+        let opts = opts().with_write_timeout(Duration::from_secs(3));
+        let mut client = connect(wire, &me, &host.id(), &store, opts)
+            .await
+            .expect("connect")
+            .session;
+        // Held open and never read.
+        let _host_session = rx.recv().await.expect("host session");
+
+        let chunk = vec![0x5A; 32 * 1024];
+        let (err, waited) = tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                let started = Instant::now();
+                let sent = match &mut client {
+                    Client::V1(s) => s.send_data(&chunk).await,
+                    Client::V2(s) => s.send_data(&chunk).await,
+                };
+                if let Err(err) = sent {
+                    break (err, started.elapsed());
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{wire:?}: the 3 s limit does not apply"));
+
+        assert!(matches!(err, RuntimeError::Timeout(_)), "{wire:?}: {err}");
+        assert!(
+            waited >= Duration::from_millis(2500),
+            "{wire:?}: {waited:?}"
+        );
+    }
+}
+
 async fn announced_routes_replace_stale_ones(wire: Wire) {
     let me = Arc::new(identity(0x52));
     let (host, mut rx) = Host::new(0x62, wire, &me);

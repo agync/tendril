@@ -1963,6 +1963,14 @@ async fn send_rekey_write_error_closes_v2_session_without_rekeyed_event() {
     .unwrap();
     fail_flag.store(true, std::sync::atomic::Ordering::SeqCst);
     assert!(drv1.send_rekey().await.is_err());
+    let write_failed = Some(SessionEvent::Closed {
+        code: 1011,
+        reason: "write failed".to_owned(),
+    });
+    assert_eq!(
+        drv1.next_event(now_unix, &mut cli_roster).await.unwrap(),
+        write_failed
+    );
     assert_eq!(
         drv1.next_event(now_unix, &mut cli_roster).await.unwrap(),
         None
@@ -1999,6 +2007,10 @@ async fn send_rekey_write_error_closes_v2_session_without_rekeyed_event() {
     fail_flag2.store(true, std::sync::atomic::Ordering::SeqCst);
     assert!(conc2.send_rekey().await.is_err());
     let cli_lock2 = Mutex::new(cli_roster2);
+    assert_eq!(
+        conc2.next_event_locked_now(&cli_lock2).await.unwrap(),
+        write_failed
+    );
     assert_eq!(conc2.next_event_locked_now(&cli_lock2).await.unwrap(), None);
     srv2.await.unwrap();
 }

@@ -422,6 +422,7 @@ async fn drain_rtc_outputs(
                         local_addr,
                         read_buf: Arc::clone(&session.read_buf),
                         cmd_tx: Some(cmd_tx),
+                        write_timeout: DEFAULT_WRITE_TIMEOUT,
                     };
                     match &mut session.role {
                         SessionRole::Passive => {
@@ -942,6 +943,7 @@ pub struct WebRtcStream {
     local_addr: SocketAddr,
     read_buf: Arc<SharedReadBuffer>,
     cmd_tx: Option<mpsc::Sender<MuxCmd>>,
+    write_timeout: Duration,
 }
 
 impl Drop for WebRtcStream {
@@ -957,6 +959,7 @@ impl Drop for WebRtcStream {
 async fn send_webrtc_chunk(
     cmd_tx: &mpsc::Sender<MuxCmd>,
     session_id: u64,
+    write_timeout: Duration,
     bytes: &[u8],
 ) -> Result<(), RuntimeError> {
     if bytes.len() > MAX_OUTER_FRAME_LEN {
@@ -974,7 +977,7 @@ async fn send_webrtc_chunk(
         })
         .await
         .map_err(|_| RuntimeError::Closed)?;
-    timeout(DEFAULT_WRITE_TIMEOUT, rx)
+    timeout(write_timeout, rx)
         .await
         .map_err(|_| RuntimeError::Timeout("webrtc write backpressure timed out"))?
         .map_err(|_| RuntimeError::Closed)?
@@ -1012,7 +1015,7 @@ impl WebRtcStream {
         let Some(ref cmd_tx) = self.cmd_tx else {
             return Err(RuntimeError::Closed);
         };
-        send_webrtc_chunk(cmd_tx, self.session_id, bytes).await
+        send_webrtc_chunk(cmd_tx, self.session_id, self.write_timeout, bytes).await
     }
 
     async fn close_write_half(&self) -> Result<(), RuntimeError> {
@@ -1049,12 +1052,17 @@ impl PathReader for WebRtcReadHalf {
 pub struct WebRtcWriteHalf {
     session_id: u64,
     cmd_tx: mpsc::Sender<MuxCmd>,
+    write_timeout: Duration,
 }
 
 #[async_trait]
 impl PathWriter for WebRtcWriteHalf {
     async fn send_chunk(&mut self, bytes: &[u8]) -> Result<(), RuntimeError> {
-        send_webrtc_chunk(&self.cmd_tx, self.session_id, bytes).await
+        send_webrtc_chunk(&self.cmd_tx, self.session_id, self.write_timeout, bytes).await
+    }
+
+    fn set_write_timeout(&mut self, limit: Duration) {
+        self.write_timeout = limit;
     }
 
     async fn close(&mut self) -> Result<(), RuntimeError> {
@@ -1097,6 +1105,10 @@ impl PathStream for WebRtcStream {
         self.close_write_half().await
     }
 
+    fn set_write_timeout(&mut self, limit: Duration) {
+        self.write_timeout = limit;
+    }
+
     fn into_split(mut self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>) {
         let cmd_tx = self
             .cmd_tx
@@ -1111,6 +1123,7 @@ impl PathStream for WebRtcStream {
             Box::new(WebRtcWriteHalf {
                 session_id: self.session_id,
                 cmd_tx,
+                write_timeout: self.write_timeout,
             }),
         )
     }

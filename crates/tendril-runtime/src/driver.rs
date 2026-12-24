@@ -4,7 +4,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -40,14 +41,17 @@ use tendril_core::session::{
 use tendril_core::wire::{Intent, PathUpgradeMsg, Preamble};
 use tendril_core::{MAX_FRAME_LEN, PREAMBLE_LEN};
 use tendril_core::{RefusalMode, RefusalReason};
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant as TokioInstant, timeout, timeout_at};
 
 use crate::announce::{RosterAccess, RouteSetLimiter, RouteSetSink, ingest_route_sets, unix_ms};
 use crate::error::{RelayOffline, RuntimeError};
 use crate::power::{IdleActivity, PowerProfile};
-use crate::provider::{MAX_OUTER_FRAME_LEN, PathDialer, PathReader, PathStream, PathWriter};
+use crate::provider::{
+    DEFAULT_SESSION_WRITE_TIMEOUT, DEFAULT_WRITE_TIMEOUT, MAX_OUTER_FRAME_LEN, PathDialer,
+    PathReader, PathStream, PathWriter, clamp_session_write_timeout,
+};
 use crate::providers::egress::{
     EgressKind, HintSource, HostResolver, LocalReachability, SkipReason, SkippedHint,
 };
@@ -77,6 +81,142 @@ pub(crate) async fn write_protocol_chunks(
         writer.send_chunk(chunk).await?;
     }
     Ok(())
+}
+
+/// Writes one sealed record within `limit`. `abort` ends a blocked write at once when the
+/// session is shut down.
+pub(crate) async fn write_record(
+    writer: &mut dyn PathWriter,
+    bytes: &[u8],
+    limit: Duration,
+    abort: Option<&watch::Sender<bool>>,
+) -> Result<(), RuntimeError> {
+    if abort.is_some_and(|tx| *tx.borrow()) {
+        return Err(RuntimeError::Closed);
+    }
+    writer.set_write_timeout(limit);
+    let aborted = async {
+        match abort {
+            Some(tx) => {
+                let _ = tx.subscribe().wait_for(|stop| *stop).await;
+            }
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        res = timeout(limit, write_protocol_chunks(writer, bytes)) => {
+            res.unwrap_or(Err(RuntimeError::Timeout("session write timed out")))
+        }
+        () = aborted => Err(RuntimeError::Closed),
+    }
+}
+
+/// Closes a session writer without waiting out its write limit.
+pub(crate) async fn close_writer(writer: &mut dyn PathWriter) {
+    let _ = timeout(DEFAULT_WRITE_TIMEOUT, writer.close()).await;
+}
+
+/// Takes the writer lock to end a session. A write that holds it past one short limit is
+/// aborted through `abort`.
+pub(crate) async fn lock_writer_to_close<'a>(
+    writer: &'a AsyncMutex<Box<dyn PathWriter>>,
+    abort: impl FnOnce(),
+) -> tokio::sync::MutexGuard<'a, Box<dyn PathWriter>> {
+    if let Ok(guard) = timeout(DEFAULT_WRITE_TIMEOUT, writer.lock()).await {
+        return guard;
+    }
+    abort();
+    writer.lock().await
+}
+
+/// Shuts a session down when dropped while armed, so that a caller who drops its future cannot
+/// leave a blocked write to an unauthorized peer running.
+pub(crate) struct ShutdownOnDrop<'a> {
+    pub(crate) shutdown: &'a watch::Sender<bool>,
+    pub(crate) notify: &'a tokio::sync::Notify,
+    pub(crate) armed: bool,
+}
+
+impl Drop for ShutdownOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.shutdown.send_replace(true);
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+/// Resolves at `deadline`; never without one.
+pub(crate) async fn sleep_until_some(deadline: Option<TokioInstant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Checks the peer and the grant without sealing anything, so it needs no writer: at time 0 no
+/// rekey is due, as core keeps the rekey age above zero.
+fn check_authority(
+    machine: &mut SessionMachine,
+    now_unix: u64,
+    now_ms: u64,
+    roster: &Roster,
+) -> Result<(), CoreError> {
+    let actions = machine.tick(now_unix, 0, roster)?;
+    debug_assert!(actions.is_empty());
+    machine.check_bundle_timeout(now_ms)
+}
+
+pub(crate) fn write_failed_event() -> SessionEvent {
+    SessionEvent::Closed {
+        code: SessionCloseCode::INTERNAL_ERROR,
+        reason: "write failed".to_owned(),
+    }
+}
+
+/// Ends the read side of a session that lost a write, once the reader has seen what the peer
+/// had sent: queues the `write failed` close unless the peer's own CLOSE already closed it.
+fn finish_lost_write(machine: &mut SessionMachine, events: &mut VecDeque<SessionEvent>) {
+    if machine.is_established() {
+        machine.mark_closed();
+        events.push_back(write_failed_event());
+    }
+}
+
+pub(crate) fn limit_ms(limit: Duration) -> u64 {
+    u64::try_from(limit.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Ends the write side of a [`SessionDriver`] whose write failed or whose future was dropped
+/// mid-write. The frame stream or the nonce sequence is broken, so nothing more may be written.
+struct LostWrite<'a> {
+    failed: &'a mut bool,
+    armed: bool,
+}
+
+impl Drop for LostWrite<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            *self.failed = true;
+        }
+    }
+}
+
+/// [`LostWrite`] for a [`ConcurrentSession`]; also wakes parked event readers.
+struct LostConcurrentWrite<'a> {
+    session: &'a ConcurrentSession,
+    armed: bool,
+}
+
+impl Drop for LostConcurrentWrite<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.session.write_failed.store(true, Ordering::Release);
+        self.session.event_notify.notify_waiters();
+    }
 }
 
 fn push_non_write_action(
@@ -1402,9 +1542,19 @@ pub struct SessionDriver {
     refusal: Option<RefusalState>,
     /// A refusal the responder machine sent, held until the accept path ends the connection.
     refused: Option<(String, u16)>,
+    /// Set by [`Self::set_write_timeout`]; `None` keeps the provider's own write limit.
+    write_timeout: Option<Duration>,
+    write_failed: bool,
+    /// Until when a poll still reads after a lost write.
+    drain_until: Option<TokioInstant>,
     #[cfg(feature = "webrtc")]
     webrtc_upgrade_handle: Option<WebRtcUpgradeHandle>,
 }
+
+type Reload = fn(&mut Roster) -> Result<bool, RuntimeError>;
+
+/// A poll without [`SessionDriver::next_event_with_refresh`]'s roster reload.
+const NO_REFRESH: Option<(Duration, Reload)> = None;
 
 enum RosterRef<'a> {
     Direct(&'a mut Roster),
@@ -1707,6 +1857,9 @@ impl SessionDriver {
             initiator: true,
             refusal: None,
             refused: None,
+            write_timeout: None,
+            write_failed: false,
+            drain_until: None,
             #[cfg(feature = "webrtc")]
             webrtc_upgrade_handle: None,
         };
@@ -1927,6 +2080,9 @@ impl SessionDriver {
             initiator: false,
             refusal,
             refused: None,
+            write_timeout: None,
+            write_failed: false,
+            drain_until: None,
             #[cfg(feature = "webrtc")]
             webrtc_upgrade_handle: None,
         };
@@ -1968,6 +2124,7 @@ impl SessionDriver {
 
     /// Sends encrypted `0x01 DATA`.
     pub async fn send_data(&mut self, payload: &[u8]) -> Result<(), RuntimeError> {
+        self.check_write_side()?;
         let now_ms = self.elapsed_ms();
         let actions = self
             .machine
@@ -1980,6 +2137,7 @@ impl SessionDriver {
 
     /// Sends encrypted `0x02 GRANT`.
     pub async fn send_grant(&mut self, grant: &Grant) -> Result<(), RuntimeError> {
+        self.check_write_side()?;
         let now_ms = self.elapsed_ms();
         let actions = self
             .machine
@@ -1992,6 +2150,7 @@ impl SessionDriver {
 
     /// Sends encrypted `0x03 REVOCATION`.
     pub async fn send_revocation(&mut self, crl: &RevocationList) -> Result<(), RuntimeError> {
+        self.check_write_side()?;
         let now_ms = self.elapsed_ms();
         let actions = self
             .machine
@@ -2007,6 +2166,7 @@ impl SessionDriver {
         &mut self,
         manifest: &GroupManifest,
     ) -> Result<(), RuntimeError> {
+        self.check_write_side()?;
         let now_ms = self.elapsed_ms();
         let actions = self
             .machine
@@ -2023,6 +2183,7 @@ impl SessionDriver {
         secrets: &V2GroupSecrets,
         group_id: &str,
     ) -> Result<(), RuntimeError> {
+        self.check_write_side()?;
         let frame = secrets.to_rendezvous_frame(group_id)?;
         let now_ms = self.elapsed_ms();
         let actions = self
@@ -2076,6 +2237,7 @@ impl SessionDriver {
         payload: &[u8],
         authority: impl FnOnce() -> Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
+        self.check_write_side()?;
         authority()?;
         let now_ms = self.elapsed_ms();
         let actions = self
@@ -2093,6 +2255,7 @@ impl SessionDriver {
         frame: &GroupEdgeBootstrapFrame,
         authority: impl FnOnce() -> Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
+        self.check_write_side()?;
         authority()?;
         let now_ms = self.elapsed_ms();
         let actions = self
@@ -2116,6 +2279,7 @@ impl SessionDriver {
 
     /// Sends encrypted `0x04 REKEY`.
     pub async fn send_rekey(&mut self) -> Result<(), RuntimeError> {
+        self.check_write_side()?;
         let now_ms = self.elapsed_ms();
         let actions = self
             .machine
@@ -2126,6 +2290,7 @@ impl SessionDriver {
 
     /// Sends encrypted `0x05 PING`.
     pub async fn send_ping(&mut self, cookie: u64) -> Result<(), RuntimeError> {
+        self.check_write_side()?;
         let now_ms = self.elapsed_ms();
         let actions = self
             .machine
@@ -2136,22 +2301,34 @@ impl SessionDriver {
 
     /// Sends encrypted `0x07 CLOSE` and closes the underlying transport stream.
     pub async fn send_close(&mut self, code: u16, reason: &str) -> Result<(), RuntimeError> {
+        if self.write_failed {
+            return Err(RuntimeError::Closed);
+        }
         let actions = self
             .machine
             .send_close(code, reason)
             .map_err(|err| self.core_error(err))?;
+        if self.write_timeout.is_some() {
+            self.set_write_timeout_exact(DEFAULT_WRITE_TIMEOUT);
+        }
         self.apply_actions(actions).await?;
-        let _ = self.stream.close().await;
+        let _ = timeout(DEFAULT_WRITE_TIMEOUT, self.stream.close()).await;
         Ok(())
     }
 
     /// Advances rekey/grant expiration checks against `roster`.
     pub async fn tick(&mut self, now_unix: u64, roster: &Roster) -> Result<(), RuntimeError> {
-        let now_ms = self.elapsed_ms();
+        // No rekey is due at time 0, so after a lost write the tick only checks and seals
+        // nothing.
+        let now_ms = if self.write_failed {
+            0
+        } else {
+            self.elapsed_ms()
+        };
         match self.machine.tick(now_unix, now_ms, roster) {
             Ok(actions) => self.apply_actions(actions).await,
             Err(err) => {
-                let _ = self.stream.close().await;
+                let _ = timeout(DEFAULT_WRITE_TIMEOUT, self.stream.close()).await;
                 Err(err.into())
             }
         }
@@ -2211,6 +2388,7 @@ impl SessionDriver {
 
     /// Sends encrypted `0x0D PATH_UPGRADE` signaling after enforcing role, cap, and `upgrade_id` rules.
     pub async fn send_path_upgrade(&mut self, msg: &PathUpgradeMsg) -> Result<(), RuntimeError> {
+        self.check_write_side()?;
         let now_ms = self.elapsed_ms();
         let actions = self
             .machine
@@ -2280,11 +2458,17 @@ impl SessionDriver {
         let peer_upgrade_caps = self.machine.peer_upgrade_caps().to_vec();
         let (reader, writer) = self.stream.into_split();
         let (shutdown_tx, _) = tokio::sync::watch::channel(is_closed);
+        let write_limit = self.write_timeout.unwrap_or(DEFAULT_SESSION_WRITE_TIMEOUT);
         ConcurrentSession {
             machine: Mutex::new(self.machine),
+            write_limit_ms: AtomicU64::new(limit_ms(write_limit)),
+            write_failed: AtomicBool::new(self.write_failed),
+            unauthorized: OnceLock::new(),
             reader: tokio::sync::Mutex::new(SessionReadHalf {
                 reader,
                 recv_buf: self.recv_buf,
+                unfed: 0,
+                drain_until: self.drain_until,
             }),
             writer: tokio::sync::Mutex::new(writer),
             pending_events: Mutex::new(self.pending_events),
@@ -2310,9 +2494,11 @@ impl SessionDriver {
         roster: &mut Roster,
     ) -> Result<Option<SessionEvent>, RuntimeError> {
         let call_start = Instant::now();
-        self.next_event_with_roster(RosterRef::Direct(roster), move || {
-            now_unix.saturating_add(call_start.elapsed().as_secs())
-        })
+        self.next_event_with_roster(
+            RosterRef::Direct(roster),
+            move || now_unix.saturating_add(call_start.elapsed().as_secs()),
+            NO_REFRESH,
+        )
         .await
     }
 
@@ -2321,7 +2507,7 @@ impl SessionDriver {
         &mut self,
         roster: &mut Roster,
     ) -> Result<Option<SessionEvent>, RuntimeError> {
-        self.next_event_with_roster(RosterRef::Direct(roster), current_unix_secs)
+        self.next_event_with_roster(RosterRef::Direct(roster), current_unix_secs, NO_REFRESH)
             .await
     }
 
@@ -2333,9 +2519,11 @@ impl SessionDriver {
         roster: &Mutex<Roster>,
     ) -> Result<Option<SessionEvent>, RuntimeError> {
         let call_start = Instant::now();
-        self.next_event_with_roster(RosterRef::Locked(roster), move || {
-            now_unix.saturating_add(call_start.elapsed().as_secs())
-        })
+        self.next_event_with_roster(
+            RosterRef::Locked(roster),
+            move || now_unix.saturating_add(call_start.elapsed().as_secs()),
+            NO_REFRESH,
+        )
         .await
     }
 
@@ -2345,7 +2533,7 @@ impl SessionDriver {
         &mut self,
         roster: &Mutex<Roster>,
     ) -> Result<Option<SessionEvent>, RuntimeError> {
-        self.next_event_with_roster(RosterRef::Locked(roster), current_unix_secs)
+        self.next_event_with_roster(RosterRef::Locked(roster), current_unix_secs, NO_REFRESH)
             .await
     }
 
@@ -2360,62 +2548,48 @@ impl SessionDriver {
     where
         F: FnMut(&mut Roster) -> Result<bool, RuntimeError>,
     {
-        loop {
-            if !self.pending_events.is_empty() {
-                let now_unix = current_unix_secs();
-                if refresh_roster(roster)? {
-                    self.tick(now_unix, roster).await?;
-                }
-                if let Some(ev) = self.pending_events.pop_front() {
-                    #[cfg(feature = "webrtc")]
-                    if let SessionEvent::PathUpgrade(PathUpgradeMsg::Offer {
-                        upgrade_id,
-                        ref protocol,
-                        ref sdp,
-                    }) = ev
-                    {
-                        self.maybe_auto_respond_offer(upgrade_id, protocol, sdp)
-                            .await;
-                    }
-                    return Ok(Some(ev));
-                }
-            }
-            if self.machine.is_closed() {
-                return Ok(None);
-            }
-            let recv_res = timeout(poll_interval, self.stream.recv_chunk(&mut self.recv_buf)).await;
-            let now_unix = current_unix_secs();
-            let now_ms = self.elapsed_ms();
-            match recv_res {
-                Ok(Ok(0)) => return Ok(None),
-                Ok(Err(err)) => return Err(err),
-                Ok(Ok(n)) => {
-                    if refresh_roster(roster)? {
-                        self.tick(now_unix, roster).await?;
-                    }
-                    let chunk = self.recv_buf[..n].to_vec();
-                    let mut roster_ref = RosterRef::Direct(roster);
-                    let actions = self
-                        .feed_with_roster(&chunk, now_unix, now_ms, &mut roster_ref)
-                        .await?;
-                    let applied = self.apply_actions(actions).await;
-                    self.drain_route_sets().await;
-                    applied?;
-                }
-                Err(_) => {
-                    let _ = refresh_roster(roster)?;
-                    self.tick(now_unix, roster).await?;
-                }
-            }
-        }
+        self.next_event_with_roster(
+            RosterRef::Direct(roster),
+            current_unix_secs,
+            Some((poll_interval, &mut refresh_roster)),
+        )
+        .await
     }
 
-    async fn next_event_with_roster(
+    /// Runs a polling caller's refresh, then a tick when it reports a change or on a quiet poll.
+    async fn refresh_then_tick<F>(
+        &mut self,
+        refresh: &mut Option<(Duration, F)>,
+        roster: &mut RosterRef<'_>,
+        quiet: bool,
+    ) -> Result<(), RuntimeError>
+    where
+        F: FnMut(&mut Roster) -> Result<bool, RuntimeError>,
+    {
+        let (Some((_, load)), RosterRef::Direct(roster)) = (refresh, roster) else {
+            return Ok(());
+        };
+        if load(roster)? || quiet {
+            self.tick(current_unix_secs(), roster).await?;
+        }
+        Ok(())
+    }
+
+    /// `refresh` is the poll interval and roster reload of [`Self::next_event_with_refresh`].
+    async fn next_event_with_roster<F>(
         &mut self,
         mut roster: RosterRef<'_>,
         mut now_fn: impl FnMut() -> u64,
-    ) -> Result<Option<SessionEvent>, RuntimeError> {
+        mut refresh: Option<(Duration, F)>,
+    ) -> Result<Option<SessionEvent>, RuntimeError>
+    where
+        F: FnMut(&mut Roster) -> Result<bool, RuntimeError>,
+    {
         loop {
+            if !self.pending_events.is_empty() {
+                self.refresh_then_tick(&mut refresh, &mut roster, false)
+                    .await?;
+            }
             if let Some(ev) = self.pending_events.pop_front() {
                 if is_application_event(&ev) {
                     self.activity.touch();
@@ -2435,9 +2609,21 @@ impl SessionDriver {
             if self.machine.is_closed() {
                 return Ok(None);
             }
-            let idle_dl = self.activity.deadline();
+            if self.write_failed && self.drain_until.is_none() {
+                self.drain_until = Some(TokioInstant::now() + DEFAULT_WRITE_TIMEOUT);
+            }
+            let drain = self.drain_until;
+            let poll = refresh
+                .as_ref()
+                .map(|(interval, _)| TokioInstant::now() + *interval);
+            // A polling caller gets no application-data idle timeout.
+            let idle_dl = self.activity.deadline().filter(|_| refresh.is_none());
             let n = tokio::select! {
                 biased;
+                () = sleep_until_some(drain) => {
+                    finish_lost_write(&mut self.machine, &mut self.pending_events);
+                    continue;
+                }
                 () = async {
                     match idle_dl {
                         Some(dl) => tokio::time::sleep_until(dl).await,
@@ -2450,17 +2636,33 @@ impl SessionDriver {
                     }
                     continue;
                 }
-                res = self.stream.recv_chunk(&mut self.recv_buf) => res?,
+                res = self.stream.recv_chunk(&mut self.recv_buf) => match res {
+                    Ok(0) | Err(_) if self.write_failed => {
+                        finish_lost_write(&mut self.machine, &mut self.pending_events);
+                        continue;
+                    }
+                    res => res?,
+                },
+                () = sleep_until_some(poll) => {
+                    self.refresh_then_tick(&mut refresh, &mut roster, true)
+                        .await?;
+                    continue;
+                }
             };
             if n == 0 {
                 return Ok(None);
             }
+            self.refresh_then_tick(&mut refresh, &mut roster, false)
+                .await?;
             let now_unix = now_fn();
             let now_ms = self.elapsed_ms();
             let chunk = self.recv_buf[..n].to_vec();
-            let actions = self
+            let mut actions = self
                 .feed_with_roster(&chunk, now_unix, now_ms, &mut roster)
                 .await?;
+            if self.write_failed {
+                actions.retain(|action| !matches!(action, SessionAction::WriteBytes(_)));
+            }
             let applied = self.apply_actions(actions).await;
             self.drain_route_sets().await;
             applied?;
@@ -2568,11 +2770,60 @@ impl SessionDriver {
     /// [`RuntimeError::InitiatorClosed`] so a refusal close is classifiable
     /// ([`RuntimeError::refusal`]); a responder keeps the plain error.
     fn core_error(&self, err: CoreError) -> RuntimeError {
-        if self.initiator {
+        if self.write_failed {
+            RuntimeError::Closed
+        } else if self.initiator {
             RuntimeError::from_initiator_core(err)
         } else {
             RuntimeError::Core(err)
         }
+    }
+
+    /// Sets the limit of one write from now on, clamped to 1..=120 s, and carries it into
+    /// [`Self::into_concurrent`]. Without it this driver keeps the provider's own limit and the
+    /// concurrent session gets [`DEFAULT_SESSION_WRITE_TIMEOUT`].
+    pub fn set_write_timeout(&mut self, limit: Duration) {
+        self.set_write_timeout_exact(clamp_session_write_timeout(limit));
+    }
+
+    /// [`Self::set_write_timeout`] without the bounds, for a group pool's own limit.
+    pub(crate) fn set_write_timeout_exact(&mut self, limit: Duration) {
+        self.write_timeout = Some(limit);
+        self.stream.set_write_timeout(limit);
+    }
+
+    /// Nothing may be sealed after a lost write.
+    const fn check_write_side(&self) -> Result<(), RuntimeError> {
+        if self.write_failed {
+            return Err(RuntimeError::Closed);
+        }
+        Ok(())
+    }
+
+    /// The limit of one write: the one set, else 1 s, whatever the provider does with it.
+    fn write_limit(&self) -> Duration {
+        self.write_timeout.unwrap_or(DEFAULT_WRITE_TIMEOUT)
+    }
+
+    /// Writes one sealed record; a failure or a dropped future ends the write side.
+    async fn write_sealed(&mut self, bytes: &[u8]) -> Result<(), RuntimeError> {
+        if self.write_failed {
+            return Err(RuntimeError::Closed);
+        }
+        let limit = self.write_limit();
+        let mut lost = LostWrite {
+            failed: &mut self.write_failed,
+            armed: true,
+        };
+        let res = timeout(limit, write_protocol_bytes(self.stream.as_mut(), bytes))
+            .await
+            .unwrap_or(Err(RuntimeError::Timeout("session write timed out")));
+        lost.armed = res.is_err();
+        drop(lost);
+        if res.is_err() {
+            let _ = timeout(DEFAULT_WRITE_TIMEOUT, self.stream.close()).await;
+        }
+        res
     }
 
     /// When `actions` carry a refusal, writes its frame and returns the refused peer and code.
@@ -2591,6 +2842,8 @@ impl SessionDriver {
         }) else {
             return Ok(None);
         };
+        let bound = TokioInstant::now() + self.write_limit();
+        let deadline = deadline.map_or(bound, |dl| dl.min(bound));
         let write = async {
             for action in actions {
                 if let SessionAction::WriteBytes(bytes) = action {
@@ -2600,11 +2853,7 @@ impl SessionDriver {
             Ok::<(), RuntimeError>(())
         };
         // The half-open slot is still held: a stalled peer must not outlive the handshake bound.
-        let written = match deadline {
-            Some(dl) => timeout_at(dl, write).await.ok(),
-            None => Some(write.await),
-        };
-        match written {
+        match timeout_at(deadline, write).await.ok() {
             Some(res) => res?,
             None => {
                 let _ = self.stream.close().await;
@@ -2620,7 +2869,7 @@ impl SessionDriver {
         let mut should_close = false;
         for action in actions {
             if let SessionAction::WriteBytes(bytes) = action {
-                write_protocol_bytes(self.stream.as_mut(), &bytes).await?;
+                self.write_sealed(&bytes).await?;
             } else {
                 let (_, close_transport) = push_non_write_action(&mut self.pending_events, action);
                 if close_transport {
@@ -2629,7 +2878,7 @@ impl SessionDriver {
             }
         }
         if should_close {
-            let _ = self.stream.close().await;
+            let _ = timeout(DEFAULT_WRITE_TIMEOUT, self.stream.close()).await;
         }
         Ok(())
     }
@@ -2665,6 +2914,7 @@ impl SessionDriver {
 
     /// Sends one `0x0C ROUTE_SET` payload (responder, to a client that sent `route_seq`).
     pub async fn send_route_set(&mut self, payload: &[u8]) -> Result<(), RuntimeError> {
+        self.check_write_side()?;
         let now_ms = self.elapsed_ms();
         let actions = self
             .machine
@@ -2677,6 +2927,11 @@ impl SessionDriver {
 struct SessionReadHalf {
     reader: Box<dyn PathReader>,
     recv_buf: Vec<u8>,
+    /// Bytes of `recv_buf` received but not yet fed, kept when a poll is cancelled while it
+    /// waits for the writer lock.
+    unfed: usize,
+    /// Until when a poll still reads after a lost write.
+    drain_until: Option<TokioInstant>,
 }
 
 /// Full-duplex concurrent driver for one established [`SessionMachine`].
@@ -2692,6 +2947,10 @@ pub struct ConcurrentSession {
     pending_events: Mutex<VecDeque<SessionEvent>>,
     event_notify: tokio::sync::Notify,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
+    write_limit_ms: AtomicU64,
+    write_failed: AtomicBool,
+    /// The failed peer or grant check of a tick.
+    unauthorized: OnceLock<CoreError>,
     started_at: Instant,
     provider_id: ProviderId,
     _half_open: Option<HalfOpenGuard>,
@@ -2705,9 +2964,26 @@ pub struct ConcurrentSession {
 }
 
 impl ConcurrentSession {
-    /// Signals any parked `next_event_*` callers to exit immediately with `Ok(None)`.
+    /// Sets the limit of one write from now on, clamped to 1..=120 s (default 30 s).
+    pub fn set_write_timeout(&self, limit: Duration) {
+        self.set_write_timeout_exact(clamp_session_write_timeout(limit));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_limit(&self) -> Duration {
+        Duration::from_millis(self.write_limit_ms.load(Ordering::Acquire))
+    }
+
+    /// [`Self::set_write_timeout`] without the bounds, for a group pool's own limit.
+    pub(crate) fn set_write_timeout_exact(&self, limit: Duration) {
+        self.write_limit_ms
+            .store(limit_ms(limit), Ordering::Release);
+    }
+
+    /// Signals any parked `next_event_*` callers to exit immediately with `Ok(None)` and aborts
+    /// a blocked write, which closes the session.
     pub fn shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
+        self.shutdown_tx.send_replace(true);
         self.event_notify.notify_waiters();
     }
 
@@ -2991,15 +3267,13 @@ impl ConcurrentSession {
 
     /// Checks for expired incomplete `0x0E GROUP_BUNDLE` reassembly state.
     pub async fn tick_group_v2(&self) -> Result<(), RuntimeError> {
-        let mut writer = self.writer.lock().await;
         let res = {
             let now_ms = self.elapsed_ms();
             let mut machine = self.machine.lock().expect("session machine mutex poisoned");
             machine.check_bundle_timeout(now_ms)
         };
         if let Err(err) = res {
-            let _ = writer.close().await;
-            self.event_notify.notify_waiters();
+            self.end_transport().await;
             return Err(err.into());
         }
         Ok(())
@@ -3019,7 +3293,28 @@ impl ConcurrentSession {
 
     /// Sends encrypted `0x07 CLOSE` and shuts down the transport writer.
     pub async fn send_close(&self, code: u16, reason: &str) -> Result<(), RuntimeError> {
-        let mut writer = self.writer.lock().await;
+        self.close_with(code, reason, true).await
+    }
+
+    /// [`Self::send_close`] for a group pool, which shuts a link down to stop its readers and
+    /// then still tells the peer.
+    pub(crate) async fn send_farewell(&self, code: u16, reason: &str) -> Result<(), RuntimeError> {
+        self.close_with(code, reason, false).await
+    }
+
+    async fn close_with(
+        &self,
+        code: u16,
+        reason: &str,
+        refuse_after_shutdown: bool,
+    ) -> Result<(), RuntimeError> {
+        let mut writer = lock_writer_to_close(&self.writer, || self.shutdown()).await;
+        let shut = refuse_after_shutdown && *self.shutdown_tx.borrow();
+        if shut || self.write_failed.load(Ordering::Acquire) {
+            close_writer(writer.as_mut()).await;
+            self.event_notify.notify_waiters();
+            return Err(RuntimeError::Closed);
+        }
         let close_res = {
             let mut machine = self.machine.lock().expect("session machine mutex poisoned");
             (machine.send_close(code, reason), machine.is_closed())
@@ -3028,30 +3323,51 @@ impl ConcurrentSession {
             (Ok(actions), _) => actions,
             (Err(err), closed) => {
                 if closed {
-                    let _ = writer.close().await;
+                    close_writer(writer.as_mut()).await;
                     self.event_notify.notify_waiters();
                 }
                 return Err(self.core_error(err));
             }
         };
-        let res = self.dispatch_actions_locked(&mut writer, actions).await;
-        let _ = writer.close().await;
+        let res = self
+            .dispatch_actions_locked(&mut writer, actions, true)
+            .await;
+        close_writer(writer.as_mut()).await;
         self.event_notify.notify_waiters();
         res
     }
 
     /// Advances timer and grant checks against `roster`.
     pub async fn tick(&self, now_unix: u64, roster: &Roster) -> Result<(), RuntimeError> {
-        let mut writer = self.writer.lock().await;
+        let checked = {
+            let now_ms = self.elapsed_ms();
+            let mut machine = self.machine.lock().expect("session machine mutex poisoned");
+            check_authority(&mut machine, now_unix, now_ms, roster)
+        };
+        if let Err(err) = checked {
+            let _ = self.unauthorized.set(err.clone());
+            self.end_transport().await;
+            return Err(err.into());
+        }
+        // Only a rekey needs the writer. A writer that stays busy skips it until the next tick.
+        let Ok(mut writer) = timeout(DEFAULT_WRITE_TIMEOUT, self.writer.lock()).await else {
+            return self.abort_if_closed();
+        };
+        if self.check_writable().is_err() {
+            return Ok(());
+        }
         let tick_res = {
             let now_ms = self.elapsed_ms();
             let mut machine = self.machine.lock().expect("session machine mutex poisoned");
             machine.tick(now_unix, now_ms, roster)
         };
         match tick_res {
-            Ok(actions) => self.dispatch_actions_locked(&mut writer, actions).await,
+            Ok(actions) => {
+                self.dispatch_actions_locked(&mut writer, actions, false)
+                    .await
+            }
             Err(err) => {
-                let _ = writer.close().await;
+                close_writer(writer.as_mut()).await;
                 self.event_notify.notify_waiters();
                 Err(err.into())
             }
@@ -3059,13 +3375,31 @@ impl ConcurrentSession {
     }
 
     /// Advances timer and grant checks against a shared roster lock while preserving
-    /// `writer -> machine -> roster` lock order.
+    /// `writer -> machine -> roster` lock order. A revoked peer or an expired grant closes the
+    /// session even while a write is blocked.
     pub async fn tick_locked(
         &self,
         now_unix: u64,
         roster: &Mutex<Roster>,
     ) -> Result<(), RuntimeError> {
-        let mut writer = self.writer.lock().await;
+        let checked = {
+            let now_ms = self.elapsed_ms();
+            let mut machine = self.machine.lock().expect("session machine mutex poisoned");
+            let roster_guard = roster.lock().expect("roster mutex poisoned");
+            check_authority(&mut machine, now_unix, now_ms, &roster_guard)
+        };
+        if let Err(err) = checked {
+            let _ = self.unauthorized.set(err.clone());
+            self.end_transport().await;
+            return Err(err.into());
+        }
+        // Only a rekey needs the writer. A writer that stays busy skips it until the next tick.
+        let Ok(mut writer) = timeout(DEFAULT_WRITE_TIMEOUT, self.writer.lock()).await else {
+            return self.abort_if_closed();
+        };
+        if self.check_writable().is_err() {
+            return Ok(());
+        }
         let tick_res = {
             let now_ms = self.elapsed_ms();
             let mut machine = self.machine.lock().expect("session machine mutex poisoned");
@@ -3073,13 +3407,56 @@ impl ConcurrentSession {
             machine.tick(now_unix, now_ms, &roster_guard)
         };
         match tick_res {
-            Ok(actions) => self.dispatch_actions_locked(&mut writer, actions).await,
+            Ok(actions) => {
+                self.dispatch_actions_locked(&mut writer, actions, false)
+                    .await
+            }
             Err(err) => {
-                let _ = writer.close().await;
+                close_writer(writer.as_mut()).await;
                 self.event_notify.notify_waiters();
                 Err(err.into())
             }
         }
+    }
+
+    /// Ends the transport of a session that failed a check. A write that keeps the writer past
+    /// one short limit is aborted, also when the caller drops this future.
+    async fn end_transport(&self) {
+        let mut abort = ShutdownOnDrop {
+            shutdown: &self.shutdown_tx,
+            notify: &self.event_notify,
+            armed: true,
+        };
+        self.event_notify.notify_waiters();
+        let mut writer = lock_writer_to_close(&self.writer, || self.shutdown()).await;
+        close_writer(writer.as_mut()).await;
+        abort.armed = false;
+        self.event_notify.notify_waiters();
+    }
+
+    /// Aborts the write that keeps a closed session's writer busy.
+    fn abort_if_closed(&self) -> Result<(), RuntimeError> {
+        let closed = self
+            .machine
+            .lock()
+            .expect("session machine mutex poisoned")
+            .is_closed();
+        if !closed {
+            return Ok(());
+        }
+        self.shutdown();
+        Err(self
+            .unauthorized
+            .get()
+            .map_or(RuntimeError::Closed, |err| err.clone().into()))
+    }
+
+    /// Nothing may be sealed after a lost write or `shutdown`. Call it under the writer lock.
+    fn check_writable(&self) -> Result<(), RuntimeError> {
+        if self.write_failed.load(Ordering::Acquire) || *self.shutdown_tx.borrow() {
+            return Err(RuntimeError::Closed);
+        }
+        Ok(())
     }
 
     /// Waits for the next semantic event using fresh wall-clock `now_unix` on frame arrival,
@@ -3133,26 +3510,44 @@ impl ConcurrentSession {
             }
 
             let read_half_ref = &mut *read_half;
+            if self.write_failed.load(Ordering::Acquire) && read_half_ref.drain_until.is_none() {
+                read_half_ref.drain_until = Some(TokioInstant::now() + DEFAULT_WRITE_TIMEOUT);
+            }
+            let drain = read_half_ref.drain_until;
             let idle_dl = self.activity.deadline();
-            let n = tokio::select! {
-                biased;
-                _ = shutdown_rx.changed() => {
-                    return Ok(None);
-                }
-                _ = &mut notified => continue,
-                () = async {
-                    match idle_dl {
-                        Some(dl) => tokio::time::sleep_until(dl).await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    if self.activity.deadline().is_some_and(|dl| TokioInstant::now() >= dl) {
-                        let _ = self.send_close(1000, "idle_timeout").await;
+            let n = if read_half_ref.unfed > 0 {
+                read_half_ref.unfed
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => {
                         return Ok(None);
                     }
-                    continue;
+                    _ = &mut notified => continue,
+                    () = sleep_until_some(drain) => {
+                        self.finish_lost_write();
+                        continue;
+                    }
+                    () = async {
+                        match idle_dl {
+                            Some(dl) => tokio::time::sleep_until(dl).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if self.activity.deadline().is_some_and(|dl| TokioInstant::now() >= dl) {
+                            let _ = self.send_close(1000, "idle_timeout").await;
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                    res = read_half_ref.reader.recv_chunk(&mut read_half_ref.recv_buf) => match res {
+                        Ok(0) | Err(_) if self.write_failed.load(Ordering::Acquire) => {
+                            self.finish_lost_write();
+                            continue;
+                        }
+                        res => res?,
+                    },
                 }
-                res = read_half_ref.reader.recv_chunk(&mut read_half_ref.recv_buf) => res?,
             };
             if n == 0 {
                 return Ok(None);
@@ -3160,7 +3555,9 @@ impl ConcurrentSession {
 
             let now_unix = now_fn();
             let now_ms = self.elapsed_ms();
+            read_half_ref.unfed = n;
             let mut writer = self.writer.lock().await;
+            read_half_ref.unfed = 0;
             let (feed_res, route_sets, crls) = {
                 let mut machine = self.machine.lock().expect("session machine mutex poisoned");
                 let mut roster_guard = roster.lock().expect("roster mutex poisoned");
@@ -3177,13 +3574,18 @@ impl ConcurrentSession {
             self.route_ingest.note_crls(crls);
             match feed_res {
                 Ok(actions) => {
-                    let dispatched = self.dispatch_actions_locked(&mut writer, actions).await;
+                    let dispatched = self
+                        .dispatch_actions_locked(&mut writer, actions, false)
+                        .await;
                     drop(writer);
                     self.route_ingest.run(route_sets).await;
+                    if dispatched.is_err() && *shutdown_rx.borrow() {
+                        return Ok(None);
+                    }
                     dispatched?;
                 }
                 Err(err) => {
-                    let _ = writer.close().await;
+                    close_writer(writer.as_mut()).await;
                     drop(writer);
                     self.event_notify.notify_waiters();
                     self.route_ingest.run(Vec::new()).await;
@@ -3193,9 +3595,23 @@ impl ConcurrentSession {
         }
     }
 
+    fn finish_lost_write(&self) {
+        {
+            let mut machine = self.machine.lock().expect("session machine mutex poisoned");
+            let mut events = self
+                .pending_events
+                .lock()
+                .expect("pending_events mutex poisoned");
+            finish_lost_write(&mut machine, &mut events);
+        }
+        self.event_notify.notify_waiters();
+    }
+
     /// See [`SessionDriver::core_error`].
     fn core_error(&self, err: CoreError) -> RuntimeError {
-        if self.initiator {
+        if self.write_failed.load(Ordering::Acquire) {
+            RuntimeError::Closed
+        } else if self.initiator {
             RuntimeError::from_initiator_core(err)
         } else {
             RuntimeError::Core(err)
@@ -3215,25 +3631,49 @@ impl ConcurrentSession {
         F: FnOnce(&mut SessionMachine, u64) -> Result<Vec<SessionAction>, CoreError>,
     {
         let mut writer = self.writer.lock().await;
+        self.check_writable()?;
         authority()?;
         let actions = {
             let now_ms = self.elapsed_ms();
             let mut machine = self.machine.lock().expect("session machine mutex poisoned");
             op(&mut machine, now_ms).map_err(|err| self.core_error(err))?
         };
-        self.dispatch_actions_locked(&mut writer, actions).await
+        self.dispatch_actions_locked(&mut writer, actions, false)
+            .await
     }
 
     async fn dispatch_actions_locked(
         &self,
         writer: &mut Box<dyn PathWriter>,
         actions: Vec<SessionAction>,
+        closing: bool,
     ) -> Result<(), RuntimeError> {
+        // A CLOSE keeps the short limit and is what `shutdown` follows, so nothing aborts it.
+        let (limit, abort) = if closing {
+            (DEFAULT_WRITE_TIMEOUT, None)
+        } else {
+            let limit = Duration::from_millis(self.write_limit_ms.load(Ordering::Acquire));
+            (limit, Some(&self.shutdown_tx))
+        };
         let mut new_events = VecDeque::new();
         let mut should_close = false;
         for action in actions {
             if let SessionAction::WriteBytes(bytes) = action {
-                write_protocol_chunks(writer.as_mut(), &bytes).await?;
+                // Nothing may follow a partial frame.
+                if self.write_failed.load(Ordering::Acquire) {
+                    continue;
+                }
+                let mut lost = LostConcurrentWrite {
+                    session: self,
+                    armed: true,
+                };
+                let res = write_record(writer.as_mut(), &bytes, limit, abort).await;
+                lost.armed = res.is_err();
+                drop(lost);
+                if let Err(err) = res {
+                    close_writer(writer.as_mut()).await;
+                    return Err(err);
+                }
             } else {
                 let (_, close_transport) = push_non_write_action(&mut new_events, action);
                 if close_transport {
@@ -3253,7 +3693,7 @@ impl ConcurrentSession {
             self.event_notify.notify_waiters();
         }
         if should_close {
-            let _ = writer.close().await;
+            close_writer(writer.as_mut()).await;
         }
         Ok(())
     }
@@ -4456,6 +4896,8 @@ pub struct ConnectOpts {
     pub power_profile: PowerProfile,
     /// Opt-in application-data idle timeout for the connected session.
     pub idle_timeout: Option<Duration>,
+    /// Limit of one write once the session is established, clamped to 1..=120 s.
+    pub write_timeout: Duration,
 }
 
 impl std::fmt::Debug for ConnectOpts {
@@ -4469,6 +4911,7 @@ impl std::fmt::Debug for ConnectOpts {
             .field("reachability", &self.reachability)
             .field("power_profile", &self.power_profile)
             .field("idle_timeout", &self.idle_timeout)
+            .field("write_timeout", &self.write_timeout)
             .finish_non_exhaustive()
     }
 }
@@ -4491,6 +4934,7 @@ impl ConnectOpts {
             reachability: None,
             power_profile: PowerProfile::Standard,
             idle_timeout: None,
+            write_timeout: DEFAULT_SESSION_WRITE_TIMEOUT,
         }
     }
 
@@ -4530,6 +4974,13 @@ impl ConnectOpts {
     #[must_use]
     pub const fn with_idle_timeout(mut self, idle_timeout: Option<Duration>) -> Self {
         self.idle_timeout = idle_timeout;
+        self
+    }
+
+    /// Sets the write limit of the resulting session (default 30 s).
+    #[must_use]
+    pub const fn with_write_timeout(mut self, write_timeout: Duration) -> Self {
+        self.write_timeout = write_timeout;
         self
     }
 }
@@ -4953,6 +5404,7 @@ impl SessionDriver {
             }
         };
         driver.activity = IdleActivity::new(opts.idle_timeout);
+        driver.set_write_timeout(opts.write_timeout);
         // Route sets arrive only when `route_seq` was sent; CRLs the session accepts reach
         // `store` either way.
         driver.set_route_ingest(store.clone(), opts.policy);
@@ -5002,6 +5454,9 @@ impl SessionDriver {
             initiator: true,
             refusal: None,
             refused: None,
+            write_timeout: None,
+            write_failed: false,
+            drain_until: None,
             #[cfg(feature = "webrtc")]
             webrtc_upgrade_handle: None,
         };
@@ -5062,6 +5517,8 @@ mod tests {
     use tokio::time::sleep;
 
     use super::*;
+    use crate::provider::{IoPathStream, split_path_stream_fallback};
+    use tendril_core::roster::V2PeerSecrets;
 
     fn identity(tag: u8) -> EndpointIdentity {
         EndpointIdentity::from_keys(
@@ -5902,5 +6359,143 @@ mod tests {
             direct_opts.effective_policy_config(),
             PathPolicyConfig::low_power()
         );
+    }
+
+    /// A stream that sends and never reads.
+    struct NeverReads(Box<dyn PathStream>);
+
+    #[async_trait::async_trait]
+    impl PathStream for NeverReads {
+        fn provider_id(&self) -> ProviderId {
+            self.0.provider_id()
+        }
+
+        fn peer_ip(&self) -> Option<std::net::IpAddr> {
+            None
+        }
+
+        async fn send_chunk(&mut self, bytes: &[u8]) -> Result<(), RuntimeError> {
+            self.0.send_chunk(bytes).await
+        }
+
+        async fn recv_chunk(&mut self, _buf: &mut [u8]) -> Result<usize, RuntimeError> {
+            std::future::pending().await
+        }
+
+        async fn close(&mut self) -> Result<(), RuntimeError> {
+            self.0.close().await
+        }
+
+        fn into_split(self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>) {
+            split_path_stream_fallback(self)
+        }
+    }
+
+    /// A tiny pipe whose host side has the providers' own write limit.
+    fn stalled_link() -> (Box<dyn PathStream>, Box<dyn PathStream>) {
+        let (host, client) = tokio::io::duplex(16);
+        let stream = |io| -> Box<dyn PathStream> {
+            Box::new(IoPathStream::new(
+                ProviderId::Direct,
+                None,
+                DEFAULT_WRITE_TIMEOUT,
+                io,
+            ))
+        };
+        (stream(host), Box::new(NeverReads(stream(client))))
+    }
+
+    #[tokio::test]
+    async fn a_stalled_unauthenticated_peer_is_cut_after_one_second() {
+        let (host_id, client_id) = (identity(0x11).with_host_id("host-stall"), identity(0x21));
+        let secrets = V2PeerSecrets::new([0x31; 32], [0x32; 32]);
+        let mut host_roster = Roster::new();
+        host_roster
+            .record_pending_pair(
+                *client_id.static_key().public_bytes(),
+                None,
+                "client".to_owned(),
+                "cli".to_owned(),
+                "1234".to_owned(),
+            )
+            .unwrap();
+        host_roster
+            .confirm_peer(&client_id.device_id(), Some("1234"))
+            .unwrap();
+        let mut client_roster = Roster::new();
+        client_roster
+            .insert_pinned_host(
+                host_id.host_id().to_owned(),
+                "host".to_owned(),
+                *host_id.static_key().public_bytes(),
+                Some(host_id.signing_key().public_key().clone()),
+                host_id.rotation_seq(),
+                vec![],
+            )
+            .unwrap();
+
+        for v2 in [false, true] {
+            if v2 {
+                host_roster
+                    .upgrade_peer_to_v2(&client_id.device_id(), secrets.clone())
+                    .unwrap();
+                client_roster
+                    .upgrade_peer_to_v2(host_id.host_id(), secrets.clone())
+                    .unwrap();
+            }
+            let (host_stream, client_stream) = stalled_link();
+            let (client_id, host) = (client_id.clone(), host_id.host_id().to_owned());
+            let mut roster = client_roster.clone();
+            let client = tokio::spawn(async move {
+                if v2 {
+                    let _ = crate::v2_driver::V2SessionDriver::connect(
+                        client_stream,
+                        &client_id,
+                        &host,
+                        None,
+                        &mut roster,
+                        NOW,
+                    )
+                    .await;
+                } else {
+                    let _ = SessionDriver::connect(
+                        client_stream,
+                        &client_id,
+                        &host,
+                        None,
+                        &mut roster,
+                        NOW,
+                    )
+                    .await;
+                }
+            });
+            let started = std::time::Instant::now();
+            let err = if v2 {
+                let state = crate::v2_driver::V2ResponderState::new();
+                crate::v2_driver::V2SessionDriver::accept(
+                    host_stream,
+                    &host_id,
+                    &mut host_roster,
+                    NOW,
+                    &state,
+                    None,
+                )
+                .await
+                .map(|_| ())
+                .unwrap_err()
+            } else {
+                SessionDriver::accept(host_stream, &host_id, &mut host_roster, NOW, None)
+                    .await
+                    .map(|_| ())
+                    .unwrap_err()
+            };
+            let waited = started.elapsed();
+            assert!(matches!(err, RuntimeError::Timeout(_)), "v2={v2}: {err:?}");
+            assert!(
+                waited < std::time::Duration::from_secs(3),
+                "v2={v2}: {waited:?}"
+            );
+            client.abort();
+        }
     }
 }

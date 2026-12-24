@@ -241,10 +241,11 @@ impl LinkV2Io {
         }
     }
 
+    /// A link is shut down to stop its readers before its CLOSE goes out.
     async fn send_close(&self, code: u16, reason: &str) -> Result<(), RuntimeError> {
         match self {
-            Self::V1(s) => s.send_close(code, reason).await,
-            Self::V2(s) => s.send_close(code, reason).await,
+            Self::V1(s) => s.send_farewell(code, reason).await,
+            Self::V2(s) => s.send_farewell(code, reason).await,
         }
     }
 }
@@ -4251,6 +4252,7 @@ impl InnerV2 {
                     Some(outcome.local_mode),
                     Some(outcome.peer_mode),
                 );
+                d.set_write_timeout_exact(self.cfg.write_timeout);
                 LinkV2Io::V1(d.into_concurrent())
             }
             AcceptedV2Io::V2(mut d) => {
@@ -4259,6 +4261,7 @@ impl InnerV2 {
                     Some(outcome.local_mode),
                     Some(outcome.peer_mode),
                 );
+                d.set_write_timeout_exact(self.cfg.write_timeout);
                 LinkV2Io::V2(d.into_concurrent())
             }
         };

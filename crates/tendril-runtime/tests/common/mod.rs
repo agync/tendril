@@ -59,3 +59,6 @@ impl PathStream for NeverCloses {
         self.0.into_split()
     }
 }
+
+pub mod links;
+pub mod slow_link;

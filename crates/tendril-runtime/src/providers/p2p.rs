@@ -1573,6 +1573,10 @@ impl PathWriter for P2pWriteHalf {
         p2p_close_write(&mut self.send.0, &self.conn_drop).await;
         Ok(())
     }
+
+    fn set_write_timeout(&mut self, limit: Duration) {
+        self.write_timeout = limit;
+    }
 }
 
 #[async_trait]
@@ -1605,6 +1609,10 @@ impl PathStream for P2pStream {
     async fn shutdown_write(&mut self) -> Result<(), RuntimeError> {
         let _ = self.send.0.finish();
         Ok(())
+    }
+
+    fn set_write_timeout(&mut self, limit: Duration) {
+        self.write_timeout = limit;
     }
 
     fn into_split(self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>) {

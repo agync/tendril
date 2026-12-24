@@ -439,6 +439,10 @@ impl PathStream for RelayStream {
     // `shutdown_write` keeps the trait default: a WebSocket has no half-close, so it is a no-op
     // and `close()` ends the stream.
 
+    fn set_write_timeout(&mut self, limit: Duration) {
+        self.inner.set_write_timeout(limit);
+    }
+
     fn into_split(
         self: Box<Self>,
     ) -> (

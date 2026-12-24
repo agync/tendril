@@ -17,6 +17,40 @@ use crate::error::RuntimeError;
 /// Default per-write backpressure timeout enforced across all path providers (`1 s`).
 pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Default limit for one record of an authenticated concurrent session, long enough for a slow
+/// link to drain a full send buffer.
+pub const DEFAULT_SESSION_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Smallest session write limit a setter accepts; shorter values are raised to it.
+pub const MIN_SESSION_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Largest session write limit a setter accepts; longer values are lowered to it.
+pub const MAX_SESSION_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Validates a session write limit given in milliseconds by a configuration surface, such as a
+/// binding's `session_write_timeout_ms`.
+///
+/// # Errors
+///
+/// [`RuntimeError::Protocol`] outside [`MIN_SESSION_WRITE_TIMEOUT`] to
+/// [`MAX_SESSION_WRITE_TIMEOUT`].
+pub fn session_write_timeout_from_ms(ms: u64) -> Result<Duration, RuntimeError> {
+    let limit = Duration::from_millis(ms);
+    if (MIN_SESSION_WRITE_TIMEOUT..=MAX_SESSION_WRITE_TIMEOUT).contains(&limit) {
+        Ok(limit)
+    } else {
+        Err(RuntimeError::Protocol(format!(
+            "session write limit must be {} to {} ms, got {ms}",
+            MIN_SESSION_WRITE_TIMEOUT.as_millis(),
+            MAX_SESSION_WRITE_TIMEOUT.as_millis()
+        )))
+    }
+}
+
+pub(crate) fn clamp_session_write_timeout(limit: Duration) -> Duration {
+    limit.clamp(MIN_SESSION_WRITE_TIMEOUT, MAX_SESSION_WRITE_TIMEOUT)
+}
+
 /// Maximum outer Tendril wire frame length (`2 B` length prefix + `MAX_FRAME_LEN` body).
 pub const MAX_OUTER_FRAME_LEN: usize = 2 + MAX_FRAME_LEN;
 
@@ -35,6 +69,10 @@ pub trait PathWriter: Send + Sync {
 
     /// Gracefully shuts down or closes the underlying transport stream.
     async fn close(&mut self) -> Result<(), RuntimeError>;
+
+    /// Replaces the limit of later writes. Session drivers raise it once the peer is
+    /// authenticated. The default keeps the writer's own limit.
+    fn set_write_timeout(&mut self, _limit: Duration) {}
 }
 
 /// Bidirectional byte-stream abstraction exposed by every untrusted path provider.
@@ -71,6 +109,9 @@ pub trait PathStream: Send + Sync {
         Ok(())
     }
 
+    /// As [`PathWriter::set_write_timeout`]; [`Self::into_split`] carries the limit over.
+    fn set_write_timeout(&mut self, _limit: Duration) {}
+
     /// Splits this stream into independent read and write halves for full-duplex operation.
     fn into_split(self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>);
 }
@@ -93,6 +134,13 @@ impl PathWriter for FallbackWriteHalf {
 
     async fn close(&mut self) -> Result<(), RuntimeError> {
         self.0.lock().await.close().await
+    }
+
+    fn set_write_timeout(&mut self, limit: Duration) {
+        // Held only while a read or write runs; the next write sets it again.
+        if let Ok(mut stream) = self.0.try_lock() {
+            stream.set_write_timeout(limit);
+        }
     }
 }
 
@@ -226,6 +274,10 @@ where
         let _ = timeout(self.write_timeout, self.write.shutdown()).await;
         Ok(())
     }
+
+    fn set_write_timeout(&mut self, limit: Duration) {
+        self.write_timeout = limit;
+    }
 }
 
 #[async_trait]
@@ -263,6 +315,10 @@ where
             Ok(res) => Ok(res?),
             Err(_) => Err(RuntimeError::Timeout("stream shutdown timed out")),
         }
+    }
+
+    fn set_write_timeout(&mut self, limit: Duration) {
+        self.write_timeout = limit;
     }
 
     fn into_split(self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>) {
@@ -355,6 +411,10 @@ impl PathStream for PrefixedPathStream {
 
     async fn shutdown_write(&mut self) -> Result<(), RuntimeError> {
         self.inner.shutdown_write().await
+    }
+
+    fn set_write_timeout(&mut self, limit: Duration) {
+        self.inner.set_write_timeout(limit);
     }
 
     fn into_split(self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>) {
@@ -599,5 +659,21 @@ mod tests {
             stuck.shutdown_write().await,
             Err(RuntimeError::Timeout(_))
         ));
+    }
+
+    #[test]
+    fn session_write_limit_in_milliseconds_is_bounded() {
+        for ms in [1_000, 30_000, 120_000] {
+            assert_eq!(
+                session_write_timeout_from_ms(ms).unwrap(),
+                Duration::from_millis(ms)
+            );
+        }
+        for ms in [0, 999, 120_001, u64::MAX] {
+            assert!(matches!(
+                session_write_timeout_from_ms(ms),
+                Err(RuntimeError::Protocol(_))
+            ));
+        }
     }
 }

@@ -558,6 +558,10 @@ impl PathWriter for WtWriteHalf {
         let _ = timeout(CLOSE_FINISH_TIMEOUT, self.send.finish()).await;
         Ok(())
     }
+
+    fn set_write_timeout(&mut self, limit: Duration) {
+        self.write_timeout = limit;
+    }
 }
 
 #[async_trait]
@@ -586,6 +590,10 @@ impl PathStream for WtPathStream {
     async fn shutdown_write(&mut self) -> Result<(), RuntimeError> {
         let _ = timeout(CLOSE_FINISH_TIMEOUT, self.send.finish()).await;
         Ok(())
+    }
+
+    fn set_write_timeout(&mut self, limit: Duration) {
+        self.write_timeout = limit;
     }
 
     fn into_split(self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>) {
