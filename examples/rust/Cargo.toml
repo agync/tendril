@@ -1,0 +1,23 @@
+[package]
+name = "tendril-quickstart"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Kept outside the root workspace, so it builds the way a consumer's crate does.
+[workspace]
+
+[[bin]]
+name = "quickstart-host"
+path = "src/bin/host.rs"
+
+[[bin]]
+name = "quickstart-client"
+path = "src/bin/client.rs"
+
+[dependencies]
+serde_json = "1"
+tendril-core = { path = "../../crates/tendril-core" }
+tendril-runtime = { path = "../../crates/tendril-runtime", features = ["auto-advertise"] }
+tokio = { version = "1", features = ["io-std", "macros", "rt-multi-thread", "time"] }

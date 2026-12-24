@@ -13,7 +13,7 @@ JNI_OS := $(if $(filter Darwin,$(shell uname -s)),darwin,linux)
 override MSG := $(value MSG)
 export MSG
 
-.PHONY: help setup build test rust/lint lint lint/staged fmt fmt/check check clean vectors/check bindings/go bindings/python bindings/node bindings/wasm bindings/wasm-p2p bindings/web bindings/jni bindings/android bindings/check relay/cloudflare docs/check docs/build docs/serve docs/log site site/serve site/check site/brand site/clean hooks/require hooks/update
+.PHONY: help setup build test rust/lint lint lint/staged fmt fmt/check check clean vectors/check bindings/go bindings/python bindings/node bindings/wasm bindings/wasm-p2p bindings/web bindings/jni bindings/jni-lib bindings/android bindings/check examples/python examples/python-ext examples/node examples/node-addon examples/go examples/rust examples/kotlin examples/swift examples/android examples/web examples/cross examples/drift examples/check relay/cloudflare docs/check docs/build docs/serve docs/log site site/serve site/check site/brand site/clean hooks/require hooks/update
 
 ##@ Bootstrap
 
@@ -58,7 +58,7 @@ vectors/check: ## Verify canonical conformance vectors in Rust and Go
 	cargo test -p tendril-core --test vectors
 	cd spec/vectors/verify_go && go test ./...
 
-check: lint test vectors/check bindings/check relay/cloudflare ## Full quality gate
+check: lint test vectors/check bindings/check examples/check relay/cloudflare ## Full quality gate
 	@printf 'check: ok\n'
 
 clean: ## Remove build artifacts
@@ -116,16 +116,19 @@ relay/cloudflare: bindings/wasm ## Build and test Cloudflare Workers Durable Obj
 	cargo build -p tendril-cli --bin tendril-conformance-peer
 	TENDRIL_SKIP_WASM_BUILD=1 WRANGLER_SEND_METRICS=false CI=1 npm --prefix deploy/cloudflare test
 
-bindings/jni: ## Build tendril_jni shared library and run host JVM conformance tests
+bindings/jni-lib: ## Build libtendril_jni for the host JVM
 	cargo build -p tendril-ffi --lib
-	cargo build -p tendril-cli --bin tendril-conformance-peer
 	@JDK_HOME="$${JAVA_HOME:-$$(dirname "$$(dirname "$$(readlink -f "$$(command -v javac)")")")}"; \
-	mkdir -p bindings/kotlin/build-jni/classes; \
+	mkdir -p bindings/kotlin/build-jni; \
 	gcc -shared -fPIC -Wall -Wextra -Werror \
 	  -I"$$JDK_HOME/include" -I"$$JDK_HOME/include/$(JNI_OS)" \
 	  -Icrates/tendril-ffi/include bindings/kotlin/jni/tendril_jni.c \
 	  -L"$$(pwd)/target/debug" -ltendril_ffi -Wl,-rpath,"$$(pwd)/target/debug" \
-	  -o bindings/kotlin/build-jni/libtendril_jni.$(SHLIB_EXT); \
+	  -o bindings/kotlin/build-jni/libtendril_jni.$(SHLIB_EXT)
+
+bindings/jni: bindings/jni-lib ## Build tendril_jni shared library and run host JVM conformance tests
+	cargo build -p tendril-cli --bin tendril-conformance-peer
+	@mkdir -p bindings/kotlin/build-jni/classes; \
 	javac -d bindings/kotlin/build-jni/classes \
 	  bindings/kotlin/src/main/java/dev/tendril/TendrilNative.java \
 	  bindings/kotlin/src/main/java/dev/tendril/TendrilRefusedException.java \
@@ -147,6 +150,85 @@ bindings/android: ## Cross-compile tendril-ffi for aarch64-linux-android using l
 	cargo build --release --target aarch64-linux-android -p tendril-ffi --lib
 
 bindings/check: bindings/go bindings/python bindings/node bindings/web bindings/jni ## Verify Go, Python, Node, Web WASM, and Kotlin JNI bindings
+
+##@ Examples
+
+# The quick starts under examples/, each host run against its client on loopback.
+PAIR := python3 examples/run-pair.py
+GRADLE ?= $(shell command -v gradle || ls "$(HOME)"/.gradle/wrapper/dists/gradle-9*/*/gradle-9*/bin/gradle 2>/dev/null | sort -V | tail -n 1)
+# Gradle needs a full JDK; the `java` on PATH may be a runtime only.
+EXAMPLES_JDK = $${JAVA_HOME:-$$(dirname "$$(dirname "$$(readlink -f "$$(command -v javac)")")")}
+KOTLIN_RUN = java --enable-native-access=ALL-UNNAMED -Djava.library.path=bindings/kotlin/build-jni -cp 'examples/kotlin/build/install/quickstart/lib/*'
+
+examples/python-ext:
+	cargo build --manifest-path bindings/python/Cargo.toml
+	cp -f bindings/python/target/debug/lib_tendril.$(SHLIB_EXT) bindings/python/tendril/_tendril.so
+
+examples/python: examples/python-ext ## Run the Python quick start, host against client
+	PYTHONPATH=bindings/python $(PAIR) uri python3 examples/python/host.py -- python3 examples/python/client.py
+	PYTHONPATH=bindings/python $(PAIR) code python3 examples/python/host.py -- python3 examples/python/client.py
+
+examples/node-addon:
+	cargo build --manifest-path bindings/node/Cargo.toml
+	cp -f bindings/node/target/debug/libtendril_node.$(SHLIB_EXT) bindings/node/index.node
+	@mkdir -p examples/node/node_modules/@tendril-sdk
+	@ln -sfn ../../../../bindings/node examples/node/node_modules/@tendril-sdk/node
+
+examples/node: examples/node-addon ## Run the Node quick start, host against client
+	$(PAIR) uri node examples/node/host.mjs -- node examples/node/client.mjs
+	$(PAIR) code node examples/node/host.mjs -- node examples/node/client.mjs
+
+examples/go: ## Run the Go quick start, also built from a release-layout archive
+	cargo build -p tendril-ffi --lib
+	cd examples/go && go vet ./... && go build -o ../../target/examples-go/ ./host ./client
+	$(PAIR) uri target/examples-go/host -- target/examples-go/client
+	$(PAIR) code target/examples-go/host -- target/examples-go/client
+	sh examples/go/check-fetch-ffi.sh
+	$(if $(filter Linux,$(shell uname -s)),sh examples/go/check-release-layout.sh)
+
+examples/rust: ## Run the Rust quick start, host against client
+	cargo fmt --manifest-path examples/rust/Cargo.toml -- --check
+	cargo clippy --manifest-path examples/rust/Cargo.toml --target-dir target --all-targets -- -D warnings
+	cargo build --manifest-path examples/rust/Cargo.toml --target-dir target
+	$(PAIR) uri target/debug/quickstart-host -- target/debug/quickstart-client
+	$(PAIR) code target/debug/quickstart-host -- target/debug/quickstart-client
+
+examples/kotlin: ## Run the Kotlin quick start on the JVM (skipped without Gradle)
+ifeq ($(GRADLE),)
+	@printf 'examples/kotlin: SKIPPED, no gradle on PATH or under ~/.gradle/wrapper\n' >&2
+else
+	$(MAKE) --no-print-directory bindings/jni-lib
+	JAVA_HOME="$(EXAMPLES_JDK)" "$(GRADLE)" -p examples/kotlin --quiet --no-daemon installDist
+	$(PAIR) uri $(KOTLIN_RUN) HostKt -- $(KOTLIN_RUN) ClientKt
+	$(PAIR) code $(KOTLIN_RUN) HostKt -- $(KOTLIN_RUN) ClientKt
+endif
+
+examples/swift: ## Run the Swift quick start, host against client (macOS)
+	cargo build -p tendril-ffi --lib
+	swift build --package-path examples/swift -Xlinker "-L$(CURDIR)/target/debug"
+	$(PAIR) uri examples/swift/.build/debug/Host -- examples/swift/.build/debug/Client
+	$(PAIR) code examples/swift/.build/debug/Host -- examples/swift/.build/debug/Client
+
+examples/android: bindings/android ## Build the example Android app (debug APK, arm64)
+	ANDROID_HOME="$${ANDROID_HOME:-$(HOME)/Android/Sdk}" \
+	JAVA_HOME="$(EXAMPLES_JDK)" "$(GRADLE)" -p examples/android --no-daemon assembleDebug
+
+examples/web: bindings/wasm examples/node-addon ## Run the browser client under Node against the Node host
+	cargo build -p tendril-relay --bin tendril-relay
+	@mkdir -p examples/web/node_modules/@tendril-sdk
+	@ln -sfn ../../../../bindings/web examples/web/node_modules/@tendril-sdk/web
+	$(PAIR) --relay target/debug/tendril-relay uri node examples/node/host.mjs -- node examples/web/run-node.mjs
+
+examples/cross: examples/python-ext ## Run Python against Go, each as host and as client
+	cargo build -p tendril-ffi --lib
+	cd examples/go && go build -o ../../target/examples-go/ ./host ./client
+	PYTHONPATH=bindings/python $(PAIR) uri python3 examples/python/host.py -- target/examples-go/client
+	PYTHONPATH=bindings/python $(PAIR) code target/examples-go/host -- python3 examples/python/client.py
+
+examples/drift: ## Check that the quick start page matches the example files
+	python3 examples/sync-docs.py --check
+
+examples/check: examples/drift examples/python examples/node examples/go examples/rust examples/kotlin examples/web examples/cross ## Run every quick start that builds on this host
 
 ##@ Docs
 

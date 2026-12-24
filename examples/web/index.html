@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Tendril browser client</title>
+<!-- From a source checkout. With a bundler, install @tendril-sdk/web and drop the map. -->
+<script type="importmap">
+  { "imports": { "@tendril-sdk/web": "../../bindings/web/src/index.js" } }
+</script>
+<h1>Tendril browser client</h1>
+<p><label>Pairing URI from the host<br><textarea id="uri" rows="6" cols="70"></textarea></label></p>
+<p><button id="pair">Pair</button></p>
+<pre id="log"></pre>
+<script type="module">
+  import { quickstart } from "./client.js";
+
+  const log = (line) => (document.querySelector("#log").textContent += `${line}\n`);
+  document.querySelector("#pair").addEventListener("click", () => {
+    const uri = document.querySelector("#uri").value.trim();
+    quickstart(uri, async (question) => window.confirm(question), log).catch((err) => log(err));
+  });
+</script>

@@ -1,0 +1,12 @@
+# What running the samples leaves behind.
+*-state/
+target/
+.build/
+build/
+.gradle/
+.kotlin/
+local.properties
+.venv/
+*.tar.gz
+node/package.json
+node/package-lock.json

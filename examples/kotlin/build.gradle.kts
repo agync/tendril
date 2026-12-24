@@ -1,0 +1,37 @@
+// Runs the Android binding's Kotlin API on a plain JVM, against the host's libtendril_jni.
+// Android apps depend on the published AAR instead: see ../android.
+plugins {
+  kotlin("jvm") version "2.3.21"
+  application
+}
+
+val binding = "../../bindings/kotlin/src/main"
+
+sourceSets {
+  main {
+    java.srcDir("$binding/java")
+    kotlin.srcDirs("$binding/kotlin", "src/shared", "src/jvm")
+  }
+}
+
+kotlin {
+  sourceSets.main {
+    // The two files that need the Android framework.
+    kotlin.exclude("**/KeystoreStateCipher.kt", "**/TendrilForegroundService.kt")
+  }
+}
+
+java {
+  sourceCompatibility = JavaVersion.VERSION_17
+  targetCompatibility = JavaVersion.VERSION_17
+}
+
+kotlin.compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+
+dependencies {
+  implementation("org.json:json:20250517")
+}
+
+application {
+  mainClass.set("HostKt")
+}
