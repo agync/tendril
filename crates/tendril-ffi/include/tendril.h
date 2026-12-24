@@ -172,6 +172,12 @@ int32_t tendril_endpoint_serve_p2p_v2(
 );
 int32_t tendril_endpoint_issue_code(TendrilEndpoint *ep, const char *kind, char **out_code);
 
+/* A pairing that the code check, the protocol or the roster refuses sets a stable
+ * tendril_last_error_code. Other failures, such as a bad argument or a timeout, may leave it
+ * empty. A malformed typed code is refused before any dial (TENDRIL_ERR_INVALID_ARG,
+ * pairing_code_invalid). A code the host refuses as wrong, expired, used or burned is
+ * pairing_auth_failed. After a pairing call fails with TENDRIL_ERR_INTERNAL the pairing may
+ * exist: read tendril_endpoint_peers. */
 int32_t tendril_endpoint_pair_initiate(
     TendrilEndpoint *ep,
     const char *endpoint,
@@ -181,12 +187,21 @@ int32_t tendril_endpoint_pair_initiate(
     const char *kind,
     char **out_json
 );
+/* Waits up to timeout_ms for a pairing to succeed. An attempt the peer spoils (wrong code, bad
+ * frame, hang-up, handshake timeout, rate limit) does not end the call, and an accepted claim is
+ * returned even if the reply to the peer cannot be sent. Use one long call: with several at once,
+ * any of them may take the result. Returns TENDRIL_WOULD_BLOCK when the time is used up, and
+ * TENDRIL_ERR_INTERNAL ("storage") at once when state cannot be stored. Wire v1 only: it fails
+ * with pairing_code_burned once failed guesses left no live code and m2m enrollment is off. */
 int32_t tendril_endpoint_pair_accept(
     TendrilEndpoint *ep,
     uint64_t timeout_ms,
     char **out_json
 );
 
+/* Promotes a pending peer. A wrong SAS is pairing_sas_mismatch and a missing one
+ * pairing_sas_required. Confirming an active peer again succeeds without a SAS or with the
+ * pairing SAS. */
 int32_t tendril_endpoint_confirm_peer(TendrilEndpoint *ep, const char *peer_id, const char *sas);
 int32_t tendril_endpoint_mint_grant(
     TendrilEndpoint *ep,
@@ -209,6 +224,12 @@ int32_t tendril_endpoint_revoke_peer_with_options(
 int32_t tendril_endpoint_set_refusal_policy_json(TendrilEndpoint *ep, const char *policy_json);
 /* Drops the refusal notice of peer_id, which stays revoked. TENDRIL_ERR_NOT_FOUND if unknown. */
 int32_t tendril_endpoint_clear_refusal_notice(TendrilEndpoint *ep, const char *peer_id);
+/* The roster's peers. out_json: array ordered by peer_id (the key to connect, confirm or
+ * revoke) of {"peer_id", "device_id", "name", "kind", "state", "fingerprint",
+ * "min_wire_version", "has_routes"}; state is "pending", "active" or "revoked". name and kind
+ * are chosen by the peer: untrusted display text. Unconfirmed host claims are listed by
+ * tendril_endpoint_pending_hosts. Free out_json with tendril_string_free. */
+int32_t tendril_endpoint_peers(TendrilEndpoint *ep, char **out_json);
 /* Unconfirmed host claims left by unpinned pairing. out_json: array, oldest first, of
  * {"host_id", "device_id", "name", "static_pub", "signing_pub_hash", "rotation_seq",
  * "min_wire_version", "pairing_sas"}; host_id is the unauthenticated label a claim names and
@@ -373,11 +394,31 @@ int32_t tendril_session_poll_event(
     uint64_t timeout_ms,
     char **out_event_json
 );
+/* Default-deny check of capability text such as "shell.exec". The text is matched as it is, with
+ * no path rules: check a path with tendril_session_authorize_path. */
 int32_t tendril_session_authorize(
     const TendrilSession *sess,
     const char *cap,
     uint8_t *out_allowed
 );
+/* Path-scoped check: action such as "fs.read", path such as "/photos/a.jpg". A path that is not
+ * absolute, or holds ".", "..", "//", "*", a backslash, a space or a non-ASCII character, is
+ * refused. Percent-encode such names ("/photos/Summer%202026.jpg"). Every "%" starts two
+ * uppercase hex digits that do not name A-Z a-z 0-9 - . _ ~ / \ * or a control byte; a literal
+ * percent sign is "%25", and a name with "*" or a backslash has no accepted form. The text is
+ * compared as is and never decoded, so "(" and "%28" do not match: make the grant and the check
+ * with the same encoder. Java and Kotlin URLEncoder writes a space as "+", which is a literal
+ * plus sign here. Decode exactly once, after the check, and use the decoded name only as the
+ * sequence of path components that was checked. */
+int32_t tendril_session_authorize_path(
+    const TendrilSession *sess,
+    const char *action,
+    const char *path,
+    uint8_t *out_allowed
+);
+/* out_path: "local", "direct", "overlay", "p2p", "relay" or "broker"; more may be added. It names
+ * the path provider, not the network: "p2p" may still pass through a relay. */
+int32_t tendril_session_path(const TendrilSession *sess, char **out_path);
 int32_t tendril_session_rekey(TendrilSession *sess);
 int32_t tendril_session_close(TendrilSession *sess, uint16_t code, const char *reason);
 
@@ -385,6 +426,8 @@ int32_t tendril_endpoint_configure_transports_json(TendrilEndpoint *ep, const ch
 int32_t tendril_endpoint_mint_relay_ticket(TendrilEndpoint *ep, const char *relay_host, const char *role, const char *target_pub_b64_or_wildcard, uint64_t ttl_secs, char **out_ticket_json);
 int32_t tendril_endpoint_serve_relay_v2(TendrilEndpoint *ep, const char *relay_url, const char *expected_host, const char *peer_id_opt, char **out_endpoint);
 int32_t tendril_endpoint_pair_v2_initiate(TendrilEndpoint *ep, const char *endpoint, const char *relay_host_opt, const char *code, const char *name, const char *kind, const char *pinned_host_json_opt, char **out_json);
+/* As tendril_endpoint_pair_accept, for Wire v2: use one long call. A wrong v2 guess burns no
+ * code, and this call never fails with pairing_code_burned. */
 int32_t tendril_endpoint_pair_v2_accept(TendrilEndpoint *ep, uint64_t timeout_ms, char **out_json);
 
 /* Meeting mailboxes from a typed code (spec/pairing-v1.md Section 8). Argument failures return

@@ -34,7 +34,7 @@ use tendril_core::meeting::{
 use tendril_core::pairing::{
     DroppedHint, EnrollmentPolicy, IssueOptions, PairAction, PairOutcome, PairingCodeKind,
     PairingConfig, PairingInitiator, PairingManager, PairingUri, PersistOpts, PinnedHost,
-    RoutePolicy, mint_enrollment_token,
+    RoutePolicy, mint_enrollment_token, pair_reject_code,
 };
 use tendril_core::policy::{CandidateEndpoint, ProviderId};
 use tendril_core::relay_auth::{RelayAuthRole, RelayAuthSecret, RelayTicket, origin_allowed};
@@ -51,26 +51,26 @@ use tendril_runtime::providers::hints::{
 };
 use tendril_runtime::redact::{redact_error, redact_hint, redact_json_error, redact_text};
 use tendril_runtime::{
-    AddressSource, AdvertiseInputs, AdvertiseMode, ApnsPushMode, BrokerDialer, ConcurrentSession,
-    ConcurrentV2Session, DEFAULT_PRE_AUTH_TIMEOUT, DEFAULT_WRITE_TIMEOUT, DirectDialer,
-    DirectListener, GroupEvent, GroupFrameKind, GroupFrameOutcome, GroupHub, GroupPool,
-    GroupPoolConfig, InboundQueue, InboundRouter, InboundSession, LastRouteSet, LocalDialer,
-    LocalReachability, M2mEnrollOptions, MAX_OUTER_FRAME_LEN, MeetingEvent, MeetingHost,
-    MeetingHostOptions, MeetingIssuer, MeetingPairOptions, NetworkSnapshot, OverlayDialer,
-    PathDialer, PathListener, PathStream, PowerProfile, PreAuthRateLimiter, RelayClientAuth,
-    RelayDialer, RelayListener, RelayListenerConfig, RelayV2Dialer, RelayV2Listener,
-    RelayV2ListenerConfig, RosterAccess, RouteAnnouncer, RouteSetSink, RuntimeError,
-    ServedListener, SessionDriver, SessionEvent, StateStore, V2ResponderState, V2SessionDriver,
-    WakeAdapterKind, WakeConfigSpec, WakeTag, WakeTransportSettings, active_v2_mailbox_secrets,
-    build_wake_provider, connect_with_wake_policy, deserialize_identity_json_with_signer,
-    dial_endpoint_with_auth, drive_m2m_enroll_initiator_with_floor,
-    drive_m2m_enroll_initiator_with_routes, drive_pair_responder_with_policy,
-    drive_pair_responder_with_store, drive_v2_pake_pair_initiator_with_timeout,
-    drive_v2_pake_pair_responder_with_options, drive_v2_pake_pair_responder_with_store,
-    group_add_member, group_create, group_ingest_manifest, group_remove_member,
-    lookup_v2_mailbox_secret_for_pair, lookup_v2_mailbox_secret_for_target,
-    pairing_path_kind_for_stream, pinned_pairing_floor, recv_routed, serialize_identity_json,
-    verify_epoch_wake_tag_window,
+    AddressSource, AdvertiseInputs, AdvertiseMode, ApnsPushMode, BrokerDialer, BurnExit,
+    ConcurrentSession, ConcurrentV2Session, DEFAULT_PRE_AUTH_TIMEOUT, DEFAULT_WRITE_TIMEOUT,
+    DirectDialer, DirectListener, GroupEvent, GroupFrameKind, GroupFrameOutcome, GroupHub,
+    GroupPool, GroupPoolConfig, InboundQueue, InboundRouter, InboundSession, LastRouteSet,
+    LocalDialer, LocalReachability, M2mEnrollOptions, MAX_OUTER_FRAME_LEN, MeetingEvent,
+    MeetingHost, MeetingHostOptions, MeetingIssuer, MeetingPairOptions, NetworkSnapshot,
+    OverlayDialer, PairAccepted, PairAttempt, PathDialer, PathListener, PathStream, PowerProfile,
+    PreAuthRateLimiter, RelayClientAuth, RelayDialer, RelayListener, RelayListenerConfig,
+    RelayV2Dialer, RelayV2Listener, RelayV2ListenerConfig, RosterAccess, RouteAnnouncer,
+    RouteSetSink, RuntimeError, ServedListener, SessionDriver, SessionEvent, StateStore,
+    V2ResponderState, V2SessionDriver, WakeAdapterKind, WakeConfigSpec, WakeTag,
+    WakeTransportSettings, accept_pair_until, active_v2_mailbox_secrets, build_wake_provider,
+    connect_with_wake_policy, deserialize_identity_json_with_signer, dial_endpoint_with_auth,
+    drive_m2m_enroll_initiator_with_floor, drive_m2m_enroll_initiator_with_routes,
+    drive_pair_responder_with_policy, drive_pair_responder_with_store,
+    drive_v2_pake_pair_initiator_with_timeout, drive_v2_pake_pair_responder_with_options,
+    drive_v2_pake_pair_responder_with_store, group_add_member, group_create, group_ingest_manifest,
+    group_remove_member, lookup_v2_mailbox_secret_for_pair, lookup_v2_mailbox_secret_for_target,
+    pair_inbound, pairing_path_kind_for_stream, pinned_pairing_floor, recv_routed,
+    serialize_identity_json, verify_epoch_wake_tag_window,
 };
 #[cfg(feature = "p2p-iroh")]
 use tendril_runtime::{
@@ -1004,6 +1004,11 @@ async fn dial_endpoint_v2_with_options(
     dial_endpoint_with_auth(endpoint, normalized_host, cfg.relay_auth.clone()).await
 }
 
+/// Closes a stream whose pairing is decided: a stalled close must not hold the result back.
+async fn close_after_pairing(stream: &mut dyn PathStream) {
+    let _ = timeout(Duration::from_secs(1), stream.close()).await;
+}
+
 async fn drive_v1_pair_initiator_with_roster_floors(
     stream: &mut dyn PathStream,
     identity: &EndpointIdentity,
@@ -1024,7 +1029,6 @@ async fn drive_v1_pair_initiator_with_roster_floors(
     .with_roster_floors(roster);
     timeout(DEFAULT_PRE_AUTH_TIMEOUT, async {
         let init_actions = machine.start()?;
-        let mut should_close = false;
         for action in init_actions {
             match action {
                 PairAction::WriteBytes(bytes) => {
@@ -1034,13 +1038,9 @@ async fn drive_v1_pair_initiator_with_roster_floors(
                 }
                 PairAction::SasReady { .. } => {}
                 PairAction::Completed(outcome) => return Ok(outcome),
-                PairAction::CloseTransport(_) => {
-                    should_close = true;
-                }
+                // The caller closes, outside this deadline.
+                PairAction::CloseTransport(_) => {}
             }
-        }
-        if should_close {
-            let _ = stream.close().await;
         }
         let mut buf = vec![0u8; MAX_OUTER_FRAME_LEN];
         loop {
@@ -1050,7 +1050,6 @@ async fn drive_v1_pair_initiator_with_roster_floors(
             }
             let actions = machine.feed_bytes(&buf[..n])?;
             let mut completed = None;
-            let mut close_now = false;
             for action in actions {
                 match action {
                     PairAction::WriteBytes(bytes) => {
@@ -1060,11 +1059,8 @@ async fn drive_v1_pair_initiator_with_roster_floors(
                     }
                     PairAction::SasReady { .. } => {}
                     PairAction::Completed(outcome) => completed = Some(outcome),
-                    PairAction::CloseTransport(_) => close_now = true,
+                    PairAction::CloseTransport(_) => {}
                 }
-            }
-            if close_now {
-                let _ = stream.close().await;
             }
             if let Some(outcome) = completed {
                 return Ok(outcome);
@@ -1970,6 +1966,26 @@ impl SessionBackend {
         match self {
             Self::V1(s) => s.authorize_locked(requested_cap, now_unix, roster),
             Self::V2(s) => s.authorize_locked(requested_cap, now_unix, roster),
+        }
+    }
+
+    fn authorize_path_locked(
+        &self,
+        action: &str,
+        path: &str,
+        now_unix: u64,
+        roster: &StdMutex<Roster>,
+    ) -> (Result<(), CoreError>, tendril_core::grants::AuditEvent) {
+        match self {
+            Self::V1(s) => s.authorize_path_locked(action, path, now_unix, roster),
+            Self::V2(s) => s.authorize_path_locked(action, path, now_unix, roster),
+        }
+    }
+
+    fn provider_id(&self) -> ProviderId {
+        match self {
+            Self::V1(s) => s.provider_id(),
+            Self::V2(s) => s.provider_id(),
         }
     }
 
@@ -3431,6 +3447,9 @@ pub unsafe extern "C" fn tendril_endpoint_pair_initiate(
             return TENDRIL_ERR_INVALID_ARG;
         };
 
+        if let Err(e) = PairingCodeKind::from_typed(code_s) {
+            return fail_pairing_code(&e);
+        }
         let ep = unsafe { &*ep };
         let cfg = ep.snapshot_transport_cfg();
         if let Err(e) = ep.commit_held_revocations() {
@@ -3458,8 +3477,7 @@ pub unsafe extern "C" fn tendril_endpoint_pair_initiate(
                 ep.default_power_profile,
                 v2_secret,
             )
-            .await
-            .map_err(|e| (TENDRIL_ERR_PROTOCOL, e.to_string()))?;
+            .await?;
             let device_name = name_s.unwrap_or("ffi-device").to_owned();
             let device_kind = kind_s.unwrap_or("ffi").to_owned();
             let pair_res = drive_v1_pair_initiator_with_roster_floors(
@@ -3470,49 +3488,31 @@ pub unsafe extern "C" fn tendril_endpoint_pair_initiate(
                 code_s.to_owned(),
                 &roster_snapshot,
             )
-            .await
-            .map_err(|e| (TENDRIL_ERR_PROTOCOL, e.to_string()));
-            let _ = stream.close().await;
+            .await;
+            close_after_pairing(stream.as_mut()).await;
             pair_res
         });
 
         match res {
             Ok(outcome) => match outcome {
                 PairOutcome::InitiatorPending {
-                    device_id,
-                    host_id,
-                    host_static_pub,
-                    host_signing_pub,
-                    host_rotation_seq,
-                    pairing_sas,
+                    ref device_id,
+                    ref host_id,
+                    ref pairing_sas,
                     host_pin_verified,
+                    ..
                 } => {
+                    let mut code = "";
                     if let Err((rc, msg)) = ep.mutate_roster(|roster| {
-                        let pin_res = if host_pin_verified {
-                            roster.insert_pinned_host(
-                                host_id.clone(),
-                                host_id.clone(),
-                                host_static_pub,
-                                Some(host_signing_pub),
-                                host_rotation_seq,
-                                Vec::new(),
-                            )
-                        } else {
-                            roster.record_pending_host(
-                                host_id.clone(),
-                                host_id.clone(),
-                                host_static_pub,
-                                host_signing_pub,
-                                host_rotation_seq,
-                                pairing_sas.clone(),
-                                Vec::new(),
-                            )
-                        };
-                        pin_res
+                        roster
+                            .apply_pair_initiator_outcome(&outcome, host_id.clone(), Vec::new())
                             .map(|_| ())
-                            .map_err(|e| (TENDRIL_ERR_PROTOCOL, e.to_string()))
+                            .map_err(|e| {
+                                code = e.code();
+                                (TENDRIL_ERR_PROTOCOL, e.to_string())
+                            })
                     }) {
-                        set_last_error(msg);
+                        set_last_typed_error(msg, code);
                         return rc;
                     }
                     if host_pin_verified {
@@ -3527,10 +3527,7 @@ pub unsafe extern "C" fn tendril_endpoint_pair_initiate(
                     });
                     unsafe { write_out_cstring(out_json, &out.to_string()) }
                 }
-                PairOutcome::Rejected { error } => {
-                    set_last_error(error);
-                    TENDRIL_ERR_PROTOCOL
-                }
+                PairOutcome::Rejected { error } => fail_pair_rejected(error),
                 PairOutcome::ResponderPending { .. } | PairOutcome::ResponderEnrolled { .. } => {
                     set_last_error("unexpected responder outcome");
                     TENDRIL_ERR_INTERNAL
@@ -3540,15 +3537,17 @@ pub unsafe extern "C" fn tendril_endpoint_pair_initiate(
                     TENDRIL_ERR_INTERNAL
                 }
             },
-            Err((rc, msg)) => {
-                set_last_error(msg);
-                rc
-            }
+            Err(err) => fail_pairing(&err),
         }
     })
 }
 
-/// Accepts the next incoming pairing connection within `timeout_ms`.
+/// Waits up to `timeout_ms` for a pairing to succeed. An attempt the peer spoils (wrong code,
+/// bad frame, hang-up, handshake timeout, rate limit) is logged and the call keeps waiting; an
+/// accepted claim is returned even if the reply cannot be sent. Use one long call: with several,
+/// any of them may take the result. Fails with `pairing_code_burned` once failed guesses left
+/// no live code and M2M enrollment is off, and returns `TENDRIL_WOULD_BLOCK` when the time is
+/// used up.
 ///
 /// # Safety
 /// `ep` must be a valid endpoint pointer and `out_json` must be non-null.
@@ -3565,65 +3564,68 @@ pub unsafe extern "C" fn tendril_endpoint_pair_accept(
         }
         let ep = unsafe { &*ep };
         let wait = Duration::from_millis(timeout_ms);
-        let policy = if ep.m2m_enabled.load(Ordering::Acquire) {
-            EnrollmentPolicy::enabled_default()
-        } else {
-            EnrollmentPolicy::default()
-        };
-        let res = ep.rt.block_on(async {
-            let (mut stream, guard) = match ep.router.recv_pair(wait).await {
-                Ok(Some(pair)) => pair,
-                Ok(None) => return Err((TENDRIL_ERR_CLOSED, "listener closed".to_owned())),
-                Err(()) => {
-                    return Err((TENDRIL_WOULD_BLOCK, "timed out accepting pair".to_owned()));
-                }
-            };
-
-            let path_kind = pairing_path_kind_for_stream(stream.as_ref());
-            if let Some(ref store) = ep.store {
-                ep.held_revocations()
-                    .commit()
+        let accepted = std::cell::Cell::new(false);
+        let accepted_ref = &accepted;
+        let res = ep.rt.block_on(accept_pair_until(
+            wait,
+            &ep.pair_mgr,
+            BurnExit::UnlessEnrolling(&|| ep.m2m_enabled.load(Ordering::Acquire)),
+            |left| async move {
+                let (mut stream, guard) = match pair_inbound(ep.router.recv_pair(left).await) {
+                    Ok(inbound) => inbound,
+                    Err(end) => return end,
+                };
+                accepted_ref.set(true);
+                let path_kind = pairing_path_kind_for_stream(&stream);
+                // Read when the stream arrives: anchors can change while the call waits.
+                let policy = if ep.m2m_enabled.load(Ordering::Acquire) {
+                    EnrollmentPolicy::enabled_default()
+                } else {
+                    EnrollmentPolicy::default()
+                };
+                let res = if let Some(ref store) = ep.store {
+                    if let Err(e) = ep.held_revocations().commit().await {
+                        return PairAttempt::Local(RuntimeError::Storage(e));
+                    }
+                    drive_pair_responder_with_store(
+                        &mut stream,
+                        &ep.identity,
+                        &ep.pair_mgr,
+                        store,
+                        &ep.store_lock,
+                        path_kind,
+                        now_unix(),
+                        policy,
+                        Some(ep.router.rate_limiter()),
+                        Some(guard),
+                        DEFAULT_PRE_AUTH_TIMEOUT,
+                    )
                     .await
-                    .map_err(|e| (TENDRIL_ERR_INTERNAL, e))?;
-                drive_pair_responder_with_store(
-                    stream.as_mut(),
-                    &ep.identity,
-                    &ep.pair_mgr,
-                    store,
-                    &ep.store_lock,
-                    path_kind,
-                    now_unix(),
-                    policy,
-                    Some(ep.router.rate_limiter()),
-                    Some(guard),
-                    DEFAULT_PRE_AUTH_TIMEOUT,
-                )
-                .await
-            } else {
-                drive_pair_responder_with_policy(
-                    stream.as_mut(),
-                    &ep.identity,
-                    &ep.pair_mgr,
-                    &ep.roster,
-                    path_kind,
-                    now_unix(),
-                    policy,
-                    Some(ep.router.rate_limiter()),
-                    Some(guard),
-                    DEFAULT_PRE_AUTH_TIMEOUT,
-                )
-                .await
-            }
-            .map_err(|e| (TENDRIL_ERR_PROTOCOL, e.to_string()))
-        });
-        if !matches!(res, Err((TENDRIL_WOULD_BLOCK | TENDRIL_ERR_CLOSED, _)))
+                } else {
+                    drive_pair_responder_with_policy(
+                        &mut stream,
+                        &ep.identity,
+                        &ep.pair_mgr,
+                        &ep.roster,
+                        path_kind,
+                        now_unix(),
+                        policy,
+                        Some(ep.router.rate_limiter()),
+                        Some(guard),
+                        DEFAULT_PRE_AUTH_TIMEOUT,
+                    )
+                    .await
+                };
+                stream.classify(res)
+            },
+        ));
+        if accepted.get()
             && let Err(e) = ep.commit_held_revocations()
         {
-            set_last_error(e);
-            return TENDRIL_ERR_INTERNAL;
+            return fail_accept_sync(res.err(), e);
         }
 
-        match res {
+        match pair_accept_result(res, "timed out accepting pair") {
             Ok(pair_res) => match pair_res.outcome {
                 PairOutcome::ResponderPending {
                     device_id,
@@ -3666,16 +3668,15 @@ pub unsafe extern "C" fn tendril_endpoint_pair_accept(
                     TENDRIL_ERR_INTERNAL
                 }
             },
-            Err((rc, msg)) => {
-                set_last_error(msg);
-                rc
-            }
+            Err(rc) => rc,
         }
     })
 }
 
 /// Promotes a pending paired peer to `Active` (`pair.confirm`), requiring SAS verification
 /// whenever a live pairing SAS was recorded (`sas` may be NULL only if no SAS was recorded).
+/// Confirming an `Active` peer again succeeds with `sas` NULL or the recorded SAS. A wrong SAS
+/// fails with `pairing_sas_mismatch`, a missing one with `pairing_sas_required`.
 ///
 /// # Safety
 /// `ep` and `peer_id` must be non-null valid pointers; `sas` may be null or UTF-8.
@@ -3697,18 +3698,22 @@ pub unsafe extern "C" fn tendril_endpoint_confirm_peer(
             return TENDRIL_ERR_INVALID_ARG;
         };
         let ep = unsafe { &*ep };
+        let mut code = "";
         match ep.mutate_roster(|roster| {
             roster
                 .confirm_peer(peer_s, sas_opt)
                 .map(|_| ())
-                .map_err(|e| (TENDRIL_ERR_PROTOCOL, e.to_string()))
+                .map_err(|e| {
+                    code = e.code();
+                    (TENDRIL_ERR_PROTOCOL, e.to_string())
+                })
         }) {
             Ok(()) => {
                 ep.sync_p2p_v2_listeners();
                 TENDRIL_OK
             }
             Err((rc, msg)) => {
-                set_last_error(msg);
+                set_last_typed_error(msg, code);
                 rc
             }
         }
@@ -3983,6 +3988,45 @@ pub unsafe extern "C" fn tendril_endpoint_pending_hosts(
         };
         let claims = roster.pending_hosts_json();
         unsafe { write_out_cstring(out_json, &claims.to_string()) }
+    })
+}
+
+/// Lists the roster's peers as a JSON array ordered by `peer_id`, the key to connect, confirm
+/// or revoke: `{"peer_id", "device_id", "name", "kind", "state", "fingerprint",
+/// "min_wire_version", "has_routes"}`. `state` is `pending`, `active` or `revoked`. `name` and
+/// `kind` are chosen by the peer: untrusted display text. Unconfirmed host claims are listed by
+/// [`tendril_endpoint_pending_hosts`].
+///
+/// # Safety
+/// `ep` and `out_json` must be valid non-null pointers; free the result with
+/// [`tendril_string_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tendril_endpoint_peers(
+    ep: *mut TendrilEndpoint,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    ffi_i32(|| {
+        if out_json.is_null() {
+            set_last_error("null out_json");
+            return TENDRIL_ERR_INVALID_ARG;
+        }
+        unsafe { *out_json = ptr::null_mut() };
+        if ep.is_null() {
+            set_last_error("null endpoint");
+            return TENDRIL_ERR_INVALID_ARG;
+        }
+        let ep = unsafe { &*ep };
+        let roster = match ep.route_write(|access| access.load()) {
+            Ok(roster) => roster,
+            Err(e) => {
+                set_last_error(e.to_string());
+                return match e {
+                    RuntimeError::Io(_) | RuntimeError::Storage(_) => TENDRIL_ERR_INTERNAL,
+                    _ => runtime_error_code(&e),
+                };
+            }
+        };
+        unsafe { write_out_cstring(out_json, &roster.peers_json().to_string()) }
     })
 }
 
@@ -4289,8 +4333,7 @@ pub unsafe extern "C" fn tendril_endpoint_enroll_initiate(
                 ep.default_power_profile,
                 None,
             )
-            .await
-            .map_err(|e| (TENDRIL_ERR_PROTOCOL, e.to_string()))?;
+            .await?;
             let device_name = name_s.unwrap_or("ffi-machine").to_owned();
             let device_kind = kind_s.unwrap_or("machine").to_owned();
             let enrolled = if let Some(store) = ep.store.as_deref() {
@@ -4331,9 +4374,8 @@ pub unsafe extern "C" fn tendril_endpoint_enroll_initiate(
                 )
                 .await
                 .map(|drive| (drive, Vec::new(), Vec::new()))
-            }
-            .map_err(|e| (TENDRIL_ERR_PROTOCOL, e.to_string()));
-            let _ = stream.close().await;
+            };
+            close_after_pairing(stream.as_mut()).await;
             enrolled
         });
 
@@ -4381,10 +4423,7 @@ pub unsafe extern "C" fn tendril_endpoint_enroll_initiate(
                     });
                     unsafe { write_out_cstring(out_json, &out.to_string()) }
                 }
-                PairOutcome::Rejected { error } => {
-                    set_last_error(error);
-                    TENDRIL_ERR_PROTOCOL
-                }
+                PairOutcome::Rejected { error } => fail_pair_rejected(error),
                 PairOutcome::InitiatorPending { .. } => {
                     set_last_error("unexpected human pending outcome");
                     TENDRIL_ERR_PROTOCOL
@@ -4394,10 +4433,7 @@ pub unsafe extern "C" fn tendril_endpoint_enroll_initiate(
                     TENDRIL_ERR_INTERNAL
                 }
             },
-            Err((rc, msg)) => {
-                set_last_error(msg);
-                rc
-            }
+            Err(err) => fail_pairing(&err),
         }
     })
 }
@@ -4801,6 +4837,31 @@ pub unsafe extern "C" fn tendril_session_peer_id(
     })
 }
 
+/// Writes the path provider of `sess` into `out_path`: `local`, `direct`, `overlay`, `p2p`,
+/// `relay` or `broker`. More values may be added. It names the provider, not the network: `p2p`
+/// may still pass through a relay. A path upgrade opens a new session.
+///
+/// # Safety
+/// `sess` must be a valid session pointer and `out_path` must be non-null; free the result with
+/// [`tendril_string_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tendril_session_path(
+    sess: *const TendrilSession,
+    out_path: *mut *mut c_char,
+) -> i32 {
+    ffi_i32(|| {
+        if !out_path.is_null() {
+            unsafe { *out_path = ptr::null_mut() };
+        }
+        if sess.is_null() || out_path.is_null() {
+            set_last_error("null session or out_path");
+            return TENDRIL_ERR_INVALID_ARG;
+        }
+        let sess = unsafe { &*sess };
+        unsafe { write_out_cstring(out_path, sess.session.provider_id().as_str()) }
+    })
+}
+
 /// Frees a [`TendrilSession`] returned by `tendril_session_connect` or `tendril_session_accept`.
 ///
 /// # Safety
@@ -4957,7 +5018,9 @@ pub unsafe extern "C" fn tendril_session_poll_event(
     })
 }
 
-/// Evaluates default-deny capability authorization (`out_allowed = 1` when permitted).
+/// Evaluates default-deny capability authorization (`out_allowed = 1` when permitted). The
+/// capability text is matched as it is, with no path rules: check a path with
+/// [`tendril_session_authorize_path`].
 ///
 /// # Safety
 /// `sess`, `cap`, and `out_allowed` must be non-null valid pointers.
@@ -4979,6 +5042,43 @@ pub unsafe extern "C" fn tendril_session_authorize(
         let (res, _audit) = sess
             .session
             .authorize_locked(cap_s, now_unix(), &sess.roster);
+        unsafe {
+            *out_allowed = u8::from(res.is_ok());
+        }
+        TENDRIL_OK
+    })
+}
+
+/// Evaluates default-deny authorization of `action` (`fs.read`) on `path` (`/photos/a.jpg`),
+/// with `out_allowed = 1` when the active grant covers it. `tendril.h` and `spec/grants-v1.md`
+/// give the text a path may hold. It is compared as is and never decoded: decode exactly once,
+/// after the check, and use the decoded name only as the path components that were checked.
+///
+/// # Safety
+/// `sess`, `action`, `path` and `out_allowed` must be non-null valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tendril_session_authorize_path(
+    sess: *const TendrilSession,
+    action: *const c_char,
+    path: *const c_char,
+    out_allowed: *mut u8,
+) -> i32 {
+    ffi_i32(|| {
+        if sess.is_null() || out_allowed.is_null() {
+            set_last_error("null argument");
+            return TENDRIL_ERR_INVALID_ARG;
+        }
+        unsafe { *out_allowed = 0 };
+        let Ok(action_s) = (unsafe { cstr_to_str(action, "action") }) else {
+            return TENDRIL_ERR_INVALID_ARG;
+        };
+        let Ok(path_s) = (unsafe { cstr_to_str(path, "path") }) else {
+            return TENDRIL_ERR_INVALID_ARG;
+        };
+        let sess = unsafe { &*sess };
+        let (res, _audit) =
+            sess.session
+                .authorize_path_locked(action_s, path_s, now_unix(), &sess.roster);
         unsafe {
             *out_allowed = u8::from(res.is_ok());
         }
@@ -5275,6 +5375,9 @@ pub unsafe extern "C" fn tendril_endpoint_pair_v2_initiate(
             return TENDRIL_ERR_INVALID_ARG;
         };
 
+        if let Err(e) = PairingCodeKind::from_typed(code_s) {
+            return fail_pairing_code(&e);
+        }
         let ep = unsafe { &*ep };
         let cfg = ep.snapshot_transport_cfg();
         if let Err(e) = ep.commit_held_revocations() {
@@ -5354,8 +5457,7 @@ pub unsafe extern "C" fn tendril_endpoint_pair_v2_initiate(
                 ep.default_power_profile,
                 v2_secret,
             )
-            .await
-            .map_err(|e| (TENDRIL_ERR_PROTOCOL, e.to_string()))?;
+            .await?;
             let pair_res = drive_v2_pake_pair_initiator_with_timeout(
                 stream.as_mut(),
                 &ep.identity,
@@ -5365,9 +5467,8 @@ pub unsafe extern "C" fn tendril_endpoint_pair_v2_initiate(
                 v2_pinned,
                 DEFAULT_PRE_AUTH_TIMEOUT,
             )
-            .await
-            .map_err(|e| (TENDRIL_ERR_PROTOCOL, e.to_string()));
-            let _ = stream.close().await;
+            .await;
+            close_after_pairing(stream.as_mut()).await;
             pair_res
         });
 
@@ -5383,6 +5484,7 @@ pub unsafe extern "C" fn tendril_endpoint_pair_v2_initiate(
                     let dev_id = device_id.clone();
                     let h_id = host_id.clone();
                     let sas = pairing_sas.clone();
+                    let mut code = "";
                     if let Err((rc, msg)) = ep.mutate_roster(|roster| {
                         roster
                             .apply_v2_pair_initiator_outcome(
@@ -5391,9 +5493,12 @@ pub unsafe extern "C" fn tendril_endpoint_pair_v2_initiate(
                                 Vec::new(),
                             )
                             .map(|_| ())
-                            .map_err(|e| (TENDRIL_ERR_PROTOCOL, e.to_string()))
+                            .map_err(|e| {
+                                code = e.code();
+                                (TENDRIL_ERR_PROTOCOL, e.to_string())
+                            })
                     }) {
-                        set_last_error(msg);
+                        set_last_typed_error(msg, code);
                         return rc;
                     }
                     if host_pin_verified {
@@ -5409,24 +5514,20 @@ pub unsafe extern "C" fn tendril_endpoint_pair_v2_initiate(
                     });
                     unsafe { write_out_cstring(out_json, &out.to_string()) }
                 }
-                V2PairOutcome::Rejected { error } => {
-                    set_last_error(error);
-                    TENDRIL_ERR_PROTOCOL
-                }
+                V2PairOutcome::Rejected { error } => fail_pair_rejected(error),
                 V2PairOutcome::ResponderPending { .. } => {
                     set_last_error("unexpected responder outcome");
                     TENDRIL_ERR_INTERNAL
                 }
             },
-            Err((rc, msg)) => {
-                set_last_error(msg);
-                rc
-            }
+            Err(err) => fail_pairing(&err),
         }
     })
 }
 
-/// Accepts the next incoming Wire v2 (`0x02`) PAKE pairing connection within `timeout_ms`.
+/// [`tendril_endpoint_pair_accept`] for Wire v2 (`0x02`) PAKE pairing. Use one long call: with
+/// several, any of them may take the result. A wrong v2 guess burns no code, so guesses alone
+/// do not end the call.
 ///
 /// # Safety
 /// `ep` must be a valid endpoint pointer and `out_json` must be non-null.
@@ -5444,68 +5545,62 @@ pub unsafe extern "C" fn tendril_endpoint_pair_v2_accept(
         let ep = unsafe { &*ep };
         let wait = Duration::from_millis(timeout_ms);
         let accepted = std::cell::Cell::new(false);
-        let res = ep.rt.block_on(async {
-            let (mut stream, guard) = match ep.router.recv_v2_pair(wait).await {
-                Ok(Some(pair)) => pair,
-                Ok(None) => return Err((TENDRIL_ERR_CLOSED, "listener closed".to_owned())),
-                Err(()) => {
-                    return Err((
-                        TENDRIL_WOULD_BLOCK,
-                        "timed out accepting v2 pair".to_owned(),
-                    ));
-                }
-            };
-            accepted.set(true);
-            let path_kind = pairing_path_kind_for_stream(stream.as_ref());
-            if let Some(ref store) = ep.store {
-                ep.held_revocations()
-                    .commit()
+        let accepted_ref = &accepted;
+        let res = ep.rt.block_on(accept_pair_until(
+            wait,
+            &ep.pair_mgr,
+            BurnExit::Never,
+            |left| async move {
+                let (mut stream, guard) = match pair_inbound(ep.router.recv_v2_pair(left).await) {
+                    Ok(inbound) => inbound,
+                    Err(end) => return end,
+                };
+                accepted_ref.set(true);
+                let path_kind = pairing_path_kind_for_stream(&stream);
+                let res = if let Some(ref store) = ep.store {
+                    if let Err(e) = ep.held_revocations().commit().await {
+                        return PairAttempt::Local(RuntimeError::Storage(e));
+                    }
+                    drive_v2_pake_pair_responder_with_store(
+                        &mut stream,
+                        &ep.identity,
+                        &ep.pair_mgr,
+                        store,
+                        &ep.store_lock,
+                        path_kind,
+                        now_unix(),
+                        &ep.v2_state,
+                        Some(ep.router.v2_pair_rate_limiter()),
+                        Some(guard),
+                        DEFAULT_PRE_AUTH_TIMEOUT,
+                    )
                     .await
-                    .map_err(|e| (TENDRIL_ERR_INTERNAL, e))?;
-                drive_v2_pake_pair_responder_with_store(
-                    stream.as_mut(),
-                    &ep.identity,
-                    &ep.pair_mgr,
-                    store,
-                    &ep.store_lock,
-                    path_kind,
-                    now_unix(),
-                    &ep.v2_state,
-                    Some(ep.router.v2_pair_rate_limiter()),
-                    Some(guard),
-                    DEFAULT_PRE_AUTH_TIMEOUT,
-                )
-                .await
-            } else {
-                drive_v2_pake_pair_responder_with_options(
-                    stream.as_mut(),
-                    &ep.identity,
-                    &ep.pair_mgr,
-                    &ep.roster,
-                    path_kind,
-                    now_unix(),
-                    &ep.v2_state,
-                    Some(ep.router.v2_pair_rate_limiter()),
-                    Some(guard),
-                    DEFAULT_PRE_AUTH_TIMEOUT,
-                )
-                .await
-            }
-            .map_err(|e| (TENDRIL_ERR_PROTOCOL, e.to_string()))
-        });
+                } else {
+                    drive_v2_pake_pair_responder_with_options(
+                        &mut stream,
+                        &ep.identity,
+                        &ep.pair_mgr,
+                        &ep.roster,
+                        path_kind,
+                        now_unix(),
+                        &ep.v2_state,
+                        Some(ep.router.v2_pair_rate_limiter()),
+                        Some(guard),
+                        DEFAULT_PRE_AUTH_TIMEOUT,
+                    )
+                    .await
+                };
+                stream.classify(res)
+            },
+        ));
 
         if accepted.get()
             && let Err(e) = ep.commit_held_revocations()
         {
-            if let Err((_, msg)) = res {
-                set_last_error(format!("{msg} (roster sync error: {e})"));
-            } else {
-                set_last_error(e);
-            }
-            return TENDRIL_ERR_INTERNAL;
+            return fail_accept_sync(res.err(), e);
         }
 
-        match res {
+        match pair_accept_result(res, "timed out accepting v2 pair") {
             Ok(pair_res) => match pair_res.outcome {
                 V2PairOutcome::ResponderPending {
                     device_id,
@@ -5532,10 +5627,7 @@ pub unsafe extern "C" fn tendril_endpoint_pair_v2_accept(
                     TENDRIL_ERR_INTERNAL
                 }
             },
-            Err((rc, msg)) => {
-                set_last_error(msg);
-                rc
-            }
+            Err(rc) => rc,
         }
     })
 }
@@ -6335,17 +6427,6 @@ pub unsafe extern "C" fn tendril_session_accept_v2(
     })
 }
 
-const fn provider_name(provider: ProviderId) -> &'static str {
-    match provider {
-        ProviderId::Local => "local",
-        ProviderId::Direct => "direct",
-        ProviderId::Overlay => "overlay",
-        ProviderId::P2p => "p2p",
-        ProviderId::Relay => "relay",
-        ProviderId::Broker => "broker",
-    }
-}
-
 const fn code_kind_name(kind: PairingCodeKind) -> &'static str {
     match kind {
         PairingCodeKind::Lan2Group => "lan",
@@ -6426,6 +6507,64 @@ fn fail_session_err_msg(err: &RuntimeError, msg: String) -> i32 {
     }
 }
 
+/// Records a pairing handshake or dial that failed on this side under its stable code.
+fn fail_pairing(err: &RuntimeError) -> i32 {
+    set_last_typed_error(err.to_string(), err.code());
+    TENDRIL_ERR_PROTOCOL
+}
+
+/// Records a claim the host refused. The stable code comes from the known wire reasons only.
+fn fail_pair_rejected(error: String) -> i32 {
+    let code = pair_reject_code(&error);
+    set_last_typed_error(error, code);
+    TENDRIL_ERR_PROTOCOL
+}
+
+/// Records a typed code that is refused before any dial.
+fn fail_pairing_code(err: &CoreError) -> i32 {
+    set_last_typed_error(err.to_string(), err.code());
+    TENDRIL_ERR_INVALID_ARG
+}
+
+/// Fails an accept call whose held revocations could not be stored.
+fn fail_accept_sync(failed: Option<RuntimeError>, sync: String) -> i32 {
+    let msg = match failed {
+        Some(err) => format!("{err} (roster sync error: {sync})"),
+        None => sync,
+    };
+    set_last_typed_error(msg, "storage");
+    TENDRIL_ERR_INTERNAL
+}
+
+/// The drive of a finished accept call, or its result code. A timeout keeps an empty code.
+fn pair_accept_result<T>(
+    res: Result<PairAccepted<T>, RuntimeError>,
+    timed_out: &str,
+) -> Result<T, i32> {
+    match res {
+        Ok(PairAccepted::Done(drive)) => Ok(drive),
+        Ok(PairAccepted::ListenerClosed) => {
+            set_last_error("listener closed");
+            Err(TENDRIL_ERR_CLOSED)
+        }
+        Ok(PairAccepted::TimedOut) => {
+            set_last_error(timed_out);
+            Err(TENDRIL_WOULD_BLOCK)
+        }
+        Err(err) => {
+            set_last_typed_error(err.to_string(), err.code());
+            Err(match err {
+                RuntimeError::Io(_)
+                | RuntimeError::Storage(_)
+                | RuntimeError::Core(CoreError::Rng(_) | CoreError::Argon2(_)) => {
+                    TENDRIL_ERR_INTERNAL
+                }
+                _ => TENDRIL_ERR_PROTOCOL,
+            })
+        }
+    }
+}
+
 /// Result code of a runtime route or pairing error.
 const fn runtime_error_code(err: &RuntimeError) -> i32 {
     match err {
@@ -6462,7 +6601,7 @@ fn attempt_error_message(err: &AttemptError) -> String {
                 format!(
                     "{} ({}: {})",
                     redact_hint(&f.hint),
-                    provider_name(f.provider),
+                    f.provider.as_str(),
                     redact_error(&f.error)
                 )
             })
@@ -6641,8 +6780,7 @@ unsafe fn pair_uri_impl(
     };
     // An explicit code override that is empty is malformed input, not "use the URI code".
     if opts.code.as_deref().is_some_and(|c| c.trim().is_empty()) {
-        set_last_error(CoreError::PairingCodeInvalid.to_string());
-        return TENDRIL_ERR_INVALID_ARG;
+        return fail_pairing_code(&CoreError::PairingCodeInvalid);
     }
     let ep = unsafe { &*ep };
     let cfg = ep.snapshot_transport_cfg();
@@ -6752,7 +6890,7 @@ unsafe fn pair_uri_impl(
         match res {
             Ok(parts) => parts,
             Err(err) => {
-                set_last_error(attempt_error_message(&err));
+                set_last_typed_error(attempt_error_message(&err), err.error.code());
                 return runtime_error_code(&err.error);
             }
         };
@@ -6763,10 +6901,7 @@ unsafe fn pair_uri_impl(
             }
             r
         }
-        Err(error) => {
-            set_last_error(error);
-            return TENDRIL_ERR_PROTOCOL;
-        }
+        Err(error) => return fail_pair_rejected(error),
     };
     let route: CandidateEndpoint = route;
     let out = serde_json::json!({
@@ -6775,7 +6910,7 @@ unsafe fn pair_uri_impl(
         "sas": res.sas,
         "status": if res.host_confirmed { "active" } else { "pending" },
         "host_confirmed": res.host_confirmed,
-        "provider": provider_name(route.provider),
+        "provider": route.provider.as_str(),
         "endpoint": route.addr,
         "committed": committed,
         "route_check": route_check.as_str(),
@@ -10632,6 +10767,93 @@ mod direct_pair_classification_tests {
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    struct NeverCloses(MockDirectStream);
+
+    #[async_trait::async_trait]
+    impl PathStream for NeverCloses {
+        fn provider_id(&self) -> ProviderId {
+            self.0.provider_id()
+        }
+
+        fn peer_ip(&self) -> Option<IpAddr> {
+            self.0.peer_ip()
+        }
+
+        async fn send_chunk(&mut self, bytes: &[u8]) -> Result<(), RuntimeError> {
+            self.0.send_chunk(bytes).await
+        }
+
+        async fn recv_chunk(&mut self, buf: &mut [u8]) -> Result<usize, RuntimeError> {
+            self.0.recv_chunk(buf).await
+        }
+
+        async fn close(&mut self) -> Result<(), RuntimeError> {
+            std::future::pending().await
+        }
+
+        fn into_split(self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>) {
+            split_path_stream_fallback(self)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_close_that_never_returns_does_not_lose_a_v1_initiator_result() {
+        let host = EndpointIdentity::generate().unwrap();
+        let client = EndpointIdentity::generate().unwrap();
+        let manager = StdMutex::new(PairingManager::new(PairingConfig::default()));
+        let code = manager
+            .lock()
+            .unwrap()
+            .issue_code(
+                tendril_core::pairing::PairingCodeKind::Remote3Group,
+                now_unix(),
+            )
+            .unwrap();
+        let host_roster = StdMutex::new(Roster::new());
+        let (srv_io, cli_io) = tokio::io::duplex(64 * 1024);
+        let mut srv = MockDirectStream {
+            peer_ip: None,
+            io: srv_io,
+        };
+        let mut cli = NeverCloses(MockDirectStream {
+            peer_ip: None,
+            io: cli_io,
+        });
+        let client_roster = Roster::new();
+        let (_, paired) = tokio::join!(
+            tendril_runtime::drive_pair_responder(
+                &mut srv,
+                &host,
+                &manager,
+                &host_roster,
+                tendril_core::pairing::PairingPathKind::Remote,
+                now_unix(),
+                None,
+            ),
+            drive_v1_pair_initiator_with_roster_floors(
+                &mut cli,
+                &client,
+                "client".to_owned(),
+                "desktop".to_owned(),
+                code,
+                &client_roster,
+            ),
+        );
+        assert!(paired.is_ok(), "{paired:?}");
+    }
+
+    #[test]
+    fn local_failures_of_an_accept_call_are_internal() {
+        for err in [
+            RuntimeError::Core(CoreError::Rng("no entropy".to_owned())),
+            RuntimeError::Core(CoreError::Argon2("no memory".to_owned())),
+            RuntimeError::Storage("disk".to_owned()),
+        ] {
+            let rc = pair_accept_result::<()>(Err(err), "timed out");
+            assert_eq!(rc, Err(TENDRIL_ERR_INTERNAL));
+        }
+    }
+
     struct MockDirectStream {
         peer_ip: Option<IpAddr>,
         io: tokio::io::DuplexStream,
@@ -10732,7 +10954,8 @@ mod direct_pair_classification_tests {
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         unsafe { &*ep }.spawn_listener(Box::new(ChannelListener { rx }));
 
-        let run_case = |v2: bool, peer_ip: Option<IpAddr>, code_kind: &str| -> i32 {
+        // Returns the accept result code and why the client was refused, empty when it paired.
+        let run_case = |v2: bool, peer_ip: Option<IpAddr>, code_kind: &str| -> (i32, String) {
             let code = issue_code(ep, code_kind);
             let (srv_io, cli_io) = tokio::io::duplex(64 * 1024);
             let srv_stream: Box<dyn PathStream> = Box::new(MockDirectStream {
@@ -10744,19 +10967,21 @@ mod direct_pair_classification_tests {
                 io: cli_io,
             };
             let ep_addr = ep as usize;
+            // A refused attempt leaves the accept call waiting until its time is used up. An
+            // attempt that has started finishes even when that is longer.
             let acc_thr = thread::spawn(move || {
                 let mut out: *mut c_char = ptr::null_mut();
                 let rc = unsafe {
                     if v2 {
                         tendril_endpoint_pair_v2_accept(
                             ep_addr as *mut TendrilEndpoint,
-                            5_000,
+                            2_000,
                             &raw mut out,
                         )
                     } else {
                         tendril_endpoint_pair_accept(
                             ep_addr as *mut TendrilEndpoint,
-                            5_000,
+                            2_000,
                             &raw mut out,
                         )
                     }
@@ -10768,22 +10993,23 @@ mod direct_pair_classification_tests {
             });
             let rt = Arc::clone(&unsafe { &*ep }.rt);
             let tx_c = tx.clone();
-            rt.block_on(async move {
+            let refused = rt.block_on(async move {
                 tx_c.send(srv_stream).await.unwrap();
                 let cli_id = EndpointIdentity::generate().unwrap();
                 if v2 {
-                    let _ = drive_v2_pake_pair_initiator_with_timeout(
+                    drive_v2_pake_pair_initiator_with_timeout(
                         &mut cli_stream,
                         &cli_id,
                         "cli".to_owned(),
                         "ffi-test".to_owned(),
                         code,
                         None,
-                        Duration::from_secs(5),
+                        Duration::from_secs(30),
                     )
-                    .await;
+                    .await
+                    .map_or_else(|e| e.code().to_owned(), |_| String::new())
                 } else {
-                    let _ = drive_pair_initiator_with_floor(
+                    drive_pair_initiator_with_floor(
                         &mut cli_stream,
                         &cli_id,
                         "cli".to_owned(),
@@ -10791,34 +11017,48 @@ mod direct_pair_classification_tests {
                         code,
                         None,
                         tendril_core::WIRE_VERSION,
-                        Duration::from_secs(5),
+                        Duration::from_secs(30),
                     )
-                    .await;
+                    .await
+                    .map_or_else(
+                        |e| e.code().to_owned(),
+                        |done| match done.outcome {
+                            PairOutcome::Rejected { error } => error,
+                            _ => String::new(),
+                        },
+                    )
                 }
             });
-            acc_thr.join().unwrap()
+            (acc_thr.join().unwrap(), refused)
         };
 
         let public_ip: IpAddr = "203.0.113.10".parse().unwrap();
         let lan_ip: IpAddr = "192.168.1.20".parse().unwrap();
 
         for v2 in [false, true] {
-            let rc_pub = run_case(v2, Some(public_ip), "lan");
+            // Wire v2 never says why: the responder does not offer the code on this path.
+            let reason = if v2 {
+                "pairing_auth_failed"
+            } else {
+                "path_disallowed"
+            };
+            let refused = (TENDRIL_WOULD_BLOCK, reason.to_owned());
             assert_eq!(
-                rc_pub, TENDRIL_ERR_PROTOCOL,
+                run_case(v2, Some(public_ip), "lan"),
+                refused,
                 "v2={v2}: public direct peer must not pair with LAN code"
             );
-            let rc_unknown = run_case(v2, None, "lan");
             assert_eq!(
-                rc_unknown, TENDRIL_ERR_PROTOCOL,
+                run_case(v2, None, "lan"),
+                refused,
                 "v2={v2}: unknown direct peer IP must fail closed for LAN code"
             );
-            let rc_lan = run_case(v2, Some(lan_ip), "lan");
+            let (rc_lan, _) = run_case(v2, Some(lan_ip), "lan");
             assert_eq!(
                 rc_lan, TENDRIL_OK,
                 "v2={v2}: LAN direct peer should pair with LAN code"
             );
-            let rc_pub_remote = run_case(v2, Some(public_ip), "remote");
+            let (rc_pub_remote, _) = run_case(v2, Some(public_ip), "remote");
             assert_eq!(
                 rc_pub_remote, TENDRIL_OK,
                 "v2={v2}: public direct peer should pair with Remote code"

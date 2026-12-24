@@ -40,3 +40,22 @@ A `%` in a path is now checked strictly, in grants and in checks alike. The rule
 - A grant already issued with lowercase escapes (`%c3%a9`), `%2F`, `%2A` or a bare `%` in a path stops matching after the upgrade and must be minted again. Its other capabilities and the session keep working.
 - `mint_grant` refuses such a capability and names the escape.
 - What URL path encoders usually write still passes (`%20`, `%C3%A9`, `%25`). Make the grant and the check with the same encoder.
+
+## Pairing accept calls
+
+`tendril_endpoint_pair_accept` and `tendril_endpoint_pair_v2_accept` (Go: `PairAccept`, `PairV2Accept`) no longer return on a rejected attempt. The call logs it, keeps waiting and takes a later good one.
+
+- **Make one long accept call. An application that starts one call per expected attempt must change:** with several at once, any of them may take the result.
+- A rejected attempt is no longer the call's error. The call returns `TENDRIL_WOULD_BLOCK` when its time is used up, or, over Wire v1, `pairing_code_burned` once wrong guesses have left no live code (with M2M enrollment off).
+- A storage failure ends the call with `TENDRIL_ERR_INTERNAL`.
+
+## Pairing and peer errors
+
+| Change | What to do |
+|---|---|
+| A malformed typed code fails with `TENDRIL_ERR_INVALID_ARG` (`pairing_code_invalid`) and nothing is dialed | Treat it as bad input, not as a refused pairing |
+| A pairing that the code check, the protocol or the roster refuses now fills `tendril_last_error_code` | Match on the code, not on the message. Other failures may leave it empty |
+| Two new `CoreError` variants, `PairingSasRequired` and `PairingSasMismatch`, replace the `ProtocolViolation` of a refused confirmation | Add them to an exhaustive `match` |
+| Confirming an already `active` peer without a SAS succeeds | Do not rely on that call failing |
+| Minting a grant and changing routes refuse a peer revoked as a sibling, a trust anchor or by a revocation list, with `peer_revoked` | Expect the refusal; pair the device again if it should work |
+| `CoreError::pair_error_code()`, the reason a refused client is told, is `unauthorized` for an expired or burned code | Do not tell these apart from a wrong code |

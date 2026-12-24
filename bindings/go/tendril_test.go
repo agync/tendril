@@ -891,9 +891,11 @@ func TestM2mEnrollmentAndReplay(t *testing.T) {
 		t.Fatalf("unexpected M2M outcome: init=%+v acc=%+v", initRes, acc.res)
 	}
 
-	// Single-use token replay must fail closed with token_replayed.
+	// Single-use token replay must fail closed with token_replayed. This one accept call
+	// outlives every rejected attempt below and takes the last, good one.
 	go func() {
-		_, _ = hostEp.PairAccept(5000)
+		r, e := hostEp.PairAccept(30000)
+		accCh <- accOutcome{res: r, err: e}
 	}()
 	if _, err := cliEp.EnrollInitiate(addr, "", "go-m2m-host", hostStatic, hostSigning, 0, tokJSON, "go-worker", "machine"); err == nil {
 		t.Fatal("replayed M2M token must fail")
@@ -939,9 +941,6 @@ func TestM2mEnrollmentAndReplay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MintEnrollmentToken 2: %v", err)
 	}
-	go func() {
-		_, _ = hostEp.PairAccept(5000)
-	}()
 	if _, err := cli2Ep.EnrollInitiate(addr, "", "go-m2m-host", hostStatic, hostSigning, 0, freshTok, "go-worker-2", "machine"); err == nil || !strings.Contains(err.Error(), "unauthorized") {
 		t.Fatalf("revoked sole trust anchor token must fail with unauthorized, got: %v", err)
 	}
@@ -951,16 +950,9 @@ func TestM2mEnrollmentAndReplay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MintEnrollmentToken self: %v", err)
 	}
-	go func() {
-		_, _ = hostEp.PairAccept(5000)
-	}()
 	if _, err := cli2Ep.EnrollInitiate(addr, "", "go-m2m-host", hostStatic, hostSigning, 0, freshTok, "go-worker-2", "machine"); err == nil || !strings.Contains(err.Error(), "untrusted_anchor") {
 		t.Fatalf("revoked trust anchor under active M2M must fail with untrusted_anchor, got: %v", err)
 	}
-	go func() {
-		r, e := hostEp.PairAccept(5000)
-		accCh <- accOutcome{res: r, err: e}
-	}()
 	selfInitRes, err := cli2Ep.EnrollInitiate(addr, "", "go-m2m-host", hostStatic, hostSigningHash, 0, selfTok, "go-worker-2", "machine")
 	if err != nil {
 		t.Fatalf("EnrollInitiate self: %v", err)

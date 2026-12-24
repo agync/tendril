@@ -50,6 +50,12 @@ sequenceDiagram
 | Day 2, away, VPN off | LAN and overlay miss, the relay route wins. | None |
 | Host address changes | The host signs a new route set and sends it to every live client. Clients apply it and the next connect uses the new address. | None |
 
+## When a pairing attempt fails
+
+A host that waits for a pairing through the C ABI keeps waiting after a failed attempt, so a mistyped code or a stray connection does not end the call. Failed guesses still count: five burn the live codes, and the call then ends with `pairing_code_burned`. The client is told `pairing_auth_failed` for a wrong, expired or used code alike, so show one message for all three ("wrong or expired code").
+
+A host paired from a scanned QR is already trusted on the client. Confirming it again with the SAS of that pairing succeeds; any other SAS fails. Call names and codes are in [FFI ABI and cross-language bindings](../reference/ffi-and-bindings.md#pairing-calls-and-failure-codes).
+
 ## Ladder and timing
 
 Day-2 connects order the stored routes by the path planner (`local`, `direct`, `overlay`, `p2p`, `relay`, `broker`, numeric hosts first). Each lower-ranked candidate starts 250 ms after the previous one, or at once when every earlier candidate has already failed. `p2p` waits at least 500 ms after the first non-p2p dial.

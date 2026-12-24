@@ -69,6 +69,15 @@ fn read_last_err() -> String {
         .to_owned()
 }
 
+fn read_last_code() -> String {
+    let mut buf = [0 as c_char; 64];
+    unsafe { tendril_ffi::tendril_last_error_code(buf.as_mut_ptr(), buf.len()) };
+    unsafe { CStr::from_ptr(buf.as_ptr()) }
+        .to_str()
+        .expect("utf8")
+        .to_owned()
+}
+
 fn hex_bytes(hex_str: &str) -> Vec<u8> {
     assert_eq!(hex_str.len() % 2, 0);
     (0..hex_str.len() / 2)
@@ -1545,7 +1554,8 @@ fn ffi_serve_p2p_rejects_lan_code() {
             8_000,
             &raw mut out,
         );
-        assert_eq!(rc, TENDRIL_ERR_PROTOCOL);
+        // The refused attempt does not end the call.
+        assert_eq!(rc, TENDRIL_WOULD_BLOCK);
         assert!(out.is_null());
     });
 
@@ -1563,6 +1573,7 @@ fn ffi_serve_p2p_rejects_lan_code() {
     };
     assert_ne!(cli_rc, TENDRIL_OK);
     assert!(pair_out_ptr.is_null());
+    assert_eq!(read_last_code(), "pairing_path_disallowed");
     accept_pair.join().unwrap();
 
     unsafe {
@@ -2162,7 +2173,8 @@ fn phase6_m2m_enrollment_and_replay_rejection() {
     };
     assert_eq!(rep_rc, TENDRIL_ERR_PROTOCOL);
     assert!(read_last_err().contains("token_replayed"));
-    assert_eq!(accept_thr_rep.join().unwrap(), TENDRIL_ERR_PROTOCOL);
+    assert_eq!(read_last_code(), "enrollment_token_replayed");
+    assert_eq!(accept_thr_rep.join().unwrap(), TENDRIL_WOULD_BLOCK);
 
     // 3. Trust anchor enrollment works, then revoking the anchor blocks fresh tokens.
     let anchor_id_c = CString::new(anchor_id.as_str()).unwrap();
@@ -2282,7 +2294,8 @@ fn phase6_m2m_enrollment_and_replay_rejection() {
         TENDRIL_ERR_PROTOCOL
     );
     assert!(read_last_err().contains("untrusted_anchor"));
-    assert_eq!(accept_thr3.join().unwrap(), TENDRIL_ERR_PROTOCOL);
+    assert_eq!(read_last_code(), "enrollment_anchor_untrusted");
+    assert_eq!(accept_thr3.join().unwrap(), TENDRIL_WOULD_BLOCK);
 
     // 4. Default deny holds on enrolled peer until mint_grant is called.
     let acc_sess_thr = thread::spawn(move || {
@@ -3531,7 +3544,7 @@ fn ffi_v2_pinned_pair_wrong_code_and_mid_session_crl_revocation() {
             )
         }
     });
-    let wrong_code_c = CString::new("0000-0000").unwrap();
+    let wrong_code_c = CString::new("TND-0000-0000").unwrap();
     assert_eq!(
         unsafe {
             tendril_endpoint_pair_v2_initiate(
@@ -3548,7 +3561,8 @@ fn ffi_v2_pinned_pair_wrong_code_and_mid_session_crl_revocation() {
         TENDRIL_ERR_PROTOCOL
     );
     assert!(out_p.is_null());
-    assert_eq!(acc_wrong_thr.join().unwrap(), TENDRIL_ERR_PROTOCOL);
+    assert_eq!(read_last_code(), "pairing_auth_failed");
+    assert_eq!(acc_wrong_thr.join().unwrap(), TENDRIL_WOULD_BLOCK);
 
     // Positive: valid pinned_host_json_opt pairs immediately into Active (host_confirmed = true).
     let mut code2_p: *mut c_char = ptr::null_mut();
