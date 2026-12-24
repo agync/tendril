@@ -51,6 +51,11 @@ Capability `granted` covers `requested` if and only if:
      - When `requested` is a concrete action (no trailing `'*'`), `r` MUST start with `prefix`.
      - When `requested` is itself a delegated wildcard `req_prefix + "*"`, `req_prefix` MUST start with `prefix`.
 - Resource matching operates on opaque ASCII strings; path-scoped applications MUST canonicalize paths (resolving `.`, `..`, and duplicate separators) before authorization checks. `tendril-core` exposes `canonicalize_capability_path`, `Capability::covers_path`, `authorize_path_capability`, and `SessionMachine::authorize_path` to enforce leading `/`, reject control characters/backslashes/empty or dot segments/`//`/trailing slashes, and match prefix wildcards at `/` segment boundaries (`/public*` and `/public/*` never cover `/public_secrets/key.pem`).
+- **Percent escapes in paths.** A path that holds `%` is valid only if every `%` starts an escape of two uppercase hex digits that names a byte which may be escaped. Refused: an unreserved byte (`A-Z a-z 0-9 - . _ ~`), so a dot segment cannot hide; `/`, `\`, `*` and control bytes (`0x00` to `0x1F`, `0x7F`). `%25` (a literal percent sign) and the bytes of non-ASCII characters are allowed. A file name that contains `*` or a backslash has no accepted form, raw or escaped. Paths are compared as encoded text and never decoded, so a printable reserved character such as `( ) ! ' & +` does not match its own escape: the grant and the check MUST use the same encoder. Java and Kotlin `URLEncoder` writes a space as `+`, which is taken as a literal plus sign.
+  - A refused path is never covered. A grant that holds one stays valid for its other capabilities, and only that capability covers nothing. Minting a grant refuses it. The minting error and the reason of a denied grant check name the escape.
+  - A grant issued earlier with lowercase escapes (`%c3%a9`), `%2F`, `%2A` or a bare `%` in a path stops matching and must be minted again.
+  - An application that decodes a path MUST decode it exactly once, after the check, and use the decoded name only as the sequence of path components that was checked.
+  - The rule is part of path matching (`canonicalize_capability_path`). Exact-string capability coverage (the rules above) does not interpret resources.
 
 ---
 

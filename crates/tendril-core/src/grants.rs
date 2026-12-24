@@ -145,6 +145,10 @@ impl Capability {
 /// Canonicalizes a path capability resource, rejecting empty strings, relative paths, control
 /// characters, wildcards, backslashes, duplicate slashes, dot segments, and trailing slashes
 /// (except root `"/"`).
+///
+/// A `%` must start an escape of two uppercase hex digits that names neither an unreserved
+/// character (`A-Z a-z 0-9 - . _ ~`) nor `/`, `\`, `*` or a control byte, so no dot segment or
+/// separator appears when the path is decoded once. The whole rule is in `spec/grants-v1.md`.
 pub fn canonicalize_capability_path(raw: &str) -> Result<String, CoreError> {
     if !raw.starts_with('/')
         || raw.is_empty()
@@ -155,6 +159,7 @@ pub fn canonicalize_capability_path(raw: &str) -> Result<String, CoreError> {
     {
         return Err(CoreError::InvalidCapability(format!("unsafe path '{raw}'")));
     }
+    check_escapes(raw)?;
     if raw == "/" {
         return Ok("/".to_string());
     }
@@ -171,6 +176,44 @@ pub fn canonicalize_capability_path(raw: &str) -> Result<String, CoreError> {
         }
     }
     Ok(raw.to_string())
+}
+
+/// The escape rule of [`canonicalize_capability_path`]. The error names at most two characters,
+/// as printable ASCII: the path may come from a peer's grant. It holds no quote or `%`, which
+/// log redaction would mask.
+fn check_escapes(path: &str) -> Result<(), CoreError> {
+    for rest in path.split('%').skip(1) {
+        let digits: Vec<char> = rest.chars().take(2).collect();
+        let byte = match digits[..] {
+            [hi, lo] => hi
+                .to_digit(16)
+                .zip(lo.to_digit(16))
+                .and_then(|(hi, lo)| u8::try_from(hi * 16 + lo).ok()),
+            _ => None,
+        };
+        let why = match byte {
+            None => "is not two hex digits",
+            Some(_) if digits.iter().any(char::is_ascii_lowercase) => "must use uppercase hex",
+            Some(b) if b.is_ascii_alphanumeric() || b"-._~".contains(&b) => {
+                "must be written as the character itself"
+            }
+            Some(b) if b.is_ascii_control() || b"/\\*".contains(&b) => "is not allowed in a path",
+            Some(_) => continue,
+        };
+        let named: String = digits.iter().flat_map(|c| c.escape_default()).collect();
+        return Err(CoreError::InvalidCapability(format!(
+            "percent escape {named} {why}"
+        )));
+    }
+    Ok(())
+}
+
+/// Applies the escape rule to a capability whose resource is a path.
+pub(crate) fn check_path_escapes(cap: &Capability) -> Result<(), CoreError> {
+    match &cap.resource {
+        Some(resource) if resource.starts_with('/') => check_escapes(resource),
+        _ => Ok(()),
+    }
 }
 
 fn parse_path_prefix(prefix: &str) -> Result<(String, bool), CoreError> {
@@ -913,10 +956,13 @@ where
                 reason: "allowed".to_string(),
             },
         ),
-        Ok(false) => deny(
-            CoreError::GrantDenied(format!("capability {requested_cap} not granted")),
-            nonce,
-        ),
+        Ok(false) => {
+            let mut why = format!("capability {requested_cap} not granted");
+            if path_mode && let Some(err) = held_escape_error(g, &req) {
+                why = format!("{why}; {err}");
+            }
+            deny(CoreError::GrantDenied(why), nonce)
+        }
         Err(err) => deny(err, nonce),
     }
 }
@@ -954,6 +1000,23 @@ fn grant_allows_path_depth(
         }
     }
     Ok(true)
+}
+
+/// The escape error of a capability for the requested action in `grant` or its chain: such a
+/// capability covers nothing, and a denial says so.
+fn held_escape_error(grant: &Grant, requested: &Capability) -> Option<CoreError> {
+    grant
+        .caps
+        .iter()
+        .filter_map(|c| Capability::parse(c).ok())
+        .filter(|c| c.namespace == requested.namespace && c.verb == requested.verb)
+        .find_map(|c| check_path_escapes(&c).err())
+        .or_else(|| {
+            grant
+                .delegated_from
+                .iter()
+                .find_map(|parent| held_escape_error(parent, requested))
+        })
 }
 
 pub(crate) fn parse_caps(raw: &[String]) -> Result<Vec<Capability>, CoreError> {
@@ -1577,5 +1640,112 @@ mod tests {
             verify_crl_signature(&crl_pq, &pk),
             Err(CoreError::InvalidSignature)
         );
+    }
+
+    /// Spellings that would hide a dot segment, a separator, a wildcard or a control byte, give
+    /// a name a second spelling, or are no escape at all.
+    const REFUSED_PATHS: [&str; 15] = [
+        "/photos/%2e%2e/x",
+        "/photos/.%2E/x",
+        "/photos/..%2fx",
+        "/photos/%2F",
+        "/photos/%5C",
+        "/photos/%2A",
+        "/photos/%00",
+        "/photos/%7F",
+        "/photos/%41",
+        "/photos/%c3%a9",
+        "/photos/%",
+        "/photos/%2",
+        "/photos/%GG",
+        "/photos/%%41",
+        "/photos/a%2Eb",
+    ];
+
+    #[test]
+    fn a_refused_escape_is_never_a_path_or_covered() {
+        let photos = Capability::parse("fs.read:/photos/*").unwrap();
+        let all = Capability::parse("fs.read:*").unwrap();
+        for path in REFUSED_PATHS {
+            assert!(canonicalize_capability_path(path).is_err(), "{path}");
+            let cap = Capability::parse(&format!("fs.read:{path}")).unwrap();
+            assert!(!photos.covers_path(&cap), "{path}");
+            assert!(!all.covers_path(&cap), "{path}");
+            assert!(!cap.covers_path(&cap), "{path}");
+        }
+    }
+
+    #[test]
+    fn the_usual_percent_encoding_of_a_name_is_allowed() {
+        let photos = Capability::parse("fs.read:/photos/*").unwrap();
+        for path in [
+            "/photos/Summer%202026.jpg",
+            "/photos/%C3%A9t%C3%A9.jpg",
+            "/photos/100%25/x",
+            "/photos/%252e%252e/x",
+        ] {
+            assert_eq!(canonicalize_capability_path(path), Ok(path.to_owned()));
+            let cap = Capability::parse(&format!("fs.read:{path}")).unwrap();
+            assert!(cap.covers_path(&cap), "{path}");
+            assert!(photos.covers_path(&cap), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_grant_holding_a_refused_path_loses_that_capability_alone() {
+        let (sk, pk) = mk_signer(0x01);
+        let grant = mk_grant(
+            &sk,
+            "dev_root",
+            "dev_a",
+            vec!["fs.read:/photos/%c3%a9/*", "fs.read:/docs/*"],
+            "nc_1",
+            vec![],
+        );
+        let now = parse_rfc3339_utc("2026-11-25T00:00:00Z").unwrap();
+        let lookup = |_: &str| Some(pk.clone());
+        verify_grant_with_chain(&grant, "dev_a", "dev_root", now, None, lookup).unwrap();
+        let check = |path: &str| {
+            authorize_path_capability(
+                Some(&grant),
+                "dev_a",
+                "dev_root",
+                "fs.read",
+                path,
+                now,
+                None,
+                lookup,
+            )
+        };
+        assert_eq!(check("/docs/a").0, Ok(()));
+        let (res, audit) = check("/photos/%C3%A9/x");
+        assert!(res.is_err());
+        assert!(
+            audit
+                .reason
+                .contains("percent escape c3 must use uppercase hex"),
+            "{}",
+            audit.reason
+        );
+    }
+
+    #[test]
+    fn an_escape_error_names_the_escape_and_stays_bounded() {
+        for (path, want) in [
+            ("/a/%c3", "percent escape c3 must use uppercase hex"),
+            ("/a/%2F", "percent escape 2F is not allowed in a path"),
+            (
+                "/a/%41",
+                "percent escape 41 must be written as the character itself",
+            ),
+            ("/a/%G", "percent escape G is not two hex digits"),
+        ] {
+            let err = canonicalize_capability_path(path).unwrap_err().to_string();
+            assert!(err.ends_with(want), "{path}: {err}");
+            assert_eq!(crate::redact::redact_text(&err), err);
+        }
+        let long = format!("/a/%{}", "\u{e9}".repeat(10_000));
+        let err = canonicalize_capability_path(&long).unwrap_err().to_string();
+        assert!(err.len() < 100 && err.is_ascii(), "{err}");
     }
 }

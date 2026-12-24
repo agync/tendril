@@ -13,8 +13,8 @@ use crate::crypto::{
 };
 use crate::error::{CoreError, RefusalReason};
 use crate::grants::{
-    Capability, Grant, GrantUnsigned, RevocationList, RevocationListUnsigned, sign_crl, sign_grant,
-    verify_crl_signature,
+    Capability, Grant, GrantUnsigned, RevocationList, RevocationListUnsigned, check_path_escapes,
+    sign_crl, sign_grant, verify_crl_signature,
 };
 use crate::identity::{
     EndpointIdentity, RotationRecord, format_rfc3339_utc, is_valid_host_id, verify_rotation_chain,
@@ -1721,7 +1721,7 @@ impl Roster {
             ));
         }
         for cap in &caps {
-            Capability::parse(cap)?;
+            check_path_escapes(&Capability::parse(cap)?)?;
         }
 
         let grant = sign_grant(
@@ -3618,6 +3618,27 @@ mod tests {
         sibling.signing_hash_pins.insert(id.clone(), [0; 32]);
         let peers = sibling.peers_json();
         assert!(!peers.as_array().unwrap().iter().any(|p| p["peer_id"] == id));
+    }
+
+    #[test]
+    fn minting_refuses_a_path_with_a_refused_escape() {
+        use crate::identity::EndpointIdentity;
+
+        let host = EndpointIdentity::generate().unwrap();
+        let (mut roster, id) = crl_revoked_roster();
+        roster.crls.clear();
+        let mut mint = |cap: &str| roster.mint_grant(&host, &id, vec![cap.into()], 1, 2, [0; 16]);
+        for cap in [
+            "fs.read:/photos/%c3%a9",
+            "fs.read:/photos/%2F*",
+            "fs.read:/photos/%*",
+        ] {
+            let err = mint(cap).unwrap_err().to_string();
+            assert!(err.contains("percent escape "), "{cap}: {err}");
+        }
+        for cap in ["fs.read:/photos/%C3%A9/*", "http.get:https://h/%2f"] {
+            mint(cap).unwrap();
+        }
     }
 
     #[test]
