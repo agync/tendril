@@ -328,6 +328,8 @@ jobs:
       - run: gradle -p bindings/kotlin --no-daemon -Dorg.gradle.jvmargs="-Xmx3g" assembleDebugAndroidTest testDebugUnitTest lint publishReleasePublicationToStagingRepository
       - name: Merge the library into a template app manifest
         run: gradle -p bindings/kotlin/consumer-check --no-daemon checkManifest
+      - name: Build the example Android app
+        run: make examples/android
 
   bindings-apple:
     name: Apple SwiftPM and iOS FFI

@@ -23,7 +23,7 @@ Tendril extracts the pairing ceremony, sealed session protocol, capability grant
 | Go | `go get github.com/agync/tendril/bindings/go@v0.5.0` | Go 1.24+, cgo, the `tendril-ffi` archive | [bindings/go](bindings/go/README.md) |
 | Rust | `cargo add tendril-core tendril-runtime` | Rust 1.91+ | [quick start](docs/usage/quick-start.md#rust) |
 | Swift | `.package(url: "https://github.com/agync/tendril", from: "0.5.0")` | iOS 16+, macOS 13+ | [bindings/swift](bindings/swift/README.md) |
-| Android | `implementation("dev.agync:tendril-android:0.5.0")`, from GitHub Packages | API 26+, arm64 | [bindings/kotlin](bindings/kotlin/README.md) |
+| Android | `implementation("dev.agync:tendril-android:0.5.0")`, from GitHub Packages | API 26+, arm64, and x86_64 from 0.6 | [bindings/kotlin](bindings/kotlin/README.md) |
 | Command line | `cargo install tendril-cli` | Rust 1.91+ | [CLI guide](docs/usage/cli-demo.md) |
 
 ## Quick start

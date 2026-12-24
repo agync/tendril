@@ -1,5 +1,5 @@
 plugins {
-  id("com.android.application") version "9.5.3"
+  alias(libs.plugins.android.application)
 }
 
 android {
@@ -12,8 +12,6 @@ android {
     targetSdk = 35
     versionCode = 1
     versionName = "1"
-    // The SDK ships arm64 only.
-    ndk { abiFilters += listOf("arm64-v8a") }
   }
 
   // The client calls are the ones the JVM quick start runs.

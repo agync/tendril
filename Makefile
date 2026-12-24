@@ -213,7 +213,7 @@ examples/swift: ## Run the Swift quick start, host against client (macOS)
 	$(PAIR) uri examples/swift/.build/debug/Host -- examples/swift/.build/debug/Client
 	$(PAIR) code examples/swift/.build/debug/Host -- examples/swift/.build/debug/Client
 
-examples/android: bindings/android ## Build the example Android app (debug APK, arm64)
+examples/android: bindings/android ## Build the example Android app (debug APK)
 	ANDROID_HOME="$${ANDROID_HOME:-$(HOME)/Android/Sdk}" \
 	JAVA_HOME="$(EXAMPLES_JDK)" "$(GRADLE)" -p examples/android --no-daemon assembleDebug
 

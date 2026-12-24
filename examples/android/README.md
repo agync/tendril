@@ -11,6 +11,6 @@ python3 examples/python/host.py
 ```
 
 - The host draws the URI as a QR code when `qrencode` is installed.
-- The phone needs an arm64 processor and a network that reaches the host.
+- It runs on arm64 phones and x86_64 emulators. The device needs a network that reaches the host.
 - To scan, use a camera app that opens `tendril://` links.
 - The SDK calls are in `../kotlin/src/shared/Quickstart.kt`.

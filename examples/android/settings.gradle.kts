@@ -11,6 +11,7 @@ dependencyResolutionManagement {
     google()
     mavenCentral()
   }
+  versionCatalogs { create("libs") { from(files("../../bindings/kotlin/gradle/libs.versions.toml")) } }
 }
 
 rootProject.name = "tendril-quickstart-android"

@@ -1053,18 +1053,19 @@ fun main() {
 
 ### The Android app
 
-It needs a JDK, Gradle, the Android SDK and NDK, and the Rust target:
+It needs a JDK, Gradle, the Android SDK and NDK, and the Rust targets:
 
 ```bash
-rustup target add aarch64-linux-android
+rustup target add aarch64-linux-android x86_64-linux-android
 make examples/android
 adb install examples/android/build/outputs/apk/debug/*.apk
 cd examples/python && . .venv/bin/activate   # the virtual environment of the Python section
 python host.py                               # draws a QR code if qrencode is installed
 ```
 
-The phone needs an arm64 processor and a network that reaches the host. Scan the QR code with a
-camera app that opens `tendril://` links, or paste the URI into the app.
+The app runs on arm64 phones and x86_64 emulators. The device needs a network that reaches the
+host. Scan the QR code with a camera app that opens `tendril://` links, or paste the URI into the
+app.
 
 ## Swift
 

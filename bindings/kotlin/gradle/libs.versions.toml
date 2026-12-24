@@ -1,4 +1,4 @@
-# Shared with consumer-check, so both builds use one Android Gradle plugin.
+# Shared with consumer-check and examples/android, so all builds use one Android Gradle plugin.
 [versions]
 android-gradle-plugin = "9.5.3"
 

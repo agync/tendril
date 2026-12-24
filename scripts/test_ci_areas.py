@@ -192,6 +192,8 @@ class CiAreasTests(unittest.TestCase):
             "examples/go/client/main.go": {"vectors-go"},
             "examples/rust/src/lib.rs": {"rust"},
             "examples/kotlin/src/jvm/Host.kt": {"vectors-go"},
+            "examples/kotlin/src/shared/Quickstart.kt": {"vectors-go", "android"},
+            "examples/android/src/main/AndroidManifest.xml": {"android"},
             "examples/swift/Sources/Host/main.swift": {"apple"},
             "examples/web/client.js": {"web"},
             "examples/run-pair.py": {"rust", "vectors-go", "python", "node", "web", "apple"},

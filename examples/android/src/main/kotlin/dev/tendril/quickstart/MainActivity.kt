@@ -63,7 +63,7 @@ class MainActivity : Activity() {
       try {
         val endpoint =
           client
-            ?: TendrilEndpoint.create(File(filesDir, "tendril").path, "phone").also { client = it }
+            ?: TendrilEndpoint.create(stateDir().path, "phone").also { client = it }
         if (pending == null) {
           val result = pairByUri(endpoint, scanned)
           runOnUiThread {
@@ -82,6 +82,10 @@ class MainActivity : Activity() {
       }
     }
   }
+
+  // Never backed up: the Keystore key that seals the state stays on the device, so a restored
+  // copy could not be opened.
+  private fun stateDir() = File(noBackupFilesDir, "tendril")
 
   override fun onDestroy() {
     worker.execute { client?.close() }
