@@ -292,7 +292,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.android != 'false'
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    # Two ABIs, the library tests and the example app; a cache miss builds all of it.
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:

@@ -298,7 +298,8 @@ jobs:
     name: Android release AAR
     needs: plan
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    # Two ABIs built from a cold cache.
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -308,7 +309,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/rust-toolchain
         with:
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android x86_64-linux-android
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
