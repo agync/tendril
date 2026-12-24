@@ -15,7 +15,7 @@ Every pull request and push to `main` runs the required `gate` check. On pull re
 | Job | Runner | Scope |
 |---|---|---|
 | `hygiene` | `ubuntu-24.04` | Pinned `okf` (`0.5.2`), `actionlint` (`1.7.12`), `pre-commit` hooks, and `zizmor` (`online-audits: false`) |
-| `scripts` | `ubuntu-24.04` | Unit tests for `scripts/ci-areas.sh` and `scripts/prune_caches.py` |
+| `scripts` | `ubuntu-24.04` | Unit tests for `scripts/ci-areas.sh`, `scripts/prune_caches.py` and `scripts/central_bundle.py` |
 | `rust` | `ubuntu-24.04` | `cargo fmt`, `clippy --all-targets --all-features -D warnings`, `tendril-ffi --no-default-features`, and `make test` |
 | `vectors-go` | `ubuntu-24.04` | `make vectors/check bindings/go` (`github.com/agync/tendril/bindings/go`) |
 | `bindings-python` | `ubuntu-24.04` | PyO3 `rustfmt`, `clippy`, and `make bindings/python` |
@@ -41,11 +41,11 @@ flowchart LR
   PL --> B["Unprivileged build jobs (contents: read)"]
   B --> S["sign-and-attest (env: release-signing)"]
   S --> GH["publish-gh-release + OCI"]
-  S --> REG["publish-maven-gh / pypi / crates / npm"]
+  S --> REG["publish-maven-gh / maven-central / pypi / crates / npm / npm-node"]
 ```
 
 1. **Release PRs and tags:** `.github/workflows/release-please.yml` uses the `agync` Release GitHub App (`RELEASE_APP_ID`, `RELEASE_APP_PRIVATE_KEY`) scoped to the `release-app` environment so release tags trigger `release.yml`. It synchronizes versions across `Cargo.toml`, internal workspace dependency specs, `bindings/python/{Cargo.toml,pyproject.toml}`, `bindings/node/{Cargo.toml,package.json}`, `bindings/web/package.json`, `bindings/kotlin/build.gradle.kts`, refreshes Cargo lockfiles on the release PR, and creates the Go submodule tag `bindings/go/vX.Y.Z`. When a release PR is opened or updated (`prs_created == 'true'`), an unprivileged `apple-release-pr` job (`macos-15`, `contents: read`) runs `scripts/build-xcframework.sh` to produce a deterministic `TendrilFFI.xcframework-<version>.zip`, verifies its SHA-256 via `swift package compute-checksum`, and uploads the `apple-checksum` artifact; `commit-apple-manifest` (`ubuntu-24.04`, `environment: release-app`) then validates the version and 64-hex checksum, updates `tendrilReleaseVersion` and `tendrilXCFrameworkChecksum` in root `Package.swift` on the PR branch, and commits using the Release App token before merge. To prevent merging a release PR with a stale version or checksum, `ci.yml` always runs `bindings-apple` on `release-please--*` PRs and fails closed until `Package.swift` matches `.release-please-manifest.json`, carries a non-zero 64-hex `tendrilXCFrameworkChecksum`, and matches the freshly built XCFramework zip SHA-256 on the PR merge tree (catching stale checksums if dependencies advance on `main`, and turning `gate` green once `commit-apple-manifest` triggers `synchronize`).
-2. **Unprivileged builds (zero caches or secrets):** `build-binaries` (`linux-x86_64`, `linux-arm64`, `darwin-arm64`, `windows-x86_64`), `build-node` (`linux-x86_64`, `linux-arm64`, `darwin-arm64`, `windows-x86_64` N-API tarballs), `build-python-wheels` (ABI3 wheels; sdist deferred until crates.io publication), `build-web`, `build-android` (both AAR ABIs, `aarch64-linux-android` and `x86_64-linux-android`), and `build-apple` run with `contents: read` and zero caches, signing keys, or registry credentials. `build-apple` calls `scripts/build-xcframework.sh` (building `aarch64-apple-darwin`, `aarch64-apple-ios`, and `aarch64-apple-ios-sim` with `--remap-path-prefix` for the checkout and `CARGO_HOME`, `-C debuginfo=0`, `ZERO_AR_DATE=1`, `strip -S`, an `Info.plist` rewritten by Python `plistlib` with `AvailableLibraries` sorted by `LibraryIdentifier` because `xcodebuild -create-xcframework` emits that array in a different order on every run, and deterministic Python `zipfile` packing) and fails closed on tagged releases if the rebuilt archive SHA-256 differs from `tendrilXCFrameworkChecksum` in root `Package.swift`.
+2. **Unprivileged builds (zero caches or secrets):** `build-binaries` (`linux-x86_64`, `linux-arm64`, `darwin-arm64`, `windows-x86_64`), `build-node` (`linux-x86_64`, `linux-arm64`, `darwin-arm64`, `windows-x86_64` N-API tarballs), `build-python-wheels` (ABI3 wheels; sdist deferred until crates.io publication), `build-web`, `build-android` (both AAR ABIs, `aarch64-linux-android` and `x86_64-linux-android`), `build-apple`, and `pack-node-npm` (packs the [npm packages](#node-packages-on-npm) from the `build-node` tarballs) run with `contents: read` and zero caches, signing keys, or registry credentials. `build-apple` calls `scripts/build-xcframework.sh` (building `aarch64-apple-darwin`, `aarch64-apple-ios`, and `aarch64-apple-ios-sim` with `--remap-path-prefix` for the checkout and `CARGO_HOME`, `-C debuginfo=0`, `ZERO_AR_DATE=1`, `strip -S`, an `Info.plist` rewritten by Python `plistlib` with `AvailableLibraries` sorted by `LibraryIdentifier` because `xcodebuild -create-xcframework` emits that array in a different order on every run, and deterministic Python `zipfile` packing) and fails closed on tagged releases if the rebuilt archive SHA-256 differs from `tendrilXCFrameworkChecksum` in root `Package.swift`.
 3. **Signing and provenance (`release-signing`):** `sign-and-attest` runs only for tagged releases (`needs.plan.outputs.tag != ''`; unsigned `workflow_dispatch` dry runs skip the `release-signing` environment and upload only the unprivileged `dist-*` build artifacts). It generates `SHA256SUMS` for every release asset first, and when the repository is public (`!github.event.repository.private`), runs `actions/attest-build-provenance` over the built assets and `SHA256SUMS` before attaching keyless Sigstore Cosign `.sigstore.json` bundles (`cosign sign-blob --yes --bundle`) so provenance attests only the build outputs and checksums rather than signature bundles. `publish-oci` depends on `sign-and-attest` before creating, pushing, signing, and attesting the multi-arch `ghcr.io/agync/tendril-relay` manifests (`vX.Y.Z` and `latest`) so failed releases never move `:latest`.
 4. **Package coordinates and publishing:**
 
@@ -58,14 +58,21 @@ flowchart LR
 | Node.js tarball | `tendril-node-<version>-<platform>.tar.gz` (`@tendril-sdk/node`) | `vX.Y.Z` tag (GitHub Release) | `release-app` / `release-signing` |
 | Go | `github.com/agync/tendril/bindings/go` (links `tendril-ffi-<version>-<platform>.tar.gz`) | Submodule tag `bindings/go/vX.Y.Z` | `release-app` |
 | Apple (SwiftPM) | Root `Package.swift` + `TendrilFFI.xcframework-<version>.zip` | Release PR updates `Package.swift`; `vX.Y.Z` tag attaches zip to GitHub Release | `release-app` / `release-signing` |
-| Android Maven | `dev.agync:tendril-android` | `vars.PUBLISH_MAVEN_GH != 'false'` | Job `packages: write` (GH Packages) |
+| Android Maven (GitHub Packages) | `dev.agync:tendril-android` | `vars.PUBLISH_MAVEN_GH != 'false'` | Job `packages: write` |
+| [Maven Central](#maven-central) | `dev.agync:tendril-android` | `vars.PUBLISH_MAVEN_CENTRAL == 'true'` + public repo, then a person publishes | `maven-central` |
 | OCI container | `ghcr.io/agync/tendril-relay` | `vX.Y.Z` tag | `release-signing` |
+
+A registry job that fails marks the run failed and leaves the GitHub Release as it is, because `publish-gh-release` does not depend on any of them. `pack-node-npm` is not a registry job: the release assets include its packages, so a failure there stops the release.
+
+## Before merging a release PR
+
+Run `release.yml` by `workflow_dispatch` on the release PR branch with an empty tag (`gh workflow run release.yml --ref <release PR branch>`). It builds every artifact, including the npm packages with their glibc limit and both Android ABIs, while no tag exists yet. It signs and publishes nothing.
 
 ## Registry bootstrap for OIDC Trusted Publishing
 
 - **PyPI (`tendril-sdk`):** PyPI supports Pending Publishers before the first upload. Create a Pending Publisher in PyPI account settings bound to owner `agync`, repo `tendril`, workflow `release.yml`, and environment `pypi` before the first release, then set repository variable `PUBLISH_PYPI=true`.
 - **crates.io (`tendril-core` .. `tendril-wasm`):** crates.io requires each crate to exist before configuring Trusted Publishing. Leave `PUBLISH_CRATES` unset for `v0.1.0`, check out the `v0.1.0` tag after release creation, perform one manual `cargo publish --workspace --locked` with a short-lived scoped token, revoke that token, attach `agync/tendril` + `release.yml` + environment `crates-io` in crates.io settings for each of the 6 crates, and then set `PUBLISH_CRATES=true` for subsequent tags.
-- **npm (`@tendril-sdk/web`):** npm requires the package to exist before configuring Trusted Publishing, and expires unused newly created Trusted Publisher configs after 48 hours. Leave `PUBLISH_NPM` unset for `v0.1.0`, download and Cosign-verify `tendril-sdk-web-0.1.0.tgz` from the `v0.1.0` release, run `npm publish tendril-sdk-web-0.1.0.tgz --access public`, then bind the Trusted Publisher (`agync/tendril`, `release.yml`, environment `npm`, without `registry-url` in `actions/setup-node` so no empty `_authToken` blocks OIDC) right before cutting the next release and set `PUBLISH_NPM=true`.
+- **npm (`@tendril-sdk/web`):** npm requires the package to exist before configuring Trusted Publishing, and expires unused newly created Trusted Publisher configs after 48 hours. Leave `PUBLISH_NPM` unset for `v0.1.0`, download and Cosign-verify `tendril-sdk-web-0.1.0.tgz` from the `v0.1.0` release, run `npm publish tendril-sdk-web-0.1.0.tgz --access public`, then bind the Trusted Publisher (`agync/tendril`, `release.yml`, environment `npm`, without `registry-url` in `actions/setup-node` so no empty `_authToken` blocks OIDC) right before cutting the next release and set `PUBLISH_NPM=true`. A new Trusted Publisher allows only `npm stage publish` until `npm publish` is selected among its allowed actions, and the workflow uses `npm publish`.
 - **GHCR (`ghcr.io/agync/tendril-relay`):** Organization container packages default to Private; switch `tendril-relay` visibility to Public under organization package settings after the first tag push so unauthenticated pulls work.
 
 ## Node packages on npm
@@ -79,9 +86,9 @@ flowchart LR
 | `@tendril-sdk/node-darwin-arm64` | `darwin-arm64` |
 | `@tendril-sdk/node-win32-x64-msvc` | `windows-x86_64` |
 
-musl and Intel Mac have no package. The Linux addons support glibc 2.34 or later. `--max-glibc 2.34` makes the assembly read the `GLIBC_x.y` version names in each Linux addon and fail on a higher one, and the release packaging job passes it. It is off by default because an addon built on a newer distribution can need more. The released `0.5.0` x64 addon needs at most `GLIBC_2.34`; the arm64 addon has not been measured.
+musl and Intel Mac have no package. The Linux addons support glibc 2.34 or later. `--max-glibc 2.34` makes the assembly read the `GLIBC_x.y` version names in each Linux addon and fail on a higher one, and the release packaging job passes it. It is off by default because an addon built on a newer distribution can need more. The released `0.5.0` x64 and arm64 addons both need at most `GLIBC_2.34`.
 
-`bindings/node/scripts/assemble-npm.mjs` turns one directory holding the four `build-node` tarballs into the five package directories. It fails when a tarball is missing or when `Cargo.toml`, `package.json`, a tarball or `--version` disagree on the version. Publish the platform packages before the main package, so that no published main package points at a missing addon. Never publish `bindings/node` itself or a release tarball: either one would put a single platform's addon in the main package.
+`bindings/node/scripts/assemble-npm.mjs` turns one directory holding the four `build-node` tarballs into the five package directories. It fails when a tarball is missing or when `Cargo.toml`, `package.json`, a tarball or `--version` disagree on the version. Publish the platform packages before the main package, so that no published main package points at a missing addon. Never publish `bindings/node` itself or a `tendril-node-*.tar.gz` release tarball: either one would put a single platform's addon in the main package.
 
 ### Dry run
 
@@ -98,17 +105,55 @@ done
 
 Before a release exists, the `dist-node-*` artifacts of a `workflow_dispatch` run with an empty tag work the same way: move their tarballs into one directory and leave out `--version`.
 
-### Owner steps
+### First npm publish (owner)
 
-A name has to exist on npm before a Trusted Publisher can be attached to it, so the first release that ships these packages is published by hand:
+The names are `@tendril-sdk/node` and the four platform packages above. The `@tendril-sdk` scope already holds `@tendril-sdk/web`. A Trusted Publisher is set in the settings of an existing package, so the first release that ships these packages is published by hand. In order:
 
 1. Leave `PUBLISH_NPM_NODE` unset and let the release finish.
-2. Check out its tag, download the tarballs as above and verify each one with `cosign verify-blob` (see below).
-3. Run the assembly and dry run above, then `npm login` and run the same loop without `--dry-run`. The glob lists the platform packages first.
-4. For each of the five names, attach a Trusted Publisher in the package settings: repository `agync/tendril`, workflow `release.yml`, environment `npm`. npm expires an unused new configuration after 48 hours, so do this right before cutting the next release.
+2. Download the five `tendril-sdk-node*-X.Y.Z.tgz` assets and verify each with `cosign verify-blob` (see below). `pack-node-npm` built them.
+3. `npm login`, then publish the four platform tarballs, then the main one, each as `npm publish ./<file>.tgz --access public`.
+4. Right before the next release, add a Trusted Publisher to each of the five packages: repository `agync/tendril`, workflow `release.yml`, environment `npm`, with `npm publish` among the allowed actions. A new configuration expires if nothing is published through it within 2 days.
 5. Set the repository variable `PUBLISH_NPM_NODE=true`.
 
-The `npm` environment is the one `@tendril-sdk/web` uses, restricted to tags `v*.*.*`. The separate variable keeps the Node packages out of a release until all five names are bootstrapped. A package added to the list later needs the same first publish and Trusted Publisher.
+**Irreversible:** a published `name@version` can never be used again, even after an unpublish, and unpublishing is limited by npm policy.
+
+`publish-npm-node` first checks with `gh attestation verify` that `release.yml` attested every tarball, then publishes the platform packages before the main package and skips a version that the registry already has, so it can be run again. The `npm` environment is the one `@tendril-sdk/web` uses, restricted to tags `v*.*.*`. A package added to the list later needs the same first publish and Trusted Publisher.
+
+## Maven Central
+
+`publish-maven-central` takes the signed and attested AAR of the release, builds the sources jar, javadoc jar and POM from the tag, signs them, and checks and zips the bundle with `scripts/central_bundle.py`. It uploads the bundle to the Central Portal Publisher API as a `USER_MANAGED` deployment and waits for validation. Nothing is public until a person publishes the deployment.
+
+### First-time setup (owner)
+
+In order:
+
+1. Sign in at `central.sonatype.com`.
+2. Add the namespace `dev.agync`. Put the verification key it shows in a DNS TXT record on `agync.dev`, and ask for verification only once the record resolves.
+3. Make a signing key without a signing subkey, which Central cannot verify: `gpg --quick-generate-key '<name> <address>' rsa4096 sign 2y`. Publish its public half with `gpg --keyserver keyserver.ubuntu.com --send-keys <fingerprint>`. Keep a backup and a revocation certificate offline.
+4. Generate a user token at `central.sonatype.com/usertoken`. It is shown once and has an expiry date.
+5. Create the GitHub environment `maven-central`, restricted to tags `v*.*.*`, with the secrets `MAVEN_SIGNING_KEY` (the ASCII-armored private key), `MAVEN_SIGNING_PASSWORD`, `CENTRAL_TOKEN_USERNAME` and `CENTRAL_TOKEN_PASSWORD`.
+6. Set the repository variable `PUBLISH_MAVEN_CENTRAL=true`.
+
+After each release, open the deployment in the Portal and choose Publish, or Drop it.
+
+A rerun of `publish-maven-central` uploads another deployment. Drop the older one first, and do not rerun the job once the version is published.
+
+**Irreversible:** Central never changes or removes a published version. A public key sent to a keyserver stays there.
+
+### Local check
+
+With a release AAR and a throwaway key in `ORG_GRADLE_PROJECT_signingKey`:
+
+```bash
+VERSION=X.Y.Z
+AAR="$PWD/tendril-android-${VERSION}.aar"
+gradle -p bindings/kotlin -PtendrilVersion="$VERSION" -PprebuiltAar="$AAR" \
+  publishPrebuiltReleasePublicationToStagingRepository
+python3 scripts/central_bundle.py --staging bindings/kotlin/build/staging-repo \
+  --version "$VERSION" --aar "$AAR" --out central-bundle.zip
+```
+
+Start from an empty `bindings/kotlin/build/staging-repo`.
 
 ## Verifying release signatures and provenance
 
@@ -164,4 +209,4 @@ gh api -X PUT repos/agync/tendril/actions/permissions/selected-actions \
 
 Create separate GitHub Environments with strict branch/tag deployment policies:
 - `release-app`: restrict to branch `main` and tags `v*.*.*`; store `RELEASE_APP_ID` and `RELEASE_APP_PRIVATE_KEY`.
-- `release-signing`, `crates-io`, `pypi`, `npm`: restrict to tags `v*.*.*` (optionally add required reviewers on publishing environments).
+- `release-signing`, `crates-io`, `pypi`, `npm`, `maven-central`: restrict to tags `v*.*.*` (optionally add required reviewers on publishing environments).

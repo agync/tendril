@@ -294,6 +294,48 @@ jobs:
           name: dist-web
           path: dist-web/*.tgz
 
+  pack-node-npm:
+    name: npm @tendril-sdk/node packages
+    needs: [plan, build-node]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-node-*
+          path: dist-node
+          merge-multiple: true
+      - name: Assemble and pack the npm packages
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          args=(--tarballs dist-node --out dist-npm --max-glibc 2.34)
+          # A build without a tag has no release version to compare with.
+          if [ -n "$TAG" ]; then
+            args+=(--version "$VERSION")
+          fi
+          node bindings/node/scripts/assemble-npm.mjs "${args[@]}"
+          mkdir -p dist-npm-node
+          for dir in dist-npm/*; do
+            npm pack "./$dir" --pack-destination dist-npm-node
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-npm-node
+          path: dist-npm-node/*.tgz
+
   build-android:
     name: Android release AAR
     needs: plan
@@ -401,6 +443,7 @@ jobs:
       - plan
       - build-binaries
       - build-node
+      - pack-node-npm
       - build-python-wheels
       - build-web
       - build-android
@@ -673,6 +716,156 @@ jobs:
           npm --version
           # A leading ./ keeps npm from reading dir/file.tgz as a GitHub repo shorthand.
           npm publish ./dist-web/*.tgz --access public --provenance
+
+  publish-npm-node:
+    name: publish @tendril-sdk/node to npm (OIDC)
+    needs: [plan, sign-and-attest]
+    if: needs.plan.outputs.tag != '' && !github.event.repository.private && vars.PUBLISH_NPM_NODE == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: npm
+    permissions:
+      attestations: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-npm-node
+          path: dist-npm-node
+      - name: Publish the platform packages, then the main package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          npm --version
+          attested() {
+            gh attestation verify "$1" --repo "$REPO" \
+              --signer-workflow "$REPO/.github/workflows/release.yml"
+          }
+          # Every tarball is checked before the first one is published. The main package names
+          # the platform packages, so a missing one fails here too.
+          main="./dist-npm-node/tendril-sdk-node-${VERSION}.tgz"
+          attested "$main"
+          names=$(tar -xzOf "$main" package/package.json | jq -r '.optionalDependencies | keys[]')
+          [ -n "$names" ] || { echo "$main names no platform package" >&2; exit 1; }
+          tarballs=()
+          for name in $names; do
+            tarball="./dist-npm-node/tendril-sdk-${name#@tendril-sdk/}-${VERSION}.tgz"
+            attested "$tarball"
+            tarballs+=("$tarball")
+          done
+          # The main package comes last so that it never points at a missing addon.
+          for tarball in "${tarballs[@]}" "$main"; do
+            file="${tarball##*/tendril-sdk-}"
+            spec="@tendril-sdk/${file%-"${VERSION}".tgz}@${VERSION}"
+            if [ "$(npm view "$spec" version 2>/dev/null)" = "$VERSION" ]; then
+              echo "$spec is already published"
+              continue
+            fi
+            npm publish "$tarball" --access public --provenance
+          done
+
+  publish-maven-central:
+    name: upload the Android AAR to Maven Central
+    needs: [plan, sign-and-attest]
+    if: needs.plan.outputs.tag != '' && !github.event.repository.private && vars.PUBLISH_MAVEN_CENTRAL == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    environment: maven-central
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-release-assets
+          path: release-assets
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          gradle-version: "9.6.1"
+          cache-disabled: true
+      - name: Stage the signed publication
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          ORG_GRADLE_PROJECT_signingKey: ${{ secrets.MAVEN_SIGNING_KEY }}
+          ORG_GRADLE_PROJECT_signingPassword: ${{ secrets.MAVEN_SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          grep "  tendril-android-${VERSION}.aar$" release-assets/SHA256SUMS | (cd release-assets && sha256sum --check --status -)
+          gradle -p bindings/kotlin --no-daemon -Dorg.gradle.jvmargs="-Xmx3g" \
+            -PtendrilVersion="$VERSION" \
+            -PprebuiltAar="$(pwd)/release-assets/tendril-android-${VERSION}.aar" \
+            publishPrebuiltReleasePublicationToStagingRepository
+      - name: Check and zip the bundle
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 -I scripts/central_bundle.py \
+            --staging bindings/kotlin/build/staging-repo \
+            --version "$VERSION" \
+            --aar "release-assets/tendril-android-${VERSION}.aar" \
+            --out central-bundle.zip
+      - name: Upload as a user-managed deployment
+        env:
+          CENTRAL_USERNAME: ${{ secrets.CENTRAL_TOKEN_USERNAME }}
+          CENTRAL_PASSWORD: ${{ secrets.CENTRAL_TOKEN_PASSWORD }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          api=https://central.sonatype.com/api/v1/publisher
+          token=$(printf '%s:%s' "$CENTRAL_USERNAME" "$CENTRAL_PASSWORD" | base64 -w0)
+          # The header goes to curl on stdin, so the token is in no argument list.
+          call() {
+            printf 'header = "Authorization: Bearer %s"\n' "$token" |
+              curl --config - --silent --show-error --fail-with-body "$@"
+          }
+          id=$(call --form "bundle=@central-bundle.zip;type=application/octet-stream" \
+            "$api/upload?publishingType=USER_MANAGED&name=tendril-android-${VERSION}") ||
+            { echo "$id" >&2; exit 1; }
+          [[ "$id" =~ ^[0-9a-fA-F-]{36}$ ]] || { echo "unexpected upload response: $id" >&2; exit 1; }
+          echo "deployment $id"
+          state=unknown
+          for _ in $(seq 60); do
+            if status=$(call --request POST "$api/status?id=$id"); then
+              state=$(jq -r .deploymentState <<< "$status")
+              case "$state" in
+                VALIDATED)
+                  echo "validated: publish or drop it at https://central.sonatype.com/publishing/deployments"
+                  exit 0
+                  ;;
+                PUBLISHING | PUBLISHED)
+                  echo "deployment $id is $state"
+                  exit 0
+                  ;;
+                FAILED)
+                  jq .errors <<< "$status" >&2
+                  exit 1
+                  ;;
+              esac
+            fi
+            sleep 10
+          done
+          case "$state" in
+            PENDING | VALIDATING) echo "::warning::deployment $id is still $state; check it in the Central Portal" ;;
+            *)
+              echo "deployment $id has no known state ($state); check it in the Central Portal" >&2
+              exit 1
+              ;;
+          esac
 
   publish-crates:
     name: publish workspace crates to crates.io (OIDC)
