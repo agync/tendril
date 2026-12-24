@@ -15,3 +15,4 @@ Entries from December 2026.
 - [Refresh landing site and overview docs for v0.5 and groups v2](20-refresh-landing-site-and-overview-docs.md)
 - [Package the Node addon for npm with one package per platform](24-package-the-node-addon-for-npm.md)
 - [Android library manifest, x86_64 slice and publication metadata](24-android-the-library-no-longer-sets.md)
+- [Scope received revocation lists and block revoked devices in groups](24-revocation-scope-a-list-a-paired.md)

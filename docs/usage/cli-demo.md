@@ -501,7 +501,7 @@ tendril --state-dir ./host-state clear-refusal-notice <client_device_id>
 
 | Command | Effect |
 |---|---|
-| `revoke <peer_id> [--no-notify]` | Revokes the peer. Prints `{"revoked": "<peer_id>", "notice": true|false}`, where `notice` is `true` when a notice was recorded. `--no-notify` and a policy TTL of `0` record none. |
+| `revoke <peer_id> [--no-notify]` | Revokes the peer. Prints `{"revoked": "<peer_id>", "notice": true|false, "groups": [...]}`, where `notice` is `true` when a notice was recorded and `groups` lists the groups that still contain the device (see [below](#revoked-devices-in-groups)). `--no-notify` and a policy TTL of `0` record none. |
 | `refusal-policy [--pending <bool>] [--revoked-ttl-secs <u64>]` | Without flags, prints the stored policy. With flags, replaces only the given fields, persists the policy and prints it. Notices already recorded keep their expiry. |
 | `clear-refusal-notice <peer_id>` | Drops the peer's notice and prints `{"cleared": <peer_id>}`. The peer stays `Revoked`. |
 
@@ -519,13 +519,27 @@ tendril --state-dir ./b-state group broadcast <group_id> --message "hello"
 tendril --state-dir ./a-state group remove <group_id> --peer <b_device_id>
 tendril --state-dir ./a-state group list
 tendril --state-dir ./a-state group show <group_id>
+tendril --state-dir ./b-state group forget <group_id>
 ```
 
 - `add` defaults member caps to `group.send:<group_id>` and `group.recv:<group_id>`; repeat `--cap` to override.
 - `remove` revokes the member and rotates the rendezvous key. Run `sync` afterwards so reachable members ingest the new manifest and drop the revoked peer.
+- `forget` deletes the local state of a group and prints `{"group_id": ..., "forgotten": true}`. The root cannot forget its group. For a quorum group use `group v2 forget`.
 - `sync` pushes the manifest (and the rendezvous key from the root) and prints `{group_id, seq, delivered, offline, failed}`; `broadcast` prints the `BroadcastReport`. `list` and `show` never print the rendezvous key.
 - `sync` and `broadcast` dial siblings over direct, local, relay (`--relay-auth-secret-file` or `--relay-ticket-file`), overlay, and broker endpoints, and over p2p (`iroh://`) when `--p2p`, `--p2p-local`, `--p2p-relay`, `--p2p-pkarr`, `--p2p-relay-token-file` or `--p2p-api-secret-file` is given (`--p2p-bind` and `--p2p-no-port-mapping` only tune p2p and never enable it, but an invalid `--p2p-bind` is an error on every group dial command); `serve` adds p2p to its group dialers under the same rule as it enables its own p2p listener. A `/v2/relay` sibling endpoint is dialed on the sibling's group mailbox while the current group key is held, and other relay endpoints with the sibling's manifest `relay_pub`. `serve` registers the local member's own relay mailboxes on the relay endpoints of its manifest entry, except the `/v1/relay` URL it already serves with `--relay`; `sync` and `broadcast` never register, so they cannot displace `serve`.
 - `tendril serve` ingests pushed `0x0A` and `0x0B` frames from confirmed peers. An unknown group is pinned only when the sender is the manifest signer, an `Active` paired peer whose pinned signing key signed the manifest, and the manifest lists the local device; one peer can pin at most 4 stored groups this way, including groups the local device was later removed from. Once stored groups include the local device, every inbound session passes the pre-auth limiter and is routed after the handshake: a session advertising one local group goes to that group's pool, any other session must come from an `Active` paired peer. Group siblings never enter the roster, so they cannot open ordinary sessions or receive grants without pairing. It prints `group_session_established`, `group_data`, `group_manifest_updated`, `group_member_joined`, `group_member_revoked`, and `group_audit` JSON events.
+
+### Revoked devices in groups
+
+`tendril revoke <peer_id>` blocks the device in every group on this host, also in a running `serve`. Open links to it close at once, or within one poll (at most 5 seconds) when another process holds them. A low-power pool that does not listen has no poll: there an idle link ends at its next event or call, and no data passes before that. The other members keep talking to it until a root removes it, so each entry in `groups` names what is left to do:
+
+| `action` | Meaning | `next_step` |
+|---|---|---|
+| `remove` | This host can remove the device. | `group remove` and `group sync`, or a new signed manifest for a quorum group |
+| `ask_root` | One of `roots` must remove it. | The command or signature those roots need |
+| `leave` | The group has no working root without the device. | `group forget` or `group v2 forget` |
+
+Every entry also has `group_id`, `name`, `version` (`1` or `2`) and `member` (the `device_id` in the manifest). An active root can use `group v2 forget` only when this host revoked the peer that pushed the group, or so many roots that the others no longer reach the threshold. `groups` is `null` when the group state cannot be read; the peer is revoked all the same.
 
 ## JSON stdio conformance peer (`tendril-conformance-peer`)
 

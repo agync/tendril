@@ -19,6 +19,7 @@ use tendril_core::crypto::{
     StaticKeypair, b64url_decode, b64url_decode_array, b64url_encode, random_bytes,
 };
 use tendril_core::grants::{Grant, canonical_json};
+use tendril_core::group::RevokedMemberAction;
 use tendril_core::identity::SigningKeyPin;
 use tendril_core::meeting::MeetingCode;
 use tendril_core::pairing::{
@@ -258,6 +259,15 @@ enum AnchorCommand {
     Revoke { anchor_id: String },
     /// List configured M2M trust anchors.
     List,
+}
+
+#[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
+enum GroupCli {
+    /// Leave a group with one founding root and delete its local state. The root cannot leave.
+    Forget { group_id: String },
+    #[command(flatten)]
+    Other(group::GroupCommand),
 }
 
 #[derive(Debug, Subcommand)]
@@ -630,7 +640,7 @@ enum Command {
     /// Create and operate small peer mesh groups.
     Group {
         #[command(subcommand)]
-        cmd: group::GroupCommand,
+        cmd: GroupCli,
     },
     /// Revoke an unused grant or enrollment token nonce on the signed local CRL.
     RevokeToken {
@@ -668,6 +678,55 @@ fn parse_signing_pin_b64(encoded: &str) -> Result<SigningKeyPin, tendril_core::e
             actual: bytes.len(),
         })
     }
+}
+
+/// The groups of this device that still list the revoked `peer_id`, with the next step for each.
+fn groups_listing_revoked_peer(
+    store: &StateStore,
+    peer_id: &str,
+) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+    let book = store.load_group_book()?;
+    if book.group_ids().is_empty() && book.group_v2_ids().is_empty() {
+        return Ok(Vec::new());
+    }
+    let local_id = store.load_identity()?.device_id();
+    let roster = store.load_roster()?;
+    Ok(book
+        .revoked_memberships(&roster, &local_id, peer_id)
+        .into_iter()
+        .map(|g| {
+            let (gid, member) = (&g.group_id, &g.member);
+            let v2 = if g.version == 2 { "v2 " } else { "" };
+            let next_step = match (g.action, g.version) {
+                (RevokedMemberAction::Remove, 1) => format!(
+                    "Remove it: tendril group remove {gid} --peer {member}, then tendril group sync {gid}"
+                ),
+                (RevokedMemberAction::Remove, _) => format!(
+                    "Sign a manifest without it: tendril group v2 prepare-sign, assemble-manifest and ingest-manifest, then tendril group v2 sync {gid}"
+                ),
+                (RevokedMemberAction::AskRoot, 1) => format!(
+                    "Ask the root {} to remove it: tendril group remove {gid} --peer {member}",
+                    g.roots.join(", ")
+                ),
+                (RevokedMemberAction::AskRoot, _) => format!(
+                    "Ask the roots {} to sign a manifest without it",
+                    g.roots.join(", ")
+                ),
+                (RevokedMemberAction::Leave, _) => {
+                    format!("Leave the group: tendril group {v2}forget {gid}")
+                }
+            };
+            serde_json::json!({
+                "group_id": gid,
+                "name": g.name,
+                "version": g.version,
+                "member": member,
+                "roots": g.roots,
+                "action": g.action,
+                "next_step": next_step,
+            })
+        })
+        .collect())
 }
 
 fn now_unix() -> u64 {
@@ -4344,7 +4403,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             print_json_line(&out);
         }
-        Command::Group { cmd } => group::run(Arc::clone(&store), cmd).await?,
+        Command::Group {
+            cmd: GroupCli::Forget { group_id },
+        } => {
+            let local_id = store.load_identity()?.device_id();
+            tendril_runtime::group_forget(&store, &local_id, &group_id)?;
+            print_json_line(&serde_json::json!({ "group_id": group_id, "forgotten": true }));
+        }
+        Command::Group {
+            cmd: GroupCli::Other(cmd),
+        } => group::run(Arc::clone(&store), cmd).await?,
         Command::Pipe(args) => std::process::exit(pipe::run(Arc::clone(&store), args).await),
         Command::Revoke { peer_id, no_notify } => {
             let now = now_unix();
@@ -4354,7 +4422,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .get(&peer_id)
                     .is_some_and(|e| roster.refusal_for_static(&e.static_pub, now).is_some()))
             })?;
-            print_json_line(&serde_json::json!({ "revoked": peer_id, "notice": notice }));
+            let groups = match groups_listing_revoked_peer(&store, &peer_id) {
+                Ok(groups) => serde_json::Value::Array(groups),
+                Err(err) => {
+                    eprintln!("{peer_id} is revoked, but its groups could not be read: {err}");
+                    serde_json::Value::Null
+                }
+            };
+            print_json_line(&serde_json::json!({
+                "revoked": peer_id,
+                "notice": notice,
+                "groups": groups,
+            }));
         }
         Command::RefusalPolicy {
             pending,
