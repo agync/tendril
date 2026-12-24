@@ -73,7 +73,10 @@ pub use p2p::{
 pub use p2p_v2::{
     P2pV2Clock, P2pV2Dialer, P2pV2Listener, P2pV2RosterSync, P2pV2SyncPlan, probe_p2p_v2_endpoint,
 };
-pub use relay::{EmbeddedRelay, RelayClientAuth, RelayDialer, RelayListener, RelayListenerConfig};
+pub use relay::{
+    EmbeddedRelay, RelayClientAuth, RelayDialer, RelayListener, RelayListenerConfig,
+    check_relay_url, is_final_relay_error,
+};
 pub use relay_v2::{
     RelayV2Dialer, RelayV2Listener, RelayV2ListenerConfig, active_v2_mailbox_secrets,
     is_usable_v2_entry, lookup_v2_mailbox_secret_for_pair, lookup_v2_mailbox_secret_for_target,

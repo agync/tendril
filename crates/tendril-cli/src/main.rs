@@ -5,6 +5,7 @@ mod group_v2;
 mod pipe;
 
 use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -30,7 +31,7 @@ use tendril_core::pairing::{
 use tendril_core::policy::ProviderId;
 use tendril_core::relay_auth::{RelayAuthRole, RelayAuthSecret, RelayTicket, origin_allowed};
 use tendril_core::roster::{AnchorState, PeerState, Roster, RouteSource, StoredRoute};
-use tendril_core::v2::{V2PairOutcome, canonical_relay_host};
+use tendril_core::v2::{V2PairOutcome, canonical_relay_host, derive_epoch_mailbox_window};
 use tendril_runtime::provider::DEFAULT_SESSION_WRITE_TIMEOUT;
 use tendril_runtime::providers::hints::{
     HintDialerConfig, HintDialers, RouteApplyOpts, apply_signed_route_uri, clear_peer_routes,
@@ -50,13 +51,14 @@ use tendril_runtime::{
     RouteAnnouncer, RouteSetSink, RuntimeError, SessionDriver, SessionEvent, StateStore,
     V2ResponderState, V2SessionDriver, WakeAdapterKind, WakeConfigSpec, WakeDialOptions,
     WakeOutcome, WakeSecret, WebRtcUpgradeEndpoint, WebRtcUpgradeHandle, WtListener,
-    build_wake_provider, connect_with_wake_policy, default_p2p_dialer_port_mapping,
-    default_p2p_listener_port_mapping, dial_endpoint_with_auth as runtime_dial_endpoint_with_auth,
+    build_wake_provider, check_relay_url, connect_with_wake_policy,
+    default_p2p_dialer_port_mapping, default_p2p_listener_port_mapping,
+    dial_endpoint_with_auth as runtime_dial_endpoint_with_auth,
     drive_m2m_enroll_initiator_with_routes, drive_pair_initiator_with_policy,
     drive_pair_responder_with_store, drive_v2_pair_initiator_with_policy,
-    drive_v2_pake_pair_responder_with_store, pair_meeting, pairing_path_kind_for_stream,
-    parse_p2p_bind_addrs, parse_p2p_relay_mode, parse_p2p_relay_modes, probe_p2p_v2_endpoint,
-    recv_routed,
+    drive_v2_pake_pair_responder_with_store, is_final_relay_error, pair_meeting,
+    pairing_path_kind_for_stream, parse_p2p_bind_addrs, parse_p2p_relay_mode,
+    parse_p2p_relay_modes, probe_p2p_v2_endpoint, recv_routed,
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use zeroize::{Zeroize, Zeroizing};
@@ -1740,6 +1742,102 @@ impl PathListener for CancelableListener {
     }
 }
 
+const RELAY_RETRY_INITIAL: Duration = Duration::from_millis(250);
+const RELAY_RETRY_MAX: Duration = Duration::from_secs(5);
+
+type RelayBound = Result<Box<dyn PathListener>, RuntimeError>;
+type RelayBind =
+    Box<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = RelayBound> + Send>> + Send + Sync>;
+
+/// A relay route that is not registered yet. `accept` tries until it is, then serves it.
+struct PendingRelayListener {
+    bind: RelayBind,
+    bound: Option<Box<dyn PathListener>>,
+    endpoint: String,
+    /// A warning has already said that the clock is off.
+    clock_warned: bool,
+}
+
+/// A refusal caused by the clock, which only the user can put right.
+fn is_clock_skew(err: &RuntimeError) -> bool {
+    err.to_string().contains("epoch_skew")
+}
+
+impl PathListener for PendingRelayListener {
+    fn accept<'life0, 'async_trait>(
+        &'life0 mut self,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<Box<dyn PathStream>, RuntimeError>> + Send + 'async_trait>,
+    >
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let mut delay = RELAY_RETRY_INITIAL;
+            loop {
+                if let Some(bound) = self.bound.as_mut() {
+                    return bound.accept().await;
+                }
+                // Spread the retries of several routes to one relay.
+                let jitter = u32::from(random_bytes::<1>().map_or(0, |b| b[0]));
+                tokio::time::sleep(delay + delay * jitter / 1024).await;
+                delay = (delay * 2).min(RELAY_RETRY_MAX);
+                match (self.bind)().await {
+                    Ok(listener) => {
+                        tracing::info!("relay route registered");
+                        self.bound = Some(listener);
+                    }
+                    Err(err) if is_final_relay_error(&err) => {
+                        tracing::warn!(error = %err, "relay route stopped");
+                        return Err(RuntimeError::Closed);
+                    }
+                    Err(err) if !self.clock_warned && is_clock_skew(&err) => {
+                        self.clock_warned = true;
+                        tracing::warn!(error = %err, "relay route still not registered");
+                    }
+                    Err(err) => tracing::debug!(error = %err, "relay route still not registered"),
+                }
+            }
+        })
+    }
+
+    fn local_endpoint(&self) -> String {
+        self.endpoint.clone()
+    }
+}
+
+/// Registers a relay route now, or returns it pending when the relay is unreachable or refuses
+/// only for the moment. With `defer` the first try is left to the pending listener. The second
+/// value is `true` for a pending route.
+async fn relay_route(
+    bind: RelayBind,
+    endpoint: String,
+    defer: bool,
+) -> Result<(Box<dyn PathListener>, bool), RuntimeError> {
+    let mut clock_warned = false;
+    if !defer {
+        match bind().await {
+            Ok(listener) => return Ok((listener, false)),
+            Err(err) if is_final_relay_error(&err) => return Err(err),
+            Err(err) => {
+                clock_warned = is_clock_skew(&err);
+                tracing::warn!(
+                    error = %err,
+                    "relay route is not registered yet; retrying in the background"
+                );
+            }
+        }
+    }
+    let pending = PendingRelayListener {
+        bind,
+        bound: None,
+        endpoint,
+        clock_warned,
+    };
+    Ok((Box::new(pending), true))
+}
+
 fn spawn_routed_worker<F, Fut>(queue: InboundQueue, handler: F) -> tokio::task::JoinHandle<()>
 where
     F: Fn(Box<dyn PathStream>, HalfOpenGuard) -> Fut + Send + Sync + 'static,
@@ -2729,6 +2827,16 @@ async fn await_pong_v2(
     }
 }
 
+/// The `/v2/relay` routes a sync added: every endpoint, and those not registered yet.
+#[derive(Default)]
+struct V2RelaySync {
+    added: Vec<String>,
+    pending: Vec<String>,
+}
+
+/// Adds and removes `/v2/relay` listeners to match `roster`. With `defer` the relay is known to
+/// be away, so new routes are registered in the background.
+#[allow(clippy::too_many_arguments)]
 async fn sync_v2_relay_listeners_with_profile(
     router: &InboundRouter,
     v2_relay_url: &str,
@@ -2737,7 +2845,9 @@ async fn sync_v2_relay_listeners_with_profile(
     roster: &Roster,
     active: &mut HashMap<String, ([u8; 32], watch::Sender<bool>)>,
     power_profile: PowerProfile,
-) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    mut defer: bool,
+) -> Result<V2RelaySync, Box<dyn std::error::Error>> {
+    let relay_url = check_relay_url(v2_relay_url)?;
     let mut desired: HashMap<String, [u8; 32]> = HashMap::new();
     for (peer_id, entry) in roster.entries() {
         if entry.state == PeerState::Active
@@ -2756,13 +2866,13 @@ async fn sync_v2_relay_listeners_with_profile(
             let _ = stop_tx.send(true);
         }
     }
-    let mut newly_bound = Vec::new();
+    let mut sync = V2RelaySync::default();
     let handle = tokio::runtime::Handle::current();
     for (pid, secret) in desired {
         if active.contains_key(&pid) {
             continue;
         }
-        if !newly_bound.is_empty() {
+        if !defer && !sync.added.is_empty() {
             let jitter_byte = random_bytes::<1>()?[0];
             let delay_ms = 25 + u64::from(jitter_byte) % 126;
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -2776,17 +2886,35 @@ async fn sync_v2_relay_listeners_with_profile(
             auth: relay_auth.clone(),
             power_profile,
         };
-        let listener = RelayV2Listener::bind_with_config(v2_relay_url, secret, cfg).await?;
-        newly_bound.push(listener.local_endpoint());
+        let endpoint = format!(
+            "{relay_url}#{}",
+            derive_epoch_mailbox_window(&secret, now_unix())
+                .current
+                .mailbox_id_b64url()
+        );
+        let (url, secret_c) = (relay_url.clone(), Zeroizing::new(secret));
+        let bind: RelayBind = Box::new(move || {
+            let (url, secret, cfg) = (url.clone(), secret_c.clone(), cfg.clone());
+            Box::pin(async move {
+                let listener = RelayV2Listener::bind_with_config(url, *secret, cfg).await?;
+                Ok(Box::new(listener) as Box<dyn PathListener>)
+            })
+        });
+        let (listener, pending) = relay_route(bind, endpoint, defer).await?;
+        sync.added.push(listener.local_endpoint());
+        if pending {
+            defer = true;
+            sync.pending.push(listener.local_endpoint());
+        }
         let (stop_tx, stop_rx) = watch::channel(false);
         let cancelable = CancelableListener {
-            inner: Box::new(listener),
+            inner: listener,
             stop_rx,
         };
         router.spawn_listener(&handle, Box::new(cancelable));
         active.insert(pid, (secret, stop_tx));
     }
-    Ok(newly_bound)
+    Ok(sync)
 }
 
 type ActiveV2P2pMap = HashMap<
@@ -3225,19 +3353,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
 
             let served_v1_relay = v1_relay_url.clone();
+            let mut pending_endpoints = Vec::new();
             let relay_ep = if let Some(relay_url) = v1_relay_url {
-                let rl = RelayListener::bind_with_config(
-                    relay_url,
+                let relay_url = check_relay_url(&relay_url)?;
+                let endpoint = format!(
+                    "{relay_url}#{}",
+                    b64url_encode(identity.signing_key().ed25519_public_bytes())
+                );
+                let (host, auth, id) = (
                     effective_host.clone(),
-                    identity.signing_key().ed25519_signing_key(),
                     resolved_relay_auth.clone(),
-                    RelayListenerConfig::new()
-                        .with_write_timeout(DEFAULT_WRITE_TIMEOUT)
-                        .with_power_profile(serve_power_profile),
-                )
-                .await?;
-                let ep = rl.local_endpoint();
-                router.spawn_listener(&handle, Box::new(rl));
+                    Arc::clone(&identity),
+                );
+                let bind: RelayBind = Box::new(move || {
+                    let (url, host, auth) = (relay_url.clone(), host.clone(), auth.clone());
+                    let key = id.signing_key().ed25519_signing_key();
+                    Box::pin(async move {
+                        let listener = RelayListener::bind_with_config(
+                            url,
+                            host,
+                            key,
+                            auth,
+                            RelayListenerConfig::new()
+                                .with_write_timeout(DEFAULT_WRITE_TIMEOUT)
+                                .with_power_profile(serve_power_profile),
+                        )
+                        .await?;
+                        Ok(Box::new(listener) as Box<dyn PathListener>)
+                    })
+                });
+                let (listener, pending) = relay_route(bind, endpoint, false).await?;
+                let ep = listener.local_endpoint();
+                if pending {
+                    pending_endpoints.push(ep.clone());
+                }
+                router.spawn_listener(&handle, listener);
                 Some(ep)
             } else {
                 None
@@ -3249,7 +3399,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let relay_v2_endpoints = if let Some(ref v2_url) = v2_relay_url {
                 let (roster_now, stamp_now) = store.load_roster_with_stamp()?;
                 last_v2_roster_stamp = stamp_now;
-                sync_v2_relay_listeners_with_profile(
+                let sync = sync_v2_relay_listeners_with_profile(
                     &router,
                     v2_url,
                     effective_host.as_deref(),
@@ -3257,8 +3407,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &roster_now,
                     &mut active_v2_relays,
                     serve_power_profile,
+                    !pending_endpoints.is_empty(),
                 )
-                .await?
+                .await?;
+                pending_endpoints.extend(sync.pending);
+                sync.added
             } else {
                 Vec::new()
             };
@@ -3450,7 +3603,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .as_ref()
                 .map(|i| Zeroizing::new(shown(i.parsed.code.as_str())));
             let pairing_uri = issued.as_ref().map(|i| Zeroizing::new(shown(&i.uri)));
-            print_json_line(&serde_json::json!({
+            let mut listening = serde_json::json!({
                 "event": "listening",
                 "host_id": identity.host_id(),
                 "device_id": identity.device_id(),
@@ -3474,7 +3627,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "route_seq": route_seq,
                 "allow_enroll": allow_enroll,
                 "wire_v2": wire_v2,
-            }));
+            });
+            if !pending_endpoints.is_empty() {
+                listening["pending_endpoints"] = pending_endpoints.into();
+            }
+            print_json_line(&listening);
             drop(pairing_uri);
             drop(pairing_code);
             if let Some(mut i) = issued {
@@ -3803,6 +3960,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 &roster_now,
                                 &mut active_v2_relays,
                                 serve_power_profile,
+                                false,
                             )
                             .await
                             {
@@ -5444,9 +5602,11 @@ mod tests {
             &roster,
             &mut active,
             PowerProfile::Standard,
+            false,
         )
         .await
-        .expect("sync v2 relay listeners");
+        .expect("sync v2 relay listeners")
+        .added;
 
         assert_eq!(bound.len(), 1, "only Active peer must bind a v2 mailbox");
         assert!(active.contains_key("active-v2-peer"));

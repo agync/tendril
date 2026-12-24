@@ -337,6 +337,10 @@ tendril --state-dir /path/to/host-state revoke-token <nonce> # one grant, from g
 Those are the exit codes of `pipe`. `ssh` and `rsync` report them as a failure of their own (255),
 with the message of `pipe` on stderr.
 
+## A relay that is away
+
+A `/v1/relay` or `/v2/relay` route that loses its relay registers again by itself. If the relay is unreachable or full when `serve` starts, the other routes are served at once, a warning goes to stderr, and the `listening` line names the waiting routes in `pending_endpoints`. `serve` still exits on a bad relay URL, another relay host or a refused credential. `--meeting` still needs the relay at start.
+
 ## Pairing from a typed meeting code
 
 A meeting needs no URI and no endpoint: the host registers short-lived mailboxes on a relay that accepts delegated meeting tickets (`tendril-relay --delegated-meeting-tickets`, with the host's key in `--allow-mailbox`), and the client dials them with only the typed code and the relay URL.

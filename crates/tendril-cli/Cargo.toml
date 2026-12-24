@@ -43,7 +43,7 @@ rustix = { version = "1", features = ["stdio"] }
 async-trait.workspace = true
 futures-util.workspace = true
 tempfile.workspace = true
-tendril-relay.workspace = true
+tendril-relay = { workspace = true, features = ["test-hooks"] }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
 

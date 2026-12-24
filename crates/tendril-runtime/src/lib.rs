@@ -93,10 +93,10 @@ pub use providers::{
     LocalDialer, LocalListener, LocalReachability, OverlayConfig, OverlayDialer, OverlayListener,
     OverlayMode, OverlayResolvedMode, RelayClientAuth, RelayDialer, RelayListener,
     RelayListenerConfig, RelayV2Dialer, RelayV2Listener, RelayV2ListenerConfig,
-    active_v2_mailbox_secrets, dial_endpoint, dial_endpoint_with_auth, is_loopback_host,
-    is_metadata_or_link_local_ip, is_tailnet_ip, is_usable_v2_entry,
-    lookup_v2_mailbox_secret_for_pair, lookup_v2_mailbox_secret_for_target, select_overlay_mode,
-    usable_v2_mailbox_map,
+    active_v2_mailbox_secrets, check_relay_url, dial_endpoint, dial_endpoint_with_auth,
+    is_final_relay_error, is_loopback_host, is_metadata_or_link_local_ip, is_tailnet_ip,
+    is_usable_v2_entry, lookup_v2_mailbox_secret_for_pair, lookup_v2_mailbox_secret_for_target,
+    select_overlay_mode, usable_v2_mailbox_map,
 };
 #[cfg(feature = "p2p-iroh")]
 pub use providers::{
