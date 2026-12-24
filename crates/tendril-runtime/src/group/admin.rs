@@ -13,12 +13,12 @@ use tendril_core::error::CoreError;
 use tendril_core::group::{
     GroupBook, GroupBuildParams, GroupIngestOutcome, GroupManifest, GroupMember, GroupSigner,
     MAX_ENDPOINT_HINT_LEN, MAX_GROUP_NAME_CHARS, MAX_MEMBER_ENDPOINTS, V2GroupSecrets, add_member,
-    create_group, group_id_from_root, remove_member, resolve_group_peer,
+    create_group, group_id_from_root, remove_member, renew_manifest, resolve_group_peer,
 };
 use tendril_core::group_v2::{
     EdgeGrantSender, EpochBatch, EpochBatchOutcome, EvictedSquatV2, GROUP_V2_VERSION,
     GenesisAnchor, GenesisRoot, GrantIngestOutcome, GroupManifestV2, GroupManifestV2Unsigned,
-    GroupMemberMode, GroupMemberV2, GroupRootV2, GroupV2IngestOutcome,
+    GroupMemberMode, GroupMemberV2, GroupRootV2, GroupV2IngestOutcome, MAX_GROUP_V2_SEQ_JUMP,
     MAX_MANIFEST_V2_VALIDITY_SECS, ProposalValidation, QuorumGrant, QuorumRevocationList,
     QuorumSignature, SIG_SCHEME_HYBRID_V1, V2EdgeSecrets, VerifiedQuorumCrl,
     assemble_quorum_manifest, derive_edge_bootstrap, derive_genesis_hash,
@@ -77,6 +77,23 @@ fn validate_group_name(name: &str) -> Result<(), CoreError> {
         ));
     }
     Ok(())
+}
+
+fn v2_expires_at(now_unix: u64, ttl_secs: u64) -> Result<u64, CoreError> {
+    if ttl_secs == 0 || ttl_secs > MAX_MANIFEST_V2_VALIDITY_SECS {
+        return Err(CoreError::InvalidGroupManifest(format!(
+            "ttl_secs must be in 1..={MAX_MANIFEST_V2_VALIDITY_SECS}"
+        )));
+    }
+    let expires_at = now_unix.checked_add(ttl_secs).ok_or_else(|| {
+        CoreError::InvalidTimestamp("ttl_secs overflows unix timestamp".to_owned())
+    })?;
+    if expires_at > MAX_RFC3339_UNIX_SECS {
+        return Err(CoreError::InvalidTimestamp(
+            "expires_at exceeds RFC 3339 year 9999".to_owned(),
+        ));
+    }
+    Ok(expires_at)
 }
 
 fn validate_member_endpoints(endpoints: &[String]) -> Result<(), CoreError> {
@@ -147,21 +164,7 @@ pub fn group_v2_init_single(
             CoreError::InvalidGroupManifest("min_wire_version must be 1 or 2".to_owned()).into(),
         );
     }
-    if ttl_secs == 0 || ttl_secs > MAX_MANIFEST_V2_VALIDITY_SECS {
-        return Err(CoreError::InvalidGroupManifest(format!(
-            "ttl_secs must be in 1..={MAX_MANIFEST_V2_VALIDITY_SECS}"
-        ))
-        .into());
-    }
-    let expires_at = now_unix.checked_add(ttl_secs).ok_or_else(|| {
-        CoreError::InvalidTimestamp("ttl_secs overflows unix timestamp".to_owned())
-    })?;
-    if expires_at > MAX_RFC3339_UNIX_SECS {
-        return Err(CoreError::InvalidTimestamp(
-            "expires_at exceeds RFC 3339 year 9999".to_owned(),
-        )
-        .into());
-    }
+    let expires_at = v2_expires_at(now_unix, ttl_secs)?;
     validate_group_name(name)?;
     let normalized_endpoints = normalize_hints(endpoints);
     validate_member_endpoints(&normalized_endpoints)?;
@@ -427,6 +430,165 @@ pub fn group_remove_member(
         book.ingest_group_manifest(&manifest, now, None)?;
         book.install_secrets(group_id, next_secrets)?;
         Ok(manifest)
+    })
+}
+
+/// Re-signs a group `identity` roots at `seq + 1` with the same members and an expiry `ttl_secs`
+/// from now, and returns the new manifest. The rendezvous key is unchanged. Only the group root
+/// may renew; an already expired group can be renewed.
+pub fn group_renew(
+    store: &StateStore,
+    identity: &EndpointIdentity,
+    group_id: &str,
+    ttl_secs: u64,
+) -> Result<GroupManifest, RuntimeError> {
+    require_group_identity(identity)?;
+    let now = current_unix_secs();
+    let params = GroupBuildParams {
+        validity_secs: ttl_secs,
+        ..GroupBuildParams::new(now)
+    };
+    store.update_group_book(|book| {
+        let (prev, secrets) = root_admin_view(book, group_id, identity)?;
+        let (manifest, next_secrets) = renew_manifest(
+            &prev,
+            &GroupSigner::root(identity.signing_key()),
+            &secrets,
+            params,
+        )?;
+        book.ingest_group_manifest(&manifest, now, None)?;
+        book.install_secrets(group_id, next_secrets)?;
+        Ok(manifest)
+    })
+}
+
+/// Outcome of [`group_v2_renew`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupV2Renewal {
+    /// The local root holds a quorum on its own: the manifest is signed and stored.
+    Signed(GroupManifestV2),
+    /// Nothing is stored yet: roots sign this body with
+    /// [`group_v2_prepare_and_sign_manifest`], then it is assembled and ingested.
+    Proposal(GroupManifestV2Unsigned),
+}
+
+/// Renews a v2 group at the same epoch: same members and roots, a higher `seq`, and an expiry
+/// `ttl_secs` after `now_unix`. The caller must be an active root; an already expired group can
+/// be renewed.
+///
+/// When this root has signed a change that is not stored yet, renewing would overtake it (a
+/// removal would then not happen), so it is refused unless `supersede_signed` is set.
+pub fn group_v2_renew(
+    store: &StateStore,
+    identity: &EndpointIdentity,
+    group_id: &str,
+    ttl_secs: u64,
+    supersede_signed: bool,
+    now_unix: u64,
+) -> Result<GroupV2Renewal, RuntimeError> {
+    let expires_at = v2_expires_at(now_unix, ttl_secs)?;
+    let local_id = identity.device_id();
+    let not_found = || CoreError::GroupNotFound(group_id.to_owned());
+    // Built and recorded as signed under one lock, so the body matches the stored manifest.
+    let (base, body, prepared) = store.update_group_book(|book| {
+        let base = book.manifest_v2(group_id).ok_or_else(not_found)?.clone();
+        let pinned_here = book
+            .pinned_root_pubs_v2(group_id)
+            .and_then(|pubs| pubs.get(&local_id))
+            == Some(identity.signing_key().public_key());
+        let revoked = base.revoked_members.contains(&local_id)
+            || book
+                .active_crl_v2(group_id)
+                .is_some_and(|crl| crl.revoked_devices.contains(&local_id));
+        let votes = base
+            .roots
+            .iter()
+            .find(|root| root.device_id == local_id)
+            .filter(|_| pinned_here && !revoked)
+            .map(|root| root.votes)
+            .ok_or_else(|| {
+                CoreError::GroupUnauthorized(format!("only an active root can renew {group_id}"))
+            })?;
+        if book.pending_proposal_v2(group_id).is_some() {
+            return Err(CoreError::GroupEquivocation(format!(
+                "a root change this root signed for {group_id} is still open and blocks renewal; \
+                 finish it first (`group v2 pending-proposal` prints it)"
+            ))
+            .into());
+        }
+        let next_seq = book.next_signing_seq_v2(group_id).ok_or_else(not_found)?;
+        if next_seq - base.seq > MAX_GROUP_V2_SEQ_JUMP {
+            return Err(CoreError::InvalidGroupManifest(format!(
+                "seq jump exceeds the per-ingest bound: this root already signed too far above \
+                 the stored seq {} for another renewal, so only a root change (a new root epoch) \
+                 moves {group_id} on. If that signed change can still be finished, assemble and \
+                 ingest it instead",
+                base.seq
+            ))
+            .into());
+        }
+        if let Some(seq) = book.unstored_signed_seq_v2(group_id)
+            && !supersede_signed
+        {
+            return Err(CoreError::GroupEquivocation(format!(
+                "this root recorded a signature at seq {seq} that is not stored here, and \
+                 renewing would overtake that change. Assemble and ingest it if it can still be \
+                 finished. If it cannot, for example after a renewal that stopped before \
+                 signing, renew anyway with --supersede-signed"
+            ))
+            .into());
+        }
+
+        let mut body = base.unsigned();
+        body.seq = next_seq;
+        body.ts = format_rfc3339_utc(now_unix);
+        body.expires_at = format_rfc3339_utc(expires_at);
+        body.genesis = None;
+        body.prev_epoch_hash = None;
+        body.root_signing_pubs = None;
+        body.recovery = None;
+
+        let prepared = if votes < base.threshold {
+            book.validate_manifest_proposal(&body, &local_id, &[], now_unix)?;
+            None
+        } else {
+            Some(book.prepare_manifest_share(&body, &local_id, &[], now_unix)?)
+        };
+        Ok((base, body, prepared))
+    })?;
+    let Some(prepared) = prepared else {
+        return Ok(GroupV2Renewal::Proposal(body));
+    };
+    let manifest = assemble_quorum_manifest(body, vec![prepared.sign(identity.signing_key())?])?;
+    commit_renewal(store, identity, &base, &manifest, now_unix)?;
+    Ok(GroupV2Renewal::Signed(manifest))
+}
+
+/// Stores a renewal built from `base`, unless the stored manifest has changed since.
+fn commit_renewal(
+    store: &StateStore,
+    identity: &EndpointIdentity,
+    base: &GroupManifestV2,
+    manifest: &GroupManifestV2,
+    now_unix: u64,
+) -> Result<(), RuntimeError> {
+    store.update_group_book(|book| {
+        let group_id = &base.group_id;
+        if book.manifest_v2(group_id) != Some(base) {
+            return Err(CoreError::GroupEquivocation(format!(
+                "{group_id} changed while it was being renewed; run renew again"
+            ))
+            .into());
+        }
+        book.ingest_group_manifest_v2(
+            manifest,
+            &identity.device_id(),
+            identity.static_key().public_bytes(),
+            now_unix,
+            None,
+            None,
+        )?;
+        Ok(())
     })
 }
 
@@ -732,6 +894,42 @@ pub fn group_v2_forget(
 mod tests {
     use super::*;
     use tendril_core::crypto::{SigningKeypair, StaticKeypair};
+
+    #[test]
+    fn a_renewal_built_from_an_older_manifest_is_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open_or_create(dir.path()).unwrap();
+        let identity = EndpointIdentity::from_keys(
+            StaticKeypair::from_scalar([0x42; 32]),
+            SigningKeypair::from_seed([0x82; 32]),
+        );
+        let now = 1_795_564_800;
+        let day = 86_400;
+        let first =
+            group_v2_init_single(&store, &identity, "team", 2, vec![], 30 * day, now).unwrap();
+        let gid = &first.group_id;
+        let GroupV2Renewal::Signed(second) =
+            group_v2_renew(&store, &identity, gid, day, false, now).unwrap()
+        else {
+            panic!("a single root renews on its own");
+        };
+
+        // `second` is stored now, so a renewal built from the first manifest is out of date.
+        let late = commit_renewal(&store, &identity, &first.manifest, &second, now);
+        assert!(
+            matches!(
+                late,
+                Err(RuntimeError::Core(CoreError::GroupEquivocation(ref why)))
+                    if why.contains("changed while")
+            ),
+            "{late:?}"
+        );
+        assert_eq!(
+            store.load_group_book().unwrap().manifest_v2(gid),
+            Some(&second)
+        );
+        commit_renewal(&store, &identity, &second, &second, now).unwrap();
+    }
 
     #[test]
     fn commit_group_v2_init_single_rolls_back_on_secret_install_failure() {

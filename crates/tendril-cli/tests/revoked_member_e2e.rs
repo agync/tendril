@@ -14,9 +14,10 @@ use tendril_core::crypto::{b64url_encode, random_bytes};
 use tendril_core::group::V2GroupSecrets;
 use tendril_core::group_v2::{
     GROUP_V2_VERSION, GenesisAnchor, GenesisRoot, GroupManifestV2, GroupManifestV2Unsigned,
-    GroupMemberMode, GroupMemberV2, GroupRootV2, SIG_SCHEME_HYBRID_V1, assemble_quorum_manifest,
-    derive_edge_bootstrap, derive_genesis_hash, edge_bootstrap_hash_b64url,
-    group_id_from_genesis_hash, rendezvous_key_hash_b64url, sign_manifest_share,
+    GroupMemberMode, GroupMemberV2, GroupRootV2, QuorumRevocationListUnsigned,
+    SIG_SCHEME_HYBRID_V1, assemble_quorum_manifest, derive_edge_bootstrap, derive_genesis_hash,
+    edge_bootstrap_hash_b64url, group_id_from_genesis_hash, rendezvous_key_hash_b64url,
+    sign_manifest_share,
 };
 use tendril_core::identity::EndpointIdentity;
 use tendril_runtime::{StateStore, default_group_caps, group_v2_install_secrets};
@@ -630,4 +631,129 @@ fn a_host_leaves_a_group_pushed_by_a_revoked_peer() {
         serde_json::json!([])
     );
     serve.stop();
+}
+
+/// The value of `key` in the JSON note that `out` printed on stderr, if any.
+fn note(out: &std::process::Output, key: &str) -> Option<serde_json::Value> {
+    String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find_map(|line| line.get(key).cloned())
+}
+
+/// Runs a renewal that must succeed and returns its output.
+fn renewed(dir: &Path, args: &[&str]) -> std::process::Output {
+    let out = run(dir, args);
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+#[test]
+fn renew_names_a_v1_member_this_host_revoked() {
+    let (laptop, phone) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (laptop, phone) = (laptop.path(), phone.path());
+    let addr = free_addr();
+    let info = run_ok(laptop, &["init"]);
+    let serve = Serve::start(laptop, &addr, &["--allow-enroll"]);
+    enroll_with_root(laptop, &info, &serve, phone);
+    serve.stop();
+    let phone_id = load_id(phone).device_id();
+    let created = run_ok(laptop, &["group", "create", "--name", "home"]);
+    let gid = created["group_id"].as_str().unwrap().to_owned();
+    run_ok(laptop, &["group", "add", &gid, "--peer", &phone_id]);
+    let renew = ["group", "renew", gid.as_str()];
+    assert_eq!(note(&renewed(laptop, &renew), "revoked_here"), None);
+
+    let revoked = run_ok(laptop, &["revoke", &phone_id]);
+    let out = renewed(laptop, &renew);
+    let manifest: serde_json::Value = serde_json::from_slice(&out.stdout).expect("manifest");
+    assert_eq!(manifest["members"].as_array().unwrap().len(), 2);
+    let named = note(&out, "revoked_here").expect("revoked member named");
+    assert_eq!(named, revoked["groups"]);
+    assert_eq!(named[0]["action"], "remove");
+
+    std::fs::write(laptop.join("roster.json"), b"not json").expect("break roster");
+    let unchecked = renewed(laptop, &renew);
+    let why = String::from_utf8_lossy(&unchecked.stderr);
+    assert!(why.contains("could not be checked"), "{why}");
+}
+
+#[test]
+fn renew_names_a_v2_member_this_host_revoked_once() {
+    let (laptop, phone) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (laptop, phone) = (laptop.path(), phone.path());
+    let addr = free_addr();
+    let info = run_ok(laptop, &["init"]);
+    let serve = Serve::start(laptop, &addr, &["--allow-enroll"]);
+    enroll_with_root(laptop, &info, &serve, phone);
+    serve.stop();
+    let (laptop_id, phone_id) = (load_id(laptop), load_id(phone));
+    let members = [
+        Member {
+            id: &laptop_id,
+            addr: &addr,
+            mode: GroupMemberMode::Root,
+            votes: 1,
+        },
+        Member {
+            id: &phone_id,
+            addr: &addr,
+            mode: GroupMemberMode::Mesh,
+            votes: 0,
+        },
+    ];
+    let (manifest, genesis, key) = build_v2(&members, 1, 1, &laptop_id);
+    let gid = manifest.group_id.clone();
+    let (laptop_id, phone_id) = (laptop_id.device_id(), phone_id.device_id());
+    store_v2(laptop, &manifest, &genesis, key, &laptop_id);
+    let renew = ["group", "v2", "renew", gid.as_str()];
+    assert_eq!(note(&renewed(laptop, &renew), "revoked_here"), None);
+
+    let revoked = run_ok(laptop, &["revoke", &phone_id]);
+    let out = renewed(laptop, &renew);
+    let named = note(&out, "revoked_here").expect("revoked member named");
+    assert_eq!(named, revoked["groups"]);
+    assert_eq!(named[0]["action"], "remove");
+    assert_eq!(note(&out, "listed_in_revocation_list"), None);
+
+    // On the group's own list as well: still named once.
+    let list = QuorumRevocationListUnsigned {
+        v: GROUP_V2_VERSION,
+        group_id: gid.clone(),
+        genesis_hash: genesis,
+        root_epoch: 1,
+        seq: 1,
+        revoked_devices: vec![phone_id.clone()],
+        revoked_nonces: Vec::new(),
+        ts: rfc3339(now_unix()),
+    };
+    let path = |name: &str| laptop.join(name).to_str().expect("path").to_owned();
+    let (body, share, signed) = (path("crl.json"), path("crl.sig"), path("crl.signed"));
+    write_json(Path::new(&body), &list);
+    let v2 = ["group", "v2"];
+    for args in [
+        &["sign-crl", "--proposal-file", &body, "--out", &share][..],
+        &[
+            "assemble-crl",
+            "--proposal-file",
+            &body,
+            "--share-file",
+            &share,
+            "--out",
+            &signed,
+        ],
+        &["ingest-crl", "--file", &signed],
+    ] {
+        run_ok(laptop, &[&v2[..], args].concat());
+    }
+    let out = renewed(laptop, &renew);
+    assert_eq!(
+        note(&out, "listed_in_revocation_list"),
+        Some(serde_json::json!([phone_id]))
+    );
+    assert_eq!(note(&out, "revoked_here"), None);
 }

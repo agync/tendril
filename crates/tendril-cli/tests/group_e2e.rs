@@ -576,3 +576,24 @@ fn group_dial_commands_reject_an_invalid_p2p_bind_without_enabling_p2p() {
         assert!(stderr.contains("--p2p-bind"), "{args:?}: {stderr}");
     }
 }
+
+#[test]
+fn group_renew_extends_expiry_without_changing_members() {
+    let dir = TempDir::new().expect("dir");
+    let dir = dir.path();
+    run_ok(dir, &["init"]);
+    let created = run_ok(dir, &["group", "create", "--name", "solo"]);
+    let gid = created["group_id"].as_str().expect("group id").to_owned();
+    let expiry = |v: &serde_json::Value| v["expires_at"].as_str().expect("expiry").to_owned();
+
+    let renewed = run_ok(dir, &["group", "renew", &gid]);
+    assert_eq!(renewed["seq"], 2);
+    assert_eq!(renewed["members"], created["manifest"]["members"]);
+    let longer = run_ok(dir, &["group", "renew", &gid, "--ttl-secs", "7776000"]);
+    assert_eq!(longer["seq"], 3);
+    assert!(expiry(&longer) > expiry(&renewed));
+    let listed = run_ok(dir, &["group", "list"]);
+    assert_eq!(listed["groups"][0]["expires_at"], longer["expires_at"]);
+    let too_long = run(dir, &["group", "renew", &gid, "--ttl-secs", "7776001"]);
+    assert!(!too_long.status.success());
+}

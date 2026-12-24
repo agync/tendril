@@ -1,9 +1,10 @@
 //! Group admin facade: create, add, remove, ingest, and forget policy.
 
+use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tempfile::TempDir;
-use tendril_core::crypto::{SigningKeypair, StaticKeypair};
+use tendril_core::crypto::{SigningKeypair, StaticKeypair, b64url_encode};
 use tendril_core::error::CoreError;
 use tendril_core::grants::{RevocationList, RevocationListUnsigned, sign_crl};
 use tendril_core::group::{
@@ -11,12 +12,22 @@ use tendril_core::group::{
     create_group, decode_group_rendezvous_frame, encode_group_rendezvous_frame, group_id_from_root,
     issue_admin_grant, remove_member, renew_manifest,
 };
+use tendril_core::group_v2::{
+    GROUP_V2_VERSION, GenesisAnchor, GenesisRoot, GroupManifestV2, GroupManifestV2Unsigned,
+    GroupMemberMode, GroupMemberV2, GroupRootV2, MAX_GROUP_V2_SEQ_JUMP,
+    QuorumRevocationListUnsigned, SIG_SCHEME_HYBRID_V1, assemble_quorum_crl,
+    assemble_quorum_manifest, derive_genesis_hash, group_id_from_genesis_hash, sign_manifest_share,
+    sign_quorum_crl,
+};
 use tendril_core::identity::EndpointIdentity;
 use tendril_core::roster::V2PeerSecrets;
 use tendril_runtime::{
-    MAX_GROUPS_PER_SIGNER, MAX_LOCAL_GROUPS, MAX_STORED_GROUPS, RuntimeError, StateStore,
-    default_group_caps, group_add_member, group_create, group_forget, group_ingest_manifest,
-    group_remove_member, ingest_pushed_manifest, ingest_pushed_rendezvous,
+    GroupV2Renewal, MAX_GROUPS_PER_SIGNER, MAX_LOCAL_GROUPS, MAX_STORED_GROUPS, RuntimeError,
+    StateStore, default_group_caps, format_rfc3339_utc, group_add_member, group_create,
+    group_forget, group_ingest_manifest, group_remove_member, group_renew, group_v2_ingest_crl,
+    group_v2_ingest_manifest, group_v2_init_single, group_v2_prepare_and_sign_manifest,
+    group_v2_register_pinned_genesis, group_v2_renew, ingest_pushed_manifest,
+    ingest_pushed_rendezvous,
 };
 
 fn now() -> u64 {
@@ -906,4 +917,293 @@ fn first_contact_quota_applies_per_paired_peer() {
         b.store.load_group_book().unwrap().group_ids().len(),
         MAX_GROUPS_PER_SIGNER + 1
     );
+}
+
+const DAY: u64 = 86_400;
+
+#[test]
+fn renew_revives_a_lapsed_group_with_the_same_members_and_key() {
+    let a = node(0);
+    let b = node(1);
+    let gid = group_id_from_root(a.identity.signing_key().public_key());
+    let then = now() - 40 * DAY;
+    let (m1, secrets) = create_group(
+        a.identity.signing_key(),
+        "team",
+        2,
+        a.member("root", &gid),
+        GroupBuildParams::new(then),
+    )
+    .unwrap();
+    let (m2, secrets) = add_member(
+        &m1,
+        &GroupSigner::root(a.identity.signing_key()),
+        b.member("b", &gid),
+        &secrets,
+        GroupBuildParams::new(then),
+    )
+    .unwrap();
+    a.store
+        .update_group_book(|book| {
+            book.ingest_group_manifest(&m2, then, None)?;
+            book.install_secrets(&gid, secrets.clone())?;
+            Ok(())
+        })
+        .unwrap();
+
+    let renewed = group_renew(&a.store, &a.identity, &gid, 60 * DAY).unwrap();
+    assert_eq!(renewed.seq, m2.seq + 1);
+    assert_eq!(renewed.members, m2.members);
+    assert!(renewed.expires_at > format_rfc3339_utc(now() + 59 * DAY));
+    let book = a.store.load_group_book().unwrap();
+    assert_eq!(book.manifest(&gid), Some(&renewed));
+    let held = book.secrets(&gid).unwrap();
+    assert_eq!(held.seq(), renewed.seq);
+    assert_eq!(held.group_rendezvous_key(), secrets.group_rendezvous_key());
+
+    // Members can still be added and removed after a renewal.
+    let c = node(2);
+    pair(&a, &c, true);
+    let added = group_add_member(&a.store, &a.identity, &gid, &c.id(), vec![], vec![]).unwrap();
+    assert_eq!(added.seq, renewed.seq + 1);
+    let removed = group_remove_member(&a.store, &a.identity, &gid, &c.id()).unwrap();
+    assert_eq!(removed.seq, added.seq + 1);
+    assert!(removed.revoked_members.contains(&c.id()));
+
+    assert!(group_renew(&a.store, &a.identity, &gid, 90 * DAY + 1).is_err());
+    store_group(&b, &renewed, None);
+    assert!(is_unauthorized(&group_renew(
+        &b.store,
+        &b.identity,
+        &gid,
+        30 * DAY
+    )));
+}
+
+#[test]
+fn v2_renew_revives_a_lapsed_group_and_skips_an_abandoned_seq() {
+    let a = node(0);
+    let now = now();
+    let then = now - 40 * DAY;
+    let created =
+        group_v2_init_single(&a.store, &a.identity, "team", 2, vec![], 30 * DAY, then).unwrap();
+    let gid = created.group_id;
+    let key = |store: &StateStore| {
+        let book = store.load_group_book().unwrap();
+        let held = book.secrets_v2(&gid).unwrap();
+        (held.seq(), *held.group_rendezvous_key())
+    };
+    let (_, first_key) = key(&a.store);
+
+    // A body signed at seq 2 and then dropped holds renewal back only until asked to skip it.
+    let mut dropped = created.manifest.unsigned();
+    dropped.seq = 2;
+    dropped.genesis = None;
+    dropped.root_signing_pubs = None;
+    dropped.ts = format_rfc3339_utc(now);
+    dropped.expires_at = format_rfc3339_utc(now + DAY);
+    group_v2_prepare_and_sign_manifest(&a.store, &dropped, &a.identity, &[], now).unwrap();
+    let mut other = dropped.clone();
+    other.expires_at = format_rfc3339_utc(now + 2 * DAY);
+    let second = group_v2_prepare_and_sign_manifest(&a.store, &other, &a.identity, &[], now);
+    assert!(
+        matches!(
+            second,
+            Err(RuntimeError::Core(CoreError::GroupEquivocation(ref why)))
+                if why.contains("last signed seq 2") && why.contains("group v2 renew")
+        ),
+        "{second:?}"
+    );
+
+    let held = group_v2_renew(&a.store, &a.identity, &gid, 30 * DAY, false, now);
+    assert!(
+        matches!(
+            held,
+            Err(RuntimeError::Core(CoreError::GroupEquivocation(ref why)))
+                if why.contains("seq 2")
+        ),
+        "{held:?}"
+    );
+    let GroupV2Renewal::Signed(renewed) =
+        group_v2_renew(&a.store, &a.identity, &gid, 30 * DAY, true, now).unwrap()
+    else {
+        panic!("a single root renews on its own");
+    };
+    assert_eq!(renewed.seq, 3);
+    assert_eq!(renewed.root_epoch, 1);
+    assert_eq!(renewed.members, created.manifest.members);
+    assert_eq!(renewed.expires_at, format_rfc3339_utc(now + 30 * DAY));
+    assert_eq!(key(&a.store), (3, first_key));
+
+    let outsider = node(1);
+    assert!(group_v2_renew(&outsider.store, &outsider.identity, &gid, DAY, false, now).is_err());
+    assert!(is_unauthorized(&group_v2_renew(
+        &a.store,
+        &outsider.identity,
+        &gid,
+        DAY,
+        false,
+        now
+    )));
+}
+
+#[test]
+fn v2_renew_keeps_the_revocation_list_and_names_listed_members() {
+    let a = node(0);
+    let listed = node(1);
+    let late = node(2);
+    let now = now();
+    let then = now - 40 * DAY;
+    let anchor = GenesisAnchor {
+        v: GROUP_V2_VERSION,
+        salt: b64url_encode(&[9u8; 16]),
+        threshold: 1,
+        initial_roots: vec![GenesisRoot {
+            device_id: a.id(),
+            signing_pub_hash: b64url_encode(&a.identity.signing_key().signing_pub_hash()),
+            votes: 1,
+        }],
+        recovery_commitment: None,
+    };
+    let gh = derive_genesis_hash(&anchor).unwrap();
+    let gid = group_id_from_genesis_hash(&gh);
+    let mut members: Vec<GroupMemberV2> = [
+        (&a, GroupMemberMode::Root),
+        (&listed, GroupMemberMode::Mesh),
+        (&late, GroupMemberMode::Mesh),
+    ]
+    .into_iter()
+    .map(|(n, mode)| {
+        GroupMemberV2::new(
+            n.identity.static_key().public_bytes(),
+            "node",
+            mode,
+            n.identity.signing_key().public_key(),
+            vec![],
+            default_group_caps(&gid),
+        )
+    })
+    .collect();
+    members.sort_by(|x, y| x.device_id.cmp(&y.device_id));
+    let body = GroupManifestV2Unsigned {
+        v: GROUP_V2_VERSION,
+        group_id: gid.clone(),
+        genesis_hash: b64url_encode(&gh),
+        name: "team".to_owned(),
+        seq: 1,
+        root_epoch: 1,
+        rv_seq: 0,
+        min_wire_version: 1,
+        ts: format_rfc3339_utc(then),
+        expires_at: format_rfc3339_utc(then + 30 * DAY),
+        sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+        threshold: 1,
+        roots: vec![GroupRootV2 {
+            device_id: a.id(),
+            votes: 1,
+        }],
+        genesis: Some(anchor),
+        prev_epoch_hash: None,
+        root_signing_pubs: Some(BTreeMap::from([(
+            a.id(),
+            a.identity.signing_key().public_key().to_b64url(),
+        )])),
+        recovery_commitment: None,
+        recovery: None,
+        rendezvous_key_hash: None,
+        edge_bootstrap_hash: None,
+        members,
+        revoked_members: Vec::new(),
+    };
+    let share = sign_manifest_share(&body, &a.id(), a.identity.signing_key()).unwrap();
+    let opening = assemble_quorum_manifest(body, vec![share]).unwrap();
+    let load = |n: &Node, manifest: &GroupManifestV2, at: u64| {
+        group_v2_ingest_manifest(
+            &n.store,
+            manifest,
+            &n.id(),
+            n.identity.static_key().public_bytes(),
+            at,
+            None,
+            None,
+        )
+        .unwrap();
+    };
+    for n in [&a, &late] {
+        group_v2_register_pinned_genesis(&n.store, gh, None).unwrap();
+        load(n, &opening, then);
+    }
+
+    let list = QuorumRevocationListUnsigned {
+        v: GROUP_V2_VERSION,
+        group_id: gid.clone(),
+        genesis_hash: b64url_encode(&gh),
+        root_epoch: 1,
+        seq: 1,
+        revoked_devices: vec![listed.id()],
+        revoked_nonces: vec![],
+        ts: format_rfc3339_utc(then),
+    };
+    let share = sign_quorum_crl(&list, &a.id(), a.identity.signing_key()).unwrap();
+    let list = assemble_quorum_crl(list, vec![share]).unwrap();
+    group_v2_ingest_crl(&a.store, &list, &a.id(), then).unwrap();
+
+    let may_send = |n: &Node| {
+        n.store.load_group_book().unwrap().authorize_group_v2(
+            &gid,
+            &n.id(),
+            n.identity.static_key().public_bytes(),
+            &listed.id(),
+            None,
+            &format!("group.send:{gid}"),
+            now,
+        )
+    };
+    let GroupV2Renewal::Signed(renewed) =
+        group_v2_renew(&a.store, &a.identity, &gid, 30 * DAY, false, now).unwrap()
+    else {
+        panic!("a single root renews on its own");
+    };
+    let book = a.store.load_group_book().unwrap();
+    assert_eq!(book.active_crl_v2(&gid), Some(&list));
+    assert_eq!(book.listed_members_v2(&gid), vec![listed.id()]);
+    assert!(may_send(&a).is_err());
+
+    // A member that missed the list is cut off once it is given the list too.
+    load(&late, &renewed, now);
+    group_v2_ingest_crl(&late.store, &list, &late.id(), now).unwrap();
+    assert!(may_send(&late).is_err());
+}
+
+#[test]
+fn v2_renew_after_a_signature_at_the_limit_asks_for_a_root_change() {
+    let a = node(0);
+    let now = now();
+    let created =
+        group_v2_init_single(&a.store, &a.identity, "team", 2, vec![], 30 * DAY, now).unwrap();
+    let mut far = created.manifest.unsigned();
+    far.seq = 1 + MAX_GROUP_V2_SEQ_JUMP;
+    far.genesis = None;
+    far.root_signing_pubs = None;
+    far.expires_at = format_rfc3339_utc(now + DAY);
+    group_v2_prepare_and_sign_manifest(&a.store, &far, &a.identity, &[], now).unwrap();
+
+    for supersede in [false, true] {
+        let refused = group_v2_renew(
+            &a.store,
+            &a.identity,
+            &created.group_id,
+            DAY,
+            supersede,
+            now,
+        );
+        assert!(
+            matches!(
+                refused,
+                Err(RuntimeError::Core(CoreError::InvalidGroupManifest(ref why)))
+                    if why.contains("only a root change")
+            ),
+            "{refused:?}"
+        );
+    }
 }

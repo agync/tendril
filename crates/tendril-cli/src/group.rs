@@ -10,14 +10,16 @@ use std::time::Duration;
 use clap::{Args, Subcommand};
 use serde::Serialize;
 use tendril_core::error::CoreError;
-use tendril_core::group::{GroupBook, GroupManifest, V2GroupSecrets};
+use tendril_core::group::{
+    DEFAULT_MANIFEST_VALIDITY_SECS, GroupBook, GroupManifest, V2GroupSecrets,
+};
 use tendril_core::identity::EndpointIdentity;
 use tendril_runtime::{
     BroadcastReport, BrokerDialer, DirectDialer, GroupEvent, GroupFrameKind, GroupHub, GroupPool,
     GroupPoolConfig, GroupPoolV2, GroupV2Event, GroupV2FrameKind, HalfOpenGuard, InboundSession,
     LocalDialer, OverlayDialer, P2pDialer, P2pOptions, PathDialer, PathStream, PowerProfile,
     PreAuthRateLimiter, RelayClientAuth, RelayDialer, SessionEvent, StateStore, V2ResponderState,
-    group_add_member, group_create, group_remove_member, group_v2_install_secrets,
+    group_add_member, group_create, group_remove_member, group_renew, group_v2_install_secrets,
     handle_session_group_frame, handle_session_group_v2_frame,
 };
 use tokio::task::JoinHandle;
@@ -78,6 +80,13 @@ pub enum GroupCommand {
         group_id: String,
         #[arg(long)]
         peer: String,
+    },
+    /// Give a group the local identity roots a new expiry, keeping the same members.
+    Renew {
+        group_id: String,
+        /// Lifetime from now in seconds, at most 90 days.
+        #[arg(long, default_value_t = DEFAULT_MANIFEST_VALIDITY_SECS)]
+        ttl_secs: u64,
     },
     /// Push the latest manifest (and rendezvous key when admin) to reachable members.
     Sync {
@@ -214,6 +223,7 @@ pub async fn run(store: Arc<StateStore>, cmd: GroupCommand) -> Result<(), Box<dy
             endpoints,
         } => add(&store, &group_id, &peer, caps, endpoints),
         GroupCommand::Remove { group_id, peer } => remove(&store, &group_id, &peer),
+        GroupCommand::Renew { group_id, ttl_secs } => renew(&store, &group_id, ttl_secs),
         GroupCommand::Sync {
             group_id,
             timeout,
@@ -298,6 +308,14 @@ fn remove(store: &StateStore, group_id: &str, peer: &str) -> Result<(), Box<dyn 
     let identity = load_identity(store)?;
     let manifest = group_remove_member(store, &identity, group_id, peer)?;
     print_json_line(&manifest_json(&manifest)?);
+    Ok(())
+}
+
+fn renew(store: &StateStore, group_id: &str, ttl_secs: u64) -> Result<(), Box<dyn Error>> {
+    let identity = load_identity(store)?;
+    let manifest = group_renew(store, &identity, group_id, ttl_secs)?;
+    print_json_line(&manifest_json(&manifest)?);
+    crate::note_revoked_members(store, group_id);
     Ok(())
 }
 

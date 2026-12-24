@@ -4,7 +4,7 @@ mod group;
 mod group_v2;
 mod pipe;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -19,7 +19,7 @@ use tendril_core::crypto::{
     StaticKeypair, b64url_decode, b64url_decode_array, b64url_encode, random_bytes,
 };
 use tendril_core::grants::{Grant, canonical_json};
-use tendril_core::group::RevokedMemberAction;
+use tendril_core::group::{RevokedMemberAction, RevokedMembership};
 use tendril_core::identity::SigningKeyPin;
 use tendril_core::meeting::MeetingCode;
 use tendril_core::pairing::{
@@ -694,39 +694,71 @@ fn groups_listing_revoked_peer(
     Ok(book
         .revoked_memberships(&roster, &local_id, peer_id)
         .into_iter()
-        .map(|g| {
-            let (gid, member) = (&g.group_id, &g.member);
-            let v2 = if g.version == 2 { "v2 " } else { "" };
-            let next_step = match (g.action, g.version) {
-                (RevokedMemberAction::Remove, 1) => format!(
-                    "Remove it: tendril group remove {gid} --peer {member}, then tendril group sync {gid}"
-                ),
-                (RevokedMemberAction::Remove, _) => format!(
-                    "Sign a manifest without it: tendril group v2 prepare-sign, assemble-manifest and ingest-manifest, then tendril group v2 sync {gid}"
-                ),
-                (RevokedMemberAction::AskRoot, 1) => format!(
-                    "Ask the root {} to remove it: tendril group remove {gid} --peer {member}",
-                    g.roots.join(", ")
-                ),
-                (RevokedMemberAction::AskRoot, _) => format!(
-                    "Ask the roots {} to sign a manifest without it",
-                    g.roots.join(", ")
-                ),
-                (RevokedMemberAction::Leave, _) => {
-                    format!("Leave the group: tendril group {v2}forget {gid}")
-                }
-            };
-            serde_json::json!({
-                "group_id": gid,
-                "name": g.name,
-                "version": g.version,
-                "member": member,
-                "roots": g.roots,
-                "action": g.action,
-                "next_step": next_step,
-            })
-        })
+        .map(revoked_membership_json)
         .collect())
+}
+
+/// The members of `group_id` that the local roster revokes, with the next step for each.
+fn revoked_members_of(
+    store: &StateStore,
+    group_id: &str,
+) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+    let book = store.load_group_book()?;
+    let local_id = store.load_identity()?.device_id();
+    let roster = store.load_roster()?;
+    let mut seen = BTreeSet::new();
+    Ok(roster
+        .entries()
+        .filter(|(_, entry)| entry.state == PeerState::Revoked)
+        .flat_map(|(key, _)| book.revoked_memberships(&roster, &local_id, key))
+        .filter(|g| g.group_id == group_id && seen.insert(g.member.clone()))
+        .map(revoked_membership_json)
+        .collect())
+}
+
+/// Names on stderr the members of `group_id` that this host revoked and the group still lists.
+fn note_revoked_members(store: &StateStore, group_id: &str) {
+    match revoked_members_of(store, group_id) {
+        Ok(members) if members.is_empty() => {}
+        Ok(members) => eprintln!("{}", serde_json::json!({ "revoked_here": members })),
+        Err(err) => {
+            eprintln!("members of {group_id} revoked on this host could not be checked: {err}");
+        }
+    }
+}
+
+/// One `groups` entry of `tendril revoke`.
+fn revoked_membership_json(g: RevokedMembership) -> serde_json::Value {
+    let (gid, member) = (&g.group_id, &g.member);
+    let v2 = if g.version == 2 { "v2 " } else { "" };
+    let next_step = match (g.action, g.version) {
+        (RevokedMemberAction::Remove, 1) => format!(
+            "Remove it: tendril group remove {gid} --peer {member}, then tendril group sync {gid}"
+        ),
+        (RevokedMemberAction::Remove, _) => format!(
+            "Sign a manifest without it: tendril group v2 prepare-sign, assemble-manifest and ingest-manifest, then tendril group v2 sync {gid}"
+        ),
+        (RevokedMemberAction::AskRoot, 1) => format!(
+            "Ask the root {} to remove it: tendril group remove {gid} --peer {member}",
+            g.roots.join(", ")
+        ),
+        (RevokedMemberAction::AskRoot, _) => format!(
+            "Ask the roots {} to sign a manifest without it",
+            g.roots.join(", ")
+        ),
+        (RevokedMemberAction::Leave, _) => {
+            format!("Leave the group: tendril group {v2}forget {gid}")
+        }
+    };
+    serde_json::json!({
+        "group_id": gid,
+        "name": g.name,
+        "version": g.version,
+        "member": member,
+        "roots": g.roots,
+        "action": g.action,
+        "next_step": next_step,
+    })
 }
 
 fn now_unix() -> u64 {

@@ -162,6 +162,10 @@ Command-line use is covered in [CLI demo](../usage/cli-demo.md) and host-languag
 
 For weighted multi-root quorum governance (`v: 2`), epoch-chained root rotation, break-glass recovery, topological member modes (`root`, `mesh`, `spoke`, `observer`, `operator`), quorum-signed edge credentials (`QuorumGrant` and `QuorumRevocationList`), and chunked `0x0E`/`0x0F` framing, see [ADR 0007](../adr/0007-groups-v2-quorum.md) and `spec/groups-v2.md`. Groups v1 (`v: 1`) remains frozen and compatible.
 
+### Renewal
+
+Every manifest expires, 30 days after signing by default and 90 days at most, and an expired group authorizes nothing. Expiry bounds how long a device that missed a removal keeps trusting the removed one. Renewing signs the same members again with a higher `seq` and a new expiry: `tendril group renew` for v1, `tendril group v2 renew` for v2 (same epoch and roots), or `group_renew` and `group_v2_renew` in `tendril-runtime`. Renew well before `expires_at`, for example at half of the lifetime. A v2 renewal leaves the revocation list in place. It does not overtake a change the root has signed but not stored unless asked to. The [CLI reference](../usage/cli-demo.md#peer-groups) shows the steps.
+
 ### Unfinished root changes
 
 A root signs one body per `seq`. After it signs an epoch change (a change to the roots, the threshold or the recovery commitment) it signs no other body until a quorum commits a manifest.

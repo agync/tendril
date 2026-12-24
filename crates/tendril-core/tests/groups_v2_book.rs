@@ -4555,3 +4555,92 @@ fn pending_epoch_body_is_stored_until_a_quorum_commits() {
     .unwrap();
     assert_eq!(book.pending_proposal_v2(&gid), None);
 }
+
+#[test]
+fn a_pending_body_for_another_genesis_is_not_the_stored_groups() {
+    let devs = sorted_devs(vec![Dev::new(171), Dev::new(172)]);
+    let (a, b) = (&devs[0], &devs[1]);
+    let roots = [(a, 1), (b, 1)];
+    let (u1, gh) = genesis_unsigned_v2(&roots, &[], 2, 171, None, 2, 1, NOW, NOW + 30 * DAY);
+    let m1 = sign_manifest(u1, &[a, b]);
+    let gid = m1.group_id.clone();
+    let mut book = book_with_manifest(&m1, a, gh);
+    let rotation = transition_unsigned(
+        &m1,
+        &gh,
+        2,
+        1,
+        &roots,
+        2,
+        Vec::new(),
+        Vec::new(),
+        Some([7u8; 32]),
+        NOW + 10,
+        NOW + 30 * DAY,
+    );
+    book.prepare_manifest_share(&rotation, &a.id(), &[], NOW + 10)
+        .unwrap();
+
+    // The guard filed under another genesis that shares the group id.
+    let mut moved = serde_json::to_value(&book).unwrap();
+    let guards = moved["signing_guards_v2"].as_object_mut().unwrap();
+    let guard = guards.remove(&b64url_encode(&gh)).unwrap();
+    let mut other = gh;
+    other[31] ^= 1;
+    guards.insert(b64url_encode(&other), guard);
+    let stored: GroupBook = serde_json::from_value(moved.clone()).unwrap();
+    assert_eq!(stored.pending_proposal_v2(&gid), None);
+
+    // With no stored group the body is still found, so a lost file can be recovered.
+    moved.as_object_mut().unwrap().remove("groups_v2").unwrap();
+    let unstored: GroupBook = serde_json::from_value(moved).unwrap();
+    assert_eq!(unstored.pending_proposal_v2(&gid), Some(&rotation));
+}
+
+#[test]
+fn a_body_built_before_a_newer_manifest_is_neither_signed_nor_stored() {
+    let devs = sorted_devs(vec![Dev::new(151), Dev::new(152), Dev::new(153)]);
+    let (a, b, c) = (&devs[0], &devs[1], &devs[2]);
+    let roots = [(a, 1), (b, 1), (c, 1)];
+    let (u1, gh) = genesis_unsigned_v2(&roots, &[], 2, 151, None, 2, 1, NOW, NOW + 30 * DAY);
+    let m1 = sign_manifest(u1, &[a, b]);
+    let at = |prev: &GroupManifestV2, seq: u64, exp: u64| {
+        same_epoch_unsigned(
+            prev,
+            &gh,
+            seq,
+            1,
+            NOW + 10,
+            exp,
+            prev.members.clone(),
+            Vec::new(),
+        )
+    };
+    let old = at(&m1, 2, NOW + 30 * DAY);
+
+    // Another pair of roots commits seq 2, then seq 3, without this root signing.
+    let m2 = sign_manifest(at(&m1, 2, NOW + 40 * DAY), &[b, c]);
+    let m3 = sign_manifest(at(&m2, 3, NOW + 40 * DAY), &[b, c]);
+    let mut book = book_with_manifest(&m1, a, gh);
+    for newer in [&m2, &m3] {
+        book.ingest_group_manifest_v2(newer, &a.id(), a.pub_bytes(), NOW + 10, None, None)
+            .unwrap();
+        let before = book.clone();
+        assert!(matches!(
+            book.prepare_manifest_share(&old, &a.id(), &[], NOW + 10),
+            Err(CoreError::GroupManifestFork { .. } | CoreError::GroupSeqRollback { .. })
+        ));
+        assert!(matches!(
+            book.ingest_group_manifest_v2(
+                &sign_manifest(old.clone(), &[b, c]),
+                &a.id(),
+                a.pub_bytes(),
+                NOW + 10,
+                None,
+                None,
+            ),
+            Err(CoreError::GroupManifestFork { .. } | CoreError::GroupSeqRollback { .. })
+        ));
+        assert_eq!(book, before);
+    }
+}

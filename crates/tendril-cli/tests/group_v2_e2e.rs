@@ -3207,3 +3207,151 @@ fn group_v2_lost_rotation_file_can_be_recovered_and_finished() {
         "committed rotation must clear"
     );
 }
+
+#[test]
+fn group_v2_renew_signs_alone_with_one_root_and_proposes_with_more() {
+    let solo_dir = TempDir::new().expect("solo dir");
+    let solo_dir = solo_dir.path();
+    run_ok(solo_dir, &["init"]);
+    let created = run_ok(solo_dir, &["group", "v2", "init-single", "--name", "solo"]);
+    let solo = created["group_id"].as_str().expect("solo gid");
+    let first_expiry = created["manifest"]["expires_at"].as_str().expect("expiry");
+    let renewed = run_ok(
+        solo_dir,
+        &["group", "v2", "renew", solo, "--ttl-secs", "7776000"],
+    );
+    assert_eq!(renewed["seq"], 2);
+    assert_eq!(renewed["sigs"].as_array().expect("sigs").len(), 1);
+    assert!(renewed["expires_at"].as_str().expect("expiry") > first_expiry);
+    let shown = run_ok(solo_dir, &["group", "v2", "show", solo]);
+    assert_eq!(shown["manifest"]["expires_at"], renewed["expires_at"]);
+    let too_long = ["group", "v2", "renew", solo, "--ttl-secs", "7776001"];
+    assert!(!run(solo_dir, &too_long).status.success());
+
+    let group = TwoRoots::new();
+    let (a, gid) = (group.a.path(), group.gid.as_str());
+    let out = group.path("renew.json");
+    let (proposal, digest) = run_ok_with_stderr(a, &["group", "v2", "renew", gid, "--out", &out]);
+    assert!(proposal.get("sigs").is_none(), "{proposal}");
+    assert_eq!(proposal["seq"], 2);
+    assert_eq!(digest["rv_seq"], 0);
+    assert_eq!(
+        proposal["members"],
+        serde_json::json!(group.opening.members)
+    );
+    assert!(proposal["expires_at"].as_str().expect("expiry") > group.opening.expires_at.as_str());
+    let show = ["group", "v2", "show", gid];
+    assert_eq!(run_ok(a, &show)["manifest"]["seq"], 1);
+    group.sign(a, "renew.json", "a2.sig");
+    // A signed change that is not stored yet is not overtaken without being asked.
+    let again = run(a, &["group", "v2", "renew", gid]);
+    assert!(!again.status.success());
+    let why = String::from_utf8_lossy(&again.stderr);
+    assert!(why.contains("--supersede-signed"), "{why}");
+    let anyway = run_ok(a, &["group", "v2", "renew", gid, "--supersede-signed"]);
+    assert_eq!(anyway["seq"], 3);
+    group.sign(group.b.path(), "renew.json", "b2.sig");
+    group.finish("renew.json", ["a2.sig", "b2.sig"], "m2.signed");
+    assert_eq!(
+        run_ok(a, &show)["manifest"]["expires_at"],
+        proposal["expires_at"]
+    );
+
+    // A device on the revocation list is named, not silently carried along.
+    let b_id = load_id(group.b.path()).device_id();
+    let crl = QuorumRevocationListUnsigned {
+        v: GROUP_V2_VERSION,
+        group_id: gid.to_owned(),
+        genesis_hash: group.opening.genesis_hash.clone(),
+        root_epoch: 1,
+        seq: 1,
+        revoked_devices: vec![b_id.clone()],
+        revoked_nonces: Vec::new(),
+        ts: rfc3339(now_unix()),
+    };
+    write_json(Path::new(&group.path("crl.json")), &crl);
+    for (dir, share) in [(a, "a.crlsig"), (group.b.path(), "b.crlsig")] {
+        run_ok_with_stderr(
+            dir,
+            &[
+                "group",
+                "v2",
+                "sign-crl",
+                "--proposal-file",
+                &group.path("crl.json"),
+                "--out",
+                &group.path(share),
+            ],
+        );
+    }
+    run_ok(
+        a,
+        &[
+            "group",
+            "v2",
+            "assemble-crl",
+            "--proposal-file",
+            &group.path("crl.json"),
+            "--share-file",
+            &group.path("a.crlsig"),
+            "--share-file",
+            &group.path("b.crlsig"),
+            "--out",
+            &group.path("crl.signed"),
+        ],
+    );
+    run_ok(
+        a,
+        &[
+            "group",
+            "v2",
+            "ingest-crl",
+            "--file",
+            &group.path("crl.signed"),
+        ],
+    );
+    let listed_note = || -> serde_json::Value {
+        let renewed = run(a, &["group", "v2", "renew", gid]);
+        assert!(renewed.status.success());
+        String::from_utf8_lossy(&renewed.stderr)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|line| line.get("listed_in_revocation_list").is_some())
+            .expect("listed devices named")
+    };
+    let named = listed_note();
+    assert_eq!(
+        named["listed_in_revocation_list"],
+        serde_json::json!([b_id])
+    );
+    assert!(
+        named["next"]
+            .as_str()
+            .expect("next")
+            .contains("revoked_members")
+    );
+    assert!(!named["next"].as_str().expect("next").contains("sign-crl"));
+
+    // An open root change blocks renewal on the root that signed it.
+    let mut rotation = group.rotation();
+    rotation.seq = 3;
+    write_json(Path::new(&group.path("rotate.json")), &rotation);
+    group.sign(a, "rotate.json", "a3.sig");
+    for extra in [&[][..], &["--supersede-signed"][..]] {
+        let blocked = run(a, &[&["group", "v2", "renew", gid][..], extra].concat());
+        assert!(!blocked.status.success());
+        let why = String::from_utf8_lossy(&blocked.stderr);
+        assert!(why.contains("group v2 pending-proposal"), "{why}");
+    }
+
+    // A list from an earlier root epoch cannot be sent on, so a new one is asked for.
+    group.sign(group.b.path(), "rotate.json", "b3.sig");
+    group.finish("rotate.json", ["a3.sig", "b3.sig"], "m3.signed");
+    let stale = listed_note();
+    assert_eq!(
+        stale["listed_in_revocation_list"],
+        serde_json::json!([b_id])
+    );
+    let next = stale["next"].as_str().expect("next");
+    assert!(next.contains("sign-crl"), "{next}");
+}

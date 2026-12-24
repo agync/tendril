@@ -517,6 +517,7 @@ tendril --state-dir ./a-state group add <group_id> --peer <b_device_id> --endpoi
 tendril --state-dir ./a-state group sync <group_id> --timeout 10
 tendril --state-dir ./b-state group broadcast <group_id> --message "hello"
 tendril --state-dir ./a-state group remove <group_id> --peer <b_device_id>
+tendril --state-dir ./a-state group renew <group_id>
 tendril --state-dir ./a-state group list
 tendril --state-dir ./a-state group show <group_id>
 tendril --state-dir ./b-state group forget <group_id>
@@ -525,6 +526,7 @@ tendril --state-dir ./b-state group forget <group_id>
 - `add` defaults member caps to `group.send:<group_id>` and `group.recv:<group_id>`; repeat `--cap` to override.
 - `remove` revokes the member and rotates the rendezvous key. Run `sync` afterwards so reachable members ingest the new manifest and drop the revoked peer.
 - `forget` deletes the local state of a group and prints `{"group_id": ..., "forgotten": true}`. The root cannot forget its group. For a quorum group use `group v2 forget`.
+- A group expires 30 days after its last change; `list` and `show` print `expires_at`. Before then, run `renew` on the root and then `sync`. It keeps the members and the key and sets a new expiry (`--ttl-secs`, at most 90 days). An already expired group can be renewed the same way. `renew` also names on stderr any member this host revoked that is still listed, see [Revoked devices in groups](#revoked-devices-in-groups).
 - `sync` pushes the manifest (and the rendezvous key from the root) and prints `{group_id, seq, delivered, offline, failed}`; `broadcast` prints the `BroadcastReport`. `list` and `show` never print the rendezvous key.
 - `sync` and `broadcast` dial siblings over direct, local, relay (`--relay-auth-secret-file` or `--relay-ticket-file`), overlay, and broker endpoints, and over p2p (`iroh://`) when `--p2p`, `--p2p-local`, `--p2p-relay`, `--p2p-pkarr`, `--p2p-relay-token-file` or `--p2p-api-secret-file` is given (`--p2p-bind` and `--p2p-no-port-mapping` only tune p2p and never enable it, but an invalid `--p2p-bind` is an error on every group dial command); `serve` adds p2p to its group dialers under the same rule as it enables its own p2p listener. A `/v2/relay` sibling endpoint is dialed on the sibling's group mailbox while the current group key is held, and other relay endpoints with the sibling's manifest `relay_pub`. `serve` registers the local member's own relay mailboxes on the relay endpoints of its manifest entry, except the `/v1/relay` URL it already serves with `--relay`; `sync` and `broadcast` never register, so they cannot displace `serve`.
 - `tendril serve` ingests pushed `0x0A` and `0x0B` frames from confirmed peers. An unknown group is pinned only when the sender is the manifest signer, an `Active` paired peer whose pinned signing key signed the manifest, and the manifest lists the local device; one peer can pin at most 4 stored groups this way, including groups the local device was later removed from. Once stored groups include the local device, every inbound session passes the pre-auth limiter and is routed after the handshake: a session advertising one local group goes to that group's pool, any other session must come from an `Active` paired peer. Group siblings never enter the roster, so they cannot open ordinary sessions or receive grants without pairing. It prints `group_session_established`, `group_data`, `group_manifest_updated`, `group_member_joined`, `group_member_revoked`, and `group_audit` JSON events.
@@ -540,6 +542,24 @@ tendril --state-dir ./b-state group forget <group_id>
 | `leave` | The group has no working root without the device. | `group forget` or `group v2 forget` |
 
 Every entry also has `group_id`, `name`, `version` (`1` or `2`) and `member` (the `device_id` in the manifest). An active root can use `group v2 forget` only when this host revoked the peer that pushed the group, or so many roots that the others no longer reach the threshold. `groups` is `null` when the group state cannot be read; the peer is revoked all the same.
+
+### Multi-root groups
+
+`tendril group v2` groups expire too, and `list` and `show` print `expires_at`. Renew before that date from a root:
+
+```bash
+tendril --state-dir ./a-state group v2 renew <group_id> --out renew.json
+```
+
+A root that holds a quorum on its own signs and stores the renewal, and `renew.json` is the signed manifest. Otherwise `renew.json` is a proposal: create it on one root only and have the others sign that same file. Each signing root runs `group v2 prepare-sign --proposal-file renew.json --out <share>`, one of them runs `group v2 assemble-manifest` with the shares and `--out signed.json`, and it is loaded with `group v2 ingest-manifest --file signed.json`. Sign it before the new expiry date passes. `--ttl-secs` sets the lifetime (default 30 days, at most 90).
+
+Then run `group v2 sync <group_id>` so that online members receive it. A member that was offline past the old expiry date cannot fetch it: send the signed manifest with `group v2 push-admin --peer <device_id> --manifest-file signed.json`, or load the file on that device. If the group has a revocation list, send it along (`--crl-file`, or `group v2 ingest-crl`); `group v2 show` prints it as `active_crl`.
+
+`renew` keeps every member. It names on stderr any that the revocation list cuts off; the list keeps applying where it is held, and removing them for good takes a manifest that lists them in `revoked_members`. Other devices do not accept a list from an earlier root epoch, so after a root change sign a new one for the current epoch with the same entries (`sign-crl`, `assemble-crl`, `ingest-crl`). `renew` also names members this host revoked with `tendril revoke`, see [Revoked devices in groups](#revoked-devices-in-groups).
+
+If this root has signed a change that is not stored yet, `renew` refuses because it would overtake that change. Finish the change. Pass `--supersede-signed` only when you know the change was not finished elsewhere.
+
+If the proposal file of an epoch change is lost, `group v2 pending-proposal <group_id>` prints it again on a root that signed it. See [Unfinished root changes](../design/groups.md#unfinished-root-changes).
 
 ## JSON stdio conformance peer (`tendril-conformance-peer`)
 

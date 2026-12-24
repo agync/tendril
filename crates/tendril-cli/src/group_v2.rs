@@ -35,13 +35,13 @@ use tendril_core::relay_auth::origin_allowed;
 use tendril_core::roster::{Roster, RosterEntry};
 use tendril_core::v2::PaddingPolicy;
 use tendril_runtime::{
-    BroadcastReport, BrokerDialer, DirectDialer, GroupPoolV2, GroupV2GrantSender, LocalDialer,
-    OverlayDialer, P2pDialer, P2pV2Dialer, PathStream, RelayClientAuth, RelayDialer, RelayV2Dialer,
-    RuntimeError, SessionDriver, SessionEvent, StateStore, V1GroupV2Init, V2GroupV2Init,
-    V2SessionDriver, WtDialer, group_v2_forget, group_v2_ingest_crl, group_v2_ingest_epoch_batch,
-    group_v2_ingest_local_grant, group_v2_ingest_manifest, group_v2_init_single,
-    group_v2_prepare_and_sign_manifest, group_v2_register_pinned_genesis,
-    group_v2_validate_proposal, normalize_endpoint_hint,
+    BroadcastReport, BrokerDialer, DirectDialer, GroupPoolV2, GroupV2GrantSender, GroupV2Renewal,
+    LocalDialer, OverlayDialer, P2pDialer, P2pV2Dialer, PathStream, RelayClientAuth, RelayDialer,
+    RelayV2Dialer, RuntimeError, SessionDriver, SessionEvent, StateStore, V1GroupV2Init,
+    V2GroupV2Init, V2SessionDriver, WtDialer, group_v2_forget, group_v2_ingest_crl,
+    group_v2_ingest_epoch_batch, group_v2_ingest_local_grant, group_v2_ingest_manifest,
+    group_v2_init_single, group_v2_prepare_and_sign_manifest, group_v2_register_pinned_genesis,
+    group_v2_renew, group_v2_validate_proposal, normalize_endpoint_hint,
 };
 use zeroize::Zeroizing;
 
@@ -79,6 +79,21 @@ pub enum GroupV2Command {
         ttl_secs: u64,
         #[arg(long)]
         out_manifest: Option<PathBuf>,
+    },
+    /// Give a group a new expiry, keeping the same members and roots. A root that holds a quorum
+    /// signs and stores it; otherwise this prints the proposal for `prepare-sign` and
+    /// `assemble-manifest`.
+    Renew {
+        group_id: String,
+        /// Lifetime from now in seconds, at most 90 days.
+        #[arg(long, default_value_t = DEFAULT_SINGLE_TTL_SECS)]
+        ttl_secs: u64,
+        /// Also write the signed manifest, or the proposal, to this file.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Renew even though this root signed a change that is not stored yet.
+        #[arg(long)]
+        supersede_signed: bool,
     },
     /// Validate a `GenesisAnchor` JSON file and derive its `genesis_hash` and `group_id`.
     DeriveGenesis {
@@ -529,6 +544,18 @@ pub async fn run(store: Arc<StateStore>, cmd: GroupV2Command) -> Result<(), Box<
             ttl_secs,
             out_manifest.as_deref(),
         ),
+        GroupV2Command::Renew {
+            group_id,
+            ttl_secs,
+            out,
+            supersede_signed,
+        } => renew(
+            &store,
+            &group_id,
+            ttl_secs,
+            supersede_signed,
+            out.as_deref(),
+        ),
         GroupV2Command::DeriveGenesis { anchor_file } => derive_genesis(&anchor_file),
         GroupV2Command::DeriveRecovery { anchor_file } => derive_recovery(&anchor_file),
         GroupV2Command::PinGenesis {
@@ -758,6 +785,67 @@ fn init_single(
         "rv_seq": result.manifest.rv_seq,
         "manifest": result.manifest,
     }));
+    Ok(())
+}
+
+fn renew(
+    store: &StateStore,
+    group_id: &str,
+    ttl_secs: u64,
+    supersede_signed: bool,
+    out: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
+    let identity = load_identity(store)?;
+    let renewal = group_v2_renew(
+        store,
+        &identity,
+        group_id,
+        ttl_secs,
+        supersede_signed,
+        now_unix(),
+    )?;
+    match renewal {
+        GroupV2Renewal::Signed(manifest) => {
+            write_bytes_if_requested(out, &manifest.to_wire_bytes()?)?;
+            print_json_line(&manifest);
+        }
+        GroupV2Renewal::Proposal(proposal) => {
+            write_bytes_if_requested(out, &serde_json::to_vec(&proposal)?)?;
+            print_proposal_digest_stderr(
+                &proposal_hash_hex(&manifest_v2_signed_bytes(&proposal)?),
+                &proposal.group_id,
+                proposal.root_epoch,
+                Some(proposal.seq),
+                Some(proposal.rv_seq),
+                None,
+            );
+            print_json_line(&proposal);
+        }
+    }
+    crate::note_revoked_members(store, group_id);
+    let book = store.load_group_book()?;
+    let listed = book.listed_members_v2(group_id);
+    if !listed.is_empty() {
+        // A list from an earlier root epoch is neither gossiped nor accepted.
+        let send = if book.gossipable_crl_v2(group_id).is_some() {
+            "Send the list along with the manifest to any device you load by hand."
+        } else {
+            "The list is from an earlier root epoch, so no other device can load it: sign a new \
+             list for the current epoch with the same entries (sign-crl, assemble-crl, \
+             ingest-crl) and send that one with the manifest."
+        };
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "listed_in_revocation_list": listed,
+                "next": format!(
+                    "They are still members and the list still cuts them off. To remove them for \
+                     good, sign a manifest that moves them to revoked_members and out of members \
+                     (prepare-sign, assemble-manifest, ingest-manifest). {send}"
+                ),
+            })
+        );
+    }
     Ok(())
 }
 

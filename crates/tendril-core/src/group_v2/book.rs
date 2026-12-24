@@ -1281,14 +1281,69 @@ impl GroupBook {
         }
     }
 
+    /// Returns the next manifest `seq` this node can sign for `group_id`: above both the stored
+    /// manifest and anything it has already signed.
+    #[must_use]
+    pub fn next_signing_seq_v2(&self, group_id: &str) -> Option<u64> {
+        let rec = self.groups_v2.get(group_id)?;
+        let signed = self
+            .signing_guards_v2
+            .get(&b64url_encode(&rec.genesis_hash))
+            .and_then(|guard| guard.last_signed_seq)
+            .map_or(0, |(seq, _)| seq);
+        Some(rec.manifest.seq.max(signed).saturating_add(1))
+    }
+
+    /// Returns the `seq` of a manifest this node signed above the stored one, if any: a change
+    /// that signing past it would overtake. An open epoch change is not reported, because it
+    /// already blocks every other body.
+    #[must_use]
+    pub fn unstored_signed_seq_v2(&self, group_id: &str) -> Option<u64> {
+        let rec = self.groups_v2.get(group_id)?;
+        let guard = self
+            .signing_guards_v2
+            .get(&b64url_encode(&rec.genesis_hash))?;
+        if guard.pending_epoch_opening.is_some() {
+            return None;
+        }
+        guard
+            .last_signed_seq
+            .map(|(seq, _)| seq)
+            .filter(|seq| *seq > rec.manifest.seq)
+    }
+
+    /// Returns the members of `group_id` that its active revocation list names.
+    #[must_use]
+    pub fn listed_members_v2(&self, group_id: &str) -> Vec<String> {
+        let Some(rec) = self.groups_v2.get(group_id) else {
+            return Vec::new();
+        };
+        rec.manifest
+            .members
+            .iter()
+            .filter(|m| crl_revokes_device(rec.active_crl.as_ref(), &m.device_id))
+            .map(|m| m.device_id.clone())
+            .collect()
+    }
+
     /// Returns the epoch-change body this node signed for `group_id` that no quorum has committed
     /// yet, as the signing calls accept it.
+    ///
+    /// Only the stored group's genesis counts. With no stored group, any genesis of `group_id`
+    /// does, so a lost file can still be recovered.
     #[must_use]
     pub fn pending_proposal_v2(&self, group_id: &str) -> Option<&GroupManifestV2Unsigned> {
-        self.signing_guards_v2
-            .values()
-            .filter_map(|guard| guard.pending_body.as_deref())
-            .find(|body| body.group_id == group_id)
+        match self.groups_v2.get(group_id) {
+            Some(rec) => self
+                .signing_guards_v2
+                .get(&b64url_encode(&rec.genesis_hash))
+                .and_then(|guard| guard.pending_body.as_deref()),
+            None => self
+                .signing_guards_v2
+                .values()
+                .filter_map(|guard| guard.pending_body.as_deref())
+                .find(|body| body.group_id == group_id),
+        }
     }
 
     fn classify_group_slot(
@@ -1755,9 +1810,11 @@ impl GroupBook {
                 && (manifest_body.seq < last_seq
                     || (manifest_body.seq == last_seq && epoch_hash != last_hash))
             {
-                return Err(CoreError::GroupEquivocation(
-                    "conflicting or regressed manifest seq".to_owned(),
-                ));
+                return Err(CoreError::GroupEquivocation(format!(
+                    "conflicting or regressed manifest seq: this root last signed seq \
+                     {last_seq}; a new body needs a higher seq; `group v2 renew` on this root \
+                     makes one or says what is open"
+                )));
             }
             if manifest_body.recovery.is_none()
                 && let Some((pending_epoch, _pending_seq, pending_hash)) =
