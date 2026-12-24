@@ -128,6 +128,14 @@ function parseCsvList(raw) {
     .filter(Boolean);
 }
 
+/** An admission setting left unset is off; one that is set but blank is a mistake. */
+function refuseBlank(env, name) {
+  const raw = env[name];
+  if (raw !== undefined && raw !== null && /^[,\s]*$/.test(String(raw))) {
+    throw new Error(`${name} is set but empty; give it a value or unset it`);
+  }
+}
+
 function parseMeetingFlag(raw) {
   if (raw === undefined || raw === null) {
     return false;
@@ -200,9 +208,13 @@ function parseMeetingConfig(env, allowMailboxStrs, allowedKeys, issuerKeys) {
 
 /** Parses and validates Worker/DO environment configuration using `tendril-core` WASM rules. */
 export function parseRelayConfig(env = {}) {
+  refuseBlank(env, "TENDRIL_RELAY_AUTH_SECRET");
+  refuseBlank(env, "TENDRIL_RELAY_ISSUER_PUBS");
+  refuseBlank(env, "TENDRIL_RELAY_ALLOW_MAILBOXES");
+
   const secretRaw = env.TENDRIL_RELAY_AUTH_SECRET;
   let authSecretBytes = null;
-  if (secretRaw !== undefined && secretRaw !== null && String(secretRaw).length > 0) {
+  if (secretRaw !== undefined && secretRaw !== null) {
     authSecretBytes = textEncoder.encode(String(secretRaw));
     validateRelayAuthSecretBytes(authSecretBytes);
   }
@@ -380,7 +392,8 @@ export function createRelayHandler() {
 
       try {
         parseRelayConfig(env);
-      } catch {
+      } catch (err) {
+        console.error(`relay configuration refused: ${err?.message ?? err}`);
         return new Response("Invalid relay configuration", { status: 500 });
       }
 

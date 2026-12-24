@@ -21,7 +21,7 @@ npx wrangler secret put TENDRIL_RELAY_AUTH_SECRET # optional Tier 2 shared secre
 npx wrangler deploy
 ```
 
-Set `TENDRIL_RELAY_HOST` only if requests reach the Worker through a custom domain whose internal `request.url` hostname differs from the canonical hostname clients verify. Leave `TENDRIL_RELAY_AUTH_SECRET`, `TENDRIL_RELAY_ISSUER_PUBS`, and `TENDRIL_RELAY_ALLOW_MAILBOXES` unset for an open personal relay, or configure Tiers 1 to 3 per [the private relay hosting guide](../../docs/usage/relay-hosting.md).
+Set `TENDRIL_RELAY_HOST` only if requests reach the Worker through a custom domain whose internal `request.url` hostname differs from the canonical hostname clients verify. Leave `TENDRIL_RELAY_AUTH_SECRET`, `TENDRIL_RELAY_ISSUER_PUBS`, and `TENDRIL_RELAY_ALLOW_MAILBOXES` unset for an open personal relay, or configure Tiers 1 to 3 per [the private relay hosting guide](../../docs/usage/relay-hosting.md). A value that is set but empty, or holds only commas and spaces, is refused: every relay upgrade gets `500` and the Worker logs which setting it was.
 
 ## Slow readers
 

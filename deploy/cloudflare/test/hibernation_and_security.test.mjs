@@ -1123,3 +1123,34 @@ test("a stream cut while its sender is the reader furthest behind stays closed",
   assert.deepEqual(cut([stream]), ["slow reader"]);
   assert.equal(stream.dialer.server.deserializeAttachment(), null);
 });
+
+test("an admission setting that is set but empty is refused, and unset stays open", async () => {
+  const names = [
+    "TENDRIL_RELAY_AUTH_SECRET",
+    "TENDRIL_RELAY_ISSUER_PUBS",
+    "TENDRIL_RELAY_ALLOW_MAILBOXES",
+  ];
+  for (const name of names) {
+    for (const value of ["", "  ", " , ", ",\n"]) {
+      assert.throws(
+        () => parseRelayConfig({ [name]: value }),
+        new RegExp(`^Error: ${name} is set but empty`),
+        `${name}=${JSON.stringify(value)}`,
+      );
+    }
+  }
+  assert.equal(parseRelayConfig({}).authRequired, null);
+  assert.equal(
+    parseRelayConfig(Object.fromEntries(names.map((name) => [name, undefined]))).authRequired,
+    null,
+  );
+
+  const res = await createRelayHandler().fetch(
+    new Request("https://relay.example/v1/relay", { headers: { upgrade: "websocket" } }),
+    {
+      TENDRIL_RELAY_AUTH_SECRET: "",
+      RELAY: { idFromName: () => assert.fail("a refused relay must not reach its object") },
+    },
+  );
+  assert.equal(res.status, 500);
+});
