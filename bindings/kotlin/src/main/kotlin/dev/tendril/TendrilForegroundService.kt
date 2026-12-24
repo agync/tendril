@@ -1,6 +1,7 @@
 package dev.tendril
 
 import android.annotation.SuppressLint
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -181,6 +182,9 @@ internal fun runAllGuarded(vararg steps: () -> Unit) {
  * Opt-in: the library manifest does not declare it. An app that uses it declares the service with
  * `android:foregroundServiceType="dataSync"` and the `ACCESS_NETWORK_STATE`, `FOREGROUND_SERVICE`
  * and `FOREGROUND_SERVICE_DATA_SYNC` permissions.
+ *
+ * It is `START_NOT_STICKY`: after the process dies the app starts it again and attaches an
+ * endpoint. Where Android refuses the foreground, the service logs that and stops itself.
  */
 @SuppressLint("MissingPermission") // the app declares it, with the service
 class TendrilForegroundService : Service() {
@@ -212,6 +216,9 @@ class TendrilForegroundService : Service() {
 
     /** The complete network snapshot JSON the service would pass to the endpoint now. */
     fun currentSnapshotJson(): String = snapshotJson()
+
+    internal val service: TendrilForegroundService
+      get() = this@TendrilForegroundService
   }
 
   companion object {
@@ -239,16 +246,7 @@ class TendrilForegroundService : Service() {
   override fun onCreate() {
     super.onCreate()
     ensureNotificationChannel()
-    val notification = buildForegroundNotification("Tendril encrypted link active")
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      startForeground(
-        NOTIFICATION_ID,
-        notification,
-        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-      )
-    } else {
-      startForeground(NOTIFICATION_ID, notification)
-    }
+    enterForeground()
 
     val cm = getSystemService(ConnectivityManager::class.java) ?: return
     connectivityManager = cm
@@ -397,6 +395,49 @@ class TendrilForegroundService : Service() {
   }
 
   override fun onBind(intent: Intent?): IBinder = binder
+
+  // A bound instance outlives a timeout, so every start has to enter the foreground again.
+  // Not sticky: a restarted process has no endpoint to refresh.
+  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    enterForeground()
+    return START_NOT_STICKY
+  }
+
+  private fun enterForeground() {
+    val notification = buildForegroundNotification("Tendril encrypted link active")
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        startForeground(
+          NOTIFICATION_ID,
+          notification,
+          ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+        )
+      } else {
+        startForeground(NOTIFICATION_ID, notification)
+      }
+    } catch (e: IllegalStateException) {
+      // Android 12+ refuses from the background, and 15+ once the dataSync limit is used up.
+      if (
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.S || e !is ForegroundServiceStartNotAllowedException
+      ) {
+        throw e
+      }
+      Log.w(TAG, "foreground not allowed: ${e.message}")
+      stopSelf()
+    }
+  }
+
+  // Android ends a foreground service type that ran too long (API 34 passes one argument, API 35
+  // two) and crashes the app unless the service stops within seconds.
+  override fun onTimeout(startId: Int) = stopOnTimeout()
+
+  override fun onTimeout(startId: Int, fgsType: Int) = stopOnTimeout()
+
+  // stopForeground as well as stopSelf: a bound client keeps the instance alive.
+  private fun stopOnTimeout() {
+    stopForeground(STOP_FOREGROUND_REMOVE)
+    stopSelf()
+  }
 
   override fun onDestroy() {
     val cm = connectivityManager

@@ -1,10 +1,13 @@
 package dev.tendril
 
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.Uri
+import android.os.Build
+import android.os.SystemClock
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.ServiceTestRule
@@ -856,6 +859,35 @@ class TendrilAndroidSmokeTest {
       val hints = hintsOf(uri)
       assertTrue("$privateV4 not advertised: $hints", privateV4.any { "direct:$it:$port" in hints })
       binder.attachEndpoint(null)
+    }
+  }
+
+  @Test
+  fun serviceLeavesForegroundOnTimeout() {
+    assumeTrue(Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    val instrumentation = InstrumentationRegistry.getInstrumentation()
+    val intent = Intent(instrumentation.targetContext, TendrilForegroundService::class.java)
+    val timeouts =
+      listOf<(TendrilForegroundService) -> Unit>(
+        { it.onTimeout(1) },
+        { it.onTimeout(1, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) },
+      )
+    for (timeout in timeouts) {
+      val service = (serviceRule.bindService(intent) as TendrilForegroundService.LocalBinder).service
+      assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC, service.foregroundServiceType)
+      instrumentation.runOnMainSync { timeout(service) }
+      assertEquals(0, service.foregroundServiceType)
+      // The binding keeps this instance, so a new start has to put it back in the foreground.
+      instrumentation.targetContext.startForegroundService(intent)
+      val deadline = SystemClock.elapsedRealtime() + 5_000
+      while (service.foregroundServiceType == 0 && SystemClock.elapsedRealtime() < deadline) {
+        Thread.sleep(50)
+      }
+      assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC, service.foregroundServiceType)
+      // Destroys the instance so the next round starts from a fresh one.
+      instrumentation.targetContext.stopService(intent)
+      serviceRule.unbindService()
+      instrumentation.waitForIdleSync()
     }
   }
 

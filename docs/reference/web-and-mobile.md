@@ -128,7 +128,7 @@ An app that already has rules adds `<exclude domain="file" path="tendril/" />` t
 
 Without the two foreground-service permissions the service throws when it starts. Without `ACCESS_NETWORK_STATE` it runs, but sees no network changes and refreshes routes without a snapshot. Android 13 and later hide its notification until the app is granted `POST_NOTIFICATIONS`.
 
-Google Play asks apps to declare why they use a foreground service type.
+Android 15 limits `dataSync` foreground services to 6 hours in 24 and then calls `onTimeout`. The service answers by leaving the foreground and stopping itself. A bound client keeps the instance and its route refresh until it unbinds, without the notification, and `startForegroundService` puts it back in the foreground. When Android refuses the foreground, for example with the limit used up, the service logs that and stops instead of crashing. It is `START_NOT_STICKY`: a restarted process has no endpoint to refresh, so the app starts the service again itself. Google Play asks apps to declare why they use a foreground service type.
 
 ## Apple Swift (`Package.swift` and `bindings/swift`)
 
