@@ -543,7 +543,7 @@ async fn guards_dial_nothing(wire: Wire) {
 
     // A malformed effective code.
     let uri = signed_uri(&host, "TND-ABCD-EFGH-JKLM", &[direct(port)], 1);
-    let err = pair(wire, &store, options("tnd-abcd-efgh", Some(uri)))
+    let err = pair(wire, &store, options("tnd-abcd-efg", Some(uri)))
         .await
         .expect_err("malformed code");
     assert!(matches!(
@@ -757,6 +757,8 @@ async fn v2_initiator_derivations_share_a_process_wide_bound() {
 /// later write is a claim (`msg3`) write.
 #[derive(Clone, Copy, Debug)]
 enum Fault {
+    /// The stream's `close` never returns.
+    StallClose,
     None,
     /// The first claim write fails before any byte is written.
     FirstWriteError,
@@ -836,7 +838,7 @@ impl PathStream for FaultStream {
                     self.inner.send_chunk(&bytes[..bytes.len() / 2]).await?;
                     return Err(broken_pipe());
                 }
-                Fault::None | Fault::StallFirstRead(_) => {}
+                Fault::None | Fault::StallFirstRead(_) | Fault::StallClose => {}
             }
         }
         self.inner.send_chunk(bytes).await
@@ -854,6 +856,9 @@ impl PathStream for FaultStream {
     }
 
     async fn close(&mut self) -> Result<(), RuntimeError> {
+        if matches!(self.fault, Fault::StallClose) {
+            std::future::pending::<()>().await;
+        }
         self.inner.close().await
     }
 
@@ -911,6 +916,34 @@ async fn claim_write_fault_is_committed_and_final(wire: Wire, fault: Fault) {
         0,
         "{fault:?}: nothing persisted"
     );
+}
+
+/// A committed pairing is stored and returned even when the stream never closes.
+async fn a_stalled_close_keeps_the_commit(wire: Wire) {
+    let host = Host::new(0x1E, wire);
+    let code = host.issue();
+    let rung = direct(host.serve().await);
+    let spy = Spy::default();
+    let mut opts = options(&code, Some(signed_uri(&host, &code, &[rung], 1)));
+    opts.dialers = spied_dialers(Fault::StallClose, &spy);
+    opts.handshake_timeout = Duration::from_secs(5);
+    let (_, store) = client();
+
+    let done = tokio::time::timeout(Duration::from_secs(20), pair(wire, &store, opts))
+        .await
+        .expect("the pairing returns");
+    assert!(done.is_ok(), "{:?}", done.err());
+    assert_eq!(store.load().unwrap().entries().count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v1_stalled_close_keeps_the_commit() {
+    a_stalled_close_keeps_the_commit(Wire::V1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_stalled_close_keeps_the_commit() {
+    a_stalled_close_keeps_the_commit(Wire::V2).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

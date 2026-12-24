@@ -2,7 +2,12 @@
 
 #![allow(dead_code)]
 
+use std::net::IpAddr;
 use std::path::PathBuf;
+
+use async_trait::async_trait;
+use tendril_core::policy::ProviderId;
+use tendril_runtime::{PathReader, PathStream, PathWriter, RuntimeError};
 
 /// Returns a local IPC endpoint path: a socket under `dir` on Unix, a unique named pipe on
 /// Windows.
@@ -22,5 +27,35 @@ pub fn ipc_path(dir: &tempfile::TempDir, name: &str) -> PathBuf {
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ))
+    }
+}
+
+/// A stream whose `close` never returns, as over a transport that stopped taking bytes.
+pub struct NeverCloses(pub Box<dyn PathStream>);
+
+#[async_trait]
+impl PathStream for NeverCloses {
+    fn provider_id(&self) -> ProviderId {
+        self.0.provider_id()
+    }
+
+    fn peer_ip(&self) -> Option<IpAddr> {
+        self.0.peer_ip()
+    }
+
+    async fn send_chunk(&mut self, bytes: &[u8]) -> Result<(), RuntimeError> {
+        self.0.send_chunk(bytes).await
+    }
+
+    async fn recv_chunk(&mut self, buf: &mut [u8]) -> Result<usize, RuntimeError> {
+        self.0.recv_chunk(buf).await
+    }
+
+    async fn close(&mut self) -> Result<(), RuntimeError> {
+        std::future::pending().await
+    }
+
+    fn into_split(self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>) {
+        self.0.into_split()
     }
 }

@@ -52,11 +52,11 @@ use crate::announce::{RosterAccess, RouteSetSink};
 use crate::driver::{
     AttemptError, CandidateError, CandidateFailure, ConnectOpts, ConnectPlan, ConnectResult,
     DEFAULT_PRE_AUTH_TIMEOUT, IngestSlot, PairPolicyOptions, PairPolicyResult, PairingPlan,
-    RaceEnd, RouteIngest, SessionEvent, SharedEvidence, StreamSource, WinnerFacts,
+    RaceEnd, RouteIngest, SessionEvent, SharedEvidence, StreamSource, WinnerFacts, close_briefly,
     collect_failures, committable_route_check, committed_error, connect_exhausted,
     current_unix_secs, day2_candidate_error, dial_source_with_init, dial_with_policy_candidates,
     finalize_connect, has_complete_outer_frame, is_application_event, pairing_persist_plan,
-    plan_connect, plan_pairing, race_candidates, record_evidence, write_protocol_bytes,
+    plan_connect, plan_pairing, race_candidates, record_evidence, reply_by, write_protocol_bytes,
     write_protocol_chunks,
 };
 use crate::error::RuntimeError;
@@ -349,7 +349,7 @@ macro_rules! await_deadline {
         match timeout_at($deadline, $fut).await {
             Ok(res) => res?,
             Err(_) => {
-                let _ = $stream.close().await;
+                close_briefly(&mut *$stream).await;
                 return Err(RuntimeError::Timeout($msg));
             }
         }
@@ -410,6 +410,7 @@ pub async fn drive_v2_pake_pair_initiator_with_timeout(
         "pre-auth v2 pairing handshake timed out",
         dispatch_v2_pair_actions(stream, init_actions, &mut observed_sas)
     ) {
+        close_briefly(stream).await;
         return Ok(V2PairDriveResult {
             outcome,
             sas: observed_sas,
@@ -434,6 +435,7 @@ pub async fn drive_v2_pake_pair_initiator_with_timeout(
             "pre-auth v2 pairing handshake timed out",
             dispatch_v2_pair_actions(stream, actions, &mut observed_sas)
         ) {
+            close_briefly(stream).await;
             return Ok(V2PairDriveResult {
                 outcome,
                 sas: observed_sas,
@@ -694,7 +696,7 @@ async fn drive_v2_pake_pair_responder_inner(
                 match Arc::clone(&state.argon2_semaphore).try_acquire_owned() {
                     Ok(p) => p,
                     Err(_) => {
-                        let _ = stream.close().await;
+                        close_briefly(stream).await;
                         return Err(RuntimeError::RateLimited(
                             "argon2 concurrency limit saturated",
                         ));
@@ -710,7 +712,7 @@ async fn drive_v2_pake_pair_responder_inner(
                     Ok(Ok(p)) => p,
                     Ok(Err(_)) => return Err(RuntimeError::Closed),
                     Err(_) => {
-                        let _ = stream.close().await;
+                        close_briefly(stream).await;
                         return Err(RuntimeError::RateLimited(
                             "argon2 concurrency limit saturated",
                         ));
@@ -785,16 +787,30 @@ async fn drive_v2_pake_pair_responder_inner(
             }
         };
 
-        if let Some(outcome) = await_deadline!(
-            deadline,
-            stream,
-            "pre-auth v2 pairing handshake timed out",
-            dispatch_v2_pair_actions(stream, actions, &mut observed_sas)
-        ) {
-            return Ok(V2PairDriveResult {
-                outcome,
-                sas: observed_sas,
-            });
+        let committed = actions.iter().find_map(|action| match action {
+            V2PairAction::Completed(outcome @ V2PairOutcome::ResponderPending { .. }) => {
+                Some(outcome.clone())
+            }
+            _ => None,
+        });
+        // Taken here too: a reply that fails never reaches the `Completed` action.
+        if let Some(V2PairOutcome::ResponderPending { pairing_sas, .. }) = &committed {
+            observed_sas = Some(pairing_sas.clone());
+        }
+        let sent = dispatch_v2_pair_actions(stream, actions, &mut observed_sas);
+        match reply_by(deadline, committed, sent).await {
+            Ok(Some(outcome)) => {
+                close_briefly(stream).await;
+                return Ok(V2PairDriveResult {
+                    outcome,
+                    sas: observed_sas,
+                });
+            }
+            Ok(None) => {}
+            Err(err) => {
+                close_briefly(stream).await;
+                return Err(err);
+            }
         }
     }
 }
@@ -873,7 +889,6 @@ async fn dispatch_meeting_actions(
     committed: &mut bool,
 ) -> Result<Option<MeetingInitiatorOutcome>, RuntimeError> {
     let mut done = None;
-    let mut should_close = false;
     for action in actions {
         match action {
             MeetingPairAction::WriteBytes(bytes) => {
@@ -893,11 +908,9 @@ async fn dispatch_meeting_actions(
             MeetingPairAction::Rejected { error } => {
                 done = Some(MeetingInitiatorOutcome::Rejected { error });
             }
-            MeetingPairAction::CloseTransport(_) => should_close = true,
+            // The driver closes once its deadline-bounded steps are over.
+            MeetingPairAction::CloseTransport(_) => {}
         }
-    }
-    if should_close {
-        let _ = stream.close().await;
     }
     Ok(done)
 }
@@ -971,7 +984,7 @@ pub async fn drive_v2_meeting_initiator(
         }
     }
     .await;
-    let _ = stream.close().await;
+    close_briefly(stream).await;
     result.map_err(|error| MeetingInitiatorFailure { error, committed })
 }
 
@@ -1166,7 +1179,7 @@ pub async fn drive_v2_meeting_responder(
             Ok(Ok(None)) => {}
         }
     }
-    let _ = stream.close().await;
+    close_briefly(stream).await;
     if recorded {
         result = MeetingStreamOutcome::Paired;
     }
@@ -1179,7 +1192,6 @@ async fn dispatch_v2_pair_actions(
     observed_sas: &mut Option<String>,
 ) -> Result<Option<V2PairOutcome>, RuntimeError> {
     let mut completed = None;
-    let mut should_close = false;
     for action in actions {
         match action {
             V2PairAction::WriteBytes(bytes) => {
@@ -1200,13 +1212,9 @@ async fn dispatch_v2_pair_actions(
                 }
                 completed = Some(outcome);
             }
-            V2PairAction::CloseTransport(_) => {
-                should_close = true;
-            }
+            // The driver closes once its deadline-bounded steps are over.
+            V2PairAction::CloseTransport(_) => {}
         }
-    }
-    if should_close {
-        let _ = stream.close().await;
     }
     Ok(completed)
 }
@@ -4121,6 +4129,25 @@ impl ConcurrentV2Session {
         core.authorize_inner(requested_cap, None, now_unix, &roster_guard)
     }
 
+    /// [`Self::authorize_locked`] for `action` on `path`, canonicalized first. Names with
+    /// spaces or non-ASCII characters are refused unless percent-encoded.
+    pub fn authorize_path_locked(
+        &self,
+        action: &str,
+        path: &str,
+        now_unix: u64,
+        roster: &Mutex<Roster>,
+    ) -> (Result<(), CoreError>, AuditEvent) {
+        let core = self
+            .core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let roster_guard = roster
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        core.authorize_inner(action, Some(path), now_unix, &roster_guard)
+    }
+
     /// Returns the authenticated peer device ID.
     #[must_use]
     pub fn peer_device_id(&self) -> &str {
@@ -5158,6 +5185,8 @@ pub async fn drive_v2_pair_initiator_with_policy(
     opts: PairPolicyOptions,
 ) -> Result<PairPolicyResult<V2PairDriveResult>, AttemptError> {
     let plan = plan_pairing(store, &opts, DialWire::V2).await?;
+    let mut opts = opts;
+    plan.code.as_str().clone_into(&mut opts.code);
     let PairingPlan {
         set,
         pinned,
@@ -5262,7 +5291,7 @@ pub async fn drive_v2_pair_initiator_with_policy(
         }
     }
     .await;
-    let _ = stream.close().await;
+    close_briefly(stream.as_mut()).await;
     let outcome = match committed {
         Ok(outcome) => outcome,
         Err(err) => return Err(committed_error(err, skipped, failures)),

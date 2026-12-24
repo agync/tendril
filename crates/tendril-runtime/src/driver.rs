@@ -60,6 +60,7 @@ use crate::providers::hints::{
 use crate::providers::webrtc::WebRtcUpgradeHandle;
 use crate::rate_limit::{HalfOpenGuard, PreAuthRateLimiter, RefusalState};
 use crate::store::StateStore;
+use zeroize::Zeroizing;
 
 pub(crate) fn current_unix_secs() -> u64 {
     SystemTime::now()
@@ -713,6 +714,7 @@ async fn drive_enrollment_machine(
         }
     }
     if let Some(outcome) = run_pair_machine(stream, machine, deadline, &mut sas, true).await? {
+        close_briefly(stream).await;
         return Ok(PairDriveResult { outcome, sas });
     }
     let host = machine
@@ -736,6 +738,7 @@ async fn drive_enrollment_machine(
             ));
         }
     };
+    close_briefly(stream).await;
     Ok(PairDriveResult { outcome, sas })
 }
 
@@ -939,6 +942,7 @@ async fn drive_pairing_initiator_machine(
     .await
     {
         Ok(Ok(Some(outcome))) => {
+            close_briefly(stream).await;
             return Ok(PairDriveResult {
                 outcome,
                 sas: observed_sas,
@@ -977,6 +981,7 @@ async fn drive_pairing_initiator_machine(
         .await
         {
             Ok(Ok(Some(outcome))) => {
+                close_briefly(stream).await;
                 return Ok(PairDriveResult {
                     outcome,
                     sas: observed_sas,
@@ -1208,7 +1213,7 @@ async fn drive_pair_responder_inner(
                 Ok(Ok(n)) => n,
                 Ok(Err(err)) => return Err(err),
                 Err(_) => {
-                    let _ = stream.close().await;
+                    close_briefly(stream).await;
                     return Err(RuntimeError::Timeout(
                         "pre-auth pairing handshake timed out",
                     ));
@@ -1272,14 +1277,20 @@ async fn drive_pair_responder_inner(
                     let mut claim = |persist: Option<&StateStore>| {
                         let mut mgr = manager.lock().expect("pairing manager mutex poisoned");
                         let mut rst = roster.lock().expect("roster mutex poisoned");
+                        let before = persist.map(|_| rst.clone());
                         let actions =
                             machine.feed_bytes(&claim_bytes, now_unix, &mut mgr, &mut rst)?;
                         if let Some(s) = persist
                             && actions
                                 .iter()
                                 .any(|a| matches!(a, PairAction::Completed(_)))
+                            && let Err(err) = s.save_roster_unlocked(&rst)
                         {
-                            s.save_roster_unlocked(&rst)?;
+                            // Memory must not hold a peer that the disk does not.
+                            if let Some(before) = before {
+                                *rst = before;
+                            }
+                            return Err(err);
                         }
                         Ok::<_, RuntimeError>(actions)
                     };
@@ -1300,7 +1311,15 @@ async fn drive_pair_responder_inner(
             }
         };
 
-        if let Some(outcome) = dispatch_pair_actions(stream, actions, &mut observed_sas).await? {
+        let committed = actions.iter().find_map(|action| match action {
+            PairAction::Completed(outcome) if !matches!(outcome, PairOutcome::Rejected { .. }) => {
+                Some(outcome.clone())
+            }
+            _ => None,
+        });
+        let sent = dispatch_pair_actions(stream, actions, &mut observed_sas);
+        if let Some(outcome) = reply_by(deadline, committed, sent).await? {
+            close_briefly(stream).await;
             return Ok(PairDriveResult {
                 outcome,
                 sas: observed_sas,
@@ -1309,13 +1328,46 @@ async fn drive_pair_responder_inner(
     }
 }
 
+/// Sends a responder's `reply` by `deadline`. `committed` is the accepted claim among its
+/// actions: the roster records it and the code or token is spent, so it stands even if the reply
+/// fails or stalls.
+pub(crate) async fn reply_by<O>(
+    deadline: TokioInstant,
+    committed: Option<O>,
+    reply: impl Future<Output = Result<Option<O>, RuntimeError>>,
+) -> Result<Option<O>, RuntimeError> {
+    let sent = timeout_at(deadline, reply)
+        .await
+        .unwrap_or(Err(RuntimeError::Timeout(
+            "pre-auth pairing handshake timed out",
+        )));
+    match (sent, committed) {
+        (Err(err), Some(outcome)) => {
+            tracing::warn!(
+                code = err.code(),
+                "pairing recorded but its reply was not sent"
+            );
+            Ok(Some(outcome))
+        }
+        (sent, _) => sent,
+    }
+}
+
+/// The longest a finished pairing waits for its stream to close.
+const CLOSE_GRACE: Duration = Duration::from_secs(1);
+
+/// Closes a stream whose pairing result is already decided. Run it outside the handshake
+/// deadline: a stalled or failed close changes nothing.
+pub(crate) async fn close_briefly(stream: &mut dyn PathStream) {
+    let _ = tokio::time::timeout(CLOSE_GRACE, stream.close()).await;
+}
+
 async fn dispatch_pair_actions(
     stream: &mut dyn PathStream,
     actions: Vec<PairAction>,
     observed_sas: &mut Option<String>,
 ) -> Result<Option<PairOutcome>, RuntimeError> {
     let mut completed = None;
-    let mut should_close = false;
     for action in actions {
         match action {
             PairAction::WriteBytes(bytes) => {
@@ -1327,13 +1379,9 @@ async fn dispatch_pair_actions(
             PairAction::Completed(outcome) => {
                 completed = Some(outcome);
             }
-            PairAction::CloseTransport(_) => {
-                should_close = true;
-            }
+            // The driver closes once its deadline-bounded steps are over.
+            PairAction::CloseTransport(_) => {}
         }
-    }
-    if should_close {
-        let _ = stream.close().await;
     }
     Ok(completed)
 }
@@ -2687,6 +2735,20 @@ impl ConcurrentSession {
         machine.authorize(requested_cap, now_unix, &roster_guard)
     }
 
+    /// [`Self::authorize_locked`] for `action` on `path`, canonicalized first. Names with
+    /// spaces or non-ASCII characters are refused unless percent-encoded.
+    pub fn authorize_path_locked(
+        &self,
+        action: &str,
+        path: &str,
+        now_unix: u64,
+        roster: &Mutex<Roster>,
+    ) -> (Result<(), CoreError>, AuditEvent) {
+        let machine = self.machine.lock().expect("session machine mutex poisoned");
+        let roster_guard = roster.lock().expect("roster mutex poisoned");
+        machine.authorize_path(action, path, now_unix, &roster_guard)
+    }
+
     /// Returns the authenticated peer device ID if established.
     #[must_use]
     pub fn peer_device_id(&self) -> Option<String> {
@@ -3908,6 +3970,8 @@ pub struct PairPolicyResult<D = PairDriveResult> {
 
 /// Shared pre-dial work of both pairing drivers.
 pub(crate) struct PairingPlan {
+    /// The typed code in its issued form.
+    pub(crate) code: Zeroizing<String>,
     pub(crate) set: CandidateSet,
     pub(crate) pinned: Option<PinnedHost>,
     pub(crate) floor: u8,
@@ -3922,7 +3986,8 @@ pub(crate) async fn plan_pairing(
     wire: DialWire,
 ) -> Result<PairingPlan, AttemptError> {
     opts.persist.validate()?;
-    let kind = PairingCodeKind::from_code(&opts.code)?;
+    let code = PairingCodeKind::issued_form(&opts.code)?;
+    let kind = PairingCodeKind::from_code(&code)?;
     let operator = opts
         .operator_endpoint
         .as_deref()
@@ -4004,6 +4069,7 @@ pub(crate) async fn plan_pairing(
     let mut persist = opts.persist.clone();
     persist.operator_endpoint = operator.map(|op| op.hint);
     Ok(PairingPlan {
+        code,
         set,
         pinned,
         floor,
@@ -4125,6 +4191,7 @@ pub async fn drive_pair_initiator_with_policy(
 ) -> Result<PairPolicyResult, AttemptError> {
     let plan = plan_pairing(store, &opts, DialWire::V1).await?;
     let PairingPlan {
+        code: typed,
         set,
         pinned,
         floor,
@@ -4134,7 +4201,7 @@ pub async fn drive_pair_initiator_with_policy(
     } = plan;
     let mut skipped = set.skipped.clone();
     let roster = Arc::new(roster);
-    let code = opts.code.clone();
+    let code = typed.as_str().to_owned();
     let (name, kind, budget) = (
         opts.device_name.clone(),
         opts.device_kind.clone(),
@@ -4284,56 +4351,27 @@ pub async fn drive_pair_initiator_with_policy(
             .ok_or(RuntimeError::Closed)
     }
     .await;
-    let _ = stream.close().await;
+    close_briefly(stream.as_mut()).await;
     let outcome = match committed {
         Ok(outcome) => outcome,
         Err(err) => return Err(committed_error(err, skipped, failures)),
     };
 
-    let (plan, winner_source) =
-        pairing_persist_plan(&route_check, &opts.code, &set, &route, &persist);
+    let (plan, winner_source) = pairing_persist_plan(&route_check, &typed, &set, &route, &persist);
     let mut routes_persisted = Vec::new();
     let mut routes_reason = plan.reason;
-    if let PairOutcome::InitiatorPending {
-        host_id,
-        host_static_pub,
-        host_signing_pub,
-        host_rotation_seq,
-        pairing_sas,
-        host_pin_verified,
-        ..
-    } = &outcome
-    {
+    if let PairOutcome::InitiatorPending { host_id, .. } = &outcome {
         let name = opts
             .host_name
             .clone()
             .or_else(|| opts.uri.as_ref().map(|u| u.host_name.clone()))
             .unwrap_or_else(|| host_id.clone());
-        let merged = store.update(|roster| {
-            let res = if *host_pin_verified {
-                roster.insert_pinned_host_with_plan(
-                    host_id.clone(),
-                    name,
-                    *host_static_pub,
-                    Some(host_signing_pub.clone()),
-                    *host_rotation_seq,
-                    &plan,
-                )
-            } else {
-                roster.record_pending_host_with_plan(
-                    host_id.clone(),
-                    name,
-                    *host_static_pub,
-                    host_signing_pub.clone(),
-                    *host_rotation_seq,
-                    pairing_sas.clone(),
-                    &plan,
-                )
-            };
-            res.map_err(Into::into)
-        });
-        match merged {
-            Ok(merge) => {
+        match store.update(|roster| {
+            roster
+                .apply_pair_initiator_outcome_with_plan(&outcome, name, &plan)
+                .map_err(Into::into)
+        }) {
+            Ok((_, merge)) => {
                 routes_persisted = merge.persisted;
                 routes_reason = merge.reason;
             }
