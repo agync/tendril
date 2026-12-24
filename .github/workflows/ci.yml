@@ -325,7 +325,7 @@ jobs:
           fi
           echo "ANDROID_NDK_HOME=$sdkroot/ndk/$NDK_VER" >> "$GITHUB_ENV"
       - run: make bindings/jni bindings/android
-      - run: gradle -p bindings/kotlin --no-daemon -Dorg.gradle.jvmargs="-Xmx3g" assembleDebugAndroidTest testDebugUnitTest lint
+      - run: gradle -p bindings/kotlin --no-daemon -Dorg.gradle.jvmargs="-Xmx3g" assembleDebugAndroidTest testDebugUnitTest lint publishReleasePublicationToStagingRepository
       - name: Merge the library into a template app manifest
         run: gradle -p bindings/kotlin/consumer-check --no-daemon checkManifest
 

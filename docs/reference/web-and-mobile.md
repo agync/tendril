@@ -78,6 +78,8 @@ Browser and mobile targets run the same Rust protocol core as desktop targets. B
 
 The AAR `dev.agync:tendril-android` carries `libtendril_ffi.so` and `libtendril_jni.so` for `arm64-v8a` and `x86_64`, so it runs on phones and on x86_64 emulators and ChromeOS. `minSdk` is 26. Its manifest declares only the `INTERNET` permission: it adds no `<application>` attribute and no component, so it merges with any app manifest. `bindings/kotlin/consumer-check` builds a template-style app against the library and fails if that stops being true.
 
+`gradle -p bindings/kotlin publishReleasePublicationToStagingRepository`, after `make bindings/android`, writes the AAR, POM, sources jar and javadoc jar to `bindings/kotlin/build/staging-repo`, the layout a Maven Central bundle is made from. It signs them when the `signingKey` Gradle property (ASCII-armored PGP key) is set, with `signingPassword` for its passphrase.
+
 ### Keep state out of backups
 
 A `stateDir` holds the device identity, roster and group state, sealed under an Android Keystore key. That key does not leave the device and is removed with the app, so state restored from a backup cannot be opened: on a new or reset phone, and also after uninstall and reinstall on the same one. `TendrilEndpoint.create` then throws on every launch until the directory is deleted and the device pairs again. Keep the directory out of cloud backup and device-to-device transfer.
