@@ -13,3 +13,4 @@ Entries from December 2026.
 - [Draft ADR 0007 and groups-v2 quorum specification](19-draft-adr-0007-and-groups-v2.md)
 - [Promote ADR 0007 and groups-v2 specification to normative](20-promote-adr-0007-and-groups-v2.md)
 - [Refresh landing site and overview docs for v0.5 and groups v2](20-refresh-landing-site-and-overview-docs.md)
+- [Package the Node addon for npm with one package per platform](24-package-the-node-addon-for-npm.md)

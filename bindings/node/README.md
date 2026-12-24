@@ -4,23 +4,29 @@ Node.js N-API v8 native addon over `tendril-core` and `tendril-runtime` for priv
 
 ## Installation
 
-Prebuilt release tarballs for `linux-x86_64`, `linux-arm64`, and `darwin-arm64` are attached to [GitHub Releases](https://github.com/agync/tendril/releases).
+Prebuilt addons exist for Linux x64 and arm64 (glibc 2.34 or later), macOS arm64 and Windows x64, for Node.js 18 or later. musl distributions such as Alpine and Intel Macs are not supported.
 
-1. Download `tendril-node-0.1.0-<platform>.tar.gz` and `tendril-node-0.1.0-<platform>.tar.gz.sigstore.json`.
-2. Verify the Cosign bundle:
+For releases that are published to npm:
 
 ```bash
-cosign verify-blob \
-  --bundle tendril-node-0.1.0-<platform>.tar.gz.sigstore.json \
-  --certificate-identity-regexp '^https://github\.com/agync/tendril/\.github/workflows/release\.yml@refs/tags/v0\.1\.0$' \
-  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-  tendril-node-0.1.0-<platform>.tar.gz
+npm install @tendril-sdk/node
 ```
 
-3. Install the verified tarball into your project:
+npm picks the addon package for your platform through `optionalDependencies`, so do not install with `--omit=optional`.
+
+Each [GitHub release](https://github.com/agync/tendril/releases) also attaches one tarball per platform and its Cosign bundle. Set `VERSION` to the release you want and `PLATFORM` to `linux-x86_64`, `linux-arm64`, `darwin-arm64` or `windows-x86_64`, then download `tendril-node-${VERSION}-${PLATFORM}.tar.gz` and `tendril-node-${VERSION}-${PLATFORM}.tar.gz.sigstore.json`, verify and install:
 
 ```bash
-npm install ./tendril-node-0.1.0-<platform>.tar.gz
+VERSION=X.Y.Z
+PLATFORM=linux-x86_64
+TARBALL="tendril-node-${VERSION}-${PLATFORM}.tar.gz"
+
+cosign verify-blob \
+  --bundle "${TARBALL}.sigstore.json" \
+  --certificate-identity "https://github.com/agync/tendril/.github/workflows/release.yml@refs/tags/v${VERSION}" \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  "${TARBALL}"
+npm install "./${TARBALL}"
 ```
 
 To build from a source checkout instead, run `make bindings/node`.

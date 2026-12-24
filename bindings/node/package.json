@@ -20,7 +20,8 @@
     "index.node"
   ],
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "prepublishOnly": "echo 'publish the directories built by scripts/assemble-npm.mjs, not this one' && exit 1"
   },
   "engines": {
     "node": ">=18"

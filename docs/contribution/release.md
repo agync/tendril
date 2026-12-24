@@ -54,6 +54,7 @@ flowchart LR
 | crates.io | `tendril-{core,relay,runtime,cli,ffi,wasm}` | `vars.PUBLISH_CRATES == 'true'` + public repo | `crates-io` (OIDC) |
 | PyPI | `tendril-sdk` (`import tendril`) | `vars.PUBLISH_PYPI == 'true'` + public repo | `pypi` (OIDC + PEP 740) |
 | npm | `@tendril-sdk/web` | `vars.PUBLISH_NPM == 'true'` + public repo | `npm` (OIDC + provenance) |
+| npm (Node) | `@tendril-sdk/node` and its [platform packages](#node-packages-on-npm) | `vars.PUBLISH_NPM_NODE == 'true'` + public repo | `npm` (OIDC + provenance) |
 | Node.js tarball | `tendril-node-<version>-<platform>.tar.gz` (`@tendril-sdk/node`) | `vX.Y.Z` tag (GitHub Release) | `release-app` / `release-signing` |
 | Go | `github.com/agync/tendril/bindings/go` (links `tendril-ffi-<version>-<platform>.tar.gz`) | Submodule tag `bindings/go/vX.Y.Z` | `release-app` |
 | Apple (SwiftPM) | Root `Package.swift` + `TendrilFFI.xcframework-<version>.zip` | Release PR updates `Package.swift`; `vX.Y.Z` tag attaches zip to GitHub Release | `release-app` / `release-signing` |
@@ -66,6 +67,48 @@ flowchart LR
 - **crates.io (`tendril-core` .. `tendril-wasm`):** crates.io requires each crate to exist before configuring Trusted Publishing. Leave `PUBLISH_CRATES` unset for `v0.1.0`, check out the `v0.1.0` tag after release creation, perform one manual `cargo publish --workspace --locked` with a short-lived scoped token, revoke that token, attach `agync/tendril` + `release.yml` + environment `crates-io` in crates.io settings for each of the 6 crates, and then set `PUBLISH_CRATES=true` for subsequent tags.
 - **npm (`@tendril-sdk/web`):** npm requires the package to exist before configuring Trusted Publishing, and expires unused newly created Trusted Publisher configs after 48 hours. Leave `PUBLISH_NPM` unset for `v0.1.0`, download and Cosign-verify `tendril-sdk-web-0.1.0.tgz` from the `v0.1.0` release, run `npm publish tendril-sdk-web-0.1.0.tgz --access public`, then bind the Trusted Publisher (`agync/tendril`, `release.yml`, environment `npm`, without `registry-url` in `actions/setup-node` so no empty `_authToken` blocks OIDC) right before cutting the next release and set `PUBLISH_NPM=true`.
 - **GHCR (`ghcr.io/agync/tendril-relay`):** Organization container packages default to Private; switch `tendril-relay` visibility to Public under organization package settings after the first tag push so unauthenticated pulls work.
+
+## Node packages on npm
+
+`@tendril-sdk/node` carries the loader and types. Each prebuilt addon is its own package, listed in the main package's `optionalDependencies` and filtered by `os`, `cpu` and `libc`. `bindings/node/npm/platforms.json` is the list and has to match the `build-node` matrix, which a test checks:
+
+| Package | `build-node` label |
+|---|---|
+| `@tendril-sdk/node-linux-x64-gnu` | `linux-x86_64` |
+| `@tendril-sdk/node-linux-arm64-gnu` | `linux-arm64` |
+| `@tendril-sdk/node-darwin-arm64` | `darwin-arm64` |
+| `@tendril-sdk/node-win32-x64-msvc` | `windows-x86_64` |
+
+musl and Intel Mac have no package. The Linux addons support glibc 2.34 or later. `--max-glibc 2.34` makes the assembly read the `GLIBC_x.y` version names in each Linux addon and fail on a higher one, and the release packaging job passes it. It is off by default because an addon built on a newer distribution can need more. The released `0.5.0` x64 addon needs at most `GLIBC_2.34`; the arm64 addon has not been measured.
+
+`bindings/node/scripts/assemble-npm.mjs` turns one directory holding the four `build-node` tarballs into the five package directories. It fails when a tarball is missing or when `Cargo.toml`, `package.json`, a tarball or `--version` disagree on the version. Publish the platform packages before the main package, so that no published main package points at a missing addon. Never publish `bindings/node` itself or a release tarball: either one would put a single platform's addon in the main package.
+
+### Dry run
+
+From a checkout of the release tag, with the signed release assets:
+
+```bash
+VERSION=X.Y.Z
+gh release download "v${VERSION}" --repo agync/tendril --pattern 'tendril-node-*' --dir dist-node
+node bindings/node/scripts/assemble-npm.mjs --tarballs dist-node --out dist-npm --version "${VERSION}" --max-glibc 2.34
+for dir in dist-npm/node-* dist-npm/node; do
+  npm publish "./${dir}" --access public --dry-run
+done
+```
+
+Before a release exists, the `dist-node-*` artifacts of a `workflow_dispatch` run with an empty tag work the same way: move their tarballs into one directory and leave out `--version`.
+
+### Owner steps
+
+A name has to exist on npm before a Trusted Publisher can be attached to it, so the first release that ships these packages is published by hand:
+
+1. Leave `PUBLISH_NPM_NODE` unset and let the release finish.
+2. Check out its tag, download the tarballs as above and verify each one with `cosign verify-blob` (see below).
+3. Run the assembly and dry run above, then `npm login` and run the same loop without `--dry-run`. The glob lists the platform packages first.
+4. For each of the five names, attach a Trusted Publisher in the package settings: repository `agync/tendril`, workflow `release.yml`, environment `npm`. npm expires an unused new configuration after 48 hours, so do this right before cutting the next release.
+5. Set the repository variable `PUBLISH_NPM_NODE=true`.
+
+The `npm` environment is the one `@tendril-sdk/web` uses, restricted to tags `v*.*.*`. The separate variable keeps the Node packages out of a release until all five names are bootstrapped. A package added to the list later needs the same first publish and Trusted Publisher.
 
 ## Verifying release signatures and provenance
 

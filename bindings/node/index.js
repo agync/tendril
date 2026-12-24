@@ -1,6 +1,50 @@
 "use strict";
 
-const native = require("./index.node");
+const fs = require("node:fs");
+const path = require("node:path");
+
+// One prebuilt package per platform. npm/platforms.json lists the same set.
+const PACKAGES = {
+  "linux-x64": "@tendril-sdk/node-linux-x64-gnu",
+  "linux-arm64": "@tendril-sdk/node-linux-arm64-gnu",
+  "darwin-arm64": "@tendril-sdk/node-darwin-arm64",
+  "win32-x64": "@tendril-sdk/node-win32-x64-msvc",
+};
+
+function loadNative() {
+  // A source checkout and the release tarball carry the addon next to this file.
+  if (fs.existsSync(path.join(__dirname, "index.node"))) {
+    return require("./index.node");
+  }
+  const key = `${process.platform}-${process.arch}`;
+  const name = PACKAGES[key];
+  let cause;
+  if (name) {
+    try {
+      return require(name);
+    } catch (err) {
+      cause = err;
+    }
+  }
+  const musl =
+    process.platform === "linux" && !process.report.getReport().header.glibcVersionRuntime;
+  let reason;
+  if (!name || musl) {
+    reason = "there is no prebuilt package for this platform";
+  } else if (cause.code === "MODULE_NOT_FOUND" && cause.message.includes(`'${name}'`)) {
+    reason = `the package ${name} is not installed; reinstall without --omit=optional`;
+  } else {
+    reason = `the package ${name} failed to load: ${cause.message.split("\n")[0]}`;
+  }
+  throw new Error(
+    `@tendril-sdk/node: no native addon for ${key}${musl ? " (musl)" : ""}: ${reason}. ` +
+      `Supported: ${Object.keys(PACKAGES).join(", ")} (Linux needs glibc 2.34 or later). ` +
+      "musl and Intel Mac are not supported.",
+    { cause },
+  );
+}
+
+const native = loadNative();
 
 // A refused session fails with `code` `refused_revoked`, `refused_pending` or `refused` and the
 // wire `closeCode`. An async N-API method can reject only with a napi status code, so the
@@ -202,3 +246,24 @@ function isRefusedError(err) {
 
 module.exports = native;
 module.exports.isRefusedError = isRefusedError;
+// Node's ESM loader finds named exports by reading this file without running it, so each one
+// is spelled out. A test keeps the list in step with the addon and index.d.ts.
+module.exports.deviceId = native.deviceId;
+module.exports.fingerprintHost = native.fingerprintHost;
+module.exports.fingerprintDevice = native.fingerprintDevice;
+module.exports.pairingSas = native.pairingSas;
+module.exports.computeCodeMac = native.computeCodeMac;
+module.exports.verifyRotationChainJson = native.verifyRotationChainJson;
+module.exports.verifyGrantJson = native.verifyGrantJson;
+module.exports.verifyWakeTag = native.verifyWakeTag;
+module.exports.verifyRouteSet = native.verifyRouteSet;
+module.exports.meetingMailboxPub = native.meetingMailboxPub;
+module.exports.meetingMailboxPubForUrl = native.meetingMailboxPubForUrl;
+module.exports.groupV2DeriveGenesis = native.groupV2DeriveGenesis;
+module.exports.groupV2AssembleManifest = native.groupV2AssembleManifest;
+module.exports.groupV2AssembleGrant = native.groupV2AssembleGrant;
+module.exports.groupV2AssembleCrl = native.groupV2AssembleCrl;
+module.exports.Endpoint = native.Endpoint;
+module.exports.Session = native.Session;
+module.exports.Group = native.Group;
+module.exports.GroupV2 = native.GroupV2;
