@@ -19,8 +19,9 @@ use tendril_core::policy::ProviderId;
 use tendril_core::roster::{PeerState, Roster, RosterEntry};
 use tendril_core::v2::{
     DerivedMailbox, RELAY_V2_EPOCH_SECS, RelayDialReplayCache, RelayEpochWindow, VerifiedRelayHost,
-    derive_epoch_mailbox, derive_epoch_mailbox_window, epoch_for_unix, sign_v2_relay_accept,
-    sign_v2_relay_dial, sign_v2_relay_register, verify_and_record_v2_relay_dial,
+    derive_epoch_mailbox, derive_epoch_mailbox_window, epoch_for_unix, epoch_within_skew,
+    sign_v2_relay_accept, sign_v2_relay_dial, sign_v2_relay_register,
+    verify_and_record_v2_relay_dial,
 };
 use tendril_relay::protocol::{MAX_RELAY_FRAME_LEN, RelayV2ClientMsg, RelayV2ServerMsg};
 use tendril_relay::server::ClientWsStream;
@@ -31,7 +32,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use super::relay::{CHALLENGE_REFUSED, RelayClientAuth, RelayStream, build_relay_auth_proof};
+use super::relay::{
+    CHALLENGE_REFUSED, RelayClientAuth, RelayStream, build_relay_auth_proof, is_final_relay_error,
+};
 use super::{
     ActiveStandbyGuard, StandbyPoolHandle, StandbySlotOutcome, await_standby_ready_with_deadline,
     coalesced_ping_delay, connect_ws_resolved, decode_incoming_init_frame,
@@ -472,6 +475,7 @@ impl RelayV2Listener {
         let mut center_ok = false;
         let mut center_standby = false;
         let mut any_ok = false;
+        let mut center_err: Option<RuntimeError> = None;
         let mut first_err: Option<RuntimeError> = None;
         let mut challenge_err: Option<RuntimeError> = None;
         for (epoch, rx) in ready_waiters {
@@ -486,6 +490,8 @@ impl RelayV2Listener {
                 Ok(Err(err)) => {
                     if matches!(err, RuntimeError::Core(_)) && challenge_err.is_none() {
                         challenge_err = Some(err);
+                    } else if epoch == center_epoch {
+                        center_err = Some(err);
                     } else if first_err.is_none() {
                         first_err = Some(err);
                     }
@@ -501,8 +507,10 @@ impl RelayV2Listener {
         if let Some(err) = challenge_err {
             return Err(err);
         }
-        if !any_ok || (!center_ok && first_err.is_some()) {
-            return Err(first_err.unwrap_or(RuntimeError::Closed));
+        // The current epoch's failure says most about whether to try again.
+        let failed = center_err.or(first_err);
+        if !any_ok || (!center_ok && failed.is_some()) {
+            return Err(failed.unwrap_or(RuntimeError::Closed));
         }
 
         if center_standby && !*shutdown_tx.borrow() && standby_pool_size > 0 {
@@ -588,11 +596,11 @@ impl RelayV2Listener {
                     let mut guard = tasks_c
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let to_remove: Vec<u64> = guard
-                        .keys()
-                        .copied()
-                        .filter(|ep| !keep_epochs.contains(ep))
-                        .collect();
+                    let to_remove = epochs_to_drop(
+                        guard.iter().map(|(ep, h)| (*ep, h.is_fatal())),
+                        &keep_epochs,
+                        new_current_opt.as_ref().map(|mailbox| mailbox.epoch),
+                    );
                     for ep in to_remove {
                         if let Some(h) = guard.remove(&ep) {
                             removed.push(h);
@@ -852,6 +860,35 @@ impl Drop for ActiveSocketGuard {
     }
 }
 
+/// The epochs whose task the manager drops: those outside the window and, when the hour turns,
+/// a current one that gave up, so that it is tried once more.
+fn epochs_to_drop(
+    tasks: impl Iterator<Item = (u64, bool)>,
+    keep: &[u64],
+    turned_to: Option<u64>,
+) -> Vec<u64> {
+    tasks
+        .filter(|&(epoch, gave_up)| !keep.contains(&epoch) || (gave_up && turned_to == Some(epoch)))
+        .map(|(epoch, _)| epoch)
+        .collect()
+}
+
+/// The error for a refused `register`. A relay answers `unauthorized` to an epoch outside its
+/// clock window too, and that passes once the clocks agree, so it gets a code of its own.
+fn register_refusal(code: &str, relay_epoch: u64, epoch: u64) -> RuntimeError {
+    let code = if code == "unauthorized" && !epoch_within_skew(relay_epoch, epoch) {
+        "epoch_skew: check this host's clock, it is more than an hour from the relay's"
+    } else {
+        code
+    };
+    RuntimeError::Protocol(format!("v2 relay register rejected: {code}"))
+}
+
+/// Says that an epoch stopped trying after `bind`, which would otherwise have reported it.
+fn warn_given_up(err: &RuntimeError) {
+    tracing::warn!(error = %err, "relay refused this mailbox; it is tried again when the hour turns");
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_v2_standby_pool(
     relay_url: String,
@@ -924,7 +961,7 @@ async fn run_v2_standby_slot(
     if *shutdown_rx.borrow() {
         return StandbySlotOutcome::Shutdown;
     }
-    let (mut ws, verified_host, nonce, _srv_epoch, auth_required, _fast_open, server_standby) =
+    let (mut ws, verified_host, nonce, srv_epoch, auth_required, _fast_open, server_standby) =
         match connect_and_verify_v2_challenge(&relay_url, &expected_host, ws_control_config()).await
         {
             Ok(v) => v,
@@ -996,12 +1033,18 @@ async fn run_v2_standby_slot(
         Ok(RelayV2ServerMsg::StandbyReady { mailbox_id, epoch })
             if mailbox_id == mailbox_b64 && epoch == mailbox.epoch => {}
         Ok(RelayV2ServerMsg::Error { code }) => {
+            // With the clocks agreeing, the relay refuses the credential and will again.
+            let refused = code == "unauthorized" && epoch_within_skew(srv_epoch, mailbox.epoch);
             if let Some(tx) = ready_tx.take() {
                 let _ = tx.send(Err(RuntimeError::Protocol(format!(
                     "v2 relay standby rejected: {code}"
                 ))));
             }
-            return StandbySlotOutcome::Retry;
+            return if refused {
+                StandbySlotOutcome::Unsupported
+            } else {
+                StandbySlotOutcome::Retry
+            };
         }
         Ok(other) => {
             if let Some(tx) = ready_tx.take() {
@@ -1178,6 +1221,8 @@ fn spawn_epoch_control_task(
         let mut ready_tx = ready_tx;
         let mut backoff = BACKOFF_INITIAL;
         let mut accept_tasks: JoinSet<()> = JoinSet::new();
+        // Once the relay has taken this epoch, only a `Core` error ends the task.
+        let mut registered = false;
 
         loop {
             if *shutdown_rx.borrow() {
@@ -1187,7 +1232,7 @@ fn spawn_epoch_control_task(
                 mut control_ws,
                 verified_host,
                 nonce,
-                _srv_epoch,
+                srv_epoch,
                 auth_required,
                 server_fast_open,
                 server_standby,
@@ -1200,14 +1245,19 @@ fn spawn_epoch_control_task(
             {
                 Ok(v) => v,
                 Err(err) => {
-                    let is_core_err = matches!(err, RuntimeError::Core(_));
+                    // A refusal that will not change ends an epoch the relay never took. Other
+                    // failures are tried again: `bind` may still succeed on the other epochs.
+                    let give_up = matches!(err, RuntimeError::Core(_))
+                        || (!registered && is_final_relay_error(&err));
+                    if give_up {
+                        fatal_c.store(true, Ordering::Release);
+                    }
                     if let Some(tx) = ready_tx.take() {
                         let _ = tx.send(Err(err));
-                        fatal_c.store(true, Ordering::Release);
                         break;
                     }
-                    if is_core_err {
-                        fatal_c.store(true, Ordering::Release);
+                    if give_up {
+                        warn_given_up(&err);
                         break;
                     }
                     tokio::select! {
@@ -1240,28 +1290,51 @@ fn spawn_epoch_control_task(
                 Err(err) => {
                     if let Some(tx) = ready_tx.take() {
                         let _ = tx.send(Err(err));
+                    } else {
+                        warn_given_up(&err);
                     }
                     fatal_c.store(true, Ordering::Release);
                     break;
                 }
             };
             let mailbox_b64 = mailbox.mailbox_id_b64url();
-            if let Err(err) = send_v2_control_msg(
-                &mut control_ws,
-                &RelayV2ClientMsg::Register {
-                    mailbox_id: mailbox_b64.clone(),
-                    epoch: mailbox.epoch,
-                    sig: b64url_encode(&sig),
-                    auth: reg_auth,
-                    fast_open: server_fast_open.then_some(true),
-                },
-                write_timeout,
-            )
-            .await
+            let register = RelayV2ClientMsg::Register {
+                mailbox_id: mailbox_b64.clone(),
+                epoch: mailbox.epoch,
+                sig: b64url_encode(&sig),
+                auth: reg_auth,
+                fast_open: server_fast_open.then_some(true),
+            };
+            let answer = match send_v2_control_msg(&mut control_ws, &register, write_timeout).await
             {
+                Ok(()) => recv_v2_control_msg(&mut control_ws).await,
+                Err(err) => Err(err),
+            };
+            let failed = match answer {
+                Ok(RelayV2ServerMsg::Registered { mailbox_id, epoch })
+                    if mailbox_id == mailbox_b64 && epoch == mailbox.epoch =>
+                {
+                    None
+                }
+                Ok(RelayV2ServerMsg::Error { code }) => {
+                    Some(register_refusal(&code, srv_epoch, mailbox.epoch))
+                }
+                Ok(other) => Some(RuntimeError::Protocol(format!(
+                    "unexpected v2 relay register response: {other:?}"
+                ))),
+                Err(err) => Some(err),
+            };
+            if let Some(err) = failed {
+                let give_up = !registered && is_final_relay_error(&err);
+                if give_up {
+                    fatal_c.store(true, Ordering::Release);
+                }
                 if let Some(tx) = ready_tx.take() {
                     let _ = tx.send(Err(err));
-                    fatal_c.store(true, Ordering::Release);
+                    break;
+                }
+                if give_up {
+                    warn_given_up(&err);
                     break;
                 }
                 tokio::select! {
@@ -1271,54 +1344,7 @@ fn spawn_epoch_control_task(
                 backoff = (backoff * 2).min(BACKOFF_MAX);
                 continue;
             }
-
-            match recv_v2_control_msg(&mut control_ws).await {
-                Ok(RelayV2ServerMsg::Registered { mailbox_id, epoch })
-                    if mailbox_id == mailbox_b64 && epoch == mailbox.epoch => {}
-                Ok(RelayV2ServerMsg::Error { code }) => {
-                    if let Some(tx) = ready_tx.take() {
-                        let _ = tx.send(Err(RuntimeError::Protocol(format!(
-                            "v2 relay register rejected: {code}"
-                        ))));
-                        fatal_c.store(true, Ordering::Release);
-                        break;
-                    }
-                    tokio::select! {
-                        _ = shutdown_rx.changed() => break,
-                        () = tokio::time::sleep(jittered_backoff(backoff)) => {}
-                    }
-                    backoff = (backoff * 2).min(BACKOFF_MAX);
-                    continue;
-                }
-                Ok(other) => {
-                    if let Some(tx) = ready_tx.take() {
-                        let _ = tx.send(Err(RuntimeError::Protocol(format!(
-                            "unexpected v2 relay register response: {other:?}"
-                        ))));
-                        fatal_c.store(true, Ordering::Release);
-                        break;
-                    }
-                    tokio::select! {
-                        _ = shutdown_rx.changed() => break,
-                        () = tokio::time::sleep(jittered_backoff(backoff)) => {}
-                    }
-                    backoff = (backoff * 2).min(BACKOFF_MAX);
-                    continue;
-                }
-                Err(err) => {
-                    if let Some(tx) = ready_tx.take() {
-                        let _ = tx.send(Err(err));
-                        fatal_c.store(true, Ordering::Release);
-                        break;
-                    }
-                    tokio::select! {
-                        _ = shutdown_rx.changed() => break,
-                        () = tokio::time::sleep(jittered_backoff(backoff)) => {}
-                    }
-                    backoff = (backoff * 2).min(BACKOFF_MAX);
-                    continue;
-                }
-            }
+            registered = true;
 
             let connected_at = TokioInstant::now();
             active_sockets.fetch_add(1, Ordering::AcqRel);
@@ -2125,6 +2151,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hour_turn_tries_a_given_up_current_epoch_again() {
+        // (epoch, gave up)
+        let tasks = [(10, true), (11, true), (12, true), (13, false)];
+        // The hour turns from 10 to 11: 10 and 13 are outside the window, 11 is current.
+        assert_eq!(
+            epochs_to_drop(tasks.into_iter(), &[11, 12], Some(11)),
+            [10, 11, 13]
+        );
+        assert!(epochs_to_drop(tasks.into_iter(), &[10, 11, 12, 13], None).is_empty());
+    }
+
     #[tokio::test]
     async fn fatal_epoch_task_does_not_spin_respawn() {
         let tcp = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -2206,6 +2244,218 @@ mod tests {
         );
         drop(listener);
         server.abort();
+    }
+
+    /// Each `register` or `standby` request a scripted relay got, as `(epoch, standby)`.
+    type Asked = Arc<Mutex<Vec<(u64, bool)>>>;
+
+    /// A relay whose challenge names `relay_epoch`. It refuses a request with the code
+    /// `refusal(epoch, standby, times asked before)` returns, and accepts it on `None`.
+    async fn scripted_relay(
+        relay_epoch: u64,
+        refusal: impl Fn(u64, bool, usize) -> Option<&'static str> + Send + Sync + 'static,
+    ) -> (String, Asked) {
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("ws://{}/v2/relay", tcp.local_addr().expect("local addr"));
+        let asked = Asked::default();
+        let log = Arc::clone(&asked);
+        let refusal = Arc::new(refusal);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = tcp.accept().await {
+                let (log, refusal) = (Arc::clone(&log), Arc::clone(&refusal));
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    let send = |msg: &RelayV2ServerMsg| {
+                        Message::Text(serde_json::to_string(msg).expect("json").into())
+                    };
+                    let challenge = RelayV2ServerMsg::Challenge {
+                        nonce: b64url_encode(&[7u8; 32]),
+                        host: "127.0.0.1".to_owned(),
+                        epoch: relay_epoch,
+                        max_frame: MAX_RELAY_FRAME_LEN,
+                        auth_required: None,
+                        fast_open: Some(false),
+                        standby: Some(true),
+                    };
+                    let _ = ws.send(send(&challenge)).await;
+                    let Some(Ok(Message::Text(raw))) = ws.next().await else {
+                        return;
+                    };
+                    let (mailbox_id, epoch, standby) = match serde_json::from_str(&raw) {
+                        Ok(RelayV2ClientMsg::Register {
+                            mailbox_id, epoch, ..
+                        }) => (mailbox_id, epoch, false),
+                        Ok(RelayV2ClientMsg::Standby {
+                            mailbox_id, epoch, ..
+                        }) => (mailbox_id, epoch, true),
+                        _ => return,
+                    };
+                    let before = {
+                        let mut log = log.lock().expect("asked");
+                        let before = log.iter().filter(|ask| **ask == (epoch, standby)).count();
+                        log.push((epoch, standby));
+                        before
+                    };
+                    let reply = match refusal(epoch, standby, before) {
+                        Some(code) => RelayV2ServerMsg::Error { code: code.into() },
+                        None if standby => RelayV2ServerMsg::StandbyReady { mailbox_id, epoch },
+                        None => RelayV2ServerMsg::Registered { mailbox_id, epoch },
+                    };
+                    let _ = ws.send(send(&reply)).await;
+                    while let Some(Ok(_)) = ws.next().await {}
+                });
+            }
+        });
+        (url, asked)
+    }
+
+    fn times_asked(asked: &Asked, epoch: u64, standby: bool) -> usize {
+        let log = asked.lock().expect("asked");
+        log.iter().filter(|ask| **ask == (epoch, standby)).count()
+    }
+
+    async fn bind_pinned(
+        url: String,
+        unix_secs: u64,
+        power_profile: PowerProfile,
+    ) -> Result<RelayV2Listener, RuntimeError> {
+        let config = RelayV2ListenerConfig {
+            expected_host: Some("127.0.0.1".to_owned()),
+            unix_secs: Some(unix_secs),
+            power_profile,
+            allow_insecure_ws: true,
+            ..RelayV2ListenerConfig::default()
+        };
+        RelayV2Listener::bind_with_config(url, [0x45; 32], config).await
+    }
+
+    /// Just before the hour: `LowPower` registers the current epoch `500_000` and the next.
+    const LATE_IN_THE_HOUR: u64 = 500_001 * RELAY_V2_EPOCH_SECS - 60;
+
+    #[tokio::test]
+    async fn neighbour_epoch_refused_at_bind_is_registered_later() {
+        let (url, _) = scripted_relay(500_000, |epoch, _, before| {
+            (epoch == 500_001 && before == 0).then_some("rate_limited")
+        })
+        .await;
+        let listener = bind_pinned(url, LATE_IN_THE_HOUR, PowerProfile::LowPower)
+            .await
+            .expect("bind");
+
+        timeout(Duration::from_secs(5), async {
+            while listener.active_control_socket_count() < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the next epoch is registered");
+    }
+
+    #[tokio::test]
+    async fn neighbour_epoch_refused_for_good_is_not_asked_again() {
+        let (url, asked) = scripted_relay(500_000, |epoch, _, _| {
+            (epoch == 500_001).then_some("unauthorized")
+        })
+        .await;
+        let listener = bind_pinned(url, LATE_IN_THE_HOUR, PowerProfile::LowPower)
+            .await
+            .expect("the current epoch still works");
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(times_asked(&asked, 500_001, false), 1);
+        assert_eq!(listener.active_control_socket_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn refusal_for_good_on_a_later_try_ends_the_retries() {
+        let warns = Arc::new(AtomicUsize::new(0));
+        let _log = tracing::subscriber::set_default(WarnCounter(Arc::clone(&warns)));
+        // With one subscriber alone, `tracing` asks whichever thread meets a log line first
+        // whether it is wanted, and the threads of other tests say no.
+        let _second = tracing::Dispatch::new(WarnCounter(Arc::default()));
+        let (url, asked) = scripted_relay(500_000, |epoch, _, before| {
+            (epoch == 500_001).then_some(if before == 0 {
+                "rate_limited"
+            } else {
+                "unauthorized"
+            })
+        })
+        .await;
+        let listener = bind_pinned(url, LATE_IN_THE_HOUR, PowerProfile::LowPower)
+            .await
+            .expect("bind");
+
+        timeout(Duration::from_secs(5), async {
+            while times_asked(&asked, 500_001, false) < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("asked again after the passing refusal");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(times_asked(&asked, 500_001, false), 2);
+        assert_eq!(
+            warns.load(Ordering::SeqCst),
+            1,
+            "one warning when it gives up"
+        );
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn bind_reports_why_the_current_epoch_failed() {
+        // Just after the hour: the previous epoch is asked for first.
+        let (url, _) = scripted_relay(500_000, |epoch, _, _| {
+            Some(if epoch == 500_000 {
+                "rate_limited"
+            } else {
+                "unauthorized"
+            })
+        })
+        .await;
+        let early = 500_000 * RELAY_V2_EPOCH_SECS + 60;
+        let err = bind_pinned(url, early, PowerProfile::LowPower)
+            .await
+            .map(drop)
+            .expect_err("nothing registered");
+        assert!(err.to_string().contains("rate_limited"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn refusal_is_final_only_while_the_clocks_agree() {
+        use super::super::relay::is_final_relay_error;
+
+        let mid = 500_000 * RELAY_V2_EPOCH_SECS + 1_800;
+        for (relay_epoch, agree) in [(500_005, false), (500_000, true)] {
+            let (url, _) = scripted_relay(relay_epoch, |_, _, _| Some("unauthorized")).await;
+            let err = bind_pinned(url, mid, PowerProfile::LowPower)
+                .await
+                .map(drop)
+                .expect_err("refused");
+            assert_eq!(is_final_relay_error(&err), agree, "{err}");
+            assert_eq!(err.to_string().contains("clock"), !agree, "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_standby_is_not_asked_again() {
+        let (url, asked) =
+            scripted_relay(500_000, |_, standby, _| standby.then_some("unauthorized")).await;
+        let mid = 500_000 * RELAY_V2_EPOCH_SECS + 1_800;
+        let listener = bind_pinned(url, mid, PowerProfile::Standard)
+            .await
+            .expect("bind");
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(
+            times_asked(&asked, 500_000, true),
+            PowerProfile::Standard.standby_pool_size()
+        );
+        drop(listener);
     }
 
     #[test]
