@@ -11,6 +11,8 @@ everything='^(\.github/(workflows|actions)/|Makefile$|rust-toolchain\.toml$|scri
 core_manifests='Cargo\.(toml|lock)$'
 ffi_upstream='^(crates/tendril-(core|relay|runtime|ffi|cli)/|'"$core_manifests"')'
 py_node_upstream='^(crates/tendril-(core|relay|runtime|cli)/|'"$core_manifests"')'
+# A quick start selects the jobs that run it. Each use closes the group.
+examples='^examples/(run-pair\.py$|'
 
 names=(rust rust-platforms vectors-go python node web android apple site container scripts)
 declare -A uses_shared_vectors=(
@@ -24,14 +26,14 @@ declare -A uses_shared_vectors=(
     [apple]=true
 )
 declare -A areas=(
-    [rust]="^(crates/|${core_manifests})"
+    [rust]="(^(crates/|${core_manifests})|${examples}rust/))"
     [rust-platforms]="^(crates/|${core_manifests})"
-    [vectors-go]="(${ffi_upstream}|^bindings/go/|^spec/vectors/)"
-    [python]="(${py_node_upstream}|^bindings/python/)"
-    [node]="(${py_node_upstream}|^bindings/node/)"
-    [web]="^(crates/tendril-(core|relay|runtime|cli|wasm)/|${core_manifests}|bindings/web/|deploy/cloudflare/)"
+    [vectors-go]="(${ffi_upstream}|^bindings/(go|kotlin|python)/|^spec/vectors/|${examples}(go|kotlin|python)/))"
+    [python]="(${py_node_upstream}|^bindings/python/|${examples}python/))"
+    [node]="(${py_node_upstream}|^bindings/node/|${examples}node/))"
+    [web]="^(crates/tendril-(core|relay|runtime|cli|wasm)/|${core_manifests}|bindings/(node|web)/|deploy/cloudflare/)|${examples}(node|web)/)"
     [android]="(${ffi_upstream}|^bindings/kotlin/)"
-    [apple]="(${ffi_upstream}|^bindings/swift/|^Package\.swift$|^scripts/build-xcframework\.sh$)"
+    [apple]="(${ffi_upstream}|^bindings/swift/|^Package\.swift$|^scripts/build-xcframework\.sh$|${examples}swift/))"
     [site]='^(site/|docs/)'
     [container]="^(Containerfile$|\.containerignore$|crates/|${core_manifests})"
     [scripts]='^scripts/'

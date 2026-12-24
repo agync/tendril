@@ -185,6 +185,26 @@ class CiAreasTests(unittest.TestCase):
         nested_areas = classify(["examples/Package.swift"])
         self.assertFalse(nested_areas["apple"])
 
+    def test_example_changes_select_the_jobs_that_run_them(self):
+        cases = {
+            "examples/python/host.py": {"python", "vectors-go"},
+            "examples/node/host.mjs": {"node", "web"},
+            "examples/go/client/main.go": {"vectors-go"},
+            "examples/rust/src/lib.rs": {"rust"},
+            "examples/kotlin/src/jvm/Host.kt": {"vectors-go"},
+            "examples/swift/Sources/Host/main.swift": {"apple"},
+            "examples/web/client.js": {"web"},
+            "examples/run-pair.py": {"rust", "vectors-go", "python", "node", "web", "apple"},
+        }
+        for path, expected in cases.items():
+            areas = classify([path])
+            self.assertEqual({name for name, run in areas.items() if run}, expected, path)
+
+    def test_binding_changes_select_the_jobs_whose_examples_use_them(self):
+        self.assertTrue(classify(["bindings/kotlin/src/main/java/dev/tendril/TendrilNative.java"])["vectors-go"])
+        self.assertTrue(classify(["bindings/python/src/lib.rs"])["vectors-go"])
+        self.assertTrue(classify(["bindings/node/src/lib.rs"])["web"])
+
     def test_verify_go_only_change_runs_only_vectors_go(self):
         for changed in (
             ["spec/vectors/verify_go/go.mod", "spec/vectors/verify_go/go.sum"],
