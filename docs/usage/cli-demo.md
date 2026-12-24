@@ -350,7 +350,7 @@ tendril --state-dir ./host-state serve --relay wss://relay.example/v1/relay --me
 tendril --state-dir ./cli-state pair --meeting-relay wss://relay.example/v1/relay --code-stdin <<< "TND-XXXX-XXXX-XXXX"
 ```
 
-`serve --meeting` needs `--relay` and prints one `meeting_open` line. A pairing then prints the usual `paired` event with `"via": "meeting"`. `--meeting-ttl <secs>` (default `900`, at most `900`) sets the code lifetime, `--meeting-issuer-seed-file <path>` signs the tickets with a dedicated 32-byte seed (mode `0600`) instead of the identity key, and `--meeting-require-admission` refuses a relay that admits `register` without a ticket. `admission` is `open` on such a relay, where the lifetime is enforced by the host alone. `pair --relay-host` names the relay host that salts the mailbox.
+`serve --meeting` needs `--relay` and prints one `meeting_open` line. Under `--redact-logs` that line hides the code, so add `--pairing-out <PATH>`: the file then holds `meeting_code`, `meeting_id` and `expires_at`. A pairing then prints the usual `paired` event with `"via": "meeting"`. `--meeting-ttl <secs>` (default `900`, at most `900`) sets the code lifetime, `--meeting-issuer-seed-file <path>` signs the tickets with a dedicated 32-byte seed (mode `0600`) instead of the identity key, and `--meeting-require-admission` refuses a relay that admits `register` without a ticket. `admission` is `open` on such a relay, where the lifetime is enforced by the host alone. `pair --relay-host` names the relay host that salts the mailbox.
 
 A meeting pairing always needs the SAS: `confirm --allow-no-sas`, or `confirm` without `--sas`, fails on both sides until the matching SAS is given. The client persists no route to the relay; set an `operator` route yourself if you want Day-2 contact through it.
 
@@ -374,7 +374,7 @@ tendril --state-dir ./cli-state dial --target my-host --grant '<grant_json>' --m
 | Flag | Command | Effect |
 |---|---|---|
 | `--issue-code auto` | `serve` | Picks the long code whenever any non-LAN route is advertised or none survives, else the short one. `lan` and `remote` force a kind; `lan` with remote listeners issues a LAN-only URI and reports the dropped hints. |
-| `--pairing-out <PATH>` | `serve` (with `--issue-code`) | Atomically writes the issued `pairing_code`, `pairing_uri`, and identity/route metadata as `0o600` JSON before emitting `listening`, allowing `--redact-logs` on stdout without blocking pairing delivery (refuses symlinks). |
+| `--pairing-out <PATH>` | `serve` (with `--issue-code` or `--meeting`) | Atomically writes `0o600` JSON, so `--redact-logs` on stdout does not block delivery (refuses symlinks). With `--issue-code` it holds `pairing_code`, `pairing_uri` and identity/route metadata before `listening` is printed. With `--meeting` it is written again before `meeting_open`, adding `meeting_code`, `meeting_id` and `expires_at` (identity only besides these without `--issue-code`). |
 | `--advertise-endpoint <HINT>` | `serve` (repeatable) | Adds a route to the announced set and to URIs. |
 | `--no-route-signature` | `serve` | Issues URIs without `rq` and `rs`. For interop tests with old clients only. |
 | `--route-policy all-signed\|committed-only\|none` | `pair`, `dial`, `enroll`, `route apply` | Which routes to keep. Default `all-signed`. On `enroll`, `all-signed` also asks the host for its route set and stores the endpoint dialed as the `committed` route; `committed-only` stores that endpoint alone; `none` requests and stores nothing. |
@@ -446,7 +446,7 @@ Pairing codes, pairing URIs and relay URLs can carry credentials, tokens or a sp
 | A pairing URI that does not parse | `invalid pairing URI: ...` naming the failure only. Unknown or duplicate parameter names are never echoed. |
 | `attempt_failed` line (failed `pair` or `dial`) | `error`, `error_code`, `committed`, `skipped` and `failures`, each hint shown as `scheme://host[:port]`, `provider:host:port` or `<redacted>`. |
 | `dropped_endpoints` on the `listening` line | Each dropped hint in the same redacted form, since an operator hint may hold credentials. |
-| `--redact-logs` | Also redacts `pairing_code`, `pairing_uri`, decrypted payload text and `token_nonce` in the JSON events (use `--pairing-out <PATH>` with `--issue-code` to deliver pairing material out-of-band in a `0o600` file). |
+| `--redact-logs` | Also redacts `pairing_code`, `pairing_uri`, decrypted payload text and `token_nonce` in the JSON events (use `--pairing-out <PATH>` with `--issue-code` or `--meeting` to deliver pairing material out-of-band in a `0o600` file). |
 | `--relay-auth-origin` errors | An invalid origin is printed as its `scheme://host[:port]` or `<redacted>`. |
 
 A hint without `://` keeps its prefix only for the providers `direct`, `local`, `overlay`, `relay`, `broker` and `p2p` (`p2p:<redacted>` when the rest is not a plain host and port); any other prefix, such as `user:secret`, is redacted whole. A URL with `@` in its path, query or fragment is redacted whole too. A host name outside plain DNS, IPv4 and IPv6 characters is redacted whole. So is a URL with a backslash: a URL parser reads the backslash as the end of the authority, so user info before it would otherwise show up as the host. Redacting already redacted text changes nothing, so a message built from redacted parts stays as it is.

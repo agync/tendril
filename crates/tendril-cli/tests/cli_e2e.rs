@@ -3781,6 +3781,106 @@ fn cli_e2e_serve_redacts_pairing_uri() {
     assert!(listening["route_seq"].as_u64().is_some());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_e2e_pairing_out_delivers_a_redacted_meeting_code() {
+    let relay = RelayServer::bind(RelayConfig::default())
+        .await
+        .expect("bind relay")
+        .spawn();
+    let relay_url = relay.ws_url();
+
+    tokio::task::spawn_blocking(move || {
+        for issue_code in [false, true] {
+            let (host_dir, client_dir, _) = init_pair_dirs("host-meeting");
+            let out_path = host_dir.path().join("pairing.json");
+            let mut args = vec![
+                "--listen",
+                "127.0.0.1:0",
+                "--relay",
+                &relay_url,
+                "--relay-host",
+                "localhost",
+                "--meeting",
+                "--redact-logs",
+                "--pairing-out",
+                out_path.to_str().expect("utf8 path"),
+            ];
+            if issue_code {
+                args.extend(["--issue-code", "remote"]);
+            }
+            let (mut serve, mut stdout, listening) = spawn_serve(host_dir.path(), &args);
+            let opened = read_json_line(&mut stdout);
+            assert_eq!(opened["event"], "meeting_open", "{opened}");
+            assert_eq!(opened["meeting_code"], "<redacted>");
+
+            let written = std::fs::read_to_string(&out_path).expect("pairing-out file");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&out_path)
+                    .expect("meta")
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
+            let written: serde_json::Value = serde_json::from_str(&written).expect("json");
+            assert_eq!(written["meeting_id"], opened["meeting_id"]);
+            assert_eq!(written["expires_at"], opened["expires_at"]);
+            assert_eq!(written["host_id"], "host-meeting");
+            assert_eq!(written["device_id"], listening["device_id"]);
+            assert_eq!(written["pairing_code"].is_string(), issue_code);
+            assert_eq!(written["pairing_uri"].is_string(), issue_code);
+            let code = written["meeting_code"].as_str().expect("code").to_owned();
+            assert!(code.starts_with("TND-"), "{code}");
+
+            let code_file = client_dir.path().join("code");
+            write_mode_0600(&code_file, &code);
+            let paired = run_tendril(
+                client_dir.path(),
+                &[
+                    "pair",
+                    "--meeting-relay",
+                    &relay_url,
+                    "--relay-host",
+                    "localhost",
+                    "--code-file",
+                    code_file.to_str().expect("utf8 path"),
+                ],
+            );
+            assert!(
+                paired.status.success(),
+                "{}",
+                String::from_utf8_lossy(&paired.stderr)
+            );
+
+            serve.0.kill().expect("kill serve");
+            let mut logs = String::new();
+            std::io::Read::read_to_string(&mut stdout, &mut logs).expect("stdout");
+            std::io::Read::read_to_string(&mut serve.0.stderr.take().expect("stderr"), &mut logs)
+                .expect("stderr text");
+            assert!(!logs.contains(&code), "{logs}");
+        }
+
+        let (host_dir, _client_dir, _) = init_pair_dirs("host-no-code");
+        let out_path = host_dir.path().join("pairing.json");
+        let refused = run_tendril(
+            host_dir.path(),
+            &[
+                "serve",
+                "--listen",
+                "127.0.0.1:0",
+                "--pairing-out",
+                out_path.to_str().expect("utf8 path"),
+            ],
+        );
+        assert!(!refused.status.success());
+        assert!(!out_path.exists());
+    })
+    .await
+    .expect("blocking test");
+    relay.stop().await.expect("stop relay");
+}
+
 #[test]
 fn cli_e2e_issue_code_lan_with_relay_issues_lan_only_uri() {
     use tendril_core::pairing::{PairingCodeKind, PairingUri};

@@ -323,6 +323,7 @@ enum Command {
         host_id: Option<String>,
     },
     /// Serve incoming pairing and session connections across configured path providers.
+    #[command(group(clap::ArgGroup::new("code_source").args(["issue_code", "meeting"]).multiple(true)))]
     Serve {
         #[arg(long, default_value = "127.0.0.1:0")]
         listen: SocketAddr,
@@ -360,8 +361,9 @@ enum Command {
         webrtc_upgrade: Option<SocketAddr>,
         #[arg(long, value_enum)]
         issue_code: Option<PairKindArg>,
-        /// Write the issued pairing code and URI as JSON to a private `0o600` file (requires `--issue-code`).
-        #[arg(long, value_name = "PATH", requires = "issue_code")]
+        /// Write the pairing code and URI, or the meeting code, as JSON to a private `0o600` file
+        /// (requires `--issue-code` or `--meeting`).
+        #[arg(long, value_name = "PATH", requires = "code_source")]
         pairing_out: Option<PathBuf>,
         /// Extra route to advertise in pairing URIs and route sets (repeatable).
         #[arg(long = "advertise-endpoint", value_name = "HINT")]
@@ -2902,12 +2904,23 @@ async fn start_meeting(
     access: RosterAccess,
     options: MeetingHostOptions,
     redact_logs: bool,
+    // The `--pairing-out` path and the JSON object the meeting fields are added to.
+    pairing_out: Option<(&Path, Zeroizing<String>)>,
 ) -> Result<(Arc<MeetingHost>, Zeroizing<String>), Box<dyn std::error::Error>> {
     let host = Arc::new(MeetingHost::new(identity, access, options));
     let opened = host
         .open()
         .await
         .map_err(|err| format!("meeting failed: {} ({})", redact_error(&err), err.code()))?;
+    if let Some((path, base)) = pairing_out {
+        let mut fields: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&base)?;
+        fields.insert("meeting_code".into(), opened.code.as_str().into());
+        fields.insert("meeting_id".into(), opened.id.to_string().into());
+        fields.insert("expires_at".into(), opened.expires_at.into());
+        let mut payload = Zeroizing::new(serde_json::to_string(&fields)?);
+        payload.push('\n');
+        write_private_token_file(path, &payload)?;
+    }
     let code = Zeroizing::new(if redact_logs {
         "<redacted>".to_owned()
     } else {
@@ -3391,6 +3404,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Err(err) => tracing::warn!(error = %err, "route publication failed"),
                 }
             }
+            let mut issued_json = None;
             if let (Some(out_path), Some(i)) = (pairing_out.as_deref(), issued.as_ref()) {
                 #[derive(serde::Serialize)]
                 struct PairingOutPayload<'a> {
@@ -3421,6 +3435,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     return Err(err);
                 }
+                issued_json = Some(payload);
             }
             let announcer_timer = announcer.spawn(None);
 
@@ -3482,8 +3497,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(path) = &meeting_issuer_seed_file {
                     options.issuer = MeetingIssuer::Seed(read_meeting_issuer_seed(path)?);
                 }
+                let out = pairing_out.as_deref().map(|path| {
+                    let base = issued_json.unwrap_or_else(|| {
+                        let ids = serde_json::json!({
+                            "host_id": identity.host_id(),
+                            "device_id": identity.device_id(),
+                        });
+                        Zeroizing::new(ids.to_string())
+                    });
+                    (path, base)
+                });
                 Some(
-                    start_meeting(Arc::clone(&identity), access, options, redact_logs)
+                    start_meeting(Arc::clone(&identity), access, options, redact_logs, out)
                         .await?
                         .0,
                 )
@@ -5731,7 +5756,7 @@ mod tests {
         let mut options = MeetingHostOptions::new(relay.ws_url());
         options.expected_host = Some("localhost".to_owned());
         options.config.code_ttl_secs = 300;
-        let (host, line) = start_meeting(Arc::clone(&host_identity), access, options, false)
+        let (host, line) = start_meeting(Arc::clone(&host_identity), access, options, false, None)
             .await
             .expect("start meeting");
         let line: serde_json::Value = serde_json::from_str(&line).expect("one JSON line");
@@ -5766,9 +5791,10 @@ mod tests {
             let access = RosterAccess::from_store(Arc::clone(&host_store)).expect("access");
             let mut options = MeetingHostOptions::new(relay.ws_url());
             options.expected_host = Some("localhost".to_owned());
-            let (second, line) = start_meeting(Arc::clone(&host_identity), access, options, true)
-                .await
-                .expect("second meeting");
+            let (second, line) =
+                start_meeting(Arc::clone(&host_identity), access, options, true, None)
+                    .await
+                    .expect("second meeting");
             drop(second);
             line
         };
