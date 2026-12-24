@@ -22,6 +22,19 @@ impl ProviderId {
     pub const fn rank(self) -> u8 {
         self as u8
     }
+
+    /// The stable lowercase name bindings report.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Direct => "direct",
+            Self::Overlay => "overlay",
+            Self::P2p => "p2p",
+            Self::Relay => "relay",
+            Self::Broker => "broker",
+        }
+    }
 }
 
 /// Candidate dial endpoint evaluated by [`PathPlanner`].

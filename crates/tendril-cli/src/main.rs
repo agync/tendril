@@ -4410,7 +4410,7 @@ mod tests {
         assert_eq!(attempt_error_code(&closed(1000)), None);
         assert_eq!(
             attempt_error_code(&RuntimeError::Core(CoreError::PairingCodeExpired)),
-            Some("code_expired")
+            Some("unauthorized")
         );
     }
 

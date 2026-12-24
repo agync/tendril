@@ -294,6 +294,7 @@ impl Roster {
                 *host_rotation_seq,
                 relay_hints,
             )?;
+            staged.record_pairing_sas(host_id, pairing_sas)?;
             HostSlot::Entry(host_id.clone())
         } else {
             staged.record_pending_host_slot_with(
@@ -372,6 +373,7 @@ impl Roster {
                 *host_rotation_seq,
                 Vec::new(),
             )?;
+            staged.record_pairing_sas(host_id, pairing_sas)?;
             HostSlot::Entry(host_id.clone())
         } else {
             staged.record_pending_host_slot_with(

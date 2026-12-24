@@ -3188,9 +3188,7 @@ fn phase6_m2m_negative_expiry_anchor_crl_revoked_burn_rotation_and_sas() {
         .unwrap();
     assert_eq!(
         roster.confirm_peer(&sas_peer.device_id(), None),
-        Err(CoreError::ProtocolViolation(
-            "pairing SAS confirmation required"
-        ))
+        Err(CoreError::PairingSasRequired)
     );
     roster
         .confirm_peer_without_sas(&sas_peer.device_id())

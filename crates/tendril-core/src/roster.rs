@@ -8,8 +8,8 @@ use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::crypto::{
-    HybridSigningPublicKey, b64url_decode_array, b64url_encode, device_id, has_control_chars,
-    is_valid_x25519_public_key,
+    HybridSigningPublicKey, b64url_decode_array, b64url_encode, device_id, fingerprint_device,
+    has_control_chars, is_valid_x25519_public_key,
 };
 use crate::error::{CoreError, RefusalReason};
 use crate::grants::{
@@ -1158,6 +1158,13 @@ impl Roster {
         Ok(&self.entries[&host_id])
     }
 
+    /// Records the SAS of a pairing that pinned `peer_id` directly, so a later `pair.confirm`
+    /// can check it.
+    pub(crate) fn record_pairing_sas(&mut self, peer_id: &str, sas: &str) -> Result<(), CoreError> {
+        self.entry_mut(peer_id)?.last_pairing_sas = Some(sas.to_owned());
+        Ok(())
+    }
+
     /// Records an unpinned host from manual pairing as an unconfirmed claim awaiting SAS
     /// confirmation.
     ///
@@ -1378,7 +1385,7 @@ impl Roster {
         }
         match candidates.len() {
             1 => Ok(candidates.remove(0)),
-            0 if total > 0 => Err(CoreError::ProtocolViolation("pairing SAS mismatch")),
+            0 if total > 0 => Err(CoreError::PairingSasMismatch),
             _ => Err(CoreError::ProtocolViolation(
                 "several unconfirmed entries name this id",
             )),
@@ -1429,6 +1436,37 @@ impl Roster {
                 })
                 .collect(),
         )
+    }
+
+    /// The peers of this roster as the JSON array every binding lists, ordered by `peer_id`.
+    /// Each row is built from a fixed set of fields, so keys, SAS, secrets, routes and grants
+    /// never appear. `name` and `kind` are chosen by the peer: untrusted display text.
+    /// Unconfirmed host claims are listed by [`Self::pending_hosts_json`] instead, and group
+    /// siblings pinned from a manifest are not listed.
+    #[must_use]
+    pub fn peers_json(&self) -> serde_json::Value {
+        self.entries
+            .iter()
+            .filter(|(key, _)| !self.is_manifest_pinned(key))
+            .map(|(key, entry)| {
+                let state = match entry.state {
+                    _ if self.effectively_revoked(key, entry) => "revoked",
+                    PeerState::Pending => "pending",
+                    PeerState::Active => "active",
+                    PeerState::Revoked => "revoked",
+                };
+                serde_json::json!({
+                    "peer_id": key,
+                    "device_id": device_id(&entry.static_pub),
+                    "name": entry.name,
+                    "kind": entry.kind,
+                    "state": state,
+                    "fingerprint": fingerprint_device(&entry.static_pub),
+                    "min_wire_version": entry.min_wire_version,
+                    "has_routes": !entry.routes.is_empty(),
+                })
+            })
+            .collect()
     }
 
     /// Removes a `Pending` (unconfirmed) peer or host entry and every unconfirmed host claim
@@ -1576,21 +1614,6 @@ impl Roster {
             return Err(CoreError::PeerRevoked(label));
         }
         entry.require_static_pin()?;
-        if entry.sas_required
-            && (allow_skip_sas || expected_sas.is_none() || entry.last_pairing_sas.is_none())
-        {
-            return Err(CoreError::ProtocolViolation("pairing SAS required"));
-        }
-        if !allow_skip_sas && entry.last_pairing_sas.is_some() && expected_sas.is_none() {
-            return Err(CoreError::ProtocolViolation(
-                "pairing SAS confirmation required",
-            ));
-        }
-        if let Some(sas) = expected_sas
-            && entry.last_pairing_sas.as_deref() != Some(sas)
-        {
-            return Err(CoreError::ProtocolViolation("pairing SAS mismatch"));
-        }
         let skip_key = match &slot {
             HostSlot::Entry(key) => key.as_str(),
             HostSlot::Pending(_) => "",
@@ -1603,6 +1626,23 @@ impl Roster {
         ) || self.crl_revokes_identity(&label, &entry.static_pub)
         {
             return Err(CoreError::PeerRevoked(label));
+        }
+        let recorded = entry.last_pairing_sas.as_deref();
+        if entry.sas_required && (allow_skip_sas || expected_sas.is_none() || recorded.is_none()) {
+            return Err(CoreError::PairingSasRequired);
+        }
+        // An `Active` entry is not promoted, so it needs no SAS; one that is named must match.
+        if !allow_skip_sas
+            && entry.state == PeerState::Pending
+            && recorded.is_some()
+            && expected_sas.is_none()
+        {
+            return Err(CoreError::PairingSasRequired);
+        }
+        if let Some(sas) = expected_sas
+            && recorded != Some(sas)
+        {
+            return Err(CoreError::PairingSasMismatch);
         }
 
         match slot {
@@ -1643,9 +1683,11 @@ impl Roster {
     /// Confirms a `Pending` peer (`pair.confirm`) and moves it to `Active` with zero
     /// non-session capabilities (default deny).
     ///
-    /// Whenever a live pairing SAS is recorded on the peer entry, `expected_sas` MUST be
-    /// `Some(...)` and match; omitting `expected_sas` fails closed. Use
+    /// Whenever a live pairing SAS is recorded on a `Pending` entry, `expected_sas` MUST be
+    /// `Some(...)` and match; omitting it fails with [`CoreError::PairingSasRequired`]. Use
     /// [`Self::confirm_peer_without_sas`] only for explicit out-of-band fingerprint approval.
+    /// Confirming an `Active` entry again changes nothing: it succeeds without a SAS, and a SAS
+    /// that is not the recorded one fails with [`CoreError::PairingSasMismatch`].
     pub fn confirm_peer(
         &mut self,
         peer_id: &str,
@@ -1670,20 +1712,8 @@ impl Roster {
         not_after_unix: u64,
         nonce: [u8; 16],
     ) -> Result<Grant, CoreError> {
-        let entry = self
-            .entries
-            .get_mut(subject_device_id)
-            .ok_or_else(|| CoreError::PeerNotFound(subject_device_id.to_string()))?;
-        match entry.state {
-            PeerState::Pending => {
-                return Err(CoreError::PeerPending(subject_device_id.to_string()));
-            }
-            PeerState::Revoked => {
-                return Err(CoreError::PeerRevoked(subject_device_id.to_string()));
-            }
-            PeerState::Active => {}
-        }
-        entry.require_static_pin()?;
+        self.require_active(subject_device_id)?
+            .require_static_pin()?;
 
         if not_before_unix >= not_after_unix {
             return Err(CoreError::InvalidTimestamp(
@@ -1709,7 +1739,9 @@ impl Roster {
             },
             issuer.signing_key(),
         )?;
-        entry.grants.push(grant.clone());
+        self.entry_mut(subject_device_id)?
+            .grants
+            .push(grant.clone());
         Ok(grant)
     }
 
@@ -2732,12 +2764,24 @@ impl Roster {
             .ok_or_else(|| self.missing_peer_error(peer_id))?;
         match entry.state {
             PeerState::Pending => Err(CoreError::PeerPending(peer_id.to_string())),
-            PeerState::Revoked => Err(CoreError::PeerRevoked(peer_id.to_string())),
-            PeerState::Active if self.crl_revokes_entry(entry) => {
+            _ if self.effectively_revoked(peer_id, entry) => {
                 Err(CoreError::PeerRevoked(peer_id.to_string()))
             }
-            PeerState::Active => Ok(entry),
+            _ => Ok(entry),
         }
+    }
+
+    /// `true` when the entry under `key` is revoked for every purpose: by its own state, by a
+    /// stored CRL, or by a revoked entry or trust anchor that shares its id or keys.
+    fn effectively_revoked(&self, key: &str, entry: &RosterEntry) -> bool {
+        entry.state == PeerState::Revoked
+            || self.crl_revokes_identity(key, &entry.static_pub)
+            || self.revoked_key_conflict(
+                key,
+                &entry.device_id,
+                &entry.static_pub,
+                entry.signing_pub.as_ref(),
+            )
     }
 
     /// `SHA-256` of the entry's pinned signing key, or its in-memory hash pin.
@@ -3477,6 +3521,136 @@ impl Roster {
 mod tests {
     use super::*;
 
+    /// An `Active` peer that shares its signing key with a `Revoked` entry, as a roster written
+    /// before revocation propagated to siblings can hold.
+    fn sibling_revoked_roster() -> (Roster, String) {
+        use crate::crypto::{SigningKeypair, StaticKeypair};
+
+        let key = SigningKeypair::from_seed([0x21u8; 32]).public_key().clone();
+        let mut roster = Roster::new();
+        let mut ids = Vec::new();
+        for seed in [0x22u8, 0x23] {
+            let st = *StaticKeypair::from_scalar([seed; 32]).public_bytes();
+            roster
+                .record_pending_pair(st, None, "Peer".into(), "cli".into(), "s".into())
+                .unwrap();
+            roster.confirm_peer(&device_id(&st), Some("s")).unwrap();
+            ids.push(device_id(&st));
+        }
+        for id in &ids {
+            roster.entries.get_mut(id).unwrap().signing_pub = Some(key.clone());
+        }
+        roster.entries.get_mut(&ids[1]).unwrap().state = PeerState::Revoked;
+        (roster, ids.swap_remove(0))
+    }
+
+    /// An `Active` peer that a stored CRL lists without the entry having been rewritten.
+    fn crl_revoked_roster() -> (Roster, String) {
+        use crate::crypto::StaticKeypair;
+
+        let st = *StaticKeypair::from_scalar([0x24u8; 32]).public_bytes();
+        let id = device_id(&st);
+        let mut roster = Roster::new();
+        roster
+            .record_pending_pair(st, None, "Peer".into(), "cli".into(), "s".into())
+            .unwrap();
+        roster.confirm_peer(&id, Some("s")).unwrap();
+        roster.crls.insert(
+            "issuer".into(),
+            RevocationList {
+                v: 1,
+                issuer: "issuer".into(),
+                seq: 1,
+                revoked_devices: vec![id.clone()],
+                revoked_nonces: Vec::new(),
+                ts: String::new(),
+                sig: String::new(),
+            },
+        );
+        (roster, id)
+    }
+
+    #[test]
+    fn peers_json_lists_entries_in_id_order_with_effective_states() {
+        use crate::crypto::StaticKeypair;
+
+        let (mut roster, active) = sibling_revoked_roster();
+        roster.entries.get_mut(&active).unwrap().signing_pub = None;
+        let (crl_roster, listed) = crl_revoked_roster();
+        roster.entries.extend(crl_roster.entries);
+        roster.crls.extend(crl_roster.crls);
+        let st = *StaticKeypair::from_scalar([0x25u8; 32]).public_bytes();
+        roster
+            .record_pending_pair(st, None, "Waiting".into(), "web".into(), "s".into())
+            .unwrap();
+        let pending = device_id(&st);
+
+        let peers = roster.peers_json();
+        let rows = peers.as_array().unwrap();
+        let ids: Vec<&str> = rows
+            .iter()
+            .map(|p| p["peer_id"].as_str().unwrap())
+            .collect();
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        assert_eq!(ids, sorted);
+        assert_eq!(ids.len(), 4);
+        let state = |id: &str| {
+            rows.iter().find(|p| p["peer_id"] == id).unwrap()["state"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(state(&active), "active");
+        assert_eq!(state(&pending), "pending");
+        assert_eq!(state(&listed), "revoked");
+
+        let (mut sibling, id) = sibling_revoked_roster();
+        let peers = sibling.peers_json();
+        let row = peers
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["peer_id"] == id);
+        assert_eq!(row.unwrap()["state"], "revoked");
+
+        // A group member pinned from a manifest is not a peer of this endpoint.
+        sibling.signing_hash_pins.insert(id.clone(), [0; 32]);
+        let peers = sibling.peers_json();
+        assert!(!peers.as_array().unwrap().iter().any(|p| p["peer_id"] == id));
+    }
+
+    #[test]
+    fn every_effective_revocation_refuses_a_grant() {
+        use crate::identity::EndpointIdentity;
+
+        let host = EndpointIdentity::generate().unwrap();
+        for (mut roster, id) in [sibling_revoked_roster(), crl_revoked_roster()] {
+            assert_eq!(
+                roster.mint_grant(&host, &id, vec!["fs.read".into()], 1, 2, [0; 16]),
+                Err(CoreError::PeerRevoked(id.clone()))
+            );
+        }
+    }
+
+    #[test]
+    fn an_active_peer_confirms_again_without_a_sas() {
+        use crate::crypto::StaticKeypair;
+
+        let st = *StaticKeypair::from_scalar([0x25u8; 32]).public_bytes();
+        let id = device_id(&st);
+        let mut roster = Roster::new();
+        roster
+            .record_pending_pair(st, None, "Peer".into(), "cli".into(), "s1".into())
+            .unwrap();
+        roster.confirm_peer(&id, Some("s1")).unwrap();
+        assert_eq!(
+            roster.confirm_peer(&id, None).map(|e| e.state),
+            Ok(PeerState::Active)
+        );
+        assert!(roster.confirm_peer(&id, Some("s2")).is_err());
+    }
+
     #[test]
     fn record_pending_pair_key_rules() {
         use crate::crypto::{SigningKeypair, StaticKeypair};
@@ -3867,7 +4041,7 @@ mod tests {
         assert_eq!(pend.state, PeerState::Pending);
         assert!(matches!(
             roster.confirm_peer("host-y", Some("wrong sas")),
-            Err(CoreError::ProtocolViolation(_))
+            Err(CoreError::PairingSasMismatch)
         ));
         assert!(matches!(
             roster.remove_pending_peer("host-x"),
@@ -4079,7 +4253,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             unpinned.confirm_peer("host-x", Some("wrong sas")),
-            Err(CoreError::ProtocolViolation(_))
+            Err(CoreError::PairingSasMismatch)
         ));
         let confirmed = unpinned.confirm_peer("host-x", Some("real sas")).unwrap();
         assert_eq!(confirmed.state, PeerState::Active);
@@ -4287,7 +4461,7 @@ mod tests {
         assert_eq!(roster.pending_hosts().count(), 2);
         assert!(matches!(
             roster.confirm_peer("named", Some("sas n")),
-            Err(CoreError::ProtocolViolation(_))
+            Err(CoreError::PairingSasMismatch)
         ));
 
         let promoted = roster.confirm_peer("named", Some("sas n2")).unwrap();

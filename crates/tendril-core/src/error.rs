@@ -221,6 +221,14 @@ pub enum CoreError {
     #[error("pairing code burned after maximum failed attempts")]
     PairingCodeBurned,
 
+    /// `pair.confirm` named a SAS other than the recorded one, or none was recorded.
+    #[error("pairing SAS mismatch")]
+    PairingSasMismatch,
+
+    /// `pair.confirm` omitted the SAS of an unconfirmed entry that needs one.
+    #[error("pairing SAS required")]
+    PairingSasRequired,
+
     #[error("pairing path disallowed: {0}")]
     PairingPathDisallowed(&'static str),
 
@@ -383,6 +391,8 @@ impl CoreError {
             Self::PairingCodeInvalid => "pairing_code_invalid",
             Self::PairingCodeExpired => "pairing_code_expired",
             Self::PairingCodeBurned => "pairing_code_burned",
+            Self::PairingSasMismatch => "pairing_sas_mismatch",
+            Self::PairingSasRequired => "pairing_sas_required",
             Self::PairingPathDisallowed(_) => "pairing_path_disallowed",
             Self::InvalidPairingUri(_) => "invalid_pairing_uri",
             Self::CrlUnsupportedVersion(_) => "crl_unsupported_version",
@@ -423,11 +433,12 @@ impl CoreError {
     }
 
     /// Maps an error from a pairing claim into its bounded wire `PairResponse::Error` code.
+    ///
+    /// Wrong, expired, used and burned codes all answer `unauthorized`, so the reply never
+    /// shows whether a pairing window is open.
     #[must_use]
     pub const fn pair_error_code(&self) -> &'static str {
         match self {
-            Self::PairingCodeExpired => "code_expired",
-            Self::PairingCodeBurned => "code_burned",
             Self::EnrollmentTokenExpired => "token_expired",
             Self::EnrollmentTokenReplayed => "token_replayed",
             Self::EnrollmentAnchorUntrusted(_) => "untrusted_anchor",
@@ -522,6 +533,17 @@ mod tests {
         for code in [4001u16, 4004, 4400, 4450, 4499] {
             let reason = RefusalReason::from_close_code(code).unwrap();
             assert_eq!(reason.close_code(), code);
+        }
+    }
+
+    #[test]
+    fn dead_pairing_codes_share_one_wire_reason() {
+        for err in [
+            CoreError::PairingCodeInvalid,
+            CoreError::PairingCodeExpired,
+            CoreError::PairingCodeBurned,
+        ] {
+            assert_eq!(err.pair_error_code(), "unauthorized", "{err:?}");
         }
     }
 
@@ -682,6 +704,8 @@ mod tests {
             (CoreError::PairingCodeInvalid, "pairing_code_invalid"),
             (CoreError::PairingCodeExpired, "pairing_code_expired"),
             (CoreError::PairingCodeBurned, "pairing_code_burned"),
+            (CoreError::PairingSasMismatch, "pairing_sas_mismatch"),
+            (CoreError::PairingSasRequired, "pairing_sas_required"),
             (
                 CoreError::PairingPathDisallowed(""),
                 "pairing_path_disallowed",
@@ -863,7 +887,7 @@ mod tests {
             (CoreError::MeetingNotFound, "meeting_not_found"),
             (CoreError::MeetingExpired, "meeting_expired"),
         ];
-        assert_eq!(table.len(), 85);
+        assert_eq!(table.len(), 87);
         for (err, expected) in &table {
             assert_eq!(err.code(), *expected, "{err:?}");
         }

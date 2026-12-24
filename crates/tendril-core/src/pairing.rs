@@ -13,8 +13,8 @@ use zeroize::Zeroizing;
 use crate::crypto::{
     CODE_ALPHABET, HYBRID_SIGNING_HASH_LEN, HybridSigningPublicKey, SigningKeypair, b64url_decode,
     b64url_decode_array, b64url_encode, compute_code_mac, device_id, fingerprint_device,
-    has_control_chars, is_valid_ed25519_public_key, is_valid_x25519_public_key, pairing_sas,
-    random_bytes, verify_code_mac,
+    has_control_chars, is_valid_ed25519_public_key, is_valid_x25519_public_key, normalize_code,
+    pairing_sas, random_bytes, verify_code_mac,
 };
 use crate::error::CoreError;
 use crate::grants::{
@@ -27,7 +27,7 @@ use crate::identity::{
 };
 use crate::noise::{NoiseHfsHandshake, NoiseHfsHandshakeBuilder, NoiseTransport};
 use crate::policy::{ProviderId, is_numeric_host_addr};
-use crate::roster::{AnchorState, PeerState, Roster};
+use crate::roster::{AnchorState, PairMergeOutcome, PeerState, Roster};
 use crate::routes::{MAX_ROUTE_SEQ, MAX_ROUTE_SET_PAYLOAD, RouteSet};
 use crate::wire::{
     HostHello, Intent, MAX_TRANSPORT_PLAINTEXT, PairClaim, PairResponse, Preamble,
@@ -154,6 +154,7 @@ pub struct PairingManager {
     codes: Vec<IssuedCode>,
     seen_pake_msg1: BTreeSet<([u8; 16], [u8; 32])>,
     seen_pake_msg1_order: VecDeque<(u64, [u8; 16], [u8; 32])>,
+    burned_by_failures: u64,
 }
 
 impl PairingManager {
@@ -165,6 +166,7 @@ impl PairingManager {
             codes: Vec::new(),
             seen_pake_msg1: BTreeSet::new(),
             seen_pake_msg1_order: VecDeque::new(),
+            burned_by_failures: 0,
         }
     }
 
@@ -175,6 +177,13 @@ impl PairingManager {
             .iter()
             .filter(|c| !c.burned && !c.expired && now_unix < c.expires_at)
             .count()
+    }
+
+    /// Returns how many codes failed claims have burned over the life of this manager. Expiry
+    /// and single use do not count.
+    #[must_use]
+    pub const fn codes_burned_by_failures(&self) -> u64 {
+        self.burned_by_failures
     }
 
     /// Generates and stores a new random pairing code using the platform CSPRNG.
@@ -330,6 +339,7 @@ impl PairingManager {
             entry.failed_attempts = entry.failed_attempts.saturating_add(1);
             if entry.failed_attempts >= self.config.max_failed_attempts {
                 entry.burned = true;
+                self.burned_by_failures = self.burned_by_failures.saturating_add(1);
             }
         }
 
@@ -508,6 +518,53 @@ impl PairingCodeKind {
             (3, true) => Ok(Self::Remote3Group),
             _ => Err(CoreError::PairingCodeInvalid),
         }
+    }
+
+    /// Classifies a code as a person typed it: any case, hyphens optional. Check a typed code
+    /// with this before dialing.
+    pub fn from_typed(code: &str) -> Result<Self, CoreError> {
+        let normalized = Zeroizing::new(normalize_code(code));
+        let groups = normalized.strip_prefix("TND").filter(|g| {
+            g.bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        });
+        match groups.map(str::len) {
+            Some(8) => Ok(Self::Lan2Group),
+            Some(12) => Ok(Self::Remote3Group),
+            _ => Err(CoreError::PairingCodeInvalid),
+        }
+    }
+
+    /// A typed code in the form it was issued in (`TND-XXXX-XXXX[-XXXX]`), which a pairing
+    /// URI and its route statement name.
+    pub fn issued_form(code: &str) -> Result<Zeroizing<String>, CoreError> {
+        Self::from_typed(code)?;
+        let normalized = Zeroizing::new(normalize_code(code));
+        let mut out = Zeroizing::new("TND".to_owned());
+        for group in normalized.as_bytes()[3..].chunks(4) {
+            out.push('-');
+            out.extend(group.iter().map(|&b| char::from(b)));
+        }
+        Ok(out)
+    }
+}
+
+/// Maps the reason of a `PairResponse::Error` to a stable code.
+///
+/// Wrong, expired, used and burned codes share one, and a reason this build does not know is
+/// `pairing_rejected`: wire text never becomes a code of its own.
+#[must_use]
+pub fn pair_reject_code(wire_error: &str) -> &'static str {
+    match wire_error {
+        "unauthorized" | "code_expired" | "code_burned" => "pairing_auth_failed",
+        "token_expired" => "enrollment_token_expired",
+        "token_replayed" => "enrollment_token_replayed",
+        "untrusted_anchor" => "enrollment_anchor_untrusted",
+        "rate_limited" => "rate_limited",
+        "revoked" => "peer_revoked",
+        "path_disallowed" => "pairing_path_disallowed",
+        "protocol_error" => "protocol_violation",
+        _ => "pairing_rejected",
     }
 }
 
@@ -2695,6 +2752,106 @@ pub enum PairOutcome {
     },
 }
 
+impl Roster {
+    /// Persists a verified Wire v1 pairing initiator outcome: a host whose pin was verified is
+    /// pinned `Active` with the pairing SAS, any other becomes an unconfirmed claim awaiting
+    /// `pair.confirm`. Returns the host id. On any error the roster is unchanged.
+    pub fn apply_pair_initiator_outcome(
+        &mut self,
+        outcome: &PairOutcome,
+        host_name: impl Into<String>,
+        relay_hints: Vec<String>,
+    ) -> Result<String, CoreError> {
+        let PairOutcome::InitiatorPending {
+            host_id,
+            host_static_pub,
+            host_signing_pub,
+            host_rotation_seq,
+            pairing_sas,
+            host_pin_verified,
+            ..
+        } = outcome
+        else {
+            return Err(CoreError::ProtocolViolation(
+                "expected PairOutcome::InitiatorPending",
+            ));
+        };
+        let mut staged = self.clone();
+        if *host_pin_verified {
+            staged.insert_pinned_host(
+                host_id.clone(),
+                host_name.into(),
+                *host_static_pub,
+                Some(host_signing_pub.clone()),
+                *host_rotation_seq,
+                relay_hints,
+            )?;
+            staged.record_pairing_sas(host_id, pairing_sas)?;
+        } else {
+            staged.record_pending_host(
+                host_id.clone(),
+                host_name.into(),
+                *host_static_pub,
+                host_signing_pub.clone(),
+                *host_rotation_seq,
+                pairing_sas.clone(),
+                relay_hints,
+            )?;
+        }
+        *self = staged;
+        Ok(host_id.clone())
+    }
+
+    /// [`Self::apply_pair_initiator_outcome`] with a route plan in place of legacy
+    /// `relay_hints`, merged as [`Self::insert_pinned_host_with_plan`] merges it.
+    pub fn apply_pair_initiator_outcome_with_plan(
+        &mut self,
+        outcome: &PairOutcome,
+        host_name: impl Into<String>,
+        plan: &PersistPlan,
+    ) -> Result<(String, PairMergeOutcome), CoreError> {
+        let PairOutcome::InitiatorPending {
+            host_id,
+            host_static_pub,
+            host_signing_pub,
+            host_rotation_seq,
+            pairing_sas,
+            host_pin_verified,
+            ..
+        } = outcome
+        else {
+            return Err(CoreError::ProtocolViolation(
+                "expected PairOutcome::InitiatorPending",
+            ));
+        };
+        let mut staged = self.clone();
+        let merged = if *host_pin_verified {
+            let merged = staged.insert_pinned_host_with_plan(
+                host_id.clone(),
+                host_name.into(),
+                *host_static_pub,
+                Some(host_signing_pub.clone()),
+                *host_rotation_seq,
+                plan,
+            )?;
+            staged.record_pairing_sas(host_id, pairing_sas)?;
+            merged
+        } else {
+            staged.record_pending_host_with_plan(
+                host_id.clone(),
+                host_name.into(),
+                *host_static_pub,
+                host_signing_pub.clone(),
+                *host_rotation_seq,
+                pairing_sas.clone(),
+                plan,
+            )?
+        };
+        *self = staged;
+        Ok((host_id.clone(), merged))
+    }
+}
+
 /// Longest `PairResponse.route_set` value: base64url without padding of a 5003-byte payload.
 pub const MAX_ENROLLMENT_ROUTE_SET_B64_LEN: usize = (MAX_ROUTE_SET_PAYLOAD * 4).div_ceil(3);
 
@@ -4530,6 +4687,83 @@ fn write_pair_error(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn typed_codes_classify_in_any_case_with_or_without_hyphens() {
+        for code in [
+            "TND-ABCD-EFGH",
+            "tnd-abcd-efgh",
+            "TNDABCDEFGH",
+            "tndabcd-efgh",
+        ] {
+            assert_eq!(
+                PairingCodeKind::from_typed(code),
+                Ok(PairingCodeKind::Lan2Group),
+                "{code}"
+            );
+        }
+        assert_eq!(
+            PairingCodeKind::from_typed("tnd-abcd-efgh-jk23"),
+            Ok(PairingCodeKind::Remote3Group)
+        );
+        for code in [
+            "",
+            "TND",
+            "TND-AAAA",
+            "0000-0000",
+            "TND-AAAA-AAAA-AA!A",
+            "TND-ABCD-EFGH-JK",
+            "hello world",
+        ] {
+            assert_eq!(
+                PairingCodeKind::from_typed(code),
+                Err(CoreError::PairingCodeInvalid),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn wire_reject_reasons_map_to_a_closed_set_of_codes() {
+        for reason in ["unauthorized", "code_expired", "code_burned"] {
+            assert_eq!(pair_reject_code(reason), "pairing_auth_failed");
+        }
+        assert_eq!(pair_reject_code("rate_limited"), "rate_limited");
+        assert_eq!(pair_reject_code("revoked"), "peer_revoked");
+        for reason in ["", "pairing_sas_mismatch", "a new reason"] {
+            assert_eq!(pair_reject_code(reason), "pairing_rejected");
+        }
+    }
+
+    #[test]
+    fn a_pinned_v1_pairing_records_its_sas() {
+        use crate::crypto::{SigningKeypair, StaticKeypair};
+
+        for host_pin_verified in [true, false] {
+            let outcome = PairOutcome::InitiatorPending {
+                device_id: "dev_0000000000000001".into(),
+                host_id: "host".into(),
+                host_static_pub: *StaticKeypair::from_scalar([0x31; 32]).public_bytes(),
+                host_signing_pub: SigningKeypair::from_seed([0x32; 32]).public_key().clone(),
+                host_rotation_seq: 0,
+                pairing_sas: "abcd efgh ijkl mnop".into(),
+                host_pin_verified,
+            };
+            let mut roster = Roster::new();
+            roster
+                .apply_pair_initiator_outcome(&outcome, "host", Vec::new())
+                .unwrap();
+            let mut roster: Roster =
+                serde_json::from_str(&serde_json::to_string(&roster).unwrap()).unwrap();
+            assert_eq!(
+                roster.confirm_peer("host", Some("wrong")),
+                Err(CoreError::PairingSasMismatch)
+            );
+            roster
+                .confirm_peer("host", Some("abcd efgh ijkl mnop"))
+                .unwrap();
+        }
+    }
+
     use super::*;
 
     #[test]

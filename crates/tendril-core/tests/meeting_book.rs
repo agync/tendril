@@ -1496,7 +1496,7 @@ fn a_meeting_pairing_flags_the_host_side_client_entry_and_blocks_sasless_confirm
     assert!(host_roster.confirm_peer_without_sas(&id).is_err());
     assert_eq!(
         host_roster.confirm_peer(&id, None).unwrap_err(),
-        CoreError::ProtocolViolation("pairing SAS required")
+        CoreError::PairingSasRequired
     );
     assert!(host_roster.confirm_peer(&id, Some("wrong")).is_err());
     assert_eq!(host_roster.get(&id).unwrap().state, PeerState::Pending);
@@ -1524,7 +1524,7 @@ fn a_meeting_pairing_flags_the_client_claim_and_blocks_sasless_confirm() {
     assert!(cli_roster.confirm_peer_without_sas(host_label).is_err());
     assert_eq!(
         cli_roster.confirm_peer(host_label, None).unwrap_err(),
-        CoreError::ProtocolViolation("pairing SAS required")
+        CoreError::PairingSasRequired
     );
     assert_eq!(cli_roster.pending_hosts_json().as_array().unwrap().len(), 1);
 
