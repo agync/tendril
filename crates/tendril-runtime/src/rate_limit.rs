@@ -49,6 +49,16 @@ impl Default for PreAuthConfig {
     }
 }
 
+impl PreAuthConfig {
+    /// The most half-open slots one limiter holds at once, over all partitions.
+    pub(crate) fn half_open_total(&self) -> usize {
+        self.max_half_open
+            .max(1)
+            .saturating_mul(2)
+            .saturating_add(self.untrusted_max_half_open.max(1))
+    }
+}
+
 #[derive(Debug)]
 struct Bucket {
     tokens: f64,
@@ -366,9 +376,12 @@ struct PreAuthInner {
     untrusted_max_half_open: usize,
     max_half_open_per_key: usize,
     active_half_open: AtomicUsize,
+    p2p_active_half_open: AtomicUsize,
     untrusted_active_half_open: AtomicUsize,
     ip_buckets: Mutex<LruBuckets<IpAddr>>,
     peer_buckets: Mutex<LruBuckets<String>>,
+    p2p_peer_buckets: Mutex<LruBuckets<String>>,
+    untrusted_peer_buckets: Mutex<LruBuckets<String>>,
     unattributed_bucket: Mutex<LruBuckets<()>>,
     active_per_key: Mutex<HashMap<String, usize>>,
 }
@@ -377,7 +390,7 @@ struct PreAuthInner {
 #[derive(Debug)]
 pub struct HalfOpenGuard {
     inner: Arc<PreAuthInner>,
-    is_untrusted: bool,
+    partition: Partition,
     tracked_key: Option<String>,
 }
 
@@ -397,18 +410,53 @@ impl Drop for HalfOpenGuard {
                 }
             }
         }
-        if self.is_untrusted {
-            self.inner
-                .untrusted_active_half_open
-                .fetch_sub(1, Ordering::AcqRel);
-        } else {
-            self.inner.active_half_open.fetch_sub(1, Ordering::AcqRel);
+        self.inner
+            .counter(self.partition)
+            .0
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Half-open slots and per-peer buckets are kept per partition, so strangers on one path cannot
+/// use up the slots or the allowance of another.
+#[derive(Debug, Clone, Copy)]
+enum Partition {
+    Trusted,
+    /// Reachable by anyone who holds the endpoint id; bounded like [`Partition::Trusted`].
+    P2p,
+    Untrusted,
+}
+
+impl Partition {
+    fn of(provider: ProviderId) -> Self {
+        match provider {
+            ProviderId::Relay | ProviderId::Broker => Self::Untrusted,
+            ProviderId::P2p => Self::P2p,
+            _ => Self::Trusted,
         }
     }
 }
 
-fn is_untrusted_provider(provider: ProviderId) -> bool {
-    matches!(provider, ProviderId::Relay | ProviderId::Broker)
+impl PreAuthInner {
+    fn peers(&self, partition: Partition) -> &Mutex<LruBuckets<String>> {
+        match partition {
+            Partition::Trusted => &self.peer_buckets,
+            Partition::P2p => &self.p2p_peer_buckets,
+            Partition::Untrusted => &self.untrusted_peer_buckets,
+        }
+    }
+
+    /// The active counter of `partition` and its cap.
+    fn counter(&self, partition: Partition) -> (&AtomicUsize, usize) {
+        match partition {
+            Partition::Trusted => (&self.active_half_open, self.max_half_open),
+            Partition::P2p => (&self.p2p_active_half_open, self.max_half_open),
+            Partition::Untrusted => (
+                &self.untrusted_active_half_open,
+                self.untrusted_max_half_open,
+            ),
+        }
+    }
 }
 
 impl PreAuthRateLimiter {
@@ -422,6 +470,7 @@ impl PreAuthRateLimiter {
                 untrusted_max_half_open: config.untrusted_max_half_open.max(1),
                 max_half_open_per_key: config.max_half_open_per_key.max(1),
                 active_half_open: AtomicUsize::new(0),
+                p2p_active_half_open: AtomicUsize::new(0),
                 untrusted_active_half_open: AtomicUsize::new(0),
                 ip_buckets: Mutex::new(LruBuckets::new(
                     config.max_entries,
@@ -429,6 +478,16 @@ impl PreAuthRateLimiter {
                     config.ip_refill_per_sec,
                 )),
                 peer_buckets: Mutex::new(LruBuckets::new(
+                    config.max_entries,
+                    config.peer_burst,
+                    config.peer_refill_per_sec,
+                )),
+                p2p_peer_buckets: Mutex::new(LruBuckets::new(
+                    config.max_entries,
+                    config.peer_burst,
+                    config.peer_refill_per_sec,
+                )),
+                untrusted_peer_buckets: Mutex::new(LruBuckets::new(
                     config.max_entries,
                     config.peer_burst,
                     config.peer_refill_per_sec,
@@ -472,7 +531,7 @@ impl PreAuthRateLimiter {
         } else {
             ip.map(HalfOpenKey::Ip)
         };
-        self.try_acquire_slot(false, key)
+        self.try_acquire_slot(Partition::Trusted, key)
     }
 
     /// Enforces partitioned half-open quotas and normalized per-key/unattributed buckets for `provider`.
@@ -482,17 +541,17 @@ impl PreAuthRateLimiter {
         ip: Option<IpAddr>,
         peer_transport_id: Option<&str>,
     ) -> Result<HalfOpenGuard, RuntimeError> {
-        let is_untrusted = is_untrusted_provider(provider);
+        let partition = Partition::of(provider);
         let key = if let Some(pid) = peer_transport_id {
             Some(HalfOpenKey::Peer(pid.to_owned()))
         } else if let Some(addr) = ip {
             Some(HalfOpenKey::Ip(addr))
-        } else if is_untrusted {
+        } else if matches!(partition, Partition::Untrusted) {
             Some(HalfOpenKey::Unattributed)
         } else {
             None
         };
-        self.try_acquire_slot(is_untrusted, key)
+        self.try_acquire_slot(partition, key)
     }
 
     /// Acquires one bounded half-open handshake slot enforcing the per-key, per-provider, and
@@ -508,7 +567,7 @@ impl PreAuthRateLimiter {
 
     /// Acquires one bounded half-open handshake slot in the default (trusted) partition.
     pub fn try_acquire_half_open(&self) -> Result<HalfOpenGuard, RuntimeError> {
-        self.try_acquire_slot(false, None)
+        self.try_acquire_slot(Partition::Trusted, None)
     }
 
     /// Acquires one bounded half-open handshake slot partitioned by `provider`.
@@ -516,17 +575,17 @@ impl PreAuthRateLimiter {
         &self,
         provider: ProviderId,
     ) -> Result<HalfOpenGuard, RuntimeError> {
-        self.try_acquire_slot(is_untrusted_provider(provider), None)
+        self.try_acquire_slot(Partition::of(provider), None)
     }
 
     fn try_acquire_slot(
         &self,
-        is_untrusted: bool,
+        partition: Partition,
         key: Option<HalfOpenKey>,
     ) -> Result<HalfOpenGuard, RuntimeError> {
         let now = Instant::now();
         match key.as_ref() {
-            Some(HalfOpenKey::Peer(pid)) => self.check_peer(pid)?,
+            Some(HalfOpenKey::Peer(pid)) => self.check_peer_in(partition, pid)?,
             Some(HalfOpenKey::Ip(addr)) => {
                 let norm = normalize_rate_limit_ip(*addr);
                 let mut ips = self
@@ -553,14 +612,7 @@ impl PreAuthRateLimiter {
             None => {}
         }
 
-        let (counter, limit) = if is_untrusted {
-            (
-                &self.inner.untrusted_active_half_open,
-                self.inner.untrusted_max_half_open,
-            )
-        } else {
-            (&self.inner.active_half_open, self.inner.max_half_open)
-        };
+        let (counter, limit) = self.inner.counter(partition);
 
         loop {
             let cur = counter.load(Ordering::Acquire);
@@ -577,7 +629,7 @@ impl PreAuthRateLimiter {
 
         let mut guard = HalfOpenGuard {
             inner: Arc::clone(&self.inner),
-            is_untrusted,
+            partition,
             tracked_key: None,
         };
 
@@ -601,9 +653,13 @@ impl PreAuthRateLimiter {
 
     /// Checks and consumes one pre-auth token keyed by a peer identifier or public key.
     pub fn check_peer(&self, peer_key: &str) -> Result<(), RuntimeError> {
+        self.check_peer_in(Partition::Trusted, peer_key)
+    }
+
+    fn check_peer_in(&self, partition: Partition, peer_key: &str) -> Result<(), RuntimeError> {
         let mut peers = self
             .inner
-            .peer_buckets
+            .peers(partition)
             .lock()
             .expect("peer buckets mutex poisoned");
         if !peers.allow(peer_key.to_owned(), Instant::now()) {
@@ -612,7 +668,8 @@ impl PreAuthRateLimiter {
         Ok(())
     }
 
-    /// Returns the number of currently active half-open pre-auth guards in the trusted partition.
+    /// Returns the number of currently active half-open pre-auth guards in the trusted partition,
+    /// which P2P streams are not part of.
     #[must_use]
     pub fn active_half_open(&self) -> usize {
         self.inner.active_half_open.load(Ordering::Acquire)

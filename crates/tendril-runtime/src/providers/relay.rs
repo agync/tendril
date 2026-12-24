@@ -395,6 +395,8 @@ async fn connect_and_verify_challenge(
 pub struct RelayStream {
     inner: WsBinaryPathStream<MaybeTlsStream<TcpStream>>,
     fast_open_sent: bool,
+    /// The `/v2/relay` mailbox an accepted stream arrived at, for pre-auth limits.
+    limiter_key: Option<Arc<str>>,
 }
 
 impl RelayStream {
@@ -417,7 +419,15 @@ impl RelayStream {
                 initial_bytes,
             ),
             fast_open_sent: false,
+            limiter_key: None,
         }
+    }
+
+    /// Sets the key the pre-auth limiter counts this stream under.
+    #[must_use]
+    pub(crate) fn with_limiter_key(mut self, key: &Arc<str>) -> Self {
+        self.limiter_key = Some(Arc::clone(key));
+        self
     }
 
     pub(crate) fn with_fast_open_sent(mut self, sent: bool) -> Self {
@@ -440,6 +450,10 @@ impl PathStream for RelayStream {
 
     fn peer_ip(&self) -> Option<std::net::IpAddr> {
         self.inner.peer_ip()
+    }
+
+    fn peer_transport_id(&self) -> Option<String> {
+        self.limiter_key.as_deref().map(str::to_owned)
     }
 
     async fn send_chunk(&mut self, bytes: &[u8]) -> Result<(), RuntimeError> {

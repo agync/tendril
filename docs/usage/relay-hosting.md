@@ -246,7 +246,7 @@ The meeting relay URL must use the `/v1/relay` path. The CLI accepts cleartext `
 
 ### Mixed tiers: allowlist plus secret or issuer
 
-With a Tier 1 allowlist and a Tier 2 secret or Tier 3 issuer on the same relay, the default `--auth-scope` is `all`, so `dial` needs a credential. A typed-code client holds none. Set `--auth-scope register-only` (Workers: `TENDRIL_RELAY_AUTH_SCOPE=register-only`) explicitly. This applies to the whole relay: anyone can then dial any registered key they know, identity mailboxes included, and learn whether it is online. Registration stays gated. The alternative is to give clients a dial credential, which the CLI passes as `relay_auth` to the meeting client.
+With a Tier 1 allowlist and a Tier 2 secret or Tier 3 issuer on the same relay, the default `--auth-scope` is `all`, so `dial` needs a credential. A typed-code client holds none. Set `--auth-scope register-only` (Workers: `TENDRIL_RELAY_AUTH_SCOPE=register-only`) explicitly. This applies to the whole relay: anyone can then dial any registered key they know, identity mailboxes included, and learn whether it is online. Registration stays gated. The alternative is to give clients a dial credential, which the CLI passes as `relay_auth` to the meeting client. With dials open, all `/v1/relay` callers also share one pre-auth limit at the host, so a busy or broken caller can delay your other `/v1/relay` peers.
 
 ### What the relay bounds
 

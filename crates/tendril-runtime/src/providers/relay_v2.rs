@@ -7,7 +7,7 @@
 //! with `verify_and_record_v2_relay_dial` before opening an accept data socket.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -335,6 +335,14 @@ pub struct RelayV2Listener {
     shutdown_tx: watch::Sender<bool>,
     manager_task: Option<JoinHandle<()>>,
     replaced: Arc<AtomicBool>,
+    /// What the pre-auth limiter counts accepted streams under, whichever epoch they came by.
+    limiter_key: Arc<str>,
+}
+
+/// A process-local name for one listener; nothing in it comes from the mailbox secret.
+fn next_limiter_key() -> Arc<str> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!("relay-listener:{}", NEXT.fetch_add(1, Ordering::Relaxed)).into()
 }
 
 impl RelayV2Listener {
@@ -738,6 +746,7 @@ impl RelayV2Listener {
             shutdown_tx,
             manager_task: Some(manager_task),
             replaced,
+            limiter_key: next_limiter_key(),
         })
     }
 
@@ -810,7 +819,7 @@ impl Drop for RelayV2Listener {
 impl PathListener for RelayV2Listener {
     async fn accept(&mut self) -> Result<Box<dyn PathStream>, RuntimeError> {
         let stream = self.accepted_rx.recv().await.ok_or(RuntimeError::Closed)?;
-        Ok(Box::new(stream))
+        Ok(Box::new(stream.with_limiter_key(&self.limiter_key)))
     }
 
     fn local_endpoint(&self) -> String {

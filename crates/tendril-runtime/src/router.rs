@@ -150,7 +150,10 @@ impl InboundRouter {
     /// Creates a new router with explicit `queue_ttl` expiration for unaccepted streams.
     #[must_use]
     pub fn with_config_and_ttl(config: PreAuthConfig, queue_ttl: Duration) -> Self {
-        let queue_cap = config.max_half_open.clamp(16, 128);
+        // A queued stream keeps its slot, so every slot holder has a place in the queue.
+        let queue_cap = config
+            .half_open_total()
+            .max(config.max_half_open.clamp(16, 128));
         let refusal = RefusalState::new();
         let limiter = |config: PreAuthConfig| {
             PreAuthRateLimiter::new(config).with_refusal_state(refusal.clone())
