@@ -8,14 +8,61 @@ Browser WebAssembly client SDK over `tendril-wasm` for direct browser WebTranspo
 npm install @tendril-sdk/web
 ```
 
-## Example
+## Quick start
+
+A browser is always the client. It reaches the host through a relay, so start the host with one:
+see the [browser quick start](https://github.com/agync/tendril/blob/main/docs/usage/quick-start.md#browser). Compare the check string
+that both sides print before you confirm. A minted grant stays on the host until your application
+delivers it, so the sample receives it over a first session and reconnects presenting it.
+
+<!-- include: examples/web/client.js -->
+```js
+// Client half for the browser. A browser is always the client and needs a relay: run it
+// against the Node sample host, which serves one when TENDRIL_RELAY is set.
+import { TendrilWebClient } from "@tendril-sdk/web";
+
+/** The next message of a session, or null once the session has ended. */
+async function nextData(session) {
+  for (;;) {
+    const event = await session.pollEvent(300_000);
+    if (event.status === "eof" || event.event === "closed") return null;
+    if (event.status === "would_block") throw new Error("no message");
+    if (event.event === "data") {
+      const text = atob(event.data_b64.replaceAll("-", "+").replaceAll("_", "/"));
+      return new TextDecoder().decode(Uint8Array.from(text, (c) => c.charCodeAt(0)));
+    }
+  }
+}
+
+/** Pairs from the host's URI, then talks. `confirm` asks the user and resolves a boolean. */
+export async function quickstart(pairingUri, confirm, log) {
+  // In memory. `openTendrilVault` keeps the identity and roster across reloads.
+  const client = await TendrilWebClient.create({ hostId: "browser" });
+  const paired = await client.pair({ pairingUri });
+  log(`SAS: ${paired.sas}`);
+  if (!(await confirm("Host confirmed, and both check strings match?"))) return;
+  const targetHostId = paired.host_id;
+
+  // grant hand-over: begin
+  const first = await client.connect({ targetHostId });
+  const grantJson = await nextData(first);
+  await first.close();
+  // grant hand-over: end
+
+  const session = await client.connect({ targetHostId, grantJson });
+  await session.sendData("hello from the client");
+  log(`received: ${await nextData(session)}`);
+  await session.close();
+}
+```
+
+## Keeping the identity
+
+The quick start makes a new identity on every load. `openTendrilVault` keeps the identity and the
+roster across reloads:
 
 ```js
-import {
-  TendrilWebClient,
-  initTendrilP2p,
-  openTendrilVault,
-} from "@tendril-sdk/web";
+import { TendrilWebClient, openTendrilVault } from "@tendril-sdk/web";
 
 const vault = openTendrilVault();
 const existingIdentity = await vault.readBytes("identity");
@@ -34,21 +81,10 @@ if (!existingIdentity) {
     exportedId.fill(0);
   }
 }
-
-// Optional: preload the opt-in iroh WASM module up front
-// (pair and connect otherwise load it lazily on demand for iroh:// URIs).
-// await initTendrilP2p();
-
-const paired = await client.pair({ pairingUri });
-// Compare paired.sas out of band; the host then confirms the peer and mints a grant.
-// Connect using stored routes with the host-minted grant JSON:
-const session = await client.connect({
-  targetHostId: paired.host_id,
-  grantJson,
-});
-session.authorize("notes.sync"); // true when grantJson authorizes notes.sync
-await session.sendData("hello-tendril");
 ```
+
+To preload the opt-in iroh module, call `initTendrilP2p()`. Otherwise `iroh://` URIs load it on
+demand.
 
 ## Meetings
 

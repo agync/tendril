@@ -505,7 +505,13 @@ req = json.loads(host.pair_accept(5000))
 host.confirm_peer(req[&quot;device_id&quot;], req[&quot;sas&quot;])   # after a person compares the check string
 grant = host.mint_grant(req[&quot;device_id&quot;], [&quot;notes.sync&quot;], ttl_secs=3600)
 
-session = host.accept_session(5000)
+# grant hand-over: begin (the grant has to reach the client)
+first = host.accept_session(5000)                 # holds no capability
+assert first.peer_id == req[&quot;device_id&quot;]          # the device you just paired
+first.send_data(grant.encode())
+# grant hand-over: end
+
+session = host.accept_session(5000)               # the client reconnects with the grant
 session.authorize(&quot;notes.sync&quot;)                   # True</code></pre>
 </div>
 <div class="code-panel" role="tabpanel" id="panel-typescript" aria-labelledby="tab-typescript" data-lang="typescript">
@@ -520,7 +526,13 @@ const req = JSON.parse(await host.pairAccept(5000));
 host.confirmPeer(req.device_id, req.sas); // after a person compares the check string
 const grant = host.mintGrant(req.device_id, [&quot;notes.sync&quot;], 3600);
 
-const session = await host.acceptSession(5000);
+// grant hand-over: begin (the grant has to reach the client)
+const first = await host.acceptSession(5000); // holds no capability
+if (first.peerId !== req.device_id) throw new Error(&quot;not the paired device&quot;);
+await first.sendData(Buffer.from(grant));
+// grant hand-over: end
+
+const session = await host.acceptSession(5000); // the client reconnects with the grant
 await session.authorize(&quot;notes.sync&quot;); // true</code></pre>
 </div>
 <div class="code-panel" role="tabpanel" id="panel-go" aria-labelledby="tab-go" data-lang="go">
@@ -541,7 +553,14 @@ if err := host.ConfirmPeer(req.DeviceID, req.SAS); err != nil { return err }
 grant, err := host.MintGrant(req.DeviceID, []string{&quot;notes.sync&quot;}, 3600)
 if err != nil { return err }
 
-sess, err := host.AcceptSession(5000)
+// grant hand-over: begin (the grant has to reach the client)
+first, err := host.AcceptSession(5000) // holds no capability
+if err != nil { return err }
+if peer, err := first.PeerID(); err != nil || peer != req.DeviceID { return errors.New(&quot;not the paired device&quot;) }
+if err := first.SendData([]byte(grant)); err != nil { return err }
+// grant hand-over: end
+
+sess, err := host.AcceptSession(5000) // the client reconnects with the grant
 if err != nil { return err }
 ok, err := sess.Authorize(&quot;notes.sync&quot;) // true</code></pre>
 </div>
@@ -560,7 +579,14 @@ let device = req[&quot;device_id&quot;] as! String
 try host.confirmPeer(peerId: device, sas: req[&quot;sas&quot;] as? String) // after a person compares the check string
 let grant = try host.mintGrant(peerId: device, capsJson: #&quot;[&quot;notes.sync&quot;]&quot;#, ttlSecs: 3600)
 
-let session = try host.acceptSession(timeoutMs: 5000)
+// grant hand-over: begin (the grant has to reach the client)
+let first = try host.acceptSession(timeoutMs: 5000) // holds no capability
+let peer = try first.peerId()
+precondition(peer == device) // the device you just paired
+try first.sendData(Data(grant.utf8))
+// grant hand-over: end
+
+let session = try host.acceptSession(timeoutMs: 5000) // the client reconnects with the grant
 let ok = try session.authorize(&quot;notes.sync&quot;) // true</code></pre>
 </div>
 <div class="code-panel" role="tabpanel" id="panel-kotlin" aria-labelledby="tab-kotlin" data-lang="kotlin">
@@ -577,7 +603,13 @@ val device = req.getString(&quot;device_id&quot;)
 host.confirmPeer(device, req.getString(&quot;sas&quot;)) // after a person compares the check string
 val grant = host.mintGrant(device, &quot;&quot;&quot;[&quot;notes.sync&quot;]&quot;&quot;&quot;, 3600)
 
-val session = host.acceptSession(5000)
+// grant hand-over: begin (the grant has to reach the client)
+val first = host.acceptSession(5000) // holds no capability
+check(first.peerId() == device) // the device you just paired
+first.sendData(grant.toByteArray())
+// grant hand-over: end
+
+val session = host.acceptSession(5000) // the client reconnects with the grant
 session.authorize(&quot;notes.sync&quot;) // true</code></pre>
 </div>
 <div class="code-panel" role="tabpanel" id="panel-rust" aria-labelledby="tab-rust" data-lang="rust">
@@ -603,7 +635,11 @@ let PairOutcome::ResponderPending { device_id, pairing_sas, .. } = res.outcome e
 roster.lock().unwrap().confirm_peer(&amp;device_id, Some(&amp;pairing_sas))?;
 let grant = roster.lock().unwrap().mint_grant(&amp;identity, &amp;device_id,
     vec![&quot;notes.sync&quot;.into()], now(), now() + 3600, random_bytes::&lt;16&gt;()?)?;
-store.save_roster(&amp;roster.lock().unwrap())?;</code></pre>
+store.save_roster(&amp;roster.lock().unwrap())?;
+
+// grant hand-over: the grant is still only on the host. Send it to the client
+// as data over a first session, after checking that the session is from device_id.
+// It presents the grant when it reconnects.</code></pre>
 </div>
 <div class="code-panel" role="tabpanel" id="panel-cli" aria-labelledby="tab-cli" data-lang="cli">
 <div class="install"><code><span class="c-p" aria-hidden="true">$ </span>cargo install tendril-cli</code><button type="button" class="copy" data-copy="cargo install tendril-cli">Copy</button></div>
@@ -612,7 +648,8 @@ tendril --state-dir ./laptop-state serve --listen 127.0.0.1:0 --issue-code lan
 
 # on the host, after a person compares the check string
 tendril --state-dir ./laptop-state confirm &lt;device_id&gt; --sas &quot;&lt;check string&gt;&quot;
-tendril --state-dir ./laptop-state mint &lt;device_id&gt; --cap notes.sync --ttl-secs 3600</code></pre>
+tendril --state-dir ./laptop-state mint &lt;device_id&gt; --cap notes.sync --ttl-secs 3600
+# the client presents the printed grant: dial --grant '&lt;grant_json&gt;'</code></pre>
 <p class="code-sub">Enroll a server<span>machine to machine, no check string</span></p>
 <pre tabindex="0" aria-label="CLI example, enroll a server"><code># on the Mac mini, accept machines and mint one single-use token
 tendril --state-dir ./mac-mini-state serve --listen 0.0.0.0:7000 --allow-enroll
@@ -624,7 +661,8 @@ tendril --state-dir ./nas-state enroll --endpoint 192.168.1.20:7000 --host-id ma
   --token-file ./token.json
 
 # on the Mac mini, the NAS joined with no grants
-tendril --state-dir ./mac-mini-state mint &lt;device_id&gt; --cap backup.write</code></pre>
+tendril --state-dir ./mac-mini-state mint &lt;device_id&gt; --cap backup.write
+# the NAS presents the printed grant: dial --grant '&lt;grant_json&gt;'</code></pre>
 </div>
   </div>
   <p class="small muted code-foot">Events are polled, not called back, so nothing re-enters your event loop. In the browser, install <code>@tendril-sdk/web</code> from npm to join as a client through a relay or a broker. Prebuilt <code>tendril-node</code> tarballs and <code>tendril-ffi</code> archives for Go (Linux, macOS and Windows), plus the <code>TendrilFFI.xcframework</code> that the Swift package fetches, ship on <a href="https://github.com/agync/tendril/releases">GitHub Releases</a>; <code>dev.agync:tendril-android</code> is published on GitHub Packages Maven.</p>

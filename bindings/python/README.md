@@ -12,23 +12,142 @@ uv add tendril-sdk
 pip install tendril-sdk
 ```
 
-## Example
+## Quick start
 
+Two programs, one for each device. `python host.py` prints a pairing URI, an address and a code.
+Run `python client.py 'tendril://pair?...'` on the other device, or
+`python client.py <address> <code>`. Both print a check string: compare them before you answer.
+
+A minted grant stays on the host until your application delivers it. The samples send it over a
+first session, which holds no capability, and the client reconnects presenting it. `authorize` is
+false until then. The state directory holds the private key: do not commit or share it. One
+message holds [at most 65,499 bytes](https://github.com/agync/tendril/blob/main/docs/usage/layering-sync-engines.md#2-frame-or-chunk-sync-messages-within-data-limits).
+
+`host.py`:
+
+<!-- include: examples/python/host.py -->
 ```python
+"""Host half: show a pairing URI, confirm the client, grant, then talk."""
+
+import base64
 import json
+import os
+import shutil
+import subprocess
+
 import tendril
 
-host = tendril.Endpoint("./laptop-state", "laptop")
-addr = host.serve_direct("127.0.0.1:0")
-code = host.issue_code("lan")
+WAIT_MS = 300_000
 
-req = json.loads(host.pair_accept(5000))
-host.confirm_peer(req["device_id"], req["sas"])  # after comparing the check string
-grant = host.mint_grant(req["device_id"], ["notes.sync"], ttl_secs=3600)
 
-session = host.accept_session(5000)
-assert session.authorize("notes.sync")
+def next_data(session):
+    """The next message of a session, or None once the session has ended."""
+    while True:
+        event = json.loads(session.poll_event(WAIT_MS))
+        if event["status"] == "eof" or event.get("event") == "closed":
+            return None
+        if event["status"] == "would_block":
+            raise TimeoutError("no message")
+        if event["event"] == "data":
+            data = event["data_b64"]
+            return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
+
+
+host = tendril.Endpoint(os.environ.get("TENDRIL_STATE", "./host-state"), "laptop")
+address = host.serve_direct(os.environ.get("TENDRIL_LISTEN", "0.0.0.0:7000"))
+# The client scans or pastes this URI. It is also drawn as a QR code if qrencode is installed.
+uri = json.loads(host.issue_pairing_uri())["uri"]
+print("URI:", uri, flush=True)
+if shutil.which("qrencode"):
+    subprocess.run(["qrencode", "-t", "ansiutf8", uri], check=True)
+# Or the client types the code and this host's address.
+print("ADDRESS:", address)
+print("CODE:", host.issue_code("lan"), flush=True)
+
+request = json.loads(host.pair_accept(WAIT_MS))
+print("SAS:", request["sas"], flush=True)
+if input("Does the client show the same check string? [y/N] ") != "y":
+    raise SystemExit("not confirmed")
+host.confirm_peer(request["device_id"], request["sas"])
+print("CONFIRMED", flush=True)
+
+# grant hand-over: begin
+# Minting a grant does not send it. Send it over a first session, which holds no
+# capability. The client keeps it and reconnects presenting it.
+grant = host.mint_grant(request["device_id"], ["notes.sync"], ttl_secs=3600)
+first = host.accept_session(WAIT_MS)
+if first.peer_id != request["device_id"]:
+    raise SystemExit("another device connected before the one just paired")
+first.send_data(grant.encode())
+next_data(first)  # returns None when the client closes
+# grant hand-over: end
+
+session = host.accept_session(WAIT_MS)
+if not session.authorize("notes.sync"):
+    raise SystemExit("the client presented no valid grant")
+print("authorize(notes.sync): true")
+print("received:", next_data(session).decode())
+session.send_data(b"hello from the host")
+next_data(session)
 ```
+
+`client.py`:
+
+<!-- include: examples/python/client.py -->
+```python
+"""Client half: `client.py URI`, or `client.py ADDRESS CODE` for a typed code."""
+
+import base64
+import json
+import os
+import sys
+
+import tendril
+
+WAIT_MS = 300_000
+
+
+def next_data(session):
+    """The next message of a session, or None once the session has ended."""
+    while True:
+        event = json.loads(session.poll_event(WAIT_MS))
+        if event["status"] == "eof" or event.get("event") == "closed":
+            return None
+        if event["status"] == "would_block":
+            raise TimeoutError("no message")
+        if event["event"] == "data":
+            data = event["data_b64"]
+            return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
+
+
+client = tendril.Endpoint(os.environ.get("TENDRIL_STATE", "./client-state"), "phone")
+
+if len(sys.argv) == 2:  # scanned or pasted URI: it pins the host and stores its routes
+    paired = json.loads(client.pair_uri(sys.argv[1]))
+    address = None
+else:  # typed code: the address comes from the host too, and both sides confirm
+    address, code = sys.argv[1], sys.argv[2]
+    paired = json.loads(client.pair_initiate(address, code))
+print("SAS:", paired["sas"], flush=True)
+if input("Host confirmed, and both check strings match? [y/N] ") != "y":
+    raise SystemExit("not confirmed")
+host_id = paired["host_id"]
+if address:
+    client.confirm_peer(host_id, paired["sas"])  # host_id, not device_id
+
+# grant hand-over: begin
+first = client.connect(address, host_id)
+grant = next_data(first).decode()
+first.close()
+# grant hand-over: end
+
+session = client.connect(address, host_id, grant)
+session.send_data(b"hello from the client")
+print("received:", next_data(session).decode())
+session.close()
+```
+
+More languages, and what each step does: [quick starts](https://github.com/agync/tendril/blob/main/docs/usage/quick-start.md).
 
 ## Refusals
 

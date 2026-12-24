@@ -13,6 +13,56 @@ Tendril extracts the pairing ceremony, sealed session protocol, capability grant
 | Tendril Core | Identity, pairing proof, Noise XXhfs hybrid PQ session, capability grants, path policy | Sole trust boundary; default-deny grants; conformance-tested |
 | Path Providers | Local, Direct, Overlay, P2P, Relay, Broker | Untrusted byte pipes; cannot decrypt, forge, or widen grants |
 
+## Install
+
+| Language | Install | Needs | Guide |
+|---|---|---|---|
+| Python | `pip install tendril-sdk` | Python 3.9+ | [bindings/python](bindings/python/README.md) |
+| Node.js | `npm install ./tendril-node-<version>-<platform>.tar.gz`, from [Releases](https://github.com/agync/tendril/releases), after [verifying it](bindings/node/README.md#installation) | Node 18+ | [bindings/node](bindings/node/README.md) |
+| Browser | `npm install @tendril-sdk/web` | A relay to reach the host | [bindings/web](bindings/web/README.md) |
+| Go | `go get github.com/agync/tendril/bindings/go@v0.5.0` | Go 1.24+, cgo, the `tendril-ffi` archive | [bindings/go](bindings/go/README.md) |
+| Rust | `cargo add tendril-core tendril-runtime` | Rust 1.91+ | [quick start](docs/usage/quick-start.md#rust) |
+| Swift | `.package(url: "https://github.com/agync/tendril", from: "0.5.0")` | iOS 16+, macOS 13+ | [bindings/swift](bindings/swift/README.md) |
+| Android | `implementation("dev.agync:tendril-android:0.5.0")`, from GitHub Packages | API 26+, arm64 | [bindings/kotlin](bindings/kotlin/README.md) |
+| Command line | `cargo install tendril-cli` | Rust 1.91+ | [CLI guide](docs/usage/cli-demo.md) |
+
+## Quick start
+
+A paired session between two machines, or two terminals, in Python:
+
+```bash
+git clone https://github.com/agync/tendril && cd tendril/examples/python
+python3 -m venv .venv && . .venv/bin/activate
+pip install tendril-sdk
+
+python host.py                          # terminal 1: prints URI, ADDRESS and CODE
+python client.py 'tendril://pair?...'   # terminal 2, same directory and venv: the host's URI
+```
+
+Examples on `main` can be ahead of the latest release: check out the tag of the version you
+installed (`git checkout v<version>`). Releases after 0.5.0 carry them; with 0.5.0, stay on `main`.
+
+Both sides print a check string. Answer `y` on the host, then on the client, when they match. The
+client then receives its grant, reconnects with it, and the two exchange a message. The state
+directory each side creates holds its private key: do not commit or share it.
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant H as Host
+  C->>H: Pair from the URI or a typed code
+  Note over C,H: Compare the check string
+  H->>C: Grant, sent as data over a first session
+  C->>H: Reconnect presenting the grant
+  Note over H: authorize("notes.sync") is true
+  C->>H: Send and receive
+```
+
+The same pair in Python, Node, Go, Rust, Kotlin, Swift and the browser is in the
+[quick starts](docs/usage/quick-start.md). A host and a client can use different languages. A browser
+is always the client, and only the Node sample host serves the relay it needs. For a phone paired by
+QR code, see the [example Android app](examples/android).
+
 ## Repository layout
 
 | Path | Contents |
@@ -20,6 +70,7 @@ Tendril extracts the pairing ceremony, sealed session protocol, capability grant
 | `crates/` | Rust workspace (`tendril-core`, `tendril-relay`, `tendril-runtime`, `tendril-cli`, `tendril-ffi`, `tendril-wasm`) |
 | `bindings/` | Thin host-language packages (Go, Python, TypeScript, Swift, Kotlin) |
 | `spec/` | Normative wire, pairing, grant, and relay specifications plus `vectors/` |
+| `examples/` | Runnable host and client quick starts, and an example Android app |
 | `deploy/` | Deploy templates for Cloudflare Workers (`Deploy to Cloudflare`), Fly.io, Render, Railway, and Oracle Cloud |
 | `docs/` | OKF v0.2 documentation bundle |
 
@@ -37,6 +88,7 @@ make help     # list all targets
 
 The [documentation bundle](docs/index.md) is kept as an OKF v0.2 wiki:
 
+- [Quick starts](docs/usage/quick-start.md): pairing, grants and messages in each language
 - [Overview](docs/overview.md): goals, non-goals, and design boundaries
 - [Architecture](docs/architecture/index.md): layered trust boundary and module responsibilities
 - [Private relay hosting](docs/usage/relay-hosting.md): one-click Cloudflare Workers, PaaS containers, Always Free VMs, and home tunnels
