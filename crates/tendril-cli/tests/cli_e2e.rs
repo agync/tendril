@@ -4737,3 +4737,169 @@ fn cli_serve_pairing_out_rejects_symlink_and_requires_issue_code() {
         assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
     }
 }
+
+/// Forwards one connection to `upstream`. Once `cut`, nothing more is read from `upstream`, so
+/// it ends up with a write that cannot finish.
+async fn proxy_that_stops_reading(
+    upstream: std::net::SocketAddr,
+) -> (std::net::SocketAddr, tokio::sync::watch::Sender<bool>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (cut, cut_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        let (client, _) = listener.accept().await.unwrap();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let server = socket.connect(upstream).await.unwrap();
+        let (mut client_read, mut client_write) = client.into_split();
+        let (mut server_read, mut server_write) = server.into_split();
+        tokio::join!(
+            tokio::io::copy(&mut client_read, &mut server_write),
+            async {
+                let mut buf = vec![0u8; 4096];
+                while !*cut_rx.borrow() {
+                    let Ok(n @ 1..) = server_read.read(&mut buf).await else {
+                        return;
+                    };
+                    if client_write.write_all(&buf[..n]).await.is_err() {
+                        return;
+                    }
+                }
+                // Keeps the socket open and unread.
+                std::future::pending::<()>().await;
+            }
+        )
+    });
+    (addr, cut)
+}
+
+/// Pairs a client with `serve` and returns their state dirs.
+fn paired_dirs(host_id: &str) -> (TempDir, TempDir) {
+    let (host_dir, client_dir, cli_dev_id) = init_pair_dirs(host_id);
+    let (_serve, mut stdout, listening) = spawn_serve(
+        host_dir.path(),
+        &["--listen", "127.0.0.1:0", "--issue-code", "lan"],
+    );
+    let endpoint = listening["direct_endpoint"].as_str().expect("endpoint");
+    let code = listening["pairing_code"].as_str().expect("code");
+    let paired = json_out(&run_tendril(
+        client_dir.path(),
+        &[
+            "pair",
+            "--endpoint",
+            endpoint,
+            "--code",
+            code,
+            "--name",
+            "wt",
+        ],
+    ));
+    let sas = paired["sas"].as_str().expect("sas").to_owned();
+    assert_eq!(read_json_line(&mut stdout)["event"], "paired");
+    for (dir, peer) in [(&client_dir, host_id), (&host_dir, cli_dev_id.as_str())] {
+        let out = run_tendril(dir.path(), &["confirm", peer, "--sas", &sas]);
+        assert!(out.status.success());
+    }
+    (host_dir, client_dir)
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// A client driver of either wire version.
+enum Flood {
+    V1(tendril_runtime::SessionDriver),
+    V2(tendril_runtime::V2SessionDriver),
+}
+
+impl Flood {
+    /// Sends PINGs without reading until the session fails.
+    async fn run(mut self) {
+        for cookie in 0.. {
+            let sent = match &mut self {
+                Self::V1(d) => d.send_ping(cookie).await,
+                Self::V2(d) => d.send_ping(cookie).await,
+            };
+            if sent.is_err() {
+                break;
+            }
+        }
+        // The peer's write must stay blocked while this side stays open.
+        std::future::pending::<()>().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_applies_its_write_timeout_flag() {
+    use tendril_runtime::{DirectDialer, PathDialer, SessionDriver, StateStore, V2SessionDriver};
+
+    let (host_dir, client_dir) = paired_dirs("host-wt-serve");
+    let (_serve, mut stdout, listening) = spawn_serve(
+        host_dir.path(),
+        &["--listen", "127.0.0.1:0", "--write-timeout-ms", "1000"],
+    );
+    let upstream = listening["direct_endpoint"].as_str().expect("endpoint");
+    let (proxy, cut) = proxy_that_stops_reading(upstream.parse().unwrap()).await;
+
+    let store = StateStore::open_or_create(client_dir.path()).unwrap();
+    let identity = store.load_identity().unwrap();
+    let mut roster = store.load_roster().unwrap();
+    let v2 = roster.get("host-wt-serve").unwrap().v2_secrets.is_some();
+    let stream = DirectDialer::new().dial(&proxy.to_string()).await.unwrap();
+    let flood = if v2 {
+        Flood::V2(
+            V2SessionDriver::connect(
+                stream,
+                &identity,
+                "host-wt-serve",
+                None,
+                &mut roster,
+                unix_now(),
+            )
+            .await
+            .unwrap(),
+        )
+    } else {
+        Flood::V1(
+            SessionDriver::connect(
+                stream,
+                &identity,
+                "host-wt-serve",
+                None,
+                &mut roster,
+                unix_now(),
+            )
+            .await
+            .unwrap(),
+        )
+    };
+    let (events_tx, events) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        while stdout.read_line(&mut line).is_ok_and(|n| n > 0) {
+            let _ = events_tx.send(std::mem::take(&mut line));
+        }
+    });
+    let next_event = |events: &std::sync::mpsc::Receiver<String>| -> serde_json::Value {
+        let line = events
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("serve reports the event within 20 s");
+        serde_json::from_str(&line).expect("event json")
+    };
+    assert_eq!(next_event(&events)["event"], "session_established");
+    cut.send(true).unwrap();
+    let flood = tokio::spawn(flood.run());
+
+    let closed = next_event(&events);
+
+    assert_eq!(closed["event"], "closed", "{closed}");
+    let reason = closed["reason"].as_str().expect("reason");
+    assert!(reason.contains("write timed out"), "{closed}");
+    flood.abort();
+}

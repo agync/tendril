@@ -29,6 +29,7 @@ use tendril_core::policy::ProviderId;
 use tendril_core::relay_auth::{RelayAuthRole, RelayAuthSecret, RelayTicket, origin_allowed};
 use tendril_core::roster::{AnchorState, PeerState, Roster, RouteSource, StoredRoute};
 use tendril_core::v2::{V2PairOutcome, canonical_relay_host};
+use tendril_runtime::provider::DEFAULT_SESSION_WRITE_TIMEOUT;
 use tendril_runtime::providers::hints::{
     HintDialerConfig, HintDialers, RouteApplyOpts, apply_signed_route_uri, clear_peer_routes,
     peer_routes, set_peer_routes,
@@ -385,6 +386,9 @@ enum Command {
         /// Refuse a relay that admits `register` without a ticket.
         #[arg(long, requires = "meeting")]
         meeting_require_admission: bool,
+        /// Limit of one write on an established session, for slow links (default 30000).
+        #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u64).range(1000..=120_000))]
+        write_timeout_ms: Option<u64>,
     },
     /// Mint a signed stateless Ed25519 relay admission ticket (`RelayTicket`).
     RelayTicket {
@@ -562,6 +566,9 @@ enum Command {
         power_profile: PowerProfileArg,
         #[arg(long, value_name = "MS")]
         idle_timeout_ms: Option<u64>,
+        /// Limit of one write on an established session, for slow links (default 30000).
+        #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u64).range(1000..=120_000))]
+        write_timeout_ms: Option<u64>,
         #[arg(long, allow_hyphen_values = true)]
         grant: Option<String>,
         #[arg(long, allow_hyphen_values = true)]
@@ -1784,6 +1791,7 @@ async fn handle_v1_session(
     identity: Arc<tendril_core::identity::EndpointIdentity>,
     rate_limiter: PreAuthRateLimiter,
     redact_logs: bool,
+    write_timeout: Duration,
     groups: Arc<group::ServeGroups>,
     announcer: Arc<RouteAnnouncer>,
     webrtc_handle: Option<WebRtcUpgradeHandle>,
@@ -1831,6 +1839,7 @@ async fn handle_v1_session(
         store_lock,
         identity,
         redact_logs,
+        write_timeout,
         groups,
         announcer,
     )
@@ -1917,6 +1926,7 @@ async fn run_v1_session(
     store_lock: Arc<AsyncMutex<()>>,
     identity: Arc<tendril_core::identity::EndpointIdentity>,
     redact_logs: bool,
+    write_timeout: Duration,
     groups: Arc<group::ServeGroups>,
     announcer: Arc<RouteAnnouncer>,
 ) {
@@ -1959,6 +1969,7 @@ async fn run_v1_session(
         "provider": format!("{:?}", driver.provider_id()),
     }));
     let session = Arc::new(driver.into_concurrent());
+    session.set_write_timeout(write_timeout);
     if register_route_sink(&announcer, session.clone(), session.peer_route_seq())
         .await
         .is_err()
@@ -2190,6 +2201,7 @@ async fn handle_v2_session(
     v2_state: Arc<V2ResponderState>,
     rate_limiter: PreAuthRateLimiter,
     redact_logs: bool,
+    write_timeout: Duration,
     groups: Arc<group::ServeGroups>,
     announcer: Arc<RouteAnnouncer>,
 ) {
@@ -2215,6 +2227,7 @@ async fn handle_v2_session(
         store_lock,
         identity,
         redact_logs,
+        write_timeout,
         groups,
         announcer,
     )
@@ -2224,12 +2237,14 @@ async fn handle_v2_session(
 /// Runs an accepted, store-backed ordinary Wire v2 session. An ingested group frame re-syncs
 /// the serving group pools in `groups`. The session is registered with `announcer` for route
 /// set delivery.
+#[allow(clippy::too_many_arguments)]
 async fn run_v2_session(
     driver: V2SessionDriver,
     store: Arc<StateStore>,
     store_lock: Arc<AsyncMutex<()>>,
     identity: Arc<tendril_core::identity::EndpointIdentity>,
     redact_logs: bool,
+    write_timeout: Duration,
     groups: Arc<group::ServeGroups>,
     announcer: Arc<RouteAnnouncer>,
 ) {
@@ -2260,6 +2275,7 @@ async fn run_v2_session(
         "wire_version": 2,
     }));
     let session = Arc::new(driver.into_concurrent());
+    session.set_write_timeout(write_timeout);
     if register_route_sink(&announcer, session.clone(), session.peer_route_seq())
         .await
         .is_err()
@@ -2919,7 +2935,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             meeting_ttl,
             meeting_issuer_seed_file,
             meeting_require_admission,
+            write_timeout_ms,
         } => {
+            let write_timeout =
+                write_timeout_ms.map_or(DEFAULT_SESSION_WRITE_TIMEOUT, Duration::from_millis);
             if meeting && embedded_relay {
                 return Err("--meeting needs --relay, not --embedded-relay".into());
             }
@@ -3377,6 +3396,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 id,
                                 r,
                                 redact_logs,
+                                write_timeout,
                                 hub,
                                 ann,
                                 webrtc,
@@ -3403,6 +3423,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     l,
                                     id,
                                     redact_logs,
+                                    write_timeout,
                                     Arc::clone(&hub),
                                     ann,
                                 )
@@ -3415,6 +3436,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     l,
                                     id,
                                     redact_logs,
+                                    write_timeout,
                                     Arc::clone(&hub),
                                     ann,
                                 )
@@ -3481,6 +3503,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 v2,
                                 r,
                                 redact_logs,
+                                write_timeout,
                                 hub,
                                 ann,
                             )
@@ -3495,6 +3518,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     l,
                                     id,
                                     redact_logs,
+                                    write_timeout,
                                     Arc::clone(&hub),
                                     ann,
                                 )
@@ -3518,6 +3542,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     l,
                                     id,
                                     redact_logs,
+                                    write_timeout,
                                     Arc::clone(&hub),
                                     ann,
                                 )
@@ -4016,6 +4041,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             relay_auth,
             power_profile,
             idle_timeout_ms,
+            write_timeout_ms,
             grant,
             message,
         } => {
@@ -4115,6 +4141,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut opts = ConnectOpts::new(Arc::clone(&dialers))
                     .with_power_profile(dial_power_profile)
                     .with_idle_timeout(idle_timeout);
+                if let Some(ms) = write_timeout_ms {
+                    opts = opts.with_write_timeout(Duration::from_millis(ms));
+                }
                 opts.grant.clone_from(&grant_obj);
                 opts.recovery_uri.clone_from(&pairing_uri);
                 opts.replace_routes = replace_routes;
@@ -5376,6 +5405,24 @@ mod tests {
             ],
         ] {
             assert!(Cli::try_parse_from(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn write_timeout_flag_is_bounded_on_serve_and_dial() {
+        for command in [
+            ["serve", "--listen", "127.0.0.1:0"].as_slice(),
+            ["dial", "--target", "host"].as_slice(),
+        ] {
+            for (ms, ok) in [
+                ("999", false),
+                ("1000", true),
+                ("120000", true),
+                ("120001", false),
+            ] {
+                let args = [&["tendril"], command, &["--write-timeout-ms", ms]].concat();
+                assert_eq!(Cli::try_parse_from(&args).is_ok(), ok, "{args:?}");
+            }
         }
     }
 

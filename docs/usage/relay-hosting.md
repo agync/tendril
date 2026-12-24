@@ -263,6 +263,16 @@ Migration: remove the `--issuer-pub` before enabling delegated meeting tickets. 
 
 The relay sees which issuer key signs each meeting ticket, so it links every meeting signed by one issuer key to each other, and to the host when the issuer is its identity key. When the host does not otherwise use that relay under its identity key, allowlist a separate issuer key that never registers a mailbox itself and pass its seed with `--meeting-issuer-seed-file`.
 
+## Slow links
+
+A relay forwards one frame at a time and cuts a bridge when a socket does not take a frame within `--write-timeout-secs` (default `30`, range `1..=120`). Raise it for very slow receivers; lower it to free stalled bridges sooner. It does not change the `1 s` limit on the relay's own control messages. An `--embedded-relay` uses the default. The Workers relay has no such flag. `--idle-secs` (default `300`) must be greater than `--write-timeout-secs`, or the relay refuses to start.
+
+```bash
+tendril-relay --host relay.example.org --write-timeout-secs 60
+```
+
+Hosts and clients have their own limit for one write on an established session, `30 s` by default. Set it with `--write-timeout-ms` (`1000..=120000`) on `tendril serve` and `tendril dial`.
+
 ## Host and client setup
 
 Once your relay serves `wss://<relay_host>/v1/relay` and `wss://<relay_host>/v2/relay`, start the host listener and pair the client:
