@@ -1896,12 +1896,21 @@ mod tests {
 
     #[tokio::test]
     async fn resolver_answers_are_all_checked() {
-        let stub = Arc::new(StubResolver(vec![ip("8.8.8.8"), ip("169.254.169.254")]));
-        let p = WakeAddrPolicy {
-            scoped: Some(Arc::new(EgressAddrPolicy::new(stub))),
+        let answers = |ips: &[&str]| WakeAddrPolicy {
+            scoped: Some(Arc::new(EgressAddrPolicy::new(Arc::new(StubResolver(
+                ips.iter().map(|s| ip(s)).collect(),
+            ))))),
             ..policy(false, false, false)
         };
-        let err = resolve_checked("wake.example", 443, &p)
+        let got = resolve_checked(
+            "wake.example",
+            443,
+            &answers(&["169.254.169.254", "8.8.8.8"]),
+        )
+        .await
+        .expect("one usable answer");
+        assert_eq!(got, vec![SocketAddr::new(ip("8.8.8.8"), 443)]);
+        let err = resolve_checked("wake.example", 443, &answers(&["169.254.169.254"]))
             .await
             .expect_err("blocked answer");
         assert!(matches!(

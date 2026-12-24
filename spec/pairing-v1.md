@@ -392,7 +392,7 @@ After every equal-sequence merge the provider and total caps (`2` per provider, 
 
 ### 6.8 Egress Policy
 
-Applies at dial time to URI hints and to `committed` and `signed` routes (including announced ones). `operator` routes get only the always-blocked set and the code-kind guard. Any resolution failure, lookup timeout or zero answers rejects the hint, and one failing address rejects the hint. Every blocked or dropped hint is reported in the attempt result with a reason, and no dial is attempted for it.
+Applies at dial time to URI hints and to `committed` and `signed` routes (including announced ones). `operator` routes get only the always-blocked set and the code-kind guard. Any resolution failure, lookup timeout or zero answers rejects the hint. A resolved address that fails the check is dropped and never dialed, and the hint is rejected when none remains. Every blocked or dropped hint is reported in the attempt result with a reason, and no dial is attempted for it.
 
 **Enforcement through connect.** A check counts only if the connect uses the checked answer:
 

@@ -202,8 +202,8 @@ impl PathListener for OverlayListener {
 }
 
 /// Resolves `target` (`host:port`, or a comma-separated list of socket address literals) once
-/// through the egress policy and returns the checked addresses to connect to. Every answer
-/// must pass the policy; a list is refused whole when one entry does not.
+/// through the egress policy and returns the checked addresses to connect to. Answers of a name
+/// that fail the policy are dropped; a literal list is refused whole when one entry fails.
 async fn resolve_checked_overlay_target(target: &str) -> Result<Vec<SocketAddr>, RuntimeError> {
     if target.contains(',') {
         let literals = target

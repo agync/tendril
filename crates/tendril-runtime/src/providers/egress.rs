@@ -382,8 +382,9 @@ fn bare_host(host: &str) -> &str {
 }
 
 /// Resolves `host` once (IP literals without a lookup) and checks every answer with `policy`.
+/// Rejected answers are dropped; only the returned addresses may be dialed.
 ///
-/// Any lookup error, a lookup timeout, zero answers or one rejected answer fails the whole host
+/// A lookup error, a lookup timeout, zero answers or no permitted answer fails the whole host
 /// with [`RuntimeError::Egress`], whose [`RuntimeError::skip_reason`] is the hint-level reason.
 pub(crate) async fn resolve_checked(
     host: &str,
@@ -429,19 +430,25 @@ pub(crate) async fn resolve_checked(
             format!("host '{shown}' resolved to zero addresses"),
         ));
     }
-    let addrs: Vec<SocketAddr> = addrs
+    let mut refused = None;
+    let permitted: Vec<SocketAddr> = addrs
         .into_iter()
         .map(|addr| SocketAddr::new(addr.ip(), port))
+        .filter(|addr| match policy.check(addr.ip()) {
+            Ok(()) => true,
+            Err(reason) => {
+                refused.get_or_insert((reason, addr.ip()));
+                false
+            }
+        })
         .collect();
-    for addr in &addrs {
-        if let Err(reason) = policy.check(addr.ip()) {
-            return Err(egress_err(
-                reason,
-                format!("resolved address '{}' is not permitted", addr.ip()),
-            ));
-        }
+    if let Some((reason, ip)) = refused.filter(|_| permitted.is_empty()) {
+        return Err(egress_err(
+            reason,
+            format!("resolved address {ip} is not permitted"),
+        ));
     }
-    let filtered: Vec<SocketAddr> = addrs
+    let filtered: Vec<SocketAddr> = permitted
         .into_iter()
         .filter(|addr| policy.allows_reachability(addr.ip()))
         .collect();
@@ -732,8 +739,8 @@ fn strip_blocked_iroh_destinations(endpoint: &str) -> Result<String, SkipReason>
 }
 
 /// Resolves every `relay=` host name of an operator `iroh://` endpoint once and checks every
-/// answer against the always-blocked set. A relay whose lookup fails or returns a blocked
-/// address is removed; the others are kept verbatim with their checked addresses as pins.
+/// answer against the always-blocked set. A relay whose lookup fails or returns only blocked
+/// addresses is removed; the others are kept verbatim with their permitted addresses as pins.
 /// Fails when relays were removed and no `addr=` or `relay=` destination remains.
 #[cfg(feature = "p2p-iroh")]
 async fn pin_iroh_relay_hosts(
@@ -1070,7 +1077,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn default_policy_checks_every_answer_of_a_host_name() {
+    async fn default_policy_drops_blocked_answers_of_a_host_name() {
         for blocked in [
             "2001::1",
             "64:ff9b:1::1",
@@ -1086,6 +1093,16 @@ pub(crate) mod tests {
                 SocketAddr::new(ip, 0),
             ];
             let policy = DefaultPolicyWithResolver(Arc::new(EchoingResolver(answers)));
+            let got = resolve_checked("peer.example", 443, &policy)
+                .await
+                .expect(blocked);
+            assert_eq!(
+                got,
+                vec!["203.0.113.7:443".parse::<SocketAddr>().expect("addr")],
+                "{blocked}"
+            );
+            let only = vec![SocketAddr::new(ip, 0)];
+            let policy = DefaultPolicyWithResolver(Arc::new(EchoingResolver(only)));
             let err = resolve_checked("peer.example", 443, &policy)
                 .await
                 .expect_err(blocked);
@@ -1094,6 +1111,7 @@ pub(crate) mod tests {
                 Some(SkipReason::BlockedAddress),
                 "{blocked}"
             );
+            assert_eq!(redact_text(&err.to_string()), err.to_string());
         }
         for allowed in [
             "127.0.0.1",
@@ -1321,11 +1339,14 @@ pub(crate) mod tests {
                 .expect("good relay kept");
             assert_eq!(
                 checked.dial_endpoint,
-                format!("iroh://{node}?relay=https://good.example/")
+                format!("iroh://{node}?relay=https://good.example/&relay=https://mixed.example/")
             );
             assert_eq!(
                 checked.relay_pins,
-                vec![("good.example".to_owned(), vec![good])]
+                vec![
+                    ("good.example".to_owned(), vec![good]),
+                    ("mixed.example".to_owned(), vec![good]),
+                ]
             );
         }
         assert_eq!(

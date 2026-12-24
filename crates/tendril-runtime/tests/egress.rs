@@ -200,7 +200,8 @@ async fn overlay_names_resolve_once_and_dial_a_checked_literal() {
         StubResolver::default()
             .with("tail.example", &["100.101.1.2"])
             .with("tail6.example", &["fd7a:115c:a1e0::5"])
-            .with("mixed.example", &["10.0.0.1", "169.254.1.1"])
+            .with("mixed.example", &["169.254.1.1", "10.0.0.1"])
+            .with("blocked.example", &["169.254.1.1", "224.0.0.1"])
             .with("empty.example", &[])
             .failing("gone.example"),
     );
@@ -219,16 +220,22 @@ async fn overlay_names_resolve_once_and_dial_a_checked_literal() {
             .dial_endpoint,
         "overlay://[fd7a:115c:a1e0::5]:9200"
     );
-    assert_eq!(
-        skipped("overlay://mixed.example:9200", HintSource::Uri, &ctx).await,
-        SkipReason::BlockedAddress,
-        "one blocked answer rejects the hint"
-    );
-    assert_eq!(
-        skipped("overlay://mixed.example:9200", HintSource::Operator, &ctx).await,
-        SkipReason::BlockedAddress,
-        "operator routes still get the always-blocked set"
-    );
+    for source in [HintSource::Uri, HintSource::Operator] {
+        let mixed = checked("overlay://mixed.example:9200", source, &ctx).await;
+        assert_eq!(
+            mixed.dial_endpoint, "overlay://10.0.0.1:9200",
+            "the blocked answer is dropped"
+        );
+        assert_eq!(
+            mixed.destinations,
+            vec!["10.0.0.1".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            skipped("overlay://blocked.example:9200", source, &ctx).await,
+            SkipReason::BlockedAddress,
+            "a name with only blocked answers is rejected"
+        );
+    }
     assert_eq!(
         skipped("overlay://empty.example:9200", HintSource::Uri, &ctx).await,
         SkipReason::Unresolved
@@ -531,13 +538,15 @@ async fn websocket_dns_rejections_keep_a_typed_skip_reason() {
         StubResolver::default()
             .failing("gone.localhost")
             .with("empty.localhost", &[])
-            .with("mixed.localhost", &["127.0.0.1", "240.0.0.1"])
+            .with("mixed.localhost", &["240.0.0.1", "127.0.0.1"])
+            .with("blocked.localhost", &["240.0.0.1"])
             .with("ok.localhost", &["127.0.0.1"]),
     );
     let cases = [
         ("gone.localhost", Some(SkipReason::Unresolved)),
         ("empty.localhost", Some(SkipReason::Unresolved)),
-        ("mixed.localhost", Some(SkipReason::BlockedAddress)),
+        ("mixed.localhost", None),
+        ("blocked.localhost", Some(SkipReason::BlockedAddress)),
         ("ok.localhost", None),
     ];
     for (host, want) in cases {
@@ -855,7 +864,8 @@ mod iroh_hints {
         let resolver = Arc::new(
             StubResolver::default()
                 .with("relay.one.example", &["203.0.113.1"])
-                .with("relay.two.example", &["203.0.113.2", "0.0.0.9"]),
+                .with("relay.two.example", &["0.0.0.9", "203.0.113.2"])
+                .with("relay.three.example", &["0.0.0.9"]),
         );
         let id = node_id();
         let ctx = session(&resolver).with_iroh_relay_mode(P2pRelayMode::Disabled);
@@ -881,16 +891,23 @@ mod iroh_hints {
                 "{source:?}"
             );
         }
-        // A relay host name with one blocked answer is removed like a blocked literal.
+        // A relay name keeps its permitted answers; one with none goes like a blocked literal.
         let resolved_blocked = format!(
-            "iroh://{id}?relay=https://relay.two.example/&relay=https://relay.one.example/"
+            "iroh://{id}?relay=https://relay.three.example/&relay=https://relay.two.example/"
         );
         let ok = checked(&resolved_blocked, HintSource::Operator, &ctx).await;
         assert_eq!(
             ok.dial_endpoint,
-            format!("iroh://{id}?relay=https://relay.one.example/")
+            format!("iroh://{id}?relay=https://relay.two.example/")
         );
-        let only_resolved_blocked = format!("iroh://{id}?relay=https://relay.two.example/");
+        assert_eq!(
+            ok.relay_pins,
+            vec![(
+                "relay.two.example".to_owned(),
+                vec!["203.0.113.2".parse::<std::net::IpAddr>().unwrap()]
+            )]
+        );
+        let only_resolved_blocked = format!("iroh://{id}?relay=https://relay.three.example/");
         assert_eq!(
             skipped(&only_resolved_blocked, HintSource::Operator, &ctx).await,
             SkipReason::BlockedAddress

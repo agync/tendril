@@ -1587,11 +1587,11 @@ async fn overlay_helper_never_sees_refused_targets() {
         "{err:?}"
     );
 
-    let mixed = stub_policy(&["8.8.8.8:0", "169.254.169.254:0"]);
-    let err = with_addr_policy(mixed, dialer.dial("overlay-helper://mixed.example:443"))
+    let blocked = stub_policy(&["169.254.169.254:0"]);
+    let err = with_addr_policy(blocked, dialer.dial("overlay-helper://blocked.example:443"))
         .await
         .err()
-        .expect("mixed answer");
+        .expect("only blocked answers");
     assert_eq!(
         err.skip_reason(),
         Some(SkipReason::BlockedAddress),
@@ -1620,6 +1620,17 @@ async fn overlay_helper_never_sees_refused_targets() {
 
     assert_eq!(helper.accepts(), 0, "helper saw a refused target");
     assert!(helper.seen().is_empty());
+
+    let sock = tmp.path().join("mixed.sock");
+    let helper = FakeHelper::spawn(&sock, vec![b"{\"ok\":true}\n"]);
+    let mixed = stub_policy(&["169.254.169.254:0", "8.8.8.8:0"]);
+    let dialer = OverlayHelperDialer::new(&sock);
+    with_addr_policy(mixed, dialer.dial("overlay-helper://mixed.example:443"))
+        .await
+        .expect("the permitted answer is dialed");
+    let seen = helper.seen();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].contains("\"target\":\"8.8.8.8:443\""), "{seen:?}");
 }
 
 #[cfg(unix)]

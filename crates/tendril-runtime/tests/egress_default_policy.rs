@@ -212,9 +212,9 @@ fn scoped(answers: &[(&str, &[&str])]) -> Arc<EgressAddrPolicy> {
 }
 
 #[tokio::test]
-async fn overlay_names_are_resolved_through_the_policy_and_blocked_answers_refused() {
+async fn overlay_names_with_only_blocked_answers_are_refused() {
     for blocked in ["2001::1", "fec0::1", "64:ff9b::a9fe:a9fe", "224.0.0.1"] {
-        let policy = scoped(&[("peer.example", &["10.0.0.1", blocked])]);
+        let policy = scoped(&[("peer.example", &[blocked])]);
         let got = timeout(
             BUDGET,
             with_addr_policy(
@@ -228,13 +228,13 @@ async fn overlay_names_are_resolved_through_the_policy_and_blocked_answers_refus
 }
 
 #[tokio::test]
-async fn overlay_names_connect_to_the_checked_loopback_answer() {
+async fn overlay_names_skip_blocked_answers_and_dial_a_checked_one() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let port = listener.local_addr().expect("addr").port();
     let accept = tokio::spawn(async move { listener.accept().await.is_ok() });
-    let policy = scoped(&[("peer.example", &["127.0.0.1"])]);
+    let policy = scoped(&[("peer.example", &["224.0.0.1", "127.0.0.1"])]);
     let dialed = timeout(
         BUDGET,
         with_addr_policy(
