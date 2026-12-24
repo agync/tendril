@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 
@@ -41,9 +42,12 @@ final class GroupV2Tests: XCTestCase {
     try FileManager.default.createDirectory(at: otherDir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: otherDir) }
 
-    let ep = try TendrilEndpoint(stateDir: dir.path, hostId: nil)
+    let key = SymmetricKey(size: .bits256)
+    let kc = TendrilKeychainStore(service: "dev.tendril.state.test", account: "group-v2") { key }
+
+    let ep = try TendrilEndpoint(stateDir: dir.path, keychainStore: kc)
     defer { ep.close() }
-    let peer = try TendrilEndpoint(stateDir: otherDir.path, hostId: nil)
+    let peer = try TendrilEndpoint(stateDir: otherDir.path, keychainStore: kc)
     defer { peer.close() }
 
     let infoData = try XCTUnwrap(ep.infoJson().data(using: .utf8))
