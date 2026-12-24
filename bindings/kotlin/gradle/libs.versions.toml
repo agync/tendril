@@ -1,0 +1,7 @@
+# Shared with consumer-check, so both builds use one Android Gradle plugin.
+[versions]
+android-gradle-plugin = "9.5.3"
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "android-gradle-plugin" }
+android-library = { id = "com.android.library", version.ref = "android-gradle-plugin" }

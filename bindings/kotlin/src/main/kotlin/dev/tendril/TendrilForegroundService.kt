@@ -1,5 +1,6 @@
 package dev.tendril
 
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -176,7 +177,12 @@ internal fun runAllGuarded(vararg steps: () -> Unit) {
  * URI. The service seeds its network map from `ConnectivityManager.allNetworks`, then keeps it
  * from an all-networks callback (VPN networks included) and passes the whole map to
  * [TendrilEndpoint.refreshRoutes] on connectivity changes when the serialized snapshot changes.
+ *
+ * Opt-in: the library manifest does not declare it. An app that uses it declares the service with
+ * `android:foregroundServiceType="dataSync"` and the `ACCESS_NETWORK_STATE`, `FOREGROUND_SERVICE`
+ * and `FOREGROUND_SERVICE_DATA_SYNC` permissions.
  */
+@SuppressLint("MissingPermission") // the app declares it, with the service
 class TendrilForegroundService : Service() {
   enum class NetworkTransportKind {
     WIFI,
@@ -262,8 +268,12 @@ class TendrilForegroundService : Service() {
           classifyAndNotify(caps)
         }
       }
-    callback = netCallback
-    cm.registerDefaultNetworkCallback(netCallback)
+    try {
+      cm.registerDefaultNetworkCallback(netCallback)
+      callback = netCallback
+    } catch (e: SecurityException) {
+      Log.w(TAG, "default network callback not permitted: ${e.message}")
+    }
 
     val executor =
       Executors.newSingleThreadScheduledExecutor { r ->

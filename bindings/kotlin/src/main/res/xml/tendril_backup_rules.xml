@@ -1,5 +1,4 @@
+<!-- Opt-in, for Android 11 and lower. Excludes a stateDir at filesDir/tendril. -->
 <full-backup-content>
-  <exclude domain="file" path="." />
-  <exclude domain="sharedpref" path="." />
-  <exclude domain="database" path="." />
+  <exclude domain="file" path="tendril/" />
 </full-backup-content>

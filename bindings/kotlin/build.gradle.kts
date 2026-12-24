@@ -1,5 +1,5 @@
 plugins {
-  id("com.android.library") version "9.5.3"
+  alias(libs.plugins.android.library)
   id("maven-publish")
 }
 

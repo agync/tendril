@@ -19,6 +19,8 @@ import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import java.net.InetAddress
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.KeyStore
 import java.util.UUID
 import java.util.concurrent.CyclicBarrier
@@ -218,6 +220,44 @@ class TendrilAndroidSmokeTest {
     )
     accept.join()
     acceptError?.let { throw it }
+  }
+
+  @Test
+  fun movedStateDirKeepsIdentityAndGroup() {
+    val context = InstrumentationRegistry.getInstrumentation().targetContext
+    val name = "tendril-smoke-move-${UUID.randomUUID()}"
+    val old = File(context.filesDir, name)
+    val stateDir = File(context.noBackupFilesDir, name)
+    val otherDir = File(context.noBackupFilesDir, "$name-other")
+    val alias = "tendril.smoke.move.${UUID.randomUUID()}"
+    val cipher = KeystoreStateCipher(alias)
+    fun open(dir: File) = TendrilEndpoint.create(stateDir = dir.path, stateCipher = cipher)
+    fun TendrilEndpoint.deviceId() = JSONObject(infoJson()).getString("device_id")
+
+    try {
+      val (id, gid) =
+        open(old).use { ep ->
+          ep.deviceId() to JSONObject(ep.groupCreate("moved-group")).getString("group_id")
+        }
+      // Changing only the path creates a new device.
+      open(otherDir).use { assertNotEquals(id, it.deviceId()) }
+
+      // The move from the upgrade note.
+      if (old.exists() && !stateDir.exists()) {
+        Files.move(old.toPath(), stateDir.toPath(), StandardCopyOption.ATOMIC_MOVE)
+      }
+      open(stateDir).use { ep ->
+        assertEquals(id, ep.deviceId())
+        ep.openGroup(gid).close()
+      }
+
+      // State without its Keystore key, as a restored backup is, cannot be opened.
+      deleteKeystoreAlias(alias)
+      assertTrue(runCatching { open(stateDir).close() }.isFailure)
+    } finally {
+      listOf(old, stateDir, otherDir).forEach { it.deleteRecursively() }
+      deleteKeystoreAlias(alias)
+    }
   }
 
   @Test
