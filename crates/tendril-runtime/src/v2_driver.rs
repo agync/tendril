@@ -5014,6 +5014,28 @@ impl RouteSetSink for ConcurrentV2Session {
         self.run_write_op(|core, now_ms| core.seal_route_set(payload, now_ms))
             .await
     }
+
+    async fn send_route_set_authorized(
+        &self,
+        payload: &[u8],
+        authority: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<bool, RuntimeError> {
+        let mut refused = false;
+        let check = || {
+            refused = !authority();
+            if refused {
+                return Err(RuntimeError::Closed);
+            }
+            Ok(())
+        };
+        let res = self
+            .run_authorized_write_op(check, |core, now_ms| core.seal_route_set(payload, now_ms))
+            .await;
+        if refused {
+            return Ok(false);
+        }
+        res.map(|()| true)
+    }
 }
 
 /// Route options of one Wire v2 session initiator.

@@ -1116,6 +1116,7 @@ async fn dropped_sessions_are_forgotten() {
 
 fn restart_round(store: &RosterAccess, endpoint: &str) -> (u64, usize) {
     let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
         .build()
         .unwrap();
     rt.block_on(async {
@@ -1570,4 +1571,182 @@ fn ignored_sets_are_not_written_and_failed_writes_keep_the_window() {
             );
         }
     }
+}
+
+/// A sink whose sends wait until released, like a session with a stalled writer.
+struct Stalled {
+    peer_id: String,
+    started: Mutex<Vec<u64>>,
+    sent: Mutex<Vec<u64>>,
+    open: tokio::sync::watch::Sender<bool>,
+}
+
+impl Stalled {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            peer_id: client().device_id(),
+            started: Mutex::new(Vec::new()),
+            sent: Mutex::new(Vec::new()),
+            open: tokio::sync::watch::channel(false).0,
+        })
+    }
+
+    fn started(&self) -> Vec<u64> {
+        self.started.lock().unwrap().clone()
+    }
+
+    async fn wait_for_a_send(&self) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.started().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the stalled session gets a send");
+    }
+}
+
+#[async_trait]
+impl RouteSetSink for Stalled {
+    fn peer_id(&self) -> String {
+        self.peer_id.clone()
+    }
+
+    async fn send_route_set(&self, payload: &[u8]) -> Result<(), RuntimeError> {
+        let seq = RouteSet::decode(payload)?.seq;
+        self.started.lock().unwrap().push(seq);
+        let mut open = self.open.subscribe();
+        open.wait_for(|open| *open).await.unwrap();
+        self.sent.lock().unwrap().push(seq);
+        Ok(())
+    }
+}
+
+async fn register<S: RouteSetSink + 'static>(ann: &RouteAnnouncer, sink: &Arc<S>, seq: u64) {
+    let sink = Arc::clone(sink) as Arc<dyn RouteSetSink>;
+    ann.on_session_established(&sink, Some(seq), wall_ms())
+        .await
+        .unwrap();
+}
+
+async fn wait_for_seqs(spy: &Spy, want: &[u64]) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while spy.seqs() != want {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("sent {:?}, wanted {want:?}", spy.seqs()));
+}
+
+/// The first set is written while the session is accepted, so a peer that does not read must
+/// fail the accept instead of holding it.
+#[tokio::test]
+async fn a_stalled_first_route_set_fails_the_session_after_one_second() {
+    let ann = announcer(host_store(), &["192.168.1.129:9100"]);
+    let base = ann.publish(wall_ms()).unwrap().seq();
+    let stalled = Stalled::new();
+    let sink = Arc::clone(&stalled) as Arc<dyn RouteSetSink>;
+
+    let registered = tokio::time::timeout(
+        Duration::from_secs(5),
+        ann.on_session_established(&sink, Some(base - 1), wall_ms()),
+    )
+    .await
+    .expect("the first write is bounded");
+
+    assert!(
+        matches!(registered, Err(RuntimeError::Timeout(_))),
+        "{registered:?}"
+    );
+    assert_eq!(stalled.started(), [base]);
+}
+
+#[tokio::test]
+async fn a_stalled_session_does_not_hold_up_the_timer_or_other_sessions() {
+    let ann = Arc::new(announcer(host_store(), &["192.168.1.130:9100"]));
+    let base = ann.publish(wall_ms()).unwrap().seq();
+    let stalled = Stalled::new();
+    register(&ann, &stalled, base).await;
+    let spy = Spy::new();
+    register(&ann, &spy, base).await;
+    let timer = ann.spawn(None);
+
+    set_endpoints(&ann, &["192.168.1.131:9100"]);
+    ann.publish(wall_ms()).unwrap();
+    stalled.wait_for_a_send().await;
+    wait_for_seqs(&spy, &[base + 1]).await;
+
+    // The timer still runs: a session registered now is served at the next change.
+    let late = Spy::new();
+    register(&ann, &late, base + 1).await;
+    set_endpoints(&ann, &["192.168.1.132:9100"]);
+    assert!(ann.refresh(wall_ms(), None).unwrap().changed);
+    wait_for_seqs(&late, &[base + 2]).await;
+    assert_eq!(stalled.started(), vec![base + 1], "one send at a time");
+
+    drop(ann);
+    tokio::time::timeout(Duration::from_secs(2), timer)
+        .await
+        .expect("the timer task ends with the announcer")
+        .unwrap();
+    assert_eq!(Arc::strong_count(&stalled), 1, "its send ended too");
+}
+
+#[tokio::test]
+async fn a_stalled_session_gets_only_the_newest_set_afterwards() {
+    let ann = Arc::new(announcer(host_store(), &["192.168.1.140:9100"]));
+    let base = ann.publish(T0).unwrap().seq();
+    let stalled = Stalled::new();
+    register(&ann, &stalled, base).await;
+
+    set_endpoints(&ann, &["192.168.1.141:9100"]);
+    ann.publish(T0).unwrap();
+    let first = tokio::spawn({
+        let ann = Arc::clone(&ann);
+        async move { ann.flush(T0 + 2 * SEC).await }
+    });
+    stalled.wait_for_a_send().await;
+
+    for (i, at) in [(2, 10), (3, 20)] {
+        set_endpoints(&ann, &[&format!("192.168.1.14{i}:9100")]);
+        ann.publish(T0 + at * SEC).unwrap();
+    }
+    assert_eq!(
+        ann.next_deadline_ms(),
+        None,
+        "nothing is due while it sends"
+    );
+    tokio::time::timeout(Duration::from_secs(2), ann.flush(T0 + 60 * SEC))
+        .await
+        .expect("the busy session is skipped");
+    assert_eq!(stalled.started(), vec![base + 1]);
+
+    stalled.open.send_replace(true);
+    first.await.unwrap();
+    ann.flush(T0 + 100 * SEC).await;
+    assert_eq!(*stalled.sent.lock().unwrap(), vec![base + 1, base + 3]);
+}
+
+#[tokio::test]
+async fn dropping_a_stalled_session_ends_its_send() {
+    let ann = Arc::new(announcer(host_store(), &["192.168.1.150:9100"]));
+    let base = ann.publish(T0).unwrap().seq();
+    let stalled = Stalled::new();
+    register(&ann, &stalled, base).await;
+    set_endpoints(&ann, &["192.168.1.151:9100"]);
+    ann.publish(T0).unwrap();
+    let flush = tokio::spawn({
+        let ann = Arc::clone(&ann);
+        async move { ann.flush(T0 + 2 * SEC).await }
+    });
+    stalled.wait_for_a_send().await;
+
+    let weak = Arc::downgrade(&stalled);
+    drop(stalled);
+    tokio::time::timeout(Duration::from_secs(5), flush)
+        .await
+        .expect("the send ends with the session")
+        .unwrap();
+    assert!(weak.upgrade().is_none());
 }

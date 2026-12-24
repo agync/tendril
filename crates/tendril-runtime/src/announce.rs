@@ -41,6 +41,8 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use serde::Serialize;
 use tendril_core::crypto::HybridSigningPublicKey;
 use tendril_core::error::CoreError;
@@ -57,6 +59,7 @@ use crate::advertise::{
     AdvertiseInputs, ListAddrSource, LocalAddrSource, NativeAddrSource, NetworkSnapshot,
 };
 use crate::error::RuntimeError;
+use crate::provider::DEFAULT_WRITE_TIMEOUT;
 use crate::store::{RosterStamp, StateStore};
 
 /// Host: a change waits this long before it is sent, coalescing later changes.
@@ -373,6 +376,22 @@ pub trait RouteSetSink: Send + Sync {
 
     /// Seals and writes one `0x0C` payload.
     async fn send_route_set(&self, payload: &[u8]) -> Result<(), RuntimeError>;
+
+    /// [`Self::send_route_set`] if `authority` passes; `Ok(false)` when it does not. A session
+    /// runs `authority` under its writer lock, right before it seals, so that a wait for the
+    /// writer cannot outlive the check. This default checks before the send, so a sink that
+    /// waits for a writer must override it.
+    async fn send_route_set_authorized(
+        &self,
+        payload: &[u8],
+        authority: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<bool, RuntimeError> {
+        if !authority() {
+            return Ok(false);
+        }
+        self.send_route_set(payload).await?;
+        Ok(true)
+    }
 }
 
 /// Where auto advertising takes interface addresses from.
@@ -469,10 +488,15 @@ struct SessionSlot {
     last_seq: u64,
     pending_since_ms: Option<u64>,
     last_sent_ms: Option<u64>,
+    /// Set while a delivery to this session is in flight.
+    busy: Arc<AtomicBool>,
 }
 
 impl SessionSlot {
     fn due_at(&self) -> Option<u64> {
+        if self.busy.load(Ordering::Acquire) {
+            return None;
+        }
         let pending = self.pending_since_ms?;
         let debounced = pending.saturating_add(HOST_ROUTE_SET_DEBOUNCE_MS);
         let spaced = self
@@ -607,6 +631,60 @@ struct Delivery {
     peer_id: String,
     seq: u64,
     payload: Arc<[u8]>,
+    _busy: InFlight,
+}
+
+/// Marks a session busy until its delivery ends or is dropped, then wakes the timer.
+struct InFlight {
+    busy: Arc<AtomicBool>,
+    wake: Arc<Notify>,
+}
+
+impl InFlight {
+    fn new(busy: &Arc<AtomicBool>, wake: &Arc<Notify>) -> Self {
+        busy.store(true, Ordering::Release);
+        Self {
+            busy: Arc::clone(busy),
+            wake: Arc::clone(wake),
+        }
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.busy.store(false, Ordering::Release);
+        self.wake.notify_waiters();
+    }
+}
+
+/// Resolves once the announcer holds the only reference to `sink`: the session is gone.
+async fn released(sink: &Arc<dyn RouteSetSink>) {
+    while Arc::strong_count(sink) > 1 {
+        tokio::time::sleep(DEFAULT_WRITE_TIMEOUT).await;
+    }
+}
+
+/// Writes one delivery, or returns `None` when the session was dropped first. The result is
+/// `Ok(false)` when `authority` refused it.
+///
+/// The write has no short limit of its own: cutting it would leave a broken frame.
+async fn send_route_set(
+    d: &Delivery,
+    authority: &(dyn Fn() -> bool + Send + Sync),
+) -> Option<Result<bool, RuntimeError>> {
+    tokio::select! {
+        biased;
+        res = d.sink.send_route_set_authorized(&d.payload, authority) => Some(res),
+        () = released(&d.sink) => None,
+    }
+}
+
+fn is_active(store: &RosterAccess, peer_id: &str) -> bool {
+    store.load().is_ok_and(|roster| {
+        roster.get(peer_id).is_some_and(|entry| {
+            entry.state == PeerState::Active && !roster.crl_revokes_entry(entry)
+        })
+    })
 }
 
 impl RouteAnnouncer {
@@ -876,6 +954,7 @@ impl RouteAnnouncer {
                 last_seq: peer_seq,
                 pending_since_ms: None,
                 last_sent_ms: None,
+                busy: Arc::new(AtomicBool::new(false)),
             };
             let delivery = match st.payload()? {
                 Some((seq, payload)) if seq > peer_seq => {
@@ -887,6 +966,7 @@ impl RouteAnnouncer {
                         peer_id,
                         seq,
                         payload,
+                        _busy: InFlight::new(&slot.busy, &self.wake),
                     })
                 }
                 _ => None,
@@ -894,81 +974,120 @@ impl RouteAnnouncer {
             st.sessions.push(slot);
             delivery
         };
-        match delivery {
-            Some(d) => self.deliver(d).await,
-            None => Ok(()),
-        }
-    }
-
-    /// Sends the current set to every session whose debounce and interval have elapsed.
-    pub async fn flush(&self, now_ms: u64) {
-        let due: Vec<Delivery> = {
-            let mut st = lock(&self.state);
-            st.sessions.retain(|s| s.sink.strong_count() > 0);
-            let Ok(Some((seq, payload))) = st.payload() else {
-                return;
-            };
-            st.sessions
-                .iter_mut()
-                .filter(|s| s.last_seq < seq && s.due_at().is_some_and(|t| now_ms >= t))
-                .filter_map(|slot| {
-                    let sink = slot.sink.upgrade()?;
-                    slot.last_seq = seq;
-                    slot.pending_since_ms = None;
-                    slot.last_sent_ms = Some(now_ms);
-                    Some(Delivery {
-                        id: slot.id,
-                        sink,
-                        peer_id: slot.peer_id.clone(),
-                        seq,
-                        payload: Arc::clone(&payload),
-                    })
-                })
-                .collect()
+        let Some(d) = delivery else {
+            return Ok(());
         };
-        for d in due {
-            // A failed send is recorded and drops the session; the timer carries on.
-            let _ = self.deliver(d).await;
+        // The caller waits for this one, before its session loop starts, so it keeps a short
+        // limit. A write cut here loses the session, which the caller then closes.
+        let written = {
+            let authority = || is_active(&self.store, &d.peer_id);
+            let write = d.sink.send_route_set_authorized(&d.payload, &authority);
+            tokio::time::timeout(DEFAULT_WRITE_TIMEOUT, write)
+                .await
+                .unwrap_or(Err(RuntimeError::Timeout(
+                    "first route set write timed out",
+                )))
+        };
+        self.record_send(d, written)
+    }
+
+    /// Sends the current set to every session whose debounce and interval have elapsed, all at
+    /// once, and returns when those writes end. A session with a send still in flight is
+    /// skipped and gets the newest set once that send ends.
+    pub async fn flush(&self, now_ms: u64) {
+        let mut sends: FuturesUnordered<_> = self
+            .take_due(now_ms)
+            .into_iter()
+            .map(|d| self.deliver(d))
+            .collect();
+        while sends.next().await.is_some() {}
+    }
+
+    /// Takes the sessions that are due and marks them busy.
+    fn take_due(&self, now_ms: u64) -> Vec<Delivery> {
+        let mut st = lock(&self.state);
+        st.sessions.retain(|s| s.sink.strong_count() > 0);
+        let Ok(Some((seq, payload))) = st.payload() else {
+            return Vec::new();
+        };
+        st.sessions
+            .iter_mut()
+            .filter(|s| s.last_seq < seq && s.due_at().is_some_and(|t| now_ms >= t))
+            .filter_map(|slot| {
+                let sink = slot.sink.upgrade()?;
+                slot.last_seq = seq;
+                slot.pending_since_ms = None;
+                slot.last_sent_ms = Some(now_ms);
+                Some(Delivery {
+                    id: slot.id,
+                    sink,
+                    peer_id: slot.peer_id.clone(),
+                    seq,
+                    payload: Arc::clone(&payload),
+                    _busy: InFlight::new(&slot.busy, &self.wake),
+                })
+            })
+            .collect()
+    }
+
+    /// Writes one delivery, checking that the peer is `Active` right before sealing.
+    async fn deliver(&self, d: Delivery) {
+        let authority = || is_active(&self.store, &d.peer_id);
+        if let Some(res) = send_route_set(&d, &authority).await {
+            // A failed send is recorded and drops the session.
+            let _ = self.record_send(d, res);
         }
     }
 
-    /// Re-checks that the peer is `Active` immediately before sealing, then writes. Returns the
-    /// write error of a [`AnnounceEvent::SendFailed`] delivery.
-    async fn deliver(&self, d: Delivery) -> Result<(), RuntimeError> {
-        let mut failed = None;
-        let active = self.store.load().is_ok_and(|roster| {
-            roster.get(&d.peer_id).is_some_and(|entry| {
-                entry.state == PeerState::Active && !roster.crl_revokes_entry(entry)
-            })
+    /// [`Self::deliver`] for the timer task, which must not keep the announcer alive across a
+    /// write.
+    async fn deliver_detached(weak: Weak<Self>, store: RosterAccess, d: Delivery) {
+        let authority = || is_active(&store, &d.peer_id);
+        if let Some(res) = send_route_set(&d, &authority).await
+            && let Some(this) = weak.upgrade()
+        {
+            let _ = this.record_send(d, res);
+        }
+    }
+
+    fn record_inactive(&self, d: Delivery) {
+        lock(&self.state).event(AnnounceEvent::PeerInactive {
+            peer_id: d.peer_id,
+            seq: d.seq,
         });
-        let event = if !active {
-            AnnounceEvent::PeerInactive {
+    }
+
+    fn record_send(
+        &self,
+        d: Delivery,
+        res: Result<bool, RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        let mut failed = None;
+        let event = match res {
+            Ok(false) => {
+                self.record_inactive(d);
+                return Ok(());
+            }
+            Ok(true) => AnnounceEvent::Sent {
                 peer_id: d.peer_id,
                 seq: d.seq,
-            }
-        } else {
-            match d.sink.send_route_set(&d.payload).await {
-                Ok(()) => AnnounceEvent::Sent {
+            },
+            Err(RuntimeError::Core(err)) if unsendable_reason(&err).is_some() => {
+                let reason = unsendable_reason(&err).unwrap_or_default();
+                tracing::warn!(peer = %d.peer_id, seq = d.seq, reason, "route_set_unsendable");
+                AnnounceEvent::Unsendable {
                     peer_id: d.peer_id,
                     seq: d.seq,
-                },
-                Err(RuntimeError::Core(err)) if unsendable_reason(&err).is_some() => {
-                    let reason = unsendable_reason(&err).unwrap_or_default();
-                    tracing::warn!(peer = %d.peer_id, seq = d.seq, reason, "route_set_unsendable");
-                    AnnounceEvent::Unsendable {
-                        peer_id: d.peer_id,
-                        seq: d.seq,
-                        reason,
-                    }
+                    reason,
                 }
-                Err(err) => {
-                    tracing::debug!(peer = %d.peer_id, seq = d.seq, %err, "route set send failed");
-                    lock(&self.state).sessions.retain(|s| s.id != d.id);
-                    failed = Some(err);
-                    AnnounceEvent::SendFailed {
-                        peer_id: d.peer_id,
-                        seq: d.seq,
-                    }
+            }
+            Err(err) => {
+                tracing::debug!(peer = %d.peer_id, seq = d.seq, %err, "route set send failed");
+                lock(&self.state).sessions.retain(|s| s.id != d.id);
+                failed = Some(err);
+                AnnounceEvent::SendFailed {
+                    peer_id: d.peer_id,
+                    seq: d.seq,
                 }
             }
         };
@@ -1014,6 +1133,8 @@ impl RouteAnnouncer {
         tokio::spawn(async move {
             let _guard = guard;
             let mut next_refresh: Option<u64> = None;
+            // Sends run beside the timer, at most one per session, and end with this task.
+            let mut sends = FuturesUnordered::new();
             loop {
                 // Registered before the state is read: `notify_waiters` from a publish or from
                 // the announcer's drop after this point wakes it.
@@ -1038,22 +1159,30 @@ impl RouteAnnouncer {
                     }
                     next_refresh = periodic_every.map(|e| now.saturating_add(e));
                 }
-                this.flush(now).await;
+                sends.extend(
+                    this.take_due(now)
+                        .into_iter()
+                        .map(|d| Self::deliver_detached(Weak::clone(&weak), this.store.clone(), d)),
+                );
                 let deadline = this
                     .next_deadline_ms()
                     .into_iter()
                     .chain(next_refresh)
                     .min();
                 drop(this);
-                match deadline {
-                    Some(t) => {
-                        let wait = Duration::from_millis(t.saturating_sub(unix_ms()));
-                        tokio::select! {
-                            () = tokio::time::sleep(wait) => {}
-                            () = &mut notified => {}
+                let timer = async {
+                    match deadline {
+                        Some(t) => {
+                            let wait = Duration::from_millis(t.saturating_sub(unix_ms()));
+                            tokio::time::sleep(wait).await;
                         }
+                        None => std::future::pending().await,
                     }
-                    None => (&mut notified).await,
+                };
+                tokio::select! {
+                    () = timer => {}
+                    () = &mut notified => {}
+                    Some(()) = sends.next() => {}
                 }
             }
         })

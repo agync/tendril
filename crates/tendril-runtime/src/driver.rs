@@ -4404,6 +4404,30 @@ impl RouteSetSink for ConcurrentSession {
         self.run_write_op(|machine, now_ms| machine.send_route_set(payload, now_ms))
             .await
     }
+
+    async fn send_route_set_authorized(
+        &self,
+        payload: &[u8],
+        authority: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<bool, RuntimeError> {
+        let mut refused = false;
+        let check = || {
+            refused = !authority();
+            if refused {
+                return Err(RuntimeError::Closed);
+            }
+            Ok(())
+        };
+        let res = self
+            .run_authorized_write_op(check, |machine, now_ms| {
+                machine.send_route_set(payload, now_ms)
+            })
+            .await;
+        if refused {
+            return Ok(false);
+        }
+        res.map(|()| true)
+    }
 }
 
 /// Options of a Day-2 connect.
