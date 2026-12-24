@@ -4311,3 +4311,184 @@ fn group_book_reload_rejects_unsorted_or_duplicate_revocations() {
         );
     }
 }
+
+#[test]
+fn a_signed_seq_that_was_never_stored_moves_the_signing_bound_with_it() {
+    let devs = sorted_devs(vec![Dev::new(161), Dev::new(162), Dev::new(163)]);
+    let (a, b, c) = (&devs[0], &devs[1], &devs[2]);
+    let roots = [(a, 1), (b, 1), (c, 1)];
+    let (u1, gh) = genesis_unsigned_v2(&roots, &[], 2, 161, None, 2, 1, NOW, NOW + 30 * DAY);
+    let m1 = sign_manifest(u1, &[a, b]);
+    let renewal = |seq: u64| {
+        same_epoch_unsigned(
+            &m1,
+            &gh,
+            seq,
+            1,
+            NOW + 10,
+            NOW + 30 * DAY,
+            m1.members.clone(),
+            Vec::new(),
+        )
+    };
+    let rotation = |seq: u64| {
+        transition_unsigned(
+            &m1,
+            &gh,
+            seq,
+            1,
+            &roots,
+            2,
+            Vec::new(),
+            Vec::new(),
+            None,
+            NOW + 10,
+            NOW + 30 * DAY,
+        )
+    };
+
+    // Signed at the limit and then dropped.
+    let mut book = book_with_manifest(&m1, a, gh);
+    let top = 1 + MAX_GROUP_V2_SEQ_JUMP;
+    book.prepare_manifest_share(&renewal(top), &a.id(), &[], NOW + 10)
+        .unwrap();
+
+    // A guard already far ahead, as an earlier version could leave it.
+    let far = 10 * MAX_GROUP_V2_SEQ_JUMP;
+    let mut stored = serde_json::to_value(&book).unwrap();
+    stored["signing_guards_v2"][b64url_encode(&gh)]["last_signed_seq"][0] = far.into();
+    let far_book: GroupBook = serde_json::from_value(stored).unwrap();
+
+    for (signed, mut signer) in [(top, book), (far, far_book)] {
+        assert!(matches!(
+            signer.check_signable_counters_v2(&rotation(signed + MAX_GROUP_V2_SEQ_JUMP + 1)),
+            Err(CoreError::InvalidGroupManifest(_))
+        ));
+        let next = rotation(signed + 1);
+        signer
+            .prepare_manifest_share(&next, &a.id(), &[], NOW + 10)
+            .unwrap();
+        let committed = sign_manifest(next, &[a, b]);
+        signer
+            .ingest_group_manifest_v2(&committed, &a.id(), a.pub_bytes(), NOW + 10, None, None)
+            .unwrap();
+        assert_eq!(signer.manifest_v2(&m1.group_id), Some(&committed));
+    }
+}
+
+#[test]
+fn signing_refuses_counter_jumps_that_verification_still_accepts() {
+    let devs = sorted_devs(vec![Dev::new(121), Dev::new(122), Dev::new(123)]);
+    let (a, b, c) = (&devs[0], &devs[1], &devs[2]);
+    let rec_root = Dev::new(129);
+    let rec_anchor = build_recovery_anchor(&[(&rec_root, 1)], 1, 121);
+    let rec_commit = derive_recovery_commitment(&rec_anchor).unwrap();
+    let roots = [(a, 1), (b, 1), (c, 1)];
+    let (u1, gh) = genesis_unsigned_v2(
+        &roots,
+        &[],
+        2,
+        121,
+        Some(rec_commit),
+        2,
+        1,
+        NOW,
+        NOW + 30 * DAY,
+    );
+    let m1 = sign_manifest(u1, &[a, b]);
+    let book = book_with_manifest(&m1, a, gh);
+
+    let top = 1 + MAX_GROUP_V2_SEQ_JUMP;
+    let renewal = |seq: u64, rv_seq: u64| {
+        same_epoch_unsigned(
+            &m1,
+            &gh,
+            seq,
+            rv_seq,
+            NOW + 10,
+            NOW + 30 * DAY,
+            m1.members.clone(),
+            Vec::new(),
+        )
+    };
+    let rotation = |seq: u64, rv_seq: u64| {
+        transition_unsigned(
+            &m1,
+            &gh,
+            seq,
+            rv_seq,
+            &roots,
+            2,
+            Vec::new(),
+            Vec::new(),
+            Some(rec_commit),
+            NOW + 10,
+            NOW + 30 * DAY,
+        )
+    };
+    let recovery = |seq: u64, rv_seq: u64| {
+        let mut body = rotation(seq, rv_seq);
+        body.recovery_commitment = None;
+        body.recovery = Some(GroupRecoveryV2Unsigned {
+            anchor: rec_anchor.clone(),
+            signing_pubs: BTreeMap::from([(rec_root.id(), rec_root.sk.public_key().to_b64url())]),
+        });
+        body
+    };
+
+    for (label, body) in [
+        ("same-epoch rv_seq", renewal(2, top + 1)),
+        ("same-epoch seq", renewal(top + 1, 1)),
+        ("epoch change seq", rotation(top + 1, 1)),
+        ("epoch change rv_seq", rotation(2, top + 1)),
+        ("recovery seq", recovery(top + 1, 1)),
+        ("recovery rv_seq", recovery(2, top + 1)),
+    ] {
+        let mut signer = book.clone();
+        let result = signer.prepare_manifest_share(&body, &a.id(), &[], NOW + 10);
+        assert!(
+            matches!(result, Err(CoreError::InvalidGroupManifest(_))),
+            "{label}: {:?}",
+            result.map(|_| "signed")
+        );
+        assert_eq!(signer, book, "{label} changed signing state");
+    }
+
+    for body in [renewal(top, top), rotation(top, top), recovery(top, top)] {
+        book.clone()
+            .prepare_manifest_share(&body, &a.id(), &[], NOW + 10)
+            .unwrap();
+    }
+
+    let already_signed = sign_manifest(renewal(2, top + 1), &[b, c]);
+    book.clone()
+        .ingest_group_manifest_v2(
+            &already_signed,
+            &a.id(),
+            a.pub_bytes(),
+            NOW + 10,
+            None,
+            None,
+        )
+        .unwrap();
+}
+
+#[test]
+fn signing_refuses_a_genesis_that_starts_near_the_counter_limit() {
+    let a = Dev::new(131);
+    let (u1, _) = genesis_unsigned_v2(
+        &[(&a, 1)],
+        &[],
+        1,
+        131,
+        None,
+        2,
+        MAX_GROUP_V2_SEQ_JUMP + 1,
+        NOW,
+        NOW + 30 * DAY,
+    );
+    assert!(matches!(
+        GroupBook::new().prepare_manifest_share(&u1, &a.id(), &[], NOW),
+        Err(CoreError::InvalidGroupManifest(_))
+    ));
+}

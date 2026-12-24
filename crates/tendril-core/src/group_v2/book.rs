@@ -40,8 +40,9 @@ use super::grant::{
 use super::types::{
     CATCHUP_TIMEOUT_SECS, GROUP_V2_VERSION, GroupManifestV2, GroupManifestV2Unsigned,
     GroupMemberMode, GroupMemberV2, GroupRecoveryV2, MAX_CATCHUP_EPOCHS, MAX_EPOCH_BATCH_LEN,
-    MAX_GROUP_V2_ROOTS, MAX_GROUP_V2_SEQ, MAX_PENDING_CATCHUPS, MAX_SIGS_PER_MANIFEST,
-    PriorManifestContextV2, ProposalValidation, QuorumSignature, can_group_peers_connect,
+    MAX_GROUP_V2_ROOTS, MAX_GROUP_V2_SEQ, MAX_GROUP_V2_SEQ_JUMP, MAX_PENDING_CATCHUPS,
+    MAX_SIGS_PER_MANIFEST, PriorManifestContextV2, ProposalValidation, QuorumSignature,
+    can_group_peers_connect,
 };
 use super::verify::{
     evaluate_epoch_overlap_precondition, validate_manifest_body_for_proposal,
@@ -1732,6 +1733,8 @@ impl GroupBook {
             }
         }
 
+        self.check_signable_counters_v2(manifest_body)?;
+
         let guard_key = b64url_encode(&genesis_hash);
         if let Some(guard) = self.signing_guards_v2.get(&guard_key) {
             if let Some((last_seq, last_hash)) = guard.last_signed_seq
@@ -1761,6 +1764,47 @@ impl GroupBook {
             epoch_hash,
             sets_pending_epoch_opening,
         })
+    }
+
+    /// Refuses to sign a `seq` or `rv_seq` more than [`MAX_GROUP_V2_SEQ_JUMP`] above the stored
+    /// manifest, or above zero at genesis. For `seq` the starting point is what this node last
+    /// signed, when that is higher: nothing at or below it can be signed any more.
+    ///
+    /// Both counters only grow and stop at 2^53-1, so a signature near that limit cannot be
+    /// corrected later. This applies to signing only: a quorum-signed manifest is still accepted.
+    /// A later-epoch body for a group that is not stored has nothing to compare with and passes.
+    pub fn check_signable_counters_v2(
+        &self,
+        manifest_body: &GroupManifestV2Unsigned,
+    ) -> Result<(), CoreError> {
+        let genesis_hash = decode_hash32(&manifest_body.genesis_hash, "genesis_hash")?;
+        let stored = self
+            .groups_v2
+            .get(&manifest_body.group_id)
+            .filter(|rec| rec.genesis_hash == genesis_hash)
+            .map(|rec| (rec.manifest.seq, rec.manifest.rv_seq));
+        let (seq, rv_seq) = match stored {
+            Some(counters) => counters,
+            None if manifest_body.root_epoch <= 1 => (0, 0),
+            None => return Ok(()),
+        };
+        let seq = self
+            .signing_guards_v2
+            .get(&b64url_encode(&genesis_hash))
+            .and_then(|guard| guard.last_signed_seq)
+            .map_or(seq, |(signed, _)| seq.max(signed));
+        for (name, current, proposed) in [
+            ("seq", seq, manifest_body.seq),
+            ("rv_seq", rv_seq, manifest_body.rv_seq),
+        ] {
+            if proposed.saturating_sub(current) > MAX_GROUP_V2_SEQ_JUMP {
+                return Err(invalid(format!(
+                    "refusing to sign: {name} {proposed} is more than {MAX_GROUP_V2_SEQ_JUMP} above \
+                     {current}; if this device is behind, ingest the current manifest first"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Read-only R12 proposal validation returning the overlap precondition metrics.

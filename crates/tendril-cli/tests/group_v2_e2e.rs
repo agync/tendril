@@ -2545,6 +2545,8 @@ fn group_v2_multi_root_derive_recovery_ceremony_and_signer_checks() {
     assert_eq!(r1_digest["group_id"], gid);
     assert_eq!(r1_digest["root_epoch"], 1);
     assert_eq!(r1_digest["seq"], 1);
+    assert_eq!(r1_digest["rv_seq"], 1);
+    assert_eq!(val_e1["rv_seq"], 1);
 
     run_ok_with_stderr(
         r2_dir.path(),
@@ -2776,6 +2778,7 @@ fn group_v2_multi_root_derive_recovery_ceremony_and_signer_checks() {
     assert_eq!(rec1_digest["group_id"], gid);
     assert_eq!(rec1_digest["root_epoch"], 2);
     assert_eq!(rec1_digest["seq"], 2);
+    assert_eq!(rec1_digest["rv_seq"], 2);
 
     run_ok_with_stderr(
         rec2_dir.path(),

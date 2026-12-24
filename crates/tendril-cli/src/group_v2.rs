@@ -281,6 +281,7 @@ struct SyncV2Out<'a> {
     group_id: &'a str,
     root_epoch: u64,
     seq: u64,
+    rv_seq: u64,
     #[serde(flatten)]
     report: &'a BroadcastReport,
 }
@@ -306,6 +307,7 @@ fn print_proposal_digest_stderr(
     group_id: &str,
     root_epoch: u64,
     seq: Option<u64>,
+    rv_seq: Option<u64>,
     manifest_proposal_hash: Option<&str>,
 ) {
     let mut summary = serde_json::json!({
@@ -315,6 +317,9 @@ fn print_proposal_digest_stderr(
     });
     if let Some(seq) = seq {
         summary["seq"] = serde_json::json!(seq);
+    }
+    if let Some(rv_seq) = rv_seq {
+        summary["rv_seq"] = serde_json::json!(rv_seq);
     }
     if let Some(mph) = manifest_proposal_hash {
         summary["manifest_proposal_hash"] = serde_json::json!(mph);
@@ -661,6 +666,7 @@ pub async fn run(store: Arc<StateStore>, cmd: GroupV2Command) -> Result<(), Box<
                 group_id: &group_id,
                 root_epoch: manifest.root_epoch,
                 seq: manifest.seq,
+                rv_seq: manifest.rv_seq,
                 report: &report,
             });
             Ok(())
@@ -816,6 +822,7 @@ fn validate_proposal(
         "group_id": proposal.group_id,
         "root_epoch": proposal.root_epoch,
         "seq": proposal.seq,
+        "rv_seq": proposal.rv_seq,
         "required_pre_signed_new_weight": validation.required_pre_signed_new_weight,
         "clamped": validation.clamped,
         "overlap_new_weight_needed": validation.overlap_new_weight_needed,
@@ -844,6 +851,7 @@ fn prepare_sign(
         &proposal.group_id,
         proposal.root_epoch,
         Some(proposal.seq),
+        Some(proposal.rv_seq),
         None,
     );
     print_json_line(&share);
@@ -880,6 +888,9 @@ fn sign_recovery(
         )
         .into());
     }
+    store
+        .load_group_book()?
+        .check_signable_counters_v2(&proposal)?;
     let manifest_bytes = manifest_v2_signed_bytes(&proposal)?;
     let manifest_hash = proposal_hash_hex(&manifest_bytes);
     let proposal_hash = proposal_hash_hex(&recovery_signed_bytes_from_manifest(&manifest_bytes));
@@ -891,6 +902,7 @@ fn sign_recovery(
         &proposal.group_id,
         proposal.root_epoch,
         Some(proposal.seq),
+        Some(proposal.rv_seq),
         Some(&manifest_hash),
     );
     print_json_line(&share);
@@ -1145,6 +1157,7 @@ fn sign_grant(
         proposal.root_epoch,
         None,
         None,
+        None,
     );
     print_json_line(&share);
     Ok(())
@@ -1232,6 +1245,7 @@ fn sign_crl(
         &proposal.group_id,
         proposal.root_epoch,
         Some(proposal.seq),
+        None,
         None,
     );
     print_json_line(&share);
