@@ -224,6 +224,7 @@ export interface V2PinnedHostInput {
   host_id?: string | null;
   static_pub_b64: string;
   signing_pub_b64: string;
+  /** When omitted, `pair` and `pairV2` take it from their `pairingUri`. */
   rotation_seq?: number | null;
   min_wire_version?: number | null;
 }
@@ -1114,6 +1115,11 @@ export class TendrilWebClient {
       PairingPolicyOptions & {
         code?: string;
         pairingUri?: string | null;
+        /**
+         * The host's keys. A `pairingUri` that disagrees is refused with `invalid_pairing_uri`.
+         * `min_wire_version` applies to `pairV2` only.
+         */
+        pinnedHost?: string | V2PinnedHostInput | null;
         deviceName?: string;
         deviceKind?: string;
       }
@@ -1136,6 +1142,7 @@ export class TendrilWebClient {
       PairingPolicyOptions & {
         code?: string | Uint8Array;
         pairingUri?: string | null;
+        /** The host's keys. A `pairingUri` that disagrees is refused with `invalid_pairing_uri`. */
         pinnedHost?: string | V2PinnedHostInput | null;
         deviceName?: string;
         deviceKind?: string;

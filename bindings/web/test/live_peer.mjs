@@ -43,6 +43,7 @@ export function buildUri({
   k,
   sh,
   id = null,
+  seq = null,
   rp = null,
   ep = [],
   rq = null,
@@ -50,6 +51,7 @@ export function buildUri({
 }) {
   let out = `tendril://pair?v=1&host=${pct(host)}&code=${pct(code)}&k=${k}&sh=${sh}`;
   if (id) out += `&id=${pct(id)}`;
+  if (seq !== null) out += `&seq=${seq}`;
   if (rp) out += `&rp=${rp}`;
   if (ep.length > 0) out += `&ep=${ep.map(pct).join(",")}`;
   if (rq !== null) {

@@ -441,6 +441,22 @@ function normalizeRoutePolicy(policy) {
   return value;
 }
 
+/** A caller's `pinnedHost` as an object, from the object or its JSON string. */
+function readHostPin(pinnedHost) {
+  let pin = pinnedHost;
+  if (typeof pinnedHost === "string") {
+    try {
+      pin = JSON.parse(pinnedHost);
+    } catch {
+      pin = null;
+    }
+  }
+  if (typeof pin !== "object" || pin === null || Array.isArray(pin)) {
+    throw new TypeError("pinnedHost must be a pin object or its JSON string");
+  }
+  return pin;
+}
+
 function normalizeOrigins(origins) {
   if (origins === null || origins === undefined) {
     return [];
@@ -2388,18 +2404,32 @@ export class TendrilWebClient {
             ? `${normalizedOp}#${explicitTargetPub}`
             : normalizedOp;
       }
+      // A caller pin takes the place of the URI's own pin, so `set_pairing_uri` refuses a URI
+      // that disagrees with it. A pin without `rotation_seq` takes the URI's.
+      let hostPin = null;
+      if (pinnedHost) {
+        const pin = readHostPin(pinnedHost);
+        hostPin =
+          pin.rotation_seq == null && parsed ? { ...pin, rotation_seq: parsed.rotation_seq } : pin;
+      } else if (parsed) {
+        hostPin = {
+          host_id: parsed.host_id ?? null,
+          static_pub_b64: parsed.host_static_pub_b64,
+          signing_pub_b64: parsed.host_signing_pub_hash_b64,
+          rotation_seq: parsed.rotation_seq ?? 0,
+          min_wire_version: 2,
+        };
+      }
       let pinnedJson = null;
-      if (wire === 2) {
-        if (parsed) {
-          pinnedJson = JSON.stringify({
-            host_id: parsed.host_id ?? null,
-            static_pub_b64: parsed.host_static_pub_b64,
-            signing_pub_b64: parsed.host_signing_pub_hash_b64,
-            rotation_seq: parsed.rotation_seq ?? 0,
-            min_wire_version: 2,
-          });
-        } else if (pinnedHost) {
-          pinnedJson = typeof pinnedHost === "string" ? pinnedHost : JSON.stringify(pinnedHost);
+      let v1Pin = null;
+      if (hostPin) {
+        if (wire === 2) {
+          pinnedJson = JSON.stringify(hostPin);
+        } else {
+          v1Pin = hostPin;
+          if (!v1Pin.static_pub_b64 || !v1Pin.signing_pub_b64) {
+            throw new TypeError("pinnedHost needs static_pub_b64 and signing_pub_b64");
+          }
         }
       }
       const ctx = {
@@ -2410,6 +2440,7 @@ export class TendrilWebClient {
         parsed,
         pairingUri,
         pinnedJson,
+        v1Pin,
         deviceName,
         deviceKind,
         persistOptions: {
@@ -2570,10 +2601,10 @@ export class TendrilWebClient {
                 ctx.deviceName,
                 ctx.deviceKind,
                 ctx.codeStr,
-                ctx.parsed?.host_static_pub_b64 ?? null,
-                ctx.parsed?.host_signing_pub_hash_b64 ?? null,
-                ctx.parsed?.host_id ?? null,
-                ctx.parsed?.rotation_seq ?? null,
+                ctx.v1Pin?.static_pub_b64 ?? null,
+                ctx.v1Pin?.signing_pub_b64 ?? null,
+                ctx.v1Pin?.host_id ?? null,
+                ctx.v1Pin?.rotation_seq ?? null,
                 this.#roster
               );
             }

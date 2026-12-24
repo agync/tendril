@@ -1882,3 +1882,178 @@ test("live: a typed code pairs in any case and without hyphens", async () => {
     host.close();
   }
 });
+
+/** The pin of `host` as a caller would hold it, and a pin with another host's keys. */
+async function callerPins(fields) {
+  const { WasmIdentity } = await import("../pkg/tendril_wasm.js");
+  const pin = { host_id: fields.id, static_pub_b64: fields.k, signing_pub_b64: fields.sh };
+  const other = WasmIdentity.generate(fields.id);
+  const info = JSON.parse(other.info_json());
+  other.free();
+  const otherKeys = {
+    ...pin,
+    static_pub_b64: info.static_pub,
+    signing_pub_b64: info.signing_pub_hash,
+  };
+  return { pin, disagreeing: [otherKeys, { ...pin, host_id: "another-host" }] };
+}
+
+for (const [method, acceptOp] of [
+  ["pair", "pair"],
+  ["pairV2", "pair_v2_accept"],
+]) {
+  test(`live: ${method} refuses a caller pin that disagrees with the pairing URI`, async () => {
+    await ensureWasm();
+    const host = await liveHost("pin-host");
+    const { relay, peer, fields } = host;
+    const client = await TendrilWebClient.create({ hostId: "pin-client" });
+    try {
+      const { pin, disagreeing } = await callerPins(fields);
+      const pairingUri = buildUri({ ...fields, ep: [relay.wsUrl] });
+      const accept = peer.call({ op: acceptOp });
+      for (const pinnedHost of [...disagreeing, JSON.stringify(disagreeing[0])]) {
+        await assert.rejects(
+          () => client[method]({ pairingUri, pinnedHost, timeoutMs: 8000 }),
+          (err) => err.code === "invalid_pairing_uri" && err.committed === false
+        );
+      }
+      assert.equal(client.getPeer(fields.id), null);
+      // The refusals used no code: the same URI still pairs with the right pin.
+      const paired = await client[method]({ pairingUri, pinnedHost: pin, timeoutMs: 8000 });
+      await accept;
+      assert.equal(paired.host_id, fields.id);
+    } finally {
+      client.free();
+      host.close();
+    }
+  });
+
+  test(`live: ${method} holds the host to the caller's host id when the URI names none`, async () => {
+    await ensureWasm();
+    const host = await liveHost("pin-host");
+    const { relay, peer, fields } = host;
+    const client = await TendrilWebClient.create({ hostId: "pin-client" });
+    try {
+      const { pin } = await callerPins(fields);
+      const pairingUri = buildUri({ ...fields, id: null, ep: [relay.wsUrl] });
+      peer.send({ op: acceptOp });
+      await assert.rejects(
+        () =>
+          client[method]({
+            pairingUri,
+            pinnedHost: { ...pin, host_id: "another-host" },
+            timeoutMs: 8000,
+          }),
+        (err) => err.code === "host_key_unverified" && err.committed === false
+      );
+      assert.equal((await peer.recv()).ok, false);
+      const accept = peer.call({ op: acceptOp });
+      const paired = await client[method]({
+        pairingUri,
+        pinnedHost: JSON.stringify(pin),
+        timeoutMs: 8000,
+      });
+      await accept;
+      assert.equal(paired.host_id, fields.id);
+      assert.equal(paired.host_confirmed, true);
+    } finally {
+      client.free();
+      host.close();
+    }
+  });
+
+  for (const [form, encode] of [
+    ["object", (pin) => pin],
+    ["JSON string", (pin) => JSON.stringify(pin)],
+  ]) {
+    test(`live: ${method} takes the URI's rotation_seq for a ${form} pin without one`, async () => {
+      await ensureWasm();
+      const host = await liveHost("pin-host");
+      const { relay, peer, fields } = host;
+      const client = await TendrilWebClient.create({ hostId: "pin-client" });
+      try {
+        const { pin } = await callerPins(fields);
+        const pairingUri = buildUri({ ...fields, seq: 1, ep: [relay.wsUrl] });
+        const accept = peer.call({ op: acceptOp });
+        for (const rotation_seq of [0, 2]) {
+          await assert.rejects(
+            () =>
+              client[method]({
+                pairingUri,
+                pinnedHost: encode({ ...pin, rotation_seq }),
+                timeoutMs: 8000,
+              }),
+            (err) => err.code === "invalid_pairing_uri" && err.committed === false
+          );
+        }
+        const pinnedHost = encode(pin);
+        const paired = await client[method]({ pairingUri, pinnedHost, timeoutMs: 8000 });
+        await accept;
+        assert.equal(paired.host_confirmed, true);
+        assert.deepEqual(pinnedHost, encode((await callerPins(fields)).pin));
+      } finally {
+        client.free();
+        host.close();
+      }
+    });
+  }
+}
+
+test("pair and pairV2 refuse a pinnedHost that is not a pin, with zero dials", async () => {
+  await ensureWasm();
+  const host = await hostFixture();
+  const counter = await upgradeCounter();
+  const client = await TendrilWebClient.create({ hostId: "uri-bad-pin" });
+  try {
+    const pairingUri = buildUri({
+      code: "TND-ABCD-EFGH-JKLM",
+      k: host.info.static_pub,
+      sh: host.info.signing_pub_hash,
+      rp: host.info.relay_pub,
+      ep: [counter.url],
+    });
+    const notPins = [() => {}, Symbol("pin"), 1, true, [], "null", "7", "[]", '"pin"', "{", " "];
+    for (const method of ["pairV2", "pair"]) {
+      for (const pinnedHost of notPins) {
+        await assert.rejects(
+          () => client[method]({ pairingUri, pinnedHost, timeoutMs: 300 }),
+          (err) => err instanceof TypeError && /pinnedHost must be a pin object/.test(err.message),
+          `${method} with ${String(pinnedHost)}`
+        );
+      }
+    }
+    assert.equal(counter.count(), 0);
+  } finally {
+    client.free();
+    await counter.close();
+  }
+});
+
+test("live: pair without a pairing URI checks the caller pin", async () => {
+  await ensureWasm();
+  const host = await liveHost("pin-host");
+  const { relay, peer, fields } = host;
+  const client = await TendrilWebClient.create({ hostId: "pin-client" });
+  try {
+    const { pin, disagreeing } = await callerPins(fields);
+    const dial = { relayUrl: relay.wsUrl, targetPub: fields.rp, code: fields.code };
+    peer.send({ op: "pair" });
+    await assert.rejects(
+      () => client.pair({ ...dial, pinnedHost: disagreeing[0], timeoutMs: 8000 }),
+      (err) => err.code === "host_key_unverified" && err.committed === false
+    );
+    assert.equal(client.getPeer(fields.id), null);
+    assert.equal((await peer.recv()).ok, false);
+    await assert.rejects(
+      () => client.pair({ ...dial, pinnedHost: { host_id: fields.id } }),
+      /pinnedHost needs static_pub_b64 and signing_pub_b64/
+    );
+    const accept = peer.call({ op: "pair" });
+    const paired = await client.pair({ ...dial, pinnedHost: pin, timeoutMs: 8000 });
+    await accept;
+    assert.equal(paired.host_confirmed, true);
+  } finally {
+    client.free();
+    host.close();
+  }
+});
