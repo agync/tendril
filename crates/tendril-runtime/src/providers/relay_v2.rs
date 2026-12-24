@@ -71,11 +71,20 @@ pub(super) fn jittered_backoff(backoff: Duration) -> Duration {
     Duration::from_millis(base_ms.saturating_add(rand_u64 % max_jitter))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How far a test moves the wall clock on, as a sleep of the host does.
+    static CLOCK_JUMP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn current_unix_secs() -> u64 {
-    SystemTime::now()
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs()
+        .as_secs();
+    #[cfg(test)]
+    let now = now + CLOCK_JUMP.get();
+    now
 }
 
 async fn recv_v2_control_msg(ws: &mut ClientWsStream) -> Result<RelayV2ServerMsg, RuntimeError> {
@@ -1217,7 +1226,9 @@ fn spawn_epoch_control_task(
     let fatal_c = Arc::clone(&fatal);
     let spawned_at = TokioInstant::now();
     let task = tokio::spawn(async move {
-        let _exit_guard = TaskExitGuard(exit_notify);
+        // Also wakes the manager when this task ends.
+        let manager = TaskExitGuard(exit_notify);
+        let mut reconnecting = false;
         let mut ready_tx = ready_tx;
         let mut backoff = BACKOFF_INITIAL;
         let mut accept_tasks: JoinSet<()> = JoinSet::new();
@@ -1227,6 +1238,11 @@ fn spawn_epoch_control_task(
         loop {
             if *shutdown_rx.borrow() {
                 break;
+            }
+            // The manager sleeps on a timer that stands still while the host is suspended. A
+            // reconnect, as after a resume, has it read the wall clock again.
+            if std::mem::replace(&mut reconnecting, true) {
+                manager.0.notify_one();
             }
             let (
                 mut control_ws,
@@ -2335,6 +2351,64 @@ mod tests {
 
     /// Just before the hour: `LowPower` registers the current epoch `500_000` and the next.
     const LATE_IN_THE_HOUR: u64 = 500_001 * RELAY_V2_EPOCH_SECS - 60;
+
+    /// Forwards to the relay at `url`. Aborting the returned tasks cuts the open connections.
+    async fn cuttable(url: &str) -> (String, Arc<Mutex<JoinSet<()>>>) {
+        let to = url
+            .trim_start_matches("ws://")
+            .trim_end_matches("/v2/relay")
+            .to_owned();
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let link = format!("ws://{}/v2/relay", tcp.local_addr().expect("local addr"));
+        let conns = Arc::new(Mutex::new(JoinSet::new()));
+        let open = Arc::clone(&conns);
+        tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = tcp.accept().await {
+                let to = to.clone();
+                open.lock().expect("conns").spawn(async move {
+                    if let Ok(mut outbound) = tokio::net::TcpStream::connect(to).await {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    }
+                });
+            }
+        });
+        (link, conns)
+    }
+
+    #[tokio::test]
+    async fn reconnect_after_the_host_slept_registers_the_current_epoch() {
+        for power_profile in [PowerProfile::LowPower, PowerProfile::Standard] {
+            CLOCK_JUMP.set(0);
+            let (url, asked) = scripted_relay(500_000, |_, _, _| None).await;
+            let (url, conns) = cuttable(&url).await;
+            let config = RelayV2ListenerConfig {
+                expected_host: Some("127.0.0.1".to_owned()),
+                power_profile,
+                allow_insecure_ws: true,
+                ..RelayV2ListenerConfig::default()
+            };
+            let listener = RelayV2Listener::bind_with_config(url, [0x45; 32], config)
+                .await
+                .expect("bind");
+
+            // Let the manager go to sleep on its timer first. Then the wall clock moves on
+            // and the timers do not.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            CLOCK_JUMP.set(5 * RELAY_V2_EPOCH_SECS);
+            conns.lock().expect("conns").abort_all();
+
+            timeout(Duration::from_secs(5), async {
+                while times_asked(&asked, epoch_for_unix(current_unix_secs()), false) == 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the current epoch is registered");
+            drop(listener);
+        }
+    }
 
     #[tokio::test]
     async fn neighbour_epoch_refused_at_bind_is_registered_later() {
