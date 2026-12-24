@@ -173,6 +173,9 @@ pub struct SigningGuardV2 {
         with = "option_epoch_seq_hash"
     )]
     pub pending_epoch_opening: Option<(u64, u64, [u8; 32])>,
+    /// The body behind `pending_epoch_opening`, kept so a lost proposal file can be recovered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_body: Option<Box<GroupManifestV2Unsigned>>,
 }
 
 /// Serializable record for one stored v2 group.
@@ -1274,7 +1277,18 @@ impl GroupBook {
                     && committed.seq >= pending_seq))
         {
             guard.pending_epoch_opening = None;
+            guard.pending_body = None;
         }
+    }
+
+    /// Returns the epoch-change body this node signed for `group_id` that no quorum has committed
+    /// yet, as the signing calls accept it.
+    #[must_use]
+    pub fn pending_proposal_v2(&self, group_id: &str) -> Option<&GroupManifestV2Unsigned> {
+        self.signing_guards_v2
+            .values()
+            .filter_map(|guard| guard.pending_body.as_deref())
+            .find(|body| body.group_id == group_id)
     }
 
     fn classify_group_slot(
@@ -1847,6 +1861,7 @@ impl GroupBook {
                 manifest_body.seq,
                 checked.epoch_hash,
             ));
+            guard.pending_body = Some(Box::new(manifest_body.clone()));
         }
         Ok(PreparedShare {
             device_id: own_device_id.to_owned(),

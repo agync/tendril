@@ -2996,3 +2996,214 @@ fn group_v2_multi_root_derive_recovery_ceremony_and_signer_checks() {
         "sign-crl must reject unknown group_id by default"
     );
 }
+
+/// A group with two roots, both required, whose first manifest both of them hold.
+struct TwoRoots {
+    work: TempDir,
+    a: TempDir,
+    b: TempDir,
+    gid: String,
+    opening: GroupManifestV2Unsigned,
+}
+
+impl TwoRoots {
+    fn new() -> Self {
+        let work = TempDir::new().expect("work dir");
+        let a_dir = TempDir::new().expect("a dir");
+        let b_dir = TempDir::new().expect("b dir");
+        run_ok(a_dir.path(), &["init"]);
+        run_ok(b_dir.path(), &["init"]);
+        let a = load_id(a_dir.path());
+        let b = load_id(b_dir.path());
+        let mut initial_roots: Vec<GenesisRoot> = [&a, &b]
+            .into_iter()
+            .map(|id| GenesisRoot {
+                device_id: id.device_id(),
+                signing_pub_hash: b64url_encode(&id.signing_key().signing_pub_hash()),
+                votes: 1,
+            })
+            .collect();
+        initial_roots.sort_by(|x, y| x.device_id.cmp(&y.device_id));
+        let anchor = GenesisAnchor {
+            v: GROUP_V2_VERSION,
+            salt: b64url_encode(&random_bytes::<16>().expect("salt")),
+            threshold: 2,
+            initial_roots,
+            recovery_commitment: None,
+        };
+        let gh = derive_genesis_hash(&anchor).expect("genesis hash");
+        let gid = group_id_from_genesis_hash(&gh);
+        let mut roots: Vec<GroupRootV2> = [&a, &b]
+            .into_iter()
+            .map(|id| GroupRootV2 {
+                device_id: id.device_id(),
+                votes: 1,
+            })
+            .collect();
+        roots.sort_by(|x, y| x.device_id.cmp(&y.device_id));
+        let mut members = vec![
+            member_of(&a, "a", GroupMemberMode::Root, &gid, Vec::new()),
+            member_of(&b, "b", GroupMemberMode::Root, &gid, Vec::new()),
+        ];
+        members.sort_by(|x, y| x.device_id.cmp(&y.device_id));
+        let now = now_unix();
+        let opening = GroupManifestV2Unsigned {
+            v: GROUP_V2_VERSION,
+            group_id: gid.clone(),
+            genesis_hash: b64url_encode(&gh),
+            name: "pair".to_owned(),
+            seq: 1,
+            root_epoch: 1,
+            rv_seq: 0,
+            min_wire_version: 1,
+            ts: rfc3339(now),
+            expires_at: rfc3339(now + 3600),
+            sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+            threshold: 2,
+            roots,
+            genesis: Some(anchor),
+            prev_epoch_hash: None,
+            root_signing_pubs: Some(
+                [&a, &b]
+                    .into_iter()
+                    .map(|id| (id.device_id(), id.signing_key().public_key().to_b64url()))
+                    .collect(),
+            ),
+            recovery_commitment: None,
+            recovery: None,
+            rendezvous_key_hash: None,
+            edge_bootstrap_hash: None,
+            members,
+            revoked_members: Vec::new(),
+        };
+        let group = Self {
+            work,
+            a: a_dir,
+            b: b_dir,
+            gid,
+            opening,
+        };
+        for dir in [group.a.path(), group.b.path()] {
+            run_ok(
+                dir,
+                &[
+                    "group",
+                    "v2",
+                    "pin-genesis",
+                    "--genesis-hash",
+                    &b64url_encode(&gh),
+                ],
+            );
+        }
+        write_json(Path::new(&group.path("m1.json")), &group.opening);
+        group.sign(group.a.path(), "m1.json", "a1.sig");
+        group.sign(group.b.path(), "m1.json", "b1.sig");
+        group.finish("m1.json", ["a1.sig", "b1.sig"], "m1.signed");
+        group
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.work
+            .path()
+            .join(name)
+            .to_str()
+            .expect("path")
+            .to_owned()
+    }
+
+    fn sign(&self, dir: &Path, proposal: &str, share: &str) {
+        run_ok_with_stderr(
+            dir,
+            &[
+                "group",
+                "v2",
+                "prepare-sign",
+                "--proposal-file",
+                &self.path(proposal),
+                "--out",
+                &self.path(share),
+            ],
+        );
+    }
+
+    /// Assembles the manifest and ingests it on both roots.
+    fn finish(&self, proposal: &str, shares: [&str; 2], manifest: &str) {
+        run_ok(
+            self.a.path(),
+            &[
+                "group",
+                "v2",
+                "assemble-manifest",
+                "--proposal-file",
+                &self.path(proposal),
+                "--share-file",
+                &self.path(shares[0]),
+                "--share-file",
+                &self.path(shares[1]),
+                "--out",
+                &self.path(manifest),
+            ],
+        );
+        for dir in [self.a.path(), self.b.path()] {
+            run_ok(
+                dir,
+                &[
+                    "group",
+                    "v2",
+                    "ingest-manifest",
+                    "--file",
+                    &self.path(manifest),
+                ],
+            );
+        }
+    }
+
+    /// The same roots at the next epoch, adding a recovery commitment.
+    fn rotation(&self) -> GroupManifestV2Unsigned {
+        let mut body = self.opening.clone();
+        body.seq = 2;
+        body.root_epoch = 2;
+        body.genesis = None;
+        body.root_signing_pubs = None;
+        body.prev_epoch_hash = Some(b64url_encode(&epoch_hash_from_signed_bytes(
+            &manifest_v2_signed_bytes(&self.opening).expect("opening bytes"),
+        )));
+        body.recovery_commitment = Some(b64url_encode(&[7u8; 32]));
+        body
+    }
+}
+
+#[test]
+fn group_v2_lost_rotation_file_can_be_recovered_and_finished() {
+    let group = TwoRoots::new();
+    let (a, gid) = (group.a.path(), group.gid.as_str());
+    let pending = ["group", "v2", "pending-proposal", gid];
+    assert!(!run(a, &pending).status.success());
+
+    let rotation = group.rotation();
+    write_json(Path::new(&group.path("rotate.json")), &rotation);
+    group.sign(a, "rotate.json", "a2.sig");
+    std::fs::remove_file(group.path("rotate.json")).expect("lose proposal");
+
+    let recovered = run_ok(
+        a,
+        &[
+            "group",
+            "v2",
+            "pending-proposal",
+            gid,
+            "--out",
+            &group.path("recovered.json"),
+        ],
+    );
+    assert_eq!(recovered, serde_json::json!(rotation));
+    group.sign(group.b.path(), "recovered.json", "b2.sig");
+    group.finish("recovered.json", ["a2.sig", "b2.sig"], "m2.signed");
+
+    let shown = run_ok(a, &["group", "v2", "show", gid]);
+    assert_eq!(shown["manifest"]["root_epoch"], 2);
+    assert!(
+        !run(a, &pending).status.success(),
+        "committed rotation must clear"
+    );
+}

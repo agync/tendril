@@ -4492,3 +4492,66 @@ fn signing_refuses_a_genesis_that_starts_near_the_counter_limit() {
         Err(CoreError::InvalidGroupManifest(_))
     ));
 }
+
+#[test]
+fn pending_epoch_body_is_stored_until_a_quorum_commits() {
+    let devs = sorted_devs(vec![Dev::new(141), Dev::new(142)]);
+    let (a, b) = (&devs[0], &devs[1]);
+    let roots = [(a, 1), (b, 1)];
+    let (u1, gh) = genesis_unsigned_v2(&roots, &[], 2, 141, None, 2, 1, NOW, NOW + 30 * DAY);
+    let m1 = sign_manifest(u1, &[a, b]);
+    let gid = m1.group_id.clone();
+    let mut book = book_with_manifest(&m1, a, gh);
+    let rotation = transition_unsigned(
+        &m1,
+        &gh,
+        2,
+        1,
+        &roots,
+        2,
+        Vec::new(),
+        Vec::new(),
+        Some([7u8; 32]),
+        NOW + 10,
+        NOW + 30 * DAY,
+    );
+    assert_eq!(book.pending_proposal_v2(&gid), None);
+    book.prepare_manifest_share(&rotation, &a.id(), &[], NOW + 10)
+        .unwrap();
+    assert_eq!(book.pending_proposal_v2(&gid), Some(&rotation));
+
+    let saved = serde_json::to_value(&book).unwrap();
+    let reloaded: GroupBook = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(reloaded.pending_proposal_v2(&gid), Some(&rotation));
+
+    // State saved without the body keeps the lock, and signing the same body again restores it.
+    let mut older = saved;
+    for guard in older["signing_guards_v2"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+    {
+        guard
+            .as_object_mut()
+            .unwrap()
+            .remove("pending_body")
+            .unwrap();
+    }
+    let mut older: GroupBook = serde_json::from_value(older).unwrap();
+    assert_eq!(older.pending_proposal_v2(&gid), None);
+    older
+        .prepare_manifest_share(&rotation, &a.id(), &[], NOW + 11)
+        .unwrap();
+    assert_eq!(older.pending_proposal_v2(&gid), Some(&rotation));
+
+    book.ingest_group_manifest_v2(
+        &sign_manifest(rotation, &[a, b]),
+        &a.id(),
+        a.pub_bytes(),
+        NOW + 12,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(book.pending_proposal_v2(&gid), None);
+}

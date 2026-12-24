@@ -161,3 +161,20 @@ Command-line use is covered in [CLI demo](../usage/cli-demo.md) and host-languag
 ## Multi-root quorum groups (groups v2)
 
 For weighted multi-root quorum governance (`v: 2`), epoch-chained root rotation, break-glass recovery, topological member modes (`root`, `mesh`, `spoke`, `observer`, `operator`), quorum-signed edge credentials (`QuorumGrant` and `QuorumRevocationList`), and chunked `0x0E`/`0x0F` framing, see [ADR 0007](../adr/0007-groups-v2-quorum.md) and `spec/groups-v2.md`. Groups v1 (`v: 1`) remains frozen and compatible.
+
+### Unfinished root changes
+
+A root signs one body per `seq`. After it signs an epoch change (a change to the roots, the threshold or the recovery commitment) it signs no other body until a quorum commits a manifest.
+
+| While the change is open | The root that signed it |
+|---|---|
+| Blocked | Signing any other body for the new epoch, and any manifest for the current epoch: no renewal, no member change. |
+| Still works | Existing sessions and the current manifest until it expires, revocation lists and grants, signing the same body again. |
+
+To finish it, collect the remaining signatures for the same body and assemble it before the body's `expires_at`. If the proposal file is lost, print it again on the root that signed it:
+
+```bash
+tendril --state-dir ./root-state group v2 pending-proposal <group_id> --out proposal.json
+```
+
+Nothing releases the lock early. If the body expires first, the other ways out are a current-epoch manifest signed by enough roots that are not locked, or a `RecoveryAnchor`. A group with two or three roots has at most one root to spare, so give it a `RecoveryAnchor` when you create it: derive the commitment with `tendril group v2 derive-recovery`, put it in the `GenesisAnchor` `recovery_commitment`, and keep the recovery keys offline.

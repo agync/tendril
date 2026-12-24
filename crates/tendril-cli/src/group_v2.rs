@@ -115,6 +115,12 @@ pub enum GroupV2Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Print the epoch-change proposal this root signed that no quorum has committed yet.
+    PendingProposal {
+        group_id: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Sign a break-glass recovery share for a manifest proposal with the local signing key.
     SignRecovery {
         #[arg(long)]
@@ -549,6 +555,9 @@ pub async fn run(store: Arc<StateStore>, cmd: GroupV2Command) -> Result<(), Box<
             &pre_signed_share_files,
             out.as_deref(),
         ),
+        GroupV2Command::PendingProposal { group_id, out } => {
+            pending_proposal(&store, &group_id, out.as_deref())
+        }
         GroupV2Command::SignRecovery { proposal_file, out } => {
             sign_recovery(&store, &proposal_file, out.as_deref())
         }
@@ -855,6 +864,20 @@ fn prepare_sign(
         None,
     );
     print_json_line(&share);
+    Ok(())
+}
+
+fn pending_proposal(
+    store: &StateStore,
+    group_id: &str,
+    out: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
+    let book = store.load_group_book()?;
+    let proposal = book
+        .pending_proposal_v2(group_id)
+        .ok_or_else(|| format!("no pending proposal is stored for group {group_id}"))?;
+    write_bytes_if_requested(out, &serde_json::to_vec(proposal)?)?;
+    print_json_line(proposal);
     Ok(())
 }
 
