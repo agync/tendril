@@ -9,9 +9,15 @@ import { redactHint } from "./redact.js";
 
 export const MAX_RELAY_FRAME_LEN = 65521;
 export const MAX_QUEUED_BYTES = 16 * MAX_RELAY_FRAME_LEN;
-export const MAX_QUEUED_FRAMES = 256;
+// An unread frame is charged at least this much, about what a tiny one costs on the heap.
+const MIN_QUEUED_FRAME_COST = 256;
+export const MAX_QUEUED_FRAMES = Math.floor(MAX_QUEUED_BYTES / MIN_QUEUED_FRAME_COST);
 
 const relayTextEncoder = new TextEncoder();
+
+function queuedCost(frame) {
+  return Math.max(frame.byteLength, MIN_QUEUED_FRAME_COST);
+}
 
 function stripHostBrackets(host) {
   return host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
@@ -333,7 +339,7 @@ export class RelayStream {
   _shiftFrame() {
     const frame = this.#queue.shift();
     if (frame) {
-      this.#queuedBytes = Math.max(0, this.#queuedBytes - frame.byteLength);
+      this.#queuedBytes = Math.max(0, this.#queuedBytes - queuedCost(frame));
     }
     return frame;
   }
@@ -362,7 +368,7 @@ export class RelayStream {
     }
     if (
       this.#queue.length >= this.#maxQueuedFrames ||
-      this.#queuedBytes + bytes.byteLength > this.#maxQueuedBytes
+      this.#queuedBytes + queuedCost(bytes) > this.#maxQueuedBytes
     ) {
       this.#queue = [];
       this.#queuedBytes = 0;
@@ -377,7 +383,7 @@ export class RelayStream {
       return;
     }
     this.#queue.push(bytes);
-    this.#queuedBytes += bytes.byteLength;
+    this.#queuedBytes += queuedCost(bytes);
     this._wakeNext();
   }
 

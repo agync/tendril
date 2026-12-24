@@ -1,9 +1,15 @@
 export const MAX_WEBRTC_FRAME_LEN = 65521;
-export const MAX_WEBRTC_QUEUED_BYTES = 4 * MAX_WEBRTC_FRAME_LEN;
+export const MAX_WEBRTC_QUEUED_BYTES = 16 * MAX_WEBRTC_FRAME_LEN;
+// An unread message is charged at least this much, about what a tiny one costs on the heap.
+const MIN_QUEUED_MESSAGE_COST = 256;
 const WEBRTC_CHUNK_SIZE = 16384;
 const WEBRTC_HIGH_WATER = 65536;
 const WEBRTC_LOW_WATER = 16384;
 const ICE_GATHER_WAIT_MS = 2500;
+
+function queuedCost(chunk) {
+  return Math.max(chunk.byteLength, MIN_QUEUED_MESSAGE_COST);
+}
 
 function makeAbortError(signal) {
   if (signal?.reason instanceof Error) {
@@ -136,7 +142,7 @@ export class WebRtcStream {
       } catch {}
       return;
     }
-    if (this.#queuedBytes + bytes.byteLength > MAX_WEBRTC_QUEUED_BYTES) {
+    if (this.#queuedBytes + queuedCost(bytes) > MAX_WEBRTC_QUEUED_BYTES) {
       this._fail(new Error(`webrtc receive buffer exceeded ${MAX_WEBRTC_QUEUED_BYTES} bytes`));
       try {
         this.#dc.close();
@@ -145,13 +151,13 @@ export class WebRtcStream {
     }
     const copy = new Uint8Array(bytes);
     this.#queue.push(copy);
-    this.#queuedBytes += copy.byteLength;
+    this.#queuedBytes += queuedCost(copy);
     this._wakeNext();
   }
 
   _shiftChunk() {
     const chunk = this.#queue.shift();
-    this.#queuedBytes -= chunk.byteLength;
+    this.#queuedBytes -= queuedCost(chunk);
     return chunk;
   }
 

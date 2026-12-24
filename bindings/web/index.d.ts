@@ -386,6 +386,7 @@ export function dialWtStream(
 ): Promise<WtStream>;
 
 export class RelayStream implements TendrilStream {
+  /** Each queued frame counts as at least 256 bytes against `maxQueuedBytes`. */
   constructor(ws: WebSocket, maxQueuedBytes?: number, maxQueuedFrames?: number);
   readonly fastOpenSent: boolean;
   maxFrame(): number;

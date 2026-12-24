@@ -235,8 +235,7 @@ function spawnPeer() {
 }
 
 test("WebRtcStream validates, chunks, applies backpressure, bounds queues, and closes cleanly", async () => {
-  assert.equal(MAX_WEBRTC_QUEUED_BYTES, 4 * MAX_WEBRTC_FRAME_LEN);
-  assert.equal(MAX_WEBRTC_QUEUED_BYTES, 262084);
+  assert.equal(MAX_WEBRTC_QUEUED_BYTES, 16 * MAX_WEBRTC_FRAME_LEN);
   const pc = new MockPeerConnection({ iceServers: [] });
   const dc = pc.createDataChannel("tendril/v1", { ordered: true });
   dc.readyState = "open";
@@ -292,6 +291,37 @@ test("WebRtcStream validates, chunks, applies backpressure, bounds queues, and c
   assert.equal(pc.closed, true);
 });
 
+test("WebRtcStream bounds unread data by bytes, counting tiny messages at a floor", async () => {
+  const open = () => {
+    const pc = new MockPeerConnection({ iceServers: [] });
+    const dc = pc.createDataChannel("tendril/v1", { ordered: true });
+    dc.readyState = "open";
+    return { dc, stream: new WebRtcStream(pc, dc) };
+  };
+  const push = (dc, len) => dc.dispatchEvent("message", { data: new ArrayBuffer(len) });
+
+  const bulk = open();
+  for (let i = 0; i < 60; i += 1) push(bulk.dc, 16384);
+  assert.equal(bulk.dc.closed, false);
+  for (let i = 0; i < 60; i += 1) assert.equal((await bulk.stream.recv(10)).status, "data");
+  await bulk.stream.close();
+
+  const tiny = open();
+  for (let round = 0; round < 2; round += 1) {
+    for (let i = 0; i < 3000; i += 1) push(tiny.dc, 1);
+    for (let i = 0; i < 3000; i += 1) assert.equal((await tiny.stream.recv(10)).status, "data");
+  }
+  let sent = 0;
+  while (!tiny.dc.closed && sent < 100000) {
+    push(tiny.dc, 1);
+    sent += 1;
+  }
+  assert.equal(sent, 4096);
+  for (let i = 0; i < 4095; i += 1) await tiny.stream.recv(10);
+  await assert.rejects(() => tiny.stream.recv(10), /receive buffer exceeded/);
+  await tiny.stream.close();
+});
+
 test("WebRtcStream fails closed on queue overflow, oversized message, and non-binary frames", async () => {
   for (const kind of ["overflow", "oversized", "nonbinary"]) {
     const pc = new MockPeerConnection({ iceServers: [] });
@@ -300,11 +330,11 @@ test("WebRtcStream fails closed on queue overflow, oversized message, and non-bi
     const stream = new WebRtcStream(pc, dc);
 
     if (kind === "overflow") {
-      for (let i = 0; i < 4; i += 1) {
+      for (let i = 0; i < 16; i += 1) {
         dc.dispatchEvent("message", { data: new Uint8Array(MAX_WEBRTC_FRAME_LEN).buffer });
       }
       dc.dispatchEvent("message", { data: new Uint8Array([1]).buffer });
-      for (let i = 0; i < 4; i += 1) {
+      for (let i = 0; i < 16; i += 1) {
         const res = await stream.recv(50);
         assert.equal(res.status, "data");
       }

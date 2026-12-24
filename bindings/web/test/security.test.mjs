@@ -40,6 +40,7 @@ import {
   validateWtUrl,
 } from "../src/index.js";
 import { redactHint } from "../src/redact.js";
+import { buildUri, liveHost } from "./live_peer.mjs";
 import "./webrtc.test.mjs";
 import "./meeting.test.mjs";
 
@@ -225,6 +226,64 @@ test("SEC-14 validateRelayWsUrl enforces wss, SSRF, userinfo, fragment, and cont
   }
 });
 
+test("RelayStream keeps a burst of small frames the page has not read yet", async () => {
+  const closeCalls = [];
+  const fakeWs = {
+    readyState: 1,
+    close(code) {
+      closeCalls.push(code);
+    },
+  };
+  const stream = new RelayStream(fakeWs);
+  // Twice over the byte cap in total, so reading must give the room back.
+  for (let round = 0; round < 2; round += 1) {
+    for (let i = 0; i < 3000; i += 1) stream._pushFrame(new Uint8Array([i & 0xff]));
+    for (let i = 0; i < 3000; i += 1) {
+      assert.equal((await stream.recv(10)).bytes[0], i & 0xff);
+    }
+  }
+  for (let i = 0; i < 16; i += 1) stream._pushFrame(new Uint8Array(MAX_RELAY_FRAME_LEN));
+  assert.deepEqual(closeCalls, []);
+  stream._pushFrame(new Uint8Array(1));
+  assert.deepEqual(closeCalls, [1008]);
+});
+
+test("live: a session survives 300 small messages sent while the app is busy", async () => {
+  await ensureWasm();
+  const host = await liveHost("burst-host");
+  const { relay, peer, fields } = host;
+  const client = await TendrilWebClient.create({ hostId: "burst-client" });
+  try {
+    const pairing = peer.call({ op: "pair" });
+    await client.pair({ pairingUri: buildUri({ ...fields, ep: [relay.wsUrl] }), timeoutMs: 8000 });
+    const paired = await pairing;
+    await peer.call({ op: "confirm", peer_id: paired.device_id, sas: paired.sas });
+    const { grant } = await peer.call({ op: "mint", peer_id: paired.device_id, caps: ["fs.read"] });
+    const accept = peer.call({ op: "connect" });
+    const session = await client.connect({
+      targetHostId: "burst-host",
+      relayUrl: relay.wsUrl,
+      targetPub: fields.rp,
+      grantJson: JSON.stringify(grant),
+      timeoutMs: 8000,
+    });
+    await accept;
+    for (let i = 0; i < 300; i += 1) await peer.call({ op: "send", data_utf8: "m" });
+    // The app does not poll while the frames arrive.
+    await new Promise((r) => setTimeout(r, 500));
+    let received = 0;
+    while (received < 300) {
+      const ev = await session.pollEvent(3000);
+      assert.equal(ev.status, "event");
+      if (ev.event === "data") received += 1;
+    }
+    await session.close(1000, "done");
+  } finally {
+    client.free();
+    host.close();
+  }
+});
+
 test("raw endpoint and relay URL errors never echo pairing codes or tokens", async () => {
   await ensureWasm();
   const leaks = ["tnd-", "AAAA-BBBB", "abcd-efgh", "code=", "s3cretTok"];
@@ -301,13 +360,12 @@ test("SEC-21 RelayStream enforces byte/frame caps, drops post-close frames, and 
   };
 
   assert.equal(MAX_QUEUED_BYTES, 16 * MAX_RELAY_FRAME_LEN);
-  assert.equal(MAX_QUEUED_FRAMES, 256);
 
-  const bounded = new RelayStream(fakeWs, 100);
-  bounded._pushFrame(new Uint8Array(60));
-  bounded._pushFrame(new Uint8Array(50));
+  const bounded = new RelayStream(fakeWs, 1000);
+  bounded._pushFrame(new Uint8Array(600));
+  bounded._pushFrame(new Uint8Array(500));
   assert.deepEqual(closeCalls, [{ code: 1008, reason: "receive queue overflow" }]);
-  await assert.rejects(() => bounded.recv(10), /receive queue exceeded 100 bytes/);
+  await assert.rejects(() => bounded.recv(10), /receive queue exceeded 1000 bytes/);
 
   closeCalls.length = 0;
   const frameCapped = new RelayStream(fakeWs);
