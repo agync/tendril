@@ -1074,20 +1074,20 @@ app.
 ## Swift
 
 Add `.package(url: "https://github.com/agync/tendril", from: "0.5.0")` to your app. From the <!-- x-release-please-version -->
-checkout, on macOS, `examples/swift` builds against the local library:
+checkout, on macOS, `examples/swift/quickstart` builds against the local library:
 
 ```bash
 cargo build -p tendril-ffi --lib
-cd examples/swift
-swift run -Xlinker -L../../target/debug Host
+cd examples/swift/quickstart
+swift run -Xlinker -L../../../target/debug Host
 
-# second terminal, in examples/swift
-swift run -Xlinker -L../../target/debug Client 'tendril://pair?...'
+# second terminal, in examples/swift/quickstart
+swift run -Xlinker -L../../../target/debug Client 'tendril://pair?...'
 ```
 
 `Sources/Quickstart/Events.swift`:
 
-<!-- include: examples/swift/Sources/Quickstart/Events.swift -->
+<!-- include: examples/swift/quickstart/Sources/Quickstart/Events.swift -->
 ```swift
 import Foundation
 import Tendril
@@ -1127,7 +1127,7 @@ public func nextData(_ session: TendrilSession) throws -> Data? {
 
 `Sources/Host/main.swift`:
 
-<!-- include: examples/swift/Sources/Host/main.swift -->
+<!-- include: examples/swift/quickstart/Sources/Host/main.swift -->
 ```swift
 // Host half: show a pairing URI, confirm the client, grant, then talk.
 import Foundation
@@ -1176,7 +1176,7 @@ _ = try nextData(session)
 
 `Sources/Client/main.swift`:
 
-<!-- include: examples/swift/Sources/Client/main.swift -->
+<!-- include: examples/swift/quickstart/Sources/Client/main.swift -->
 ```swift
 // Client half: `Client URI`, or `Client ADDRESS CODE` for a typed code.
 import Foundation

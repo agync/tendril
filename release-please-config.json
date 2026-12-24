@@ -91,7 +91,7 @@
         },
         {
           "type": "generic",
-          "path": "examples/swift/Package.swift"
+          "path": "examples/swift/quickstart/Package.swift"
         },
         {
           "type": "generic",

@@ -209,9 +209,9 @@ endif
 
 examples/swift: ## Run the Swift quick start, host against client (macOS)
 	cargo build -p tendril-ffi --lib
-	swift build --package-path examples/swift -Xlinker "-L$(CURDIR)/target/debug"
-	$(PAIR) uri examples/swift/.build/debug/Host -- examples/swift/.build/debug/Client
-	$(PAIR) code examples/swift/.build/debug/Host -- examples/swift/.build/debug/Client
+	swift build --package-path examples/swift/quickstart -Xlinker "-L$(CURDIR)/target/debug"
+	$(PAIR) uri examples/swift/quickstart/.build/debug/Host -- examples/swift/quickstart/.build/debug/Client
+	$(PAIR) code examples/swift/quickstart/.build/debug/Host -- examples/swift/quickstart/.build/debug/Client
 
 examples/android: bindings/android ## Build the example Android app (debug APK)
 	ANDROID_HOME="$${ANDROID_HOME:-$(HOME)/Android/Sdk}" \
