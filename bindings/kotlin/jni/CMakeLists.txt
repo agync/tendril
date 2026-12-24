@@ -3,9 +3,17 @@ project(tendril_jni C)
 
 set(TENDRIL_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../..")
 
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+  set(TENDRIL_RUST_TARGET aarch64-linux-android)
+elseif(ANDROID_ABI STREQUAL "x86_64")
+  set(TENDRIL_RUST_TARGET x86_64-linux-android)
+else()
+  message(FATAL_ERROR "tendril: no Rust target for ABI ${ANDROID_ABI}")
+endif()
+
 add_library(tendril_ffi SHARED IMPORTED)
 set_target_properties(tendril_ffi PROPERTIES
-  IMPORTED_LOCATION "${TENDRIL_ROOT}/target/${ANDROID_ABI_RUST_TARGET}/release/libtendril_ffi.so"
+  IMPORTED_LOCATION "${TENDRIL_ROOT}/target/${TENDRIL_RUST_TARGET}/release/libtendril_ffi.so"
 )
 
 add_library(tendril_jni SHARED tendril_jni.c)

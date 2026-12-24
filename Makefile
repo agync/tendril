@@ -8,6 +8,8 @@ KIND ?= Update
 FMT_HOOKS := trailing-whitespace end-of-file-fixer mixed-line-ending
 SHLIB_EXT := $(if $(filter Darwin,$(shell uname -s)),dylib,so)
 JNI_OS := $(if $(filter Darwin,$(shell uname -s)),darwin,linux)
+# One per ABI in bindings/kotlin/build.gradle.kts and jni/CMakeLists.txt.
+ANDROID_RUST_TARGETS := aarch64-linux-android x86_64-linux-android
 
 # Pass free-text messages via the environment so quotes and backticks survive shell expansion.
 override MSG := $(value MSG)
@@ -139,15 +141,17 @@ bindings/jni: bindings/jni-lib ## Build tendril_jni shared library and run host 
 	  -Djava.library.path="$$(pwd)/bindings/kotlin/build-jni" \
 	  -cp bindings/kotlin/build-jni/classes dev.tendril.TendrilJniConformanceTest
 
-bindings/android: ## Cross-compile tendril-ffi for aarch64-linux-android using local Android NDK
+bindings/android: ## Cross-compile tendril-ffi for the Android AAR ABIs using local Android NDK
 	@NDK_ROOT="$${ANDROID_NDK_HOME:-$$(ls -d "$(HOME)"/Android/Sdk/ndk/* 2>/dev/null | sort -V | tail -n 1)}"; \
 	NDK_BIN="$$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"; \
-	CLANG="$$(ls "$$NDK_BIN"/aarch64-linux-android*-clang 2>/dev/null | sort -V | awk -F'aarch64-linux-android|-clang' '$$2 >= 26 {print $$0; exit}')"; \
-	test -x "$$CLANG" || { printf 'bindings/android: no Android NDK aarch64 clang >= API 26 found under %s\n' "$$NDK_ROOT" >&2; exit 1; }; \
-	CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$$CLANG" \
-	CC_aarch64_linux_android="$$CLANG" \
-	AR_aarch64_linux_android="$$NDK_BIN/llvm-ar" \
-	cargo build --release --target aarch64-linux-android -p tendril-ffi --lib
+	for target in $(ANDROID_RUST_TARGETS); do \
+	  CLANG="$$(ls "$$NDK_BIN/$$target"*-clang 2>/dev/null | sort -V | awk -F"$$target|-clang" '$$2 >= 26 {print $$0; exit}')"; \
+	  test -x "$$CLANG" || { printf 'bindings/android: no Android NDK %s clang >= API 26 found under %s\n' "$$target" "$$NDK_ROOT" >&2; exit 1; }; \
+	  var="$$(printf '%s' "$$target" | tr '-' '_')"; \
+	  upper="$$(printf '%s' "$$var" | tr '[:lower:]' '[:upper:]')"; \
+	  env "CARGO_TARGET_$${upper}_LINKER=$$CLANG" "CC_$$var=$$CLANG" "AR_$$var=$$NDK_BIN/llvm-ar" \
+	    cargo build --release --target "$$target" -p tendril-ffi --lib || exit 1; \
+	done
 
 bindings/check: bindings/go bindings/python bindings/node bindings/web bindings/jni ## Verify Go, Python, Node, Web WASM, and Kotlin JNI bindings
 

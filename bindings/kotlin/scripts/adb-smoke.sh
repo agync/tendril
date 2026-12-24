@@ -15,7 +15,7 @@ for arg in "$@"; do
 Usage: adb-smoke.sh [--check-only]
 
 Runs Tendril Android instrumentation smoke tests (TendrilAndroidSmokeTest)
-against an attached arm64-v8a Android device or emulator via Gradle.
+against an attached arm64-v8a or x86_64 Android device or emulator via Gradle.
 
 Environment overrides:
   ANDROID_HOME    Path to Android SDK (used to locate platform-tools/adb)
@@ -63,7 +63,7 @@ done <<< "$DEVICES_OUT"
 
 if [ "${#READY_SERIALS[@]}" -eq 0 ]; then
   printf '\nNo authorized Android device or emulator attached.\n'
-  printf 'Connect a USB-debugging-enabled arm64-v8a phone or start an emulator, then re-run:\n'
+  printf 'Connect a USB-debugging-enabled phone or start an emulator, then re-run:\n'
   printf '  %s\n' "$0"
   if [ "$CHECK_ONLY" -eq 1 ]; then
     exit 0
@@ -86,8 +86,8 @@ fi
 ABI="$("$ADB_BIN" -s "$TARGET_SERIAL" shell getprop ro.product.cpu.abi | tr -d '\r\n')"
 printf 'Target device: %s (abi=%s)\n' "$TARGET_SERIAL" "$ABI"
 
-if [ "$ABI" != "arm64-v8a" ]; then
-  printf 'Warning: tendril-kotlin AAR packages arm64-v8a only (device abi=%s).\n' "$ABI" >&2
+if [ "$ABI" != "arm64-v8a" ] && [ "$ABI" != "x86_64" ]; then
+  printf 'Warning: tendril-kotlin AAR packages arm64-v8a and x86_64 only (device abi=%s).\n' "$ABI" >&2
 fi
 
 if [ "$CHECK_ONLY" -eq 1 ]; then

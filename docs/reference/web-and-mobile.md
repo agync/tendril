@@ -76,7 +76,7 @@ Browser and mobile targets run the same Rust protocol core as desktop targets. B
 
 ### Add the library to an app
 
-The AAR `dev.agync:tendril-android` carries `libtendril_ffi.so` and `libtendril_jni.so` for `arm64-v8a`. `minSdk` is 26. Its manifest declares only the `INTERNET` permission: it adds no `<application>` attribute and no component, so it merges with any app manifest. `bindings/kotlin/consumer-check` builds a template-style app against the library and fails if that stops being true.
+The AAR `dev.agync:tendril-android` carries `libtendril_ffi.so` and `libtendril_jni.so` for `arm64-v8a` and `x86_64`, so it runs on phones and on x86_64 emulators and ChromeOS. `minSdk` is 26. Its manifest declares only the `INTERNET` permission: it adds no `<application>` attribute and no component, so it merges with any app manifest. `bindings/kotlin/consumer-check` builds a template-style app against the library and fails if that stops being true.
 
 ### Keep state out of backups
 
@@ -158,8 +158,9 @@ Android 15 limits `dataSync` foreground services to 6 hours in 24 and then calls
 | `bindings/web/pkg/tendril_wasm_bg.wasm` | `wasm32-unknown-unknown` (`release`, default sans-I/O, hybrid PQ) | 1,027,782 bytes (1003.7 KiB) | 363,831 bytes (355.3 KiB) gzipped | `wasm-bindgen --target web` + `gzip -c -9` |
 | `bindings/web/pkg-p2p/tendril_wasm_bg.wasm` | `wasm32-unknown-unknown` (`release`, `--features p2p-iroh`, hybrid PQ) | 4,279,199 bytes (4.08 MiB) | 1,565,110 bytes (1.49 MiB) gzipped | `wasm-bindgen --target web` (`p2p-iroh`) + `gzip -c -9` |
 | `target/aarch64-linux-android/release/libtendril_ffi.so` | `aarch64-linux-android` (`release`, API 26, `--no-default-features`, hybrid PQ) | 4,095,168 bytes (3.91 MiB) | 4,095,160 bytes (3.91 MiB) | `stat -c%s` before and after `llvm-strip` |
-| `target/aarch64-linux-android/release/libtendril_ffi.so` | `aarch64-linux-android` (`release`, API 26, default `p2p-iroh`, hybrid PQ) | 12,761,016 bytes (12.17 MiB) | 12,761,008 bytes (12.17 MiB) | `stat -c%s` before and after `llvm-strip` |
-| Android Gradle release AAR (`bindings/kotlin`) | `aarch64-linux-android` (`release`, hybrid PQ) | 5,800,485 bytes (5.53 MiB) | Packaged AAR | Gradle `assembleRelease` |
+| `target/aarch64-linux-android/release/libtendril_ffi.so` | `aarch64-linux-android` (`release`, API 26, default `p2p-iroh`, hybrid PQ) | 20,027,416 bytes (19.10 MiB) | 20,027,088 bytes (19.10 MiB) | `stat -c%s` before and after `llvm-strip` (NDK 28) |
+| `target/x86_64-linux-android/release/libtendril_ffi.so` | `x86_64-linux-android` (`release`, API 26, default `p2p-iroh`, hybrid PQ) | 23,380,464 bytes (22.30 MiB) | 23,380,136 bytes (22.30 MiB) | `stat -c%s` before and after `llvm-strip` (NDK 28) |
+| Android Gradle release AAR (`bindings/kotlin`) | `arm64-v8a` and `x86_64` (`release`, default `p2p-iroh`, hybrid PQ) | 18,851,065 bytes (17.98 MiB) | Packaged AAR (`arm64-v8a` alone: 9,128,121 bytes) | Gradle `assembleRelease` |
 | `target/release/libtendril_ffi.{dylib,a}` | `aarch64-apple-darwin` (`release`, `--no-default-features`, hybrid PQ) | 3,984,240 B `.dylib` / 56,631,288 B `.a` | 3,984,304 B (`strip -x`) / 12,489,976 B (`strip -S`) | macOS arm64 release build + `strip` |
 | `target/release/libtendril_ffi.{dylib,a}` | `aarch64-apple-darwin` (`release`, default `p2p-iroh`, hybrid PQ) | 11,255,888 B `.dylib` / 124,318,248 B `.a` | 11,255,976 B (`strip -x`) / 29,375,784 B (`strip -S`) | macOS arm64 release build + `strip` |
 | `target/aarch64-apple-ios/release/libtendril_ffi.a` | `aarch64-apple-ios` (`release`, `--no-default-features`, hybrid PQ) | 60,811,456 bytes (58.0 MiB) | 13,822,496 bytes (13.2 MiB) (`strip -S`) | macOS arm64 cross-compile with Xcode `iphoneos` SDK + `strip -S` |
@@ -221,7 +222,7 @@ make bindings/wasm-p2p  # Build opt-in p2p-iroh WASM and generate bindings/web/p
 make bindings/web       # Run headless Chrome vector + benchmark + live relay E2E suite
 TENDRIL_WEB_P2P_LIVE=1 node bindings/web/test/browser_e2e.mjs  # Also run live bare iroh:// Chrome E2E
 make bindings/jni       # Compile libtendril_jni.so and run JVM vector + interop tests
-make bindings/android   # Cross-compile release libtendril_ffi.so for aarch64-linux-android
+make bindings/android   # Cross-compile release libtendril_ffi.so for arm64-v8a and x86_64
 make bindings/check     # Run Go, Python, Node, Web WASM, and Kotlin JNI suites
 ```
 
