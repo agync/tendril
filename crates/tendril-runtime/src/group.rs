@@ -3420,7 +3420,9 @@ impl Inner {
                             None,
                             signing.ed25519_signing_key(),
                             auth,
-                            RelayListenerConfig::new().with_power_profile(power_profile),
+                            RelayListenerConfig::new()
+                                .with_power_profile(power_profile)
+                                .without_reconnect(),
                         )
                         .await
                         .map(|l| (Box::new(l) as Box<dyn PathListener>, Some(claim))),

@@ -209,7 +209,7 @@ pub struct MeetingHostOptions {
     pub config: MeetingHostConfig,
     /// Refuses a relay that admits `register` without a ticket.
     pub require_relay_admission: bool,
-    /// Timing of the registration sockets. Standby and `fast_open` are forced off and
+    /// Timing of the registration sockets. Standby, `fast_open` and `reconnect` are forced off and
     /// `require_register_auth` follows [`Self::require_relay_admission`], whatever is set here.
     /// A host registers on `ws://` only on loopback.
     pub listener: RelayListenerConfig,
@@ -230,7 +230,9 @@ impl MeetingHostOptions {
     }
 
     fn registration_config(&self) -> RelayListenerConfig {
+        // The meeting book counts a drop and decides whether to register again.
         self.listener
+            .without_reconnect()
             .without_standby()
             .with_fast_open(false)
             .with_require_register_auth(self.require_relay_admission)

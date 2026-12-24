@@ -29,6 +29,7 @@ use tokio_tungstenite::MaybeTlsStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
+use super::relay_v2::{BACKOFF_INITIAL, BACKOFF_MAX, STABLE_UPTIME_RESET, jittered_backoff};
 use super::{
     ActiveStandbyGuard, StandbyPoolHandle, StandbySlotOutcome, WsBinaryPathStream,
     await_standby_ready_with_deadline, coalesced_ping_delay, connect_ws_resolved,
@@ -62,6 +63,49 @@ pub(crate) const FINAL_BIND_ERRORS: [&str; 6] = [
     RELAY_REGISTER_UNEXPECTED,
 ];
 
+/// The `/v2/relay` counterparts of [`FINAL_BIND_ERRORS`].
+const FINAL_V2_BIND_ERRORS: [&str; 5] = [
+    "expected v2 relay challenge frame",
+    "v2 relay max_frame",
+    "invalid v2 relay control json",
+    "unexpected v2 relay control frame",
+    "unexpected v2 relay register response",
+];
+
+/// Precedes the code of an `error` frame a relay sends in place of its challenge.
+pub(super) const CHALLENGE_REFUSED: &str = ": relay sent error ";
+
+/// `true` when trying again cannot help: the relay refuses the credential, or it is not the
+/// relay the URL names. A network failure, or a refusal such as `rate_limited`, is not final.
+#[must_use]
+pub fn is_final_relay_error(err: &RuntimeError) -> bool {
+    match err {
+        RuntimeError::Core(_) => true,
+        RuntimeError::Protocol(message) => {
+            let code = message
+                .split_once(CHALLENGE_REFUSED)
+                .map(|(_, code)| code)
+                .or_else(|| message.strip_prefix(REGISTER_REJECTED_PREFIX))
+                .or_else(|| message.strip_prefix("v2 relay register rejected: "));
+            match code {
+                Some(code) => code == "unauthorized",
+                None => FINAL_BIND_ERRORS
+                    .iter()
+                    .chain(&FINAL_V2_BIND_ERRORS)
+                    .any(|text| message.starts_with(text)),
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Checks `relay_url` as a listener does, returning the form its endpoint is written with.
+pub fn check_relay_url(relay_url: &str) -> Result<String, RuntimeError> {
+    Ok(super::validate_ws_url(relay_url, false)?
+        .as_str()
+        .to_owned())
+}
+
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const CONTROL_PING_MIN_MS: u64 = 22_500;
 pub(crate) const CONTROL_PING_MAX_MS: u64 = 37_500;
@@ -79,6 +123,9 @@ pub struct RelayListenerConfig {
     pub fast_open: bool,
     /// Refuses a relay whose challenge does not require admission for `register`.
     pub require_register_auth: bool,
+    /// Registers again after the control connection is lost. Without it `accept` returns
+    /// [`RuntimeError::Closed`] instead, for a caller that supervises its own listeners.
+    pub reconnect: bool,
 }
 
 impl Default for RelayListenerConfig {
@@ -89,6 +136,7 @@ impl Default for RelayListenerConfig {
             standby: true,
             fast_open: true,
             require_register_auth: false,
+            reconnect: true,
         }
     }
 }
@@ -128,6 +176,13 @@ impl RelayListenerConfig {
         self
     }
 
+    /// Ends the listener when its control connection is lost, instead of registering again.
+    #[must_use]
+    pub const fn without_reconnect(mut self) -> Self {
+        self.reconnect = false;
+        self
+    }
+
     /// Sets whether a relay that needs no admission for `register` is refused before any frame
     /// is sent.
     #[must_use]
@@ -146,6 +201,7 @@ struct ControlTimings {
     standby: bool,
     fast_open: bool,
     require_register_auth: bool,
+    reconnect: bool,
 }
 
 impl Default for ControlTimings {
@@ -157,6 +213,7 @@ impl Default for ControlTimings {
             standby: true,
             fast_open: true,
             require_register_auth: false,
+            reconnect: true,
         }
     }
 }
@@ -359,17 +416,23 @@ async fn connect_and_verify_challenge(
     .await
     .map_err(|_| RuntimeError::Timeout("relay websocket connect timed out"))??;
 
-    let RelayServerMsg::Challenge {
-        nonce,
-        host,
-        max_frame,
-        auth_required,
-        fast_open,
-        standby,
-    } = recv_control_msg(&mut ws).await?
-    else {
-        return Err(RuntimeError::Protocol(RELAY_CHALLENGE_EXPECTED.to_owned()));
-    };
+    let (nonce, host, max_frame, auth_required, fast_open, standby) =
+        match recv_control_msg(&mut ws).await? {
+            RelayServerMsg::Challenge {
+                nonce,
+                host,
+                max_frame,
+                auth_required,
+                fast_open,
+                standby,
+            } => (nonce, host, max_frame, auth_required, fast_open, standby),
+            RelayServerMsg::Error { code } => {
+                return Err(RuntimeError::Protocol(format!(
+                    "{RELAY_CHALLENGE_EXPECTED}{CHALLENGE_REFUSED}{code}"
+                )));
+            }
+            _ => return Err(RuntimeError::Protocol(RELAY_CHALLENGE_EXPECTED.to_owned())),
+        };
     if max_frame < MAX_RELAY_FRAME_LEN {
         return Err(RuntimeError::Protocol(format!(
             "{RELAY_MAX_FRAME_LOW} {max_frame} below required {MAX_RELAY_FRAME_LEN}"
@@ -486,6 +549,10 @@ impl PathStream for RelayStream {
 }
 
 /// Listener holding an authenticated mailbox control WebSocket and accepting relayed streams.
+///
+/// A lost control connection is registered again with jittered backoff (see
+/// [`RelayListenerConfig::reconnect`]). `accept` returns [`RuntimeError::Closed`] once a newer
+/// listener takes the mailbox over, or the relay refuses the credential.
 pub struct RelayListener {
     accepted_rx: mpsc::Receiver<RelayStream>,
     endpoint: String,
@@ -556,6 +623,7 @@ impl RelayListener {
                 standby: config.standby,
                 fast_open: config.fast_open,
                 require_register_auth: config.require_register_auth,
+                reconnect: config.reconnect,
             },
         )
         .await
@@ -569,185 +637,40 @@ impl RelayListener {
         auth: RelayClientAuth,
         timings: ControlTimings,
     ) -> Result<Self, RuntimeError> {
-        let parsed = super::validate_ws_url(&relay_url.into(), false)?;
-        let relay_url = parsed.as_str().to_owned();
-        let (
-            mut control_ws,
-            challenge_host,
-            nonce,
-            auth_required,
-            server_fast_open,
-            server_standby,
-        ) = connect_and_verify_challenge(&relay_url, expected_host.as_deref(), ws_control_config())
-            .await?;
-        if timings.require_register_auth
-            && !auth_required
-                .as_deref()
-                .is_some_and(|reqs| reqs.iter().any(|r| r == "register"))
-        {
-            let _ = timeout(write_timeout, control_ws.close(None)).await;
-            return Err(RuntimeError::Core(CoreError::Meeting(
-                MeetingFailure::AdmissionRequired,
-            )));
-        }
-        let (pub_b64, sig_b64) = sign_relay_register(&signing_key, &challenge_host, &nonce);
-        let pub_bytes = signing_key.verifying_key().to_bytes();
-        let reg_auth = build_relay_auth_proof(
-            &auth,
-            auth_required.as_deref(),
-            "register",
-            &challenge_host,
-            &nonce,
-            &pub_bytes,
-        )?;
-        let register_authenticated = reg_auth.is_some();
-        send_control_msg(
-            &mut control_ws,
-            &RelayClientMsg::Register {
-                pub_key: pub_b64.clone(),
-                sig: sig_b64,
-                auth: reg_auth,
-                fast_open: (server_fast_open && timings.fast_open).then_some(true),
-            },
-            write_timeout,
-        )
-        .await?;
-
-        match recv_control_msg(&mut control_ws).await? {
-            RelayServerMsg::Registered { pub_key } if pub_key == pub_b64 => {}
-            RelayServerMsg::Error { code } => {
-                return Err(RuntimeError::Protocol(format!(
-                    "{REGISTER_REJECTED_PREFIX}{code}"
-                )));
-            }
-            other => {
-                return Err(RuntimeError::Protocol(format!(
-                    "{RELAY_REGISTER_UNEXPECTED}: {other:?}"
-                )));
-            }
-        }
-
+        let relay_url = check_relay_url(&relay_url.into())?;
+        let pub_b64 = b64url_encode(&signing_key.verifying_key().to_bytes());
         let endpoint = format!("{relay_url}#{pub_b64}");
-        let mailbox_pub_b64 = pub_b64.clone();
+        let mailbox = Arc::new(Mailbox {
+            relay_url,
+            expected_host,
+            signing_key: Arc::new(signing_key),
+            pub_b64: pub_b64.clone(),
+            auth: Arc::new(auth),
+            write_timeout,
+            timings,
+        });
+        let registration = mailbox.register().await?;
+        let register_authenticated = registration.authenticated;
+        let server_standby = registration.server_standby;
+
         let (accepted_tx, accepted_rx) = mpsc::channel(32);
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let shutdown_tx = Arc::new(shutdown_tx);
         let replaced = Arc::new(AtomicBool::new(false));
         let accept_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_ACCEPTS));
         let active_standby_sockets = Arc::new(AtomicUsize::new(0));
-        let signing_key = Arc::new(signing_key);
-        let auth = Arc::new(auth);
+        let supervisor = Supervisor {
+            mailbox: Arc::clone(&mailbox),
+            accepted_tx: accepted_tx.clone(),
+            accept_sem: Arc::clone(&accept_sem),
+            active_standby: Arc::clone(&active_standby_sockets),
+            replaced: Arc::clone(&replaced),
+        };
 
         // Watch the control socket before waiting on standby readiness, so a registration that
-        // ends during that wait (replaced, expired, or dropped) stops the pool at once.
-        let pool_stop = Arc::clone(&shutdown_tx);
-        let replaced_flag = Arc::clone(&replaced);
-        let ctl_accept_sem = Arc::clone(&accept_sem);
-        let ctl_key = Arc::clone(&signing_key);
-        let ctl_auth = Arc::clone(&auth);
-        let ctl_url = relay_url.clone();
-        let ctl_host = expected_host.clone();
-        let ctl_pub = pub_b64.clone();
-        let ctl_accepted_tx = accepted_tx.clone();
-        let control_task = tokio::spawn(async move {
-            let mut accept_tasks: JoinSet<()> = JoinSet::new();
-            let idle_sleep = tokio::time::sleep(timings.idle_timeout);
-            tokio::pin!(idle_sleep);
-            let ping_sleep = tokio::time::sleep(timings.next_ping_delay());
-            tokio::pin!(ping_sleep);
-            let mut shut_down = false;
-            loop {
-                if *shutdown_rx.borrow() {
-                    shut_down = true;
-                    break;
-                }
-                tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        shut_down = true;
-                        break;
-                    }
-                    () = &mut idle_sleep => break,
-                    () = &mut ping_sleep => {
-                        ping_sleep
-                            .as_mut()
-                            .reset(TokioInstant::now() + timings.next_ping_delay());
-                        if !timeout(write_timeout, control_ws.send(Message::Ping(Vec::new().into())))
-                            .await
-                            .is_ok_and(|res| res.is_ok())
-                        {
-                            break;
-                        }
-                    }
-                    Some(_) = accept_tasks.join_next(), if !accept_tasks.is_empty() => {}
-                    maybe_msg = control_ws.next() => {
-                        match maybe_msg {
-                            Some(Ok(Message::Text(text))) => {
-                                idle_sleep
-                                    .as_mut()
-                                    .reset(TokioInstant::now() + timings.idle_timeout);
-                                let msg = serde_json::from_str::<RelayServerMsg>(&text);
-                                if let Ok(RelayServerMsg::Error { code }) = msg {
-                                    if code == "replaced" {
-                                        replaced_flag.store(true, Ordering::Release);
-                                        tracing::warn!(
-                                            "relay mailbox registration replaced by a newer listener"
-                                        );
-                                    }
-                                    break;
-                                }
-                                if let Ok(RelayServerMsg::Incoming { conn_id, init_frame }) = msg
-                                {
-                                    let Ok(permit) = Arc::clone(&ctl_accept_sem).try_acquire_owned() else {
-                                        tracing::warn!("relay listener dropping incoming dial at accept cap");
-                                        continue;
-                                    };
-                                    let relay_url_c = ctl_url.clone();
-                                    let exp_host_c = ctl_host.clone();
-                                    let key_c = Arc::clone(&ctl_key);
-                                    let auth_c = Arc::clone(&ctl_auth);
-                                    let pub_c = ctl_pub.clone();
-                                    let tx_c = ctl_accepted_tx.clone();
-                                    accept_tasks.spawn(async move {
-                                        let _permit = permit;
-                                        if let Ok(stream) = accept_one_stream(
-                                            &relay_url_c,
-                                            exp_host_c.as_deref(),
-                                            &key_c,
-                                            &pub_c,
-                                            &conn_id,
-                                            init_frame.as_deref(),
-                                            &auth_c,
-                                            write_timeout,
-                                        )
-                                        .await
-                                        {
-                                            let _ = timeout(CONTROL_TIMEOUT, tx_c.send(stream)).await;
-                                        }
-                                    });
-                                }
-                            }
-                            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {
-                                idle_sleep
-                                    .as_mut()
-                                    .reset(TokioInstant::now() + timings.idle_timeout);
-                            }
-                            None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
-                            Some(Ok(_)) => {}
-                        }
-                    }
-                }
-            }
-            let _ = timeout(write_timeout, control_ws.close(None)).await;
-            // Without a registration no stream can arrive: stop the standby pool so it does not
-            // park sockets for whoever holds the mailbox now, and let `accept` end once every
-            // in-flight accept has been delivered.
-            pool_stop.send_replace(true);
-            drop(ctl_accepted_tx);
-            if shut_down {
-                accept_tasks.abort_all();
-            }
-            while accept_tasks.join_next().await.is_some() {}
-        });
+        // ends during that wait (replaced, expired, or lost) stops the pool at once.
+        let (ended_tx, ended_rx) = watch::channel(false);
+        let control_task = tokio::spawn(supervisor.run(registration.ws, ended_tx, shutdown_rx));
 
         // Until bind returns, dropping this guard (bind cancelled) stops the control task.
         let mut bind_guard = ControlTaskGuard {
@@ -755,22 +678,13 @@ impl RelayListener {
             control_task: Some(control_task),
         };
 
-        let standby_pool_size = timings.power_profile.standby_pool_size();
-        let standby_wanted = timings.standby && server_standby;
-        let standby_pool = if standby_wanted && !*shutdown_tx.borrow() && standby_pool_size > 0 {
+        let standby_pool = if server_standby && mailbox.wants_standby() && !*ended_rx.borrow() {
             let (pool_handle, sb_ready_rxs) = spawn_v1_standby_pool(
-                relay_url.clone(),
-                expected_host.clone(),
-                Arc::clone(&signing_key),
-                pub_b64.clone(),
+                &mailbox,
                 Arc::clone(&accept_sem),
                 accepted_tx.clone(),
                 Arc::clone(&active_standby_sockets),
-                Arc::clone(&auth),
-                write_timeout,
-                standby_pool_size,
-                timings.power_profile,
-                shutdown_tx.subscribe(),
+                ended_rx,
             );
             await_standby_ready_with_deadline(sb_ready_rxs, CONTROL_TIMEOUT).await;
             Some(pool_handle)
@@ -782,7 +696,7 @@ impl RelayListener {
         Ok(Self {
             accepted_rx,
             endpoint,
-            mailbox_pub_b64,
+            mailbox_pub_b64: pub_b64,
             active_standby_sockets,
             replaced,
             register_authenticated,
@@ -846,46 +760,300 @@ impl Drop for RelayListener {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_v1_standby_pool(
+/// What a listener needs to register its mailbox, the first time and after a lost connection.
+struct Mailbox {
     relay_url: String,
     expected_host: Option<String>,
     signing_key: Arc<SigningKey>,
     pub_b64: String,
+    auth: Arc<RelayClientAuth>,
+    write_timeout: Duration,
+    timings: ControlTimings,
+}
+
+/// A control socket the relay accepted the mailbox on.
+struct Registration {
+    ws: ClientWsStream,
+    authenticated: bool,
+    server_standby: bool,
+}
+
+impl Mailbox {
+    async fn register(&self) -> Result<Registration, RuntimeError> {
+        let (mut ws, challenge_host, nonce, auth_required, server_fast_open, server_standby) =
+            connect_and_verify_challenge(
+                &self.relay_url,
+                self.expected_host.as_deref(),
+                ws_control_config(),
+            )
+            .await?;
+        if self.timings.require_register_auth
+            && !auth_required
+                .as_deref()
+                .is_some_and(|reqs| reqs.iter().any(|r| r == "register"))
+        {
+            let _ = timeout(self.write_timeout, ws.close(None)).await;
+            return Err(RuntimeError::Core(CoreError::Meeting(
+                MeetingFailure::AdmissionRequired,
+            )));
+        }
+        let (pub_b64, sig_b64) = sign_relay_register(&self.signing_key, &challenge_host, &nonce);
+        let reg_auth = build_relay_auth_proof(
+            &self.auth,
+            auth_required.as_deref(),
+            "register",
+            &challenge_host,
+            &nonce,
+            &self.signing_key.verifying_key().to_bytes(),
+        )?;
+        let authenticated = reg_auth.is_some();
+        send_control_msg(
+            &mut ws,
+            &RelayClientMsg::Register {
+                pub_key: pub_b64.clone(),
+                sig: sig_b64,
+                auth: reg_auth,
+                fast_open: (server_fast_open && self.timings.fast_open).then_some(true),
+            },
+            self.write_timeout,
+        )
+        .await?;
+
+        match recv_control_msg(&mut ws).await? {
+            RelayServerMsg::Registered { pub_key } if pub_key == pub_b64 => Ok(Registration {
+                ws,
+                authenticated,
+                server_standby,
+            }),
+            RelayServerMsg::Error { code } => Err(RuntimeError::Protocol(format!(
+                "{REGISTER_REJECTED_PREFIX}{code}"
+            ))),
+            other => Err(RuntimeError::Protocol(format!(
+                "{RELAY_REGISTER_UNEXPECTED}: {other:?}"
+            ))),
+        }
+    }
+
+    fn wants_standby(&self) -> bool {
+        self.timings.standby && self.timings.power_profile.standby_pool_size() > 0
+    }
+}
+
+/// Why a registration ended.
+#[derive(PartialEq, Eq)]
+enum ControlEnd {
+    Shutdown,
+    Replaced,
+    Lost,
+}
+
+/// The control task of a [`RelayListener`].
+struct Supervisor {
+    mailbox: Arc<Mailbox>,
+    accepted_tx: mpsc::Sender<RelayStream>,
+    accept_sem: Arc<Semaphore>,
+    active_standby: Arc<AtomicUsize>,
+    replaced: Arc<AtomicBool>,
+}
+
+impl Supervisor {
+    /// Serves `control_ws` and, unless the listener is supervised by its caller, every later
+    /// registration until one ends for good. `ended_tx` stops the standby pool of the current
+    /// registration.
+    async fn run(
+        self,
+        mut control_ws: ClientWsStream,
+        mut ended_tx: watch::Sender<bool>,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) {
+        let write_timeout = self.mailbox.write_timeout;
+        let mut accept_tasks: JoinSet<()> = JoinSet::new();
+        // The pool of the first registration belongs to the listener; later ones live here.
+        let mut standby_pool = None;
+        let mut backoff = BACKOFF_INITIAL;
+        let end = loop {
+            let registered_at = TokioInstant::now();
+            let end = self
+                .serve(&mut control_ws, &mut accept_tasks, &mut shutdown_rx)
+                .await;
+            let _ = timeout(write_timeout, control_ws.close(None)).await;
+            // Without a registration no stream can arrive: stop the standby pool so it does not
+            // park sockets for whoever holds the mailbox now.
+            ended_tx.send_replace(true);
+            drop(standby_pool.take());
+            if end != ControlEnd::Lost || !self.mailbox.timings.reconnect {
+                break end;
+            }
+            tracing::warn!("relay listener lost its relay connection; reconnecting");
+            if registered_at.elapsed() >= STABLE_UPTIME_RESET {
+                backoff = BACKOFF_INITIAL;
+            }
+            let registration = loop {
+                tokio::time::sleep(jittered_backoff(backoff)).await;
+                backoff = (backoff * 2).min(BACKOFF_MAX);
+                match self.mailbox.register().await {
+                    Ok(registration) => break Some(registration),
+                    Err(err) if is_final_relay_error(&err) => {
+                        tracing::warn!(error = %err, "relay listener stopped");
+                        break None;
+                    }
+                    Err(err) => tracing::debug!(error = %err, "relay registration failed"),
+                }
+            };
+            let Some(registration) = registration else {
+                break end;
+            };
+            tracing::info!("relay listener registered again");
+            control_ws = registration.ws;
+            let ended_rx;
+            (ended_tx, ended_rx) = watch::channel(false);
+            if registration.server_standby && self.mailbox.wants_standby() {
+                let (pool, _) = spawn_v1_standby_pool(
+                    &self.mailbox,
+                    Arc::clone(&self.accept_sem),
+                    self.accepted_tx.clone(),
+                    Arc::clone(&self.active_standby),
+                    ended_rx,
+                );
+                standby_pool = Some(pool);
+            }
+        };
+        // Let `accept` end once every in-flight accept has been delivered.
+        drop(self.accepted_tx);
+        if end == ControlEnd::Shutdown {
+            accept_tasks.abort_all();
+        }
+        while accept_tasks.join_next().await.is_some() {}
+    }
+
+    /// Reads one control socket until its registration ends.
+    async fn serve(
+        &self,
+        control_ws: &mut ClientWsStream,
+        accept_tasks: &mut JoinSet<()>,
+        shutdown_rx: &mut watch::Receiver<bool>,
+    ) -> ControlEnd {
+        let timings = self.mailbox.timings;
+        let write_timeout = self.mailbox.write_timeout;
+        let idle_sleep = tokio::time::sleep(timings.idle_timeout);
+        tokio::pin!(idle_sleep);
+        let ping_sleep = tokio::time::sleep(timings.next_ping_delay());
+        tokio::pin!(ping_sleep);
+        loop {
+            if *shutdown_rx.borrow() {
+                return ControlEnd::Shutdown;
+            }
+            tokio::select! {
+                // A waiting `replaced` is read before a timer can call the link lost.
+                biased;
+                _ = shutdown_rx.changed() => return ControlEnd::Shutdown,
+                maybe_msg = control_ws.next() => {
+                    match maybe_msg {
+                        Some(Ok(Message::Text(text))) => {
+                            idle_sleep
+                                .as_mut()
+                                .reset(TokioInstant::now() + timings.idle_timeout);
+                            let msg = serde_json::from_str::<RelayServerMsg>(&text);
+                            if let Ok(RelayServerMsg::Error { code }) = msg {
+                                if code == "replaced" {
+                                    self.replaced.store(true, Ordering::Release);
+                                    tracing::warn!(
+                                        "relay mailbox registration replaced by a newer listener"
+                                    );
+                                    return ControlEnd::Replaced;
+                                }
+                                return ControlEnd::Lost;
+                            }
+                            if let Ok(RelayServerMsg::Incoming { conn_id, init_frame }) = msg {
+                                self.accept_incoming(accept_tasks, conn_id, init_frame);
+                            }
+                        }
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => {
+                            idle_sleep
+                                .as_mut()
+                                .reset(TokioInstant::now() + timings.idle_timeout);
+                        }
+                        None | Some(Ok(Message::Close(_))) | Some(Err(_)) => {
+                            return ControlEnd::Lost;
+                        }
+                        Some(Ok(_)) => {}
+                    }
+                }
+                Some(_) = accept_tasks.join_next(), if !accept_tasks.is_empty() => {}
+                () = &mut idle_sleep => return ControlEnd::Lost,
+                () = &mut ping_sleep => {
+                    ping_sleep
+                        .as_mut()
+                        .reset(TokioInstant::now() + timings.next_ping_delay());
+                    if !timeout(write_timeout, control_ws.send(Message::Ping(Vec::new().into())))
+                        .await
+                        .is_ok_and(|res| res.is_ok())
+                    {
+                        return ControlEnd::Lost;
+                    }
+                }
+            }
+        }
+    }
+
+    fn accept_incoming(
+        &self,
+        accept_tasks: &mut JoinSet<()>,
+        conn_id: String,
+        init_frame: Option<String>,
+    ) {
+        let Ok(permit) = Arc::clone(&self.accept_sem).try_acquire_owned() else {
+            tracing::warn!("relay listener dropping incoming dial at accept cap");
+            return;
+        };
+        let mailbox = Arc::clone(&self.mailbox);
+        let accepted_tx = self.accepted_tx.clone();
+        accept_tasks.spawn(async move {
+            let _permit = permit;
+            if let Ok(stream) = accept_one_stream(
+                &mailbox.relay_url,
+                mailbox.expected_host.as_deref(),
+                &mailbox.signing_key,
+                &mailbox.pub_b64,
+                &conn_id,
+                init_frame.as_deref(),
+                &mailbox.auth,
+                mailbox.write_timeout,
+            )
+            .await
+            {
+                let _ = timeout(CONTROL_TIMEOUT, accepted_tx.send(stream)).await;
+            }
+        });
+    }
+}
+
+fn spawn_v1_standby_pool(
+    mailbox: &Arc<Mailbox>,
     accept_sem: Arc<Semaphore>,
     accepted_tx: mpsc::Sender<RelayStream>,
     active_standby: Arc<AtomicUsize>,
-    auth: Arc<RelayClientAuth>,
-    write_timeout: Duration,
-    pool_size: usize,
-    power_profile: PowerProfile,
-    shutdown_rx: watch::Receiver<bool>,
+    ended_rx: watch::Receiver<bool>,
 ) -> (
     StandbyPoolHandle,
     Vec<oneshot::Receiver<Result<(), RuntimeError>>>,
 ) {
+    let mailbox = Arc::clone(mailbox);
+    let power_profile = mailbox.timings.power_profile;
     spawn_standby_pool_supervisor(
-        pool_size,
-        shutdown_rx,
+        power_profile.standby_pool_size(),
+        ended_rx,
         move |ready_tx, consumed_tx, slot_shutdown| {
-            let url_c = relay_url.clone();
-            let host_c = expected_host.clone();
-            let key_c = Arc::clone(&signing_key);
-            let pub_c = pub_b64.clone();
-            let sem_c = Arc::clone(&accept_sem);
-            let tx_c = accepted_tx.clone();
-            let active_c = Arc::clone(&active_standby);
-            let auth_c = Arc::clone(&auth);
             Box::pin(run_v1_standby_slot(
-                url_c,
-                host_c,
-                key_c,
-                pub_c,
-                sem_c,
-                tx_c,
-                active_c,
-                auth_c,
-                write_timeout,
+                mailbox.relay_url.clone(),
+                mailbox.expected_host.clone(),
+                Arc::clone(&mailbox.signing_key),
+                mailbox.pub_b64.clone(),
+                Arc::clone(&accept_sem),
+                accepted_tx.clone(),
+                Arc::clone(&active_standby),
+                Arc::clone(&mailbox.auth),
+                mailbox.write_timeout,
                 power_profile,
                 ready_tx,
                 consumed_tx,
@@ -1536,6 +1704,48 @@ mod tests {
             .expect("loopback stays allowed");
     }
 
+    #[test]
+    fn only_a_refusal_that_cannot_change_is_final() {
+        for (text, gives_up) in [
+            ("expected relay challenge frame", true),
+            (
+                "expected relay challenge frame: relay sent error rate_limited",
+                false,
+            ),
+            (
+                "expected relay challenge frame: relay sent error unauthorized",
+                true,
+            ),
+            ("expected v2 relay challenge frame", true),
+            (
+                "expected v2 relay challenge frame: relay sent error rate_limited",
+                false,
+            ),
+            (
+                "expected v2 relay challenge frame: relay sent error capacity_exceeded",
+                false,
+            ),
+            (
+                "expected v2 relay challenge frame: relay sent error unauthorized",
+                true,
+            ),
+            ("relay register rejected: unauthorized", true),
+            ("relay register rejected: rate_limited", false),
+            ("v2 relay register rejected: unauthorized", true),
+            ("v2 relay register rejected: capacity_exceeded", false),
+            (
+                "v2 relay register rejected: epoch_skew: check the clock",
+                false,
+            ),
+            ("v2 relay websocket connect failed: HTTP error: 429", false),
+        ] {
+            let err = RuntimeError::Protocol(text.to_owned());
+            assert_eq!(is_final_relay_error(&err), gives_up, "{text}");
+        }
+        assert!(!is_final_relay_error(&RuntimeError::Closed));
+        assert!(!is_final_relay_error(&RuntimeError::Timeout("timed out")));
+    }
+
     #[tokio::test]
     async fn replaced_listener_returns_closed_and_stops_its_standby_pool() {
         let relay = EmbeddedRelay::bind_local("127.0.0.1").await.expect("relay");
@@ -1621,75 +1831,78 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn silent_relay_ends_the_listener_after_the_idle_timeout() {
+    async fn silent_relay_is_registered_with_again_after_the_idle_timeout() {
         use tokio::net::TcpListener;
         use tokio_tungstenite::accept_async;
 
         let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
         let url = format!("ws://{}/v1/relay", tcp.local_addr().expect("addr"));
-        let (ping_tx, ping_rx) = oneshot::channel::<()>();
-        let (silence_tx, mut silence_rx) = oneshot::channel::<()>();
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<&'static str>();
+        let (silence_tx, silence_rx) = watch::channel(false);
         tokio::spawn(async move {
-            // Skip stray non-WebSocket connections to the loopback port.
-            let mut ws = loop {
-                let Ok((stream, _)) = tcp.accept().await else {
-                    return;
+            let mut registrations = 0;
+            while let Ok((stream, _)) = tcp.accept().await {
+                // Skip stray non-WebSocket connections to the loopback port.
+                let Ok(mut ws) = accept_async(stream).await else {
+                    continue;
                 };
-                if let Ok(ws) = accept_async(stream).await {
-                    break ws;
-                }
-            };
-            let challenge = RelayServerMsg::Challenge {
-                nonce: b64url_encode(&[0x5D; 32]),
-                host: "127.0.0.1".to_owned(),
-                max_frame: MAX_RELAY_FRAME_LEN,
-                auth_required: None,
-                fast_open: None,
-                standby: None,
-            };
-            let text = serde_json::to_string(&challenge).expect("json");
-            ws.send(Message::Text(text.into()))
-                .await
-                .expect("challenge");
-            let Some(Ok(Message::Text(msg))) = ws.next().await else {
-                return;
-            };
-            let Ok(RelayClientMsg::Register { pub_key, .. }) = serde_json::from_str(&msg) else {
-                return;
-            };
-            let reply =
-                serde_json::to_string(&RelayServerMsg::Registered { pub_key }).expect("json");
-            ws.send(Message::Text(reply.into()))
-                .await
-                .expect("registered");
-            // Reading answers each ping with a pong, which keeps the listener alive.
-            let mut ping_tx = Some(ping_tx);
-            loop {
-                tokio::select! {
-                    _ = &mut silence_rx => break,
-                    frame = ws.next() => match frame {
-                        Some(Ok(Message::Ping(_))) => {
-                            if let Some(tx) = ping_tx.take() {
-                                let _ = tx.send(());
-                            }
+                registrations += 1;
+                let seen = seen_tx.clone();
+                let mut silence = silence_rx.clone();
+                tokio::spawn(async move {
+                    let challenge = RelayServerMsg::Challenge {
+                        nonce: b64url_encode(&[0x5D; 32]),
+                        host: "127.0.0.1".to_owned(),
+                        max_frame: MAX_RELAY_FRAME_LEN,
+                        auth_required: None,
+                        fast_open: None,
+                        standby: None,
+                    };
+                    let text = serde_json::to_string(&challenge).expect("json");
+                    ws.send(Message::Text(text.into()))
+                        .await
+                        .expect("challenge");
+                    let Some(Ok(Message::Text(msg))) = ws.next().await else {
+                        return;
+                    };
+                    let Ok(RelayClientMsg::Register { pub_key, .. }) = serde_json::from_str(&msg)
+                    else {
+                        return;
+                    };
+                    let reply = serde_json::to_string(&RelayServerMsg::Registered { pub_key })
+                        .expect("json");
+                    ws.send(Message::Text(reply.into()))
+                        .await
+                        .expect("registered");
+                    let _ = seen.send("registered");
+                    // Reading answers each ping with a pong, which keeps the listener alive.
+                    let mut pinged = false;
+                    loop {
+                        tokio::select! {
+                            _ = silence.wait_for(|quiet| *quiet), if registrations == 1 => break,
+                            frame = ws.next() => match frame {
+                                Some(Ok(Message::Ping(_))) if !pinged => {
+                                    pinged = true;
+                                    let _ = seen.send("pinged");
+                                }
+                                Some(Ok(_)) => {}
+                                _ => return,
+                            },
                         }
-                        Some(Ok(_)) => {}
-                        _ => return,
-                    },
-                }
+                    }
+                    // Then hold the socket without reading, so pings go unanswered.
+                    std::future::pending::<()>().await;
+                    drop(ws);
+                });
             }
-            // Then hold the socket without reading, so pings go unanswered.
-            std::future::pending::<()>().await;
-            drop(ws);
         });
 
         let timings = ControlTimings {
             idle_timeout: Duration::from_millis(300),
-            power_profile: PowerProfile::Standard,
             ping_delay: Some(|| Duration::from_millis(100)),
             ..ControlTimings::default()
         };
-        let mut listener = RelayListener::bind_with_timings(
+        let _listener = RelayListener::bind_with_timings(
             url,
             None,
             SigningKey::from_bytes(&[0x5E; 32]),
@@ -1699,22 +1912,20 @@ mod tests {
         )
         .await
         .expect("bind listener");
-        timeout(Duration::from_secs(5), ping_rx)
-            .await
-            .expect("listener pings its control socket")
-            .expect("mock relay saw a ping");
-        assert!(
-            timeout(Duration::from_secs(1), listener.accept())
+        let mut next = async || {
+            timeout(Duration::from_secs(5), seen_rx.recv())
                 .await
-                .is_err(),
-            "answered pings keep the listener open past its idle timeout"
+                .expect("mock relay event in time")
+                .expect("mock relay alive")
+        };
+        assert_eq!(next().await, "registered");
+        assert_eq!(next().await, "pinged");
+        assert!(
+            timeout(Duration::from_secs(1), next()).await.is_err(),
+            "answered pings keep the registration past its idle timeout"
         );
-        silence_tx.send(()).expect("silence the mock relay");
-        let ended = timeout(Duration::from_secs(5), listener.accept())
-            .await
-            .expect("listener on a silent relay kept waiting");
-        assert!(matches!(ended, Err(RuntimeError::Closed)));
-        assert!(!listener.was_replaced());
+        silence_tx.send(true).expect("silence the mock relay");
+        assert_eq!(next().await, "registered");
     }
 
     #[tokio::test]

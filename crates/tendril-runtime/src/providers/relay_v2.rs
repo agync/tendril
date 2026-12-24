@@ -31,7 +31,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use super::relay::{RelayClientAuth, RelayStream, build_relay_auth_proof};
+use super::relay::{CHALLENGE_REFUSED, RelayClientAuth, RelayStream, build_relay_auth_proof};
 use super::{
     ActiveStandbyGuard, StandbyPoolHandle, StandbySlotOutcome, await_standby_ready_with_deadline,
     coalesced_ping_delay, connect_ws_resolved, decode_incoming_init_frame,
@@ -46,9 +46,9 @@ use tendril_core::pairing::PinnedHost;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_CONCURRENT_ACCEPTS: usize = 16;
-const BACKOFF_INITIAL: Duration = Duration::from_millis(100);
-const BACKOFF_MAX: Duration = Duration::from_secs(5);
-const STABLE_UPTIME_RESET: Duration = Duration::from_secs(5);
+pub(super) const BACKOFF_INITIAL: Duration = Duration::from_millis(100);
+pub(super) const BACKOFF_MAX: Duration = Duration::from_secs(5);
+pub(super) const STABLE_UPTIME_RESET: Duration = Duration::from_secs(5);
 
 fn warn_multi_epoch_ticket(auth: &RelayClientAuth) {
     if let RelayClientAuth::Ticket(ticket) = auth
@@ -61,7 +61,7 @@ fn warn_multi_epoch_ticket(auth: &RelayClientAuth) {
     }
 }
 
-fn jittered_backoff(backoff: Duration) -> Duration {
+pub(super) fn jittered_backoff(backoff: Duration) -> Duration {
     let base_ms = u64::try_from(backoff.as_millis()).unwrap_or(5_000).max(1);
     let max_jitter = (base_ms / 4).max(1);
     let rand_u64 = u64::from(u32::from_le_bytes(random_bytes::<4>().unwrap_or([0; 4])));
@@ -153,20 +153,37 @@ async fn connect_and_verify_v2_challenge(
     .await
     .map_err(|_| RuntimeError::Timeout("v2 relay websocket connect timed out"))??;
 
-    let RelayV2ServerMsg::Challenge {
-        nonce,
-        host,
-        epoch,
-        max_frame,
-        auth_required,
-        fast_open,
-        standby,
-    } = recv_v2_control_msg(&mut ws).await?
-    else {
-        return Err(RuntimeError::Protocol(
-            "expected v2 relay challenge frame".to_owned(),
-        ));
-    };
+    let (nonce, host, epoch, max_frame, auth_required, fast_open, standby) =
+        match recv_v2_control_msg(&mut ws).await? {
+            RelayV2ServerMsg::Challenge {
+                nonce,
+                host,
+                epoch,
+                max_frame,
+                auth_required,
+                fast_open,
+                standby,
+            } => (
+                nonce,
+                host,
+                epoch,
+                max_frame,
+                auth_required,
+                fast_open,
+                standby,
+            ),
+            // The code says whether trying again can help.
+            RelayV2ServerMsg::Error { code } => {
+                return Err(RuntimeError::Protocol(format!(
+                    "expected v2 relay challenge frame{CHALLENGE_REFUSED}{code}"
+                )));
+            }
+            _ => {
+                return Err(RuntimeError::Protocol(
+                    "expected v2 relay challenge frame".to_owned(),
+                ));
+            }
+        };
     if max_frame < MAX_RELAY_FRAME_LEN {
         return Err(RuntimeError::Protocol(format!(
             "v2 relay max_frame {max_frame} below required {MAX_RELAY_FRAME_LEN}"
@@ -2074,6 +2091,38 @@ mod tests {
         assert_eq!(boundary.active_standby_socket_count(), 0);
         drop(boundary);
         relay.shutdown().await.expect("stop relay");
+    }
+
+    #[tokio::test]
+    async fn over_limit_answer_in_place_of_the_challenge_is_not_final() {
+        use tendril_relay::IpCidr;
+        use tendril_relay::server::RelayConfig;
+
+        use super::super::relay::{RelayListener, is_final_relay_error};
+        use crate::EmbeddedRelay;
+
+        // Behind a trusted proxy the relay upgrades first and refuses in a frame.
+        let relay = EmbeddedRelay::start(RelayConfig {
+            host: "127.0.0.1".to_owned(),
+            trusted_proxies: vec!["127.0.0.1/32".parse::<IpCidr>().expect("cidr")],
+            max_active_per_ip: 0,
+            ..RelayConfig::default()
+        })
+        .await
+        .expect("relay");
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x46; 32]);
+        let v1 = RelayListener::bind(relay.ws_url(), None, key, DEFAULT_WRITE_TIMEOUT)
+            .await
+            .map(drop)
+            .expect_err("v1 is refused");
+        let v2 = RelayV2Listener::bind(relay.ws_v2_url(), None, [0x46; 32], DEFAULT_WRITE_TIMEOUT)
+            .await
+            .map(drop)
+            .expect_err("v2 is refused");
+        for err in [v1, v2] {
+            assert!(err.to_string().contains("rate_limited"), "{err}");
+            assert!(!is_final_relay_error(&err), "{err}");
+        }
     }
 
     #[tokio::test]
