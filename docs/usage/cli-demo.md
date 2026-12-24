@@ -387,6 +387,17 @@ The `pair` result adds `provider`, `endpoint`, `committed`, `route_check` (`veri
 
 `/v2/relay` is never used for pairing: `pair --relay-v2` and a `/v2/relay` `--endpoint` are rejected. Pair over another route, then connect with `dial --relay-v2`. The same rule applies to `iroh://v2`: pair over Day-1 routes (`--p2p` or `--ephemeral-p2p` for an ephemeral `EndpointId` with `Pkarr` off), then serve `iroh://v2?relay=<home>` with `serve --p2p-v2` and dial with `dial --wire-v2`. Listeners on desktop/server probe the router for a port mapping by default, while all dialers and mobile listeners default it to off; pass `--p2p-port-mapping` or `--p2p-no-port-mapping` to override.
 
+### WebTransport certificate
+
+`serve --webtransport` makes a new self-signed certificate each time the listener starts. It lasts about 10 days and is not renewed.
+
+| Event | Effect |
+|---|---|
+| The host runs for about 10 days | `wt://` stops connecting. Restart the host before then to keep it working. |
+| The host restarts | The certificate and its `certhash` change, so stored `wt://` routes stop matching. |
+| A native client after that | Uses its other routes. |
+| A browser that has only `wt://` | Needs a fresh QR. |
+
 ### Route commands
 
 `tendril route` inspects and edits a paired peer's routes. `route list`, `route set` and `route clear` each print one JSON line with `routes` (`hint` and `source`), `route_meta` (`seq`, `issued_at`, `origin`) and `last_route_set`, the outcome of the last announcement a `dial` received (kept in `route-status.json` in the state directory). `route apply` prints `target`, `applied`, `reason`, `routes` and `route_meta`, without `last_route_set`.
