@@ -319,3 +319,5 @@ Once `ready` has been sent:
 A relay whose platform cannot time a write MAY instead bound the bytes queued for slow readers in total, and close both halves of a stream to stay within that bound.
 
 A relay with register admission MAY stop counting a socket toward `max_active_per_ip` once its `register` or `standby` is admitted. The socket still counts toward `max_total_connections`. A relay without register admission MUST keep counting it.
+
+A relay behind a proxy MAY key `max_tracked_ips` and `max_active_per_ip` by a client address the proxy sets in a request header, and then applies both once the request headers are read. It MAY refuse an over-limit request with HTTP `429` before the upgrade. A relay MUST read such a header only when it is configured for, or detects, a platform whose proxy overwrites it. The operator MUST turn it off where clients can connect without that proxy. A request without exactly one address in the header has no per-address limit; `max_total_connections` still applies.

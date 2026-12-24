@@ -13,9 +13,14 @@ use tendril_relay::{
     RelayClientMsg, RelayConfig, RelayHandle, RelayServer, RelayServerMsg, RelayV2ClientMsg,
     RelayV2ServerMsg, sign_relay_register,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_tungstenite::connect_async;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::client::Request;
+use tokio_tungstenite::tungstenite::http::HeaderName;
+use tokio_tungstenite::tungstenite::{Error, Message};
 
 const SECRET: &str = "a-shared-secret-for-the-limit-tests";
 const WAIT: Duration = Duration::from_secs(5);
@@ -44,11 +49,20 @@ async fn next_text(ws: &mut ClientWsStream) -> String {
     }
 }
 
-/// Opens a socket and reads its challenge. `None` means the relay refused it.
-async fn try_open(url: &str) -> Option<ClientWsStream> {
-    let (mut ws, _) = timeout(WAIT, connect_async(url)).await.ok()?.ok()?;
-    let first = timeout(WAIT, ws.next()).await.ok()??.ok()?;
-    first.to_text().ok()?.contains("challenge").then_some(ws)
+/// Opens a socket and reads its challenge. `None` means the relay refused it more than once, so
+/// an unrelated local connection that held a slot for a moment does not count.
+async fn try_open(request: impl IntoClientRequest + Unpin) -> Option<ClientWsStream> {
+    let request = request.into_client_request().expect("relay request");
+    for _ in 0..3 {
+        if let Ok(Ok((mut ws, _))) = timeout(WAIT, connect_async(request.clone())).await
+            && let Ok(Some(Ok(first))) = timeout(WAIT, ws.next()).await
+            && first.to_text().is_ok_and(|text| text.contains("challenge"))
+        {
+            return Some(ws);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    None
 }
 
 /// Retries while a slot frees up, or while an unrelated local connection holds one.
@@ -283,4 +297,227 @@ async fn the_address_cap_is_set_by_flag_or_environment() {
             .expect("run relay");
         assert!(!status.success(), "{cap_env}={bad:?} must be refused");
     }
+}
+
+const PLATFORMS: [(&str, &str, &str); 3] = [
+    ("FLY_APP_NAME", "my-relay", "Fly-Client-IP"),
+    (
+        "RENDER_EXTERNAL_HOSTNAME",
+        "relay.onrender.com",
+        "CF-Connecting-IP",
+    ),
+    ("RAILWAY_PUBLIC_DOMAIN", "relay.up.railway.app", "X-Real-IP"),
+];
+
+const CAP_TWO: [&str; 2] = ["--max-conns-per-ip", "2"];
+
+fn request_with(relay: &Relay, headers: &[(&str, &str)]) -> Request {
+    let mut request = relay.url.as_str().into_client_request().unwrap();
+    for (name, value) in headers {
+        request.headers_mut().append(
+            HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            value.parse().unwrap(),
+        );
+    }
+    request
+}
+
+/// Holds every socket the relay grants out of `tries` requests carrying `headers`.
+async fn hold(relay: &Relay, headers: &[(&str, &str)], tries: usize) -> Vec<ClientWsStream> {
+    let mut held = Vec::new();
+    for _ in 0..tries {
+        held.extend(try_open(request_with(relay, headers)).await);
+    }
+    held
+}
+
+fn authority(relay: &Relay) -> &str {
+    relay
+        .url
+        .strip_prefix("ws://")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap()
+}
+
+async fn healthz_answers(relay: &Relay) -> bool {
+    let mut tcp = TcpStream::connect(authority(relay)).await.unwrap();
+    tcp.write_all(b"GET /healthz HTTP/1.1\r\nHost: relay\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut reply = Vec::new();
+    let _ = timeout(WAIT, tcp.read_to_end(&mut reply)).await;
+    reply.starts_with(b"HTTP/1.1 200")
+}
+
+#[tokio::test]
+async fn behind_a_platform_proxy_each_client_has_its_own_cap() {
+    for (env, value, header) in PLATFORMS {
+        let relay = spawn_binary(&CAP_TWO, &[(env, value)]);
+
+        let busy = hold(&relay, &[(header, "203.0.113.1")], 3).await;
+        assert_eq!(busy.len(), 2, "{env}");
+        let other = hold(&relay, &[(header, "203.0.113.2")], 2).await;
+        assert_eq!(other.len(), 2, "{env}: a second client has its own cap");
+        assert!(healthz_answers(&relay).await, "{env}");
+
+        let first_v6 = hold(&relay, &[(header, "2001:db8::1")], 2).await;
+        assert_eq!(first_v6.len(), 2, "{env}");
+        let same_prefix = hold(&relay, &[(header, "2001:db8::2")], 1).await;
+        assert!(same_prefix.is_empty(), "{env}: one IPv6 /64 shares a cap");
+    }
+}
+
+#[tokio::test]
+async fn an_over_limit_client_behind_a_platform_is_refused_before_the_upgrade() {
+    let relay = spawn_binary(
+        &["--max-conns-per-ip", "1"],
+        &[("FLY_APP_NAME", "my-relay")],
+    );
+    let headers = [("Fly-Client-IP", "203.0.113.1")];
+    let held = hold(&relay, &headers, 1).await;
+    assert_eq!(held.len(), 1);
+
+    for url_path in ["/v1/relay", "/v2/relay"] {
+        let mut request = request_with(&relay, &headers);
+        *request.uri_mut() = format!("ws://{}{url_path}", authority(&relay))
+            .parse()
+            .unwrap();
+        match timeout(WAIT, connect_async(request)).await.unwrap() {
+            Err(Error::Http(response)) => assert_eq!(response.status(), 429, "{url_path}"),
+            other => panic!("expected HTTP 429 on {url_path}, got {other:?}"),
+        }
+    }
+
+    drop(held);
+    assert_eq!(hold(&relay, &headers, 1).await.len(), 1, "closed socket");
+}
+
+#[tokio::test]
+async fn a_failed_handshake_gives_the_client_address_slot_back() {
+    let relay = spawn_binary(
+        &["--max-conns-per-ip", "1"],
+        &[("FLY_APP_NAME", "my-relay")],
+    );
+    let headers = [("Fly-Client-IP", "203.0.113.1")];
+    let upgrade = "GET /v1/relay HTTP/1.1\r\nHost: relay\r\nConnection: Upgrade\r\n\
+                   Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                   Fly-Client-IP: 203.0.113.1\r\n";
+    let key = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+
+    // Refused as a handshake: no key.
+    let mut tcp = TcpStream::connect(authority(&relay)).await.unwrap();
+    tcp.write_all(format!("{upgrade}\r\n").as_bytes())
+        .await
+        .unwrap();
+    let _ = timeout(WAIT, tcp.read_to_end(&mut Vec::new())).await;
+    assert_eq!(hold(&relay, &headers, 1).await.len(), 1);
+
+    // Hung up as soon as the request is sent.
+    for _ in 0..3 {
+        let mut tcp = TcpStream::connect(authority(&relay)).await.unwrap();
+        tcp.write_all(format!("{upgrade}{key}\r\n").as_bytes())
+            .await
+            .unwrap();
+        drop(tcp);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(hold(&relay, &headers, 1).await.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn an_unusable_client_address_leaves_only_the_global_cap() {
+    let relay = spawn_binary(
+        &["--max-conns-per-ip", "1", "--max-connections", "12"],
+        &[("FLY_APP_NAME", "my-relay")],
+    );
+    let header = "Fly-Client-IP";
+    let cases: [&[(&str, &str)]; 4] = [
+        &[],
+        &[(header, "not-an-address")],
+        &[(header, "203.0.113.1, 203.0.113.2")],
+        &[(header, "203.0.113.1"), (header, "203.0.113.1")],
+    ];
+    let mut held = Vec::new();
+    for headers in cases {
+        let sockets = hold(&relay, headers, 3).await;
+        assert_eq!(sockets.len(), 3, "{headers:?}");
+        held.extend(sockets);
+    }
+    assert!(hold(&relay, &[], 1).await.is_empty(), "global cap holds");
+}
+
+#[tokio::test]
+async fn a_client_address_header_is_ignored_off_platform() {
+    let relay = spawn_binary(&CAP_TWO, &[]);
+    let mut held = Vec::new();
+    for (n, (_, _, header)) in PLATFORMS.into_iter().enumerate() {
+        let claimed = format!("203.0.113.{n}");
+        held.extend(hold(&relay, &[(header, &claimed)], 1).await);
+    }
+    assert_eq!(held.len(), 2, "claimed addresses share the real one's cap");
+}
+
+#[tokio::test]
+async fn the_client_address_header_is_set_by_flag_or_environment() {
+    let env_name = "TENDRIL_RELAY_CLIENT_IP_HEADER";
+    let header = "X-Client-Address";
+    let by_flag = ["--max-conns-per-ip", "1", "--client-ip-header", header];
+    for relay in [
+        spawn_binary(&by_flag, &[]),
+        spawn_binary(&["--max-conns-per-ip", "1"], &[(env_name, header)]),
+    ] {
+        let first = hold(&relay, &[(header, "203.0.113.1")], 2).await;
+        let second = hold(&relay, &[(header, "203.0.113.2")], 2).await;
+        assert_eq!((first.len(), second.len()), (1, 1));
+    }
+
+    let off = spawn_binary(
+        &["--max-conns-per-ip", "1", "--client-ip-header", "none"],
+        &[("FLY_APP_NAME", "my-relay")],
+    );
+    let first = hold(&off, &[("Fly-Client-IP", "203.0.113.1")], 1).await;
+    let second = hold(&off, &[("Fly-Client-IP", "203.0.113.2")], 1).await;
+    assert_eq!((first.len(), second.len()), (1, 0));
+
+    for (args, value) in [
+        (&["--trusted-proxy", "127.0.0.1/32"][..], header),
+        (&[][..], ""),
+        (&[][..], "two words"),
+    ] {
+        let status = relay_command(args, &[(env_name, value)])
+            .stdout(Stdio::null())
+            .status()
+            .expect("run relay");
+        assert!(!status.success(), "{args:?} {env_name}={value:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_trusted_proxy_setup_keeps_its_behaviour_on_a_platform() {
+    let relay = spawn_binary(
+        &["--max-conns-per-ip", "1", "--trusted-proxy", "127.0.0.1/32"],
+        &[("FLY_APP_NAME", "my-relay")],
+    );
+    let forwarded = |client, claimed| [("X-Forwarded-For", client), ("Fly-Client-IP", claimed)];
+    let first = hold(&relay, &forwarded("203.0.113.1", "198.51.100.1"), 1).await;
+    let again = hold(&relay, &forwarded("203.0.113.1", "198.51.100.2"), 1).await;
+    let other = hold(&relay, &forwarded("203.0.113.2", "198.51.100.1"), 1).await;
+    assert_eq!((first.len(), again.len(), other.len()), (1, 0, 1));
+}
+
+#[tokio::test]
+async fn silent_connections_stay_bounded_before_their_headers() {
+    let relay = spawn_binary(&["--max-connections", "8"], &[("FLY_APP_NAME", "my-relay")]);
+    let mut silent = Vec::new();
+    for _ in 0..4 {
+        silent.push(TcpStream::connect(authority(&relay)).await.unwrap());
+    }
+    // Two of the eight global slots may wait for headers; the rest are closed at accept.
+    let mut closed = 0;
+    for tcp in &mut silent {
+        let mut byte = [0u8; 1];
+        let read = timeout(Duration::from_millis(500), tcp.read(&mut byte)).await;
+        closed += usize::from(matches!(read, Ok(Ok(0) | Err(_))));
+    }
+    assert!(closed >= 2, "only {closed} closed at accept");
 }

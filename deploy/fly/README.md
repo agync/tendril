@@ -21,6 +21,10 @@ fly deploy --ha=false
 
 Pin `ghcr.io/agync/tendril-relay:vX.Y.Z` in `fly.toml` before running unattended production upgrades.
 
+## Per-client limits
+
+The relay reads each client's address from `Fly-Client-IP`, which the `http_service` proxy in `fly.toml` sets. If you replace it with a raw TCP service, set `TENDRIL_RELAY_CLIENT_IP_HEADER=none`. See [the relay hosting guide](../../docs/usage/relay-hosting.md#client-address-behind-a-platform-proxy).
+
 ## Cost note
 
 `min_machines_running = 1` keeps long-lived WebSocket control connections open continuously on one `shared-cpu-1x` (`256 MB`, ~USD 2/mo) machine rather than disconnecting idle listeners. Under the Fly.io Free plan, personal organizations receive a $1 one-time credit for 7 days without a card, or $5/mo of usage allowance once a card is added (which covers one single-machine relay, though exceeding $5 in a month automatically moves the organization to Pay As You Go and bills the entire month from the first cent). See [the relay hosting guide](../../docs/usage/relay-hosting.md) for zero-card serverless options.

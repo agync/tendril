@@ -19,6 +19,13 @@ use zeroize::Zeroizing;
 const MAX_ALLOW_MAILBOXES_FILE_BYTES: usize = 1024 * 1024;
 const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8443";
 const DEFAULT_RELAY_HOST: &str = "localhost";
+/// The header each platform's proxy sets to the client address, keyed by the variable that
+/// identifies the platform.
+const PLATFORM_CLIENT_IP_HEADERS: &[(&str, &str)] = &[
+    ("RAILWAY_PUBLIC_DOMAIN", "X-Real-IP"),
+    ("RENDER_EXTERNAL_HOSTNAME", "CF-Connecting-IP"),
+    ("FLY_APP_NAME", "Fly-Client-IP"),
+];
 const PLATFORM_HOST_ENVS: &[&str] = &[
     "RAILWAY_PUBLIC_DOMAIN",
     "RENDER_EXTERNAL_HOSTNAME",
@@ -92,6 +99,11 @@ struct Args {
     /// or 64). With admission on, admitted register and standby sockets do not count.
     #[arg(long = "max-conns-per-ip")]
     max_conns_per_ip: Option<NonZeroUsize>,
+    /// Request header a proxy sets to the client address (falls back to
+    /// TENDRIL_RELAY_CLIENT_IP_HEADER, then to the header of a detected Fly, Render or Railway
+    /// unless --trusted-proxy is set). `none` turns it off.
+    #[arg(long = "client-ip-header")]
+    client_ip_header: Option<String>,
     #[arg(long = "allow-mailbox", allow_hyphen_values = true)]
     allow_mailboxes: Vec<String>,
     #[arg(long = "allow-mailboxes-file")]
@@ -309,6 +321,35 @@ where
         .map_err(|err| format!("invalid TENDRIL_RELAY_MAX_CONNS_PER_IP '{raw}': {err}"))
 }
 
+fn resolve_client_ip_header<F>(
+    cli_header: Option<String>,
+    has_trusted_proxy: bool,
+    mut get_env: F,
+) -> Result<Option<String>, String>
+where
+    F: FnMut(&str) -> Result<Option<String>, String>,
+{
+    let explicit = match cli_header {
+        Some(header) => Some(header),
+        None => get_env("TENDRIL_RELAY_CLIENT_IP_HEADER")?,
+    };
+    if let Some(raw) = explicit {
+        let name = raw.trim();
+        if name.is_empty() {
+            return Err("the client address header name must not be empty".to_owned());
+        }
+        return Ok((!name.eq_ignore_ascii_case("none")).then(|| name.to_owned()));
+    }
+    if !has_trusted_proxy {
+        for (platform_env, header) in PLATFORM_CLIENT_IP_HEADERS {
+            if get_env(platform_env)?.is_some_and(|value| !value.trim().is_empty()) {
+                return Ok(Some((*header).to_owned()));
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn build_relay_config_with_env<F>(
     args: Args,
     auth_secret: Option<Zeroizing<Vec<u8>>>,
@@ -326,6 +367,11 @@ where
     let listen_addr = resolve_listen_addr(args.listen, &mut get_env)?;
     let host = resolve_relay_host(args.host, &mut get_env)?;
     let max_active_per_ip = resolve_max_conns_per_ip(args.max_conns_per_ip, &mut get_env)?;
+    let client_ip_header = resolve_client_ip_header(
+        args.client_ip_header,
+        !args.trusted_proxies.is_empty(),
+        &mut get_env,
+    )?;
 
     let mut allowed_mailboxes = Vec::with_capacity(args.allow_mailboxes.len());
     for raw in &args.allow_mailboxes {
@@ -372,6 +418,7 @@ where
         tls_key_path: args.tls_key,
         trusted_proxies: args.trusted_proxies,
         trusted_proxy_header: args.trusted_proxy_header.into(),
+        client_ip_header,
         allowed_mailboxes,
         auth_secret,
         trusted_issuers,
@@ -437,6 +484,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let auth_secret = load_auth_secret(args.auth_secret_file.as_deref())?;
     let config = build_relay_config(args, auth_secret)?;
 
+    if let Some(header) = &config.client_ip_header {
+        tracing::info!(%header, "per-address limits use the client address header");
+    }
     let server = RelayServer::bind(config).await?;
     let ws_url = server.ws_url();
     tracing::info!(endpoint = %ws_url, "tendril-relay listening");

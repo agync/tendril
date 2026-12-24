@@ -45,7 +45,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::accept_hdr_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
-use tokio_tungstenite::tungstenite::http::{HeaderMap, StatusCode};
+use tokio_tungstenite::tungstenite::http::{HeaderMap, HeaderName, StatusCode};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use zeroize::Zeroizing;
@@ -356,6 +356,12 @@ pub struct RelayConfig {
     pub tls_key_path: Option<PathBuf>,
     pub trusted_proxies: Vec<IpCidr>,
     pub trusted_proxy_header: TrustedProxyHeader,
+    /// Request header that carries the client address, for a proxy that overwrites it on every
+    /// request. The per-address limits are then keyed by it and applied once the headers are
+    /// read; a request without exactly one address in it has none. A client that reaches the
+    /// relay without that proxy could claim any address. [`RelayServer::bind`] refuses it
+    /// together with `trusted_proxies`.
+    pub client_ip_header: Option<String>,
     pub allowed_mailboxes: Vec<[u8; 32]>,
     pub auth_secret: Option<Zeroizing<Vec<u8>>>,
     pub trusted_issuers: Vec<[u8; 32]>,
@@ -420,6 +426,7 @@ impl fmt::Debug for RelayConfig {
             .field("tls_key_path", &self.tls_key_path)
             .field("trusted_proxies", &self.trusted_proxies)
             .field("trusted_proxy_header", &self.trusted_proxy_header)
+            .field("client_ip_header", &self.client_ip_header)
             .field("allowed_mailboxes", &self.allowed_mailboxes.len())
             .field(
                 "auth_secret",
@@ -458,6 +465,7 @@ impl Default for RelayConfig {
             tls_key_path: None,
             trusted_proxies: Vec::new(),
             trusted_proxy_header: TrustedProxyHeader::default(),
+            client_ip_header: None,
             allowed_mailboxes: Vec::new(),
             auth_secret: None,
             trusted_issuers: Vec::new(),
@@ -970,6 +978,8 @@ impl RelayTables {
 
 struct RelayState {
     config: RelayConfig,
+    /// [`RelayConfig::client_ip_header`], parsed.
+    client_ip_header: Option<HeaderName>,
     limiter: Mutex<IpTokenLimiter>,
     active_connections: AtomicUsize,
     pre_upgrade_semaphore: Arc<Semaphore>,
@@ -978,7 +988,7 @@ struct RelayState {
 }
 
 impl RelayState {
-    fn new(config: RelayConfig) -> Self {
+    fn new(config: RelayConfig, client_ip_header: Option<HeaderName>) -> Self {
         let limiter = IpTokenLimiter::new(
             config.max_tracked_ips,
             config.ip_burst_capacity,
@@ -987,6 +997,7 @@ impl RelayState {
         let pre_upgrade_cap = (config.max_total_connections / 4).max(1);
         Self {
             config,
+            client_ip_header,
             limiter: Mutex::new(limiter),
             active_connections: AtomicUsize::new(0),
             pre_upgrade_semaphore: Arc::new(Semaphore::new(pre_upgrade_cap)),
@@ -1311,6 +1322,17 @@ impl RelayServer {
             canonical_relay_host(&config.host)
                 .map_err(|err| RelayError::InvalidConfig(err.to_string()))?;
         }
+        let client_ip_header = match &config.client_ip_header {
+            None => None,
+            Some(_) if !config.trusted_proxies.is_empty() => {
+                return Err(RelayError::InvalidConfig(
+                    "client_ip_header and trusted_proxies cannot be combined".to_owned(),
+                ));
+            }
+            Some(name) => Some(HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+                RelayError::InvalidConfig(format!("'{name}' is not a header name"))
+            })?),
+        };
         let tls_acceptor = match (&config.tls_cert_path, &config.tls_key_path) {
             (None, None) => None,
             (Some(_), None) | (None, Some(_)) => {
@@ -1352,7 +1374,7 @@ impl RelayServer {
         };
         let listener = TcpListener::bind(config.listen_addr).await?;
         let addr = listener.local_addr()?;
-        let state = Arc::new(RelayState::new(config));
+        let state = Arc::new(RelayState::new(config, client_ip_header));
         Ok(Self {
             listener,
             addr,
@@ -1406,19 +1428,21 @@ impl RelayServer {
                                 continue;
                             };
                             let peer_ip = peer_addr.ip();
-                            let from_trusted_proxy = self
-                                .state
-                                .config
-                                .trusted_proxies
-                                .iter()
-                                .any(|cidr| cidr.contains(peer_ip));
-                            let (ip_guard, pre_upgrade_permit) = if from_trusted_proxy {
+                            // The client address is in the request headers, not the TCP peer.
+                            let behind_proxy = self.state.client_ip_header.is_some()
+                                || self
+                                    .state
+                                    .config
+                                    .trusted_proxies
+                                    .iter()
+                                    .any(|cidr| cidr.contains(peer_ip));
+                            let (ip_guard, pre_upgrade_permit) = if behind_proxy {
                                 let Ok(permit) =
                                     self.state.pre_upgrade_semaphore.clone().try_acquire_owned()
                                 else {
                                     tracing::debug!(
                                         ip = %peer_ip,
-                                        "rejected trusted-proxy connection at pre-upgrade cap"
+                                        "rejected proxied connection at pre-upgrade cap"
                                     );
                                     drop(stream);
                                     continue;
@@ -1791,6 +1815,16 @@ fn parse_forwarded_ip_token(raw: &str) -> Option<IpAddr> {
     None
 }
 
+/// The address in `name`, only when the request has exactly one such header and it is a bare IP.
+fn single_header_ip(headers: &HeaderMap, name: &HeaderName) -> Option<IpAddr> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    value.to_str().ok()?.trim().parse().ok()
+}
+
 fn extract_trusted_client_ip(
     headers: &HeaderMap,
     trusted_proxies: &[IpCidr],
@@ -2028,9 +2062,12 @@ async fn handle_connection(
 
     let extracted_ip = Arc::new(Mutex::new(None::<IpAddr>));
     let matched_version = Arc::new(Mutex::new(None::<RelayProtocolVersion>));
-    let extract_trusted = pre_acquired_ip.is_none();
+    let extract_trusted = pre_acquired_ip.is_none() && state.client_ip_header.is_none();
     let trusted_proxies = state.config.trusted_proxies.clone();
     let trusted_header = state.config.trusted_proxy_header;
+    let header_guard = Arc::new(Mutex::new(None::<IpConnGuard>));
+    let header_slot = Arc::clone(&header_guard);
+    let limit_state = Arc::clone(&state);
     let extracted_slot = Arc::clone(&extracted_ip);
     let version_slot = Arc::clone(&matched_version);
 
@@ -2053,6 +2090,18 @@ async fn handle_connection(
                 extract_trusted_client_ip(req.headers(), &trusted_proxies, trusted_header, peer_ip);
             *extracted_slot.lock().expect("extracted_ip mutex poisoned") = Some(resolved);
         }
+        // Refused before the upgrade, so a client sees a failed connect and tries again. A
+        // handshake that fails later drops the slot with `header_guard`.
+        if let Some(name) = &limit_state.client_ip_header
+            && let Some(ip) = single_header_ip(req.headers(), name)
+        {
+            let Some(guard) = limit_state.try_acquire_ip(ip) else {
+                let mut err = ErrorResponse::new(Some("rate limited".to_owned()));
+                *err.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+                return Err(err);
+            };
+            *header_slot.lock().expect("header_guard mutex poisoned") = Some(guard);
+        }
         Ok(resp)
     };
 
@@ -2071,14 +2120,14 @@ async fn handle_connection(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .unwrap_or(RelayProtocolVersion::V1);
 
-    let ip_guard = match pre_acquired_ip {
-        Some(g) => g,
-        None => {
-            let resolved = extracted_ip
-                .lock()
-                .expect("extracted_ip mutex poisoned")
-                .unwrap_or(peer_ip);
-            let Some(g) = state.try_acquire_ip(resolved) else {
+    // Behind a client address header the slot was taken during the upgrade, if at all.
+    let pre_acquired_ip =
+        pre_acquired_ip.or_else(|| header_guard.lock().expect("header_guard poisoned").take());
+    let client_ip = *extracted_ip.lock().expect("extracted_ip mutex poisoned");
+    let ip_guard = match client_ip {
+        None => pre_acquired_ip,
+        Some(ip) => {
+            let Some(guard) = state.try_acquire_ip(ip) else {
                 match version {
                     RelayProtocolVersion::V1 => {
                         send_error_and_close(&mut ws, "rate_limited", state.config.write_timeout)
@@ -2095,11 +2144,9 @@ async fn handle_connection(
                 }
                 return;
             };
-            g
+            Some(guard)
         }
     };
-
-    let ip_guard = Some(ip_guard);
 
     if version == RelayProtocolVersion::V2 {
         handle_v2_connection(ws, global_guard, ip_guard, state).await;

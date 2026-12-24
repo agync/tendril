@@ -148,6 +148,22 @@ With admission on (a secret, an issuer or an allowlist), `register` and `standby
 
 Change the cap with `--max-conns-per-ip <n>` or `TENDRIL_RELAY_MAX_CONNS_PER_IP`. On Cloudflare Workers the same cap is `TENDRIL_RELAY_MAX_CONNS_PER_IP`, and every socket counts.
 
+### Client address behind a platform proxy
+
+Fly.io, Render and Railway connect to the relay from their own proxy, so `tendril-relay` reads each client's address from the header that proxy sets:
+
+| Platform | Detected by | Header |
+|---|---|---|
+| Fly.io | `FLY_APP_NAME` | `Fly-Client-IP` |
+| Render | `RENDER_EXTERNAL_HOSTNAME` | `CF-Connecting-IP` |
+| Railway | `RAILWAY_PUBLIC_DOMAIN` | `X-Real-IP` |
+
+The per-address limits then apply once the request headers are read, and an over-limit request gets HTTP `429`. A request with no such header, more than one, or a value that is not an IP address has no per-address limit; `--max-connections` still applies. Elsewhere no header is read.
+
+Name a header yourself with `--client-ip-header <name>` or `TENDRIL_RELAY_CLIENT_IP_HEADER`. This is safe only when every client reaches the relay through a proxy that sets that header and overwrites any value the client sent. A client that can reach the relay directly could claim any address. Other services on the same private network as the relay can reach it without the proxy, so they can set the header too. The value `none` turns the header off: use it if a detected platform forwards raw TCP to the relay instead of HTTP.
+
+With `--trusted-proxy` set, no platform header is picked, and the two options cannot be combined.
+
 ## Relay admission control
 
 Always configure at least one admission rule on a public HTTPS endpoint so unauthenticated callers cannot fill mailbox tables or burn egress quota.
