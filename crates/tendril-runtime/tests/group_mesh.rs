@@ -2389,3 +2389,151 @@ async fn ref_21_group_pool_never_refuses_wire_v1_but_the_hub_does() {
 async fn ref_21_group_pool_never_refuses_wire_v2_but_the_hub_does() {
     group_isolation(2).await;
 }
+
+/// Revokes `peer` in the roster of `host` as an owner does, through a store of its own.
+fn revoke_in_roster(host: &Node, peer: &Node) {
+    StateStore::open_or_create(host.store.dir())
+        .unwrap()
+        .update_roster(|r| r.revoke_peer(&peer.id()).map_err(Into::into))
+        .unwrap();
+}
+
+/// A device the owner revoked in the roster is still listed by the group manifest. The host
+/// drops the open link, never dials or admits the device again and sends it nothing, while
+/// another member keeps talking to it.
+async fn roster_revocation_cuts_a_group_member(wire: u8) {
+    let mut a = Node::new(0).await;
+    let mut b = Node::new(1).await;
+    let mut c = Node::new(2).await;
+    let (gid, m3, s3) = seed_group(&[&a, &b, &c], wire, true);
+    pair(&a, &c, None);
+    let pool_a = serve_pool(&mut a, &gid, GroupPoolConfig::new(direct_dialers()));
+    let pool_b = serve_pool(&mut b, &gid, GroupPoolConfig::new(direct_dialers()));
+    let pool_c = serve_pool(&mut c, &gid, GroupPoolConfig::new(direct_dialers()));
+    let report = pool_c.broadcast(None, b"before").await.unwrap();
+    assert_eq!(report.delivered, ids([a.id(), b.id()]), "{report:?}");
+    expect_event(
+        &pool_a,
+        Duration::from_secs(5),
+        |e| matches!(e, GroupEvent::AppData { payload, .. } if payload == b"before"),
+    )
+    .await;
+    assert!(pool_a.connected_peers().contains(&c.id()));
+
+    revoke_in_roster(&a, &c);
+    wait_until(|| !pool_a.connected_peers().contains(&c.id())).await;
+
+    let recv = format!("group.recv:{gid}");
+    assert!(pool_a.authorize_peer(&c.id(), &recv).is_err());
+    assert!(pool_a.authorize_peer(&b.id(), &recv).is_ok());
+    let report = pool_a.broadcast(None, b"private").await.unwrap();
+    assert_eq!(report.delivered, ids([b.id()]), "{report:?}");
+    assert!(report.offline.is_empty() && report.failed.is_empty());
+
+    // A newer manifest and key reach the other member only.
+    let signer = GroupSigner::root(a.identity.signing_key());
+    let (m4, s4) = renew_manifest(&m3, &signer, &s3, GroupBuildParams::new(now())).unwrap();
+    store_manifest(&a, &m4, Some(&s4));
+    let report = pool_a.sync().await.unwrap();
+    assert_eq!(report.delivered, ids([b.id()]), "{report:?}");
+    no_event(&pool_c, Duration::from_millis(300), |e| {
+        matches!(e, GroupEvent::AppData { payload, .. } if payload == b"private")
+            || matches!(e, GroupEvent::ManifestUpdated { seq } if *seq == m4.seq)
+    })
+    .await;
+    assert_ne!(
+        c.store.load_group_book().unwrap().secrets(&gid),
+        Some(&s4),
+        "the new key was not sent"
+    );
+
+    // On Wire v1 the sender writes before it learns of the refusal, so its report may still name
+    // this host: what counts is that nothing arrives.
+    let report = pool_c.broadcast(None, b"after").await.unwrap();
+    assert!(report.delivered.contains(&b.id()), "{report:?}");
+    no_event(&pool_a, Duration::from_millis(300), |e| {
+        matches!(e, GroupEvent::AppData { sender_device_id, .. } if *sender_device_id == c.id())
+    })
+    .await;
+    assert!(!pool_a.connected_peers().contains(&c.id()));
+    pool_a.close();
+    pool_b.close();
+    pool_c.close();
+}
+
+#[tokio::test]
+async fn roster_revocation_cuts_a_v1_group_member() {
+    roster_revocation_cuts_a_group_member(1).await;
+}
+
+#[tokio::test]
+async fn roster_revocation_cuts_a_wire_v2_group_member() {
+    roster_revocation_cuts_a_group_member(2).await;
+}
+
+/// The hub that serves ordinary sessions and groups on one listener refuses the group session
+/// of a device the roster revokes.
+#[tokio::test]
+async fn hub_refuses_the_group_session_of_a_revoked_device() {
+    for wire in [1, 2] {
+        let mut a = Node::new(0).await;
+        let c = Node::new(2).await;
+        let (gid, _, _) = seed_group(&[&a, &c], wire, true);
+        pair(&a, &c, None);
+        revoke_in_roster(&a, &c);
+        let hub = Arc::new(GroupHub::new(
+            a.store.clone(),
+            Arc::clone(&a.identity),
+            GroupPoolConfig::new(direct_dialers()),
+            None,
+        ));
+        assert_eq!(hub.sync().unwrap().len(), 1);
+        let mut routed = spawn_hub_server(Arc::clone(&hub), a.listener.take().unwrap());
+        let pool_c = pool_for(&c, &gid, direct_dialers());
+        let _ = pool_c.broadcast(None, b"x").await.unwrap();
+        let verdict = next_routed(&mut routed).await;
+        assert!(
+            !verdict.starts_with("group:") && !verdict.starts_with("ordinary:"),
+            "wire {wire}: {verdict}"
+        );
+        let pool_a = hub.pool(&gid).unwrap();
+        no_event(&pool_a, Duration::from_millis(200), |e| {
+            matches!(e, GroupEvent::AppData { .. })
+        })
+        .await;
+        assert!(pool_a.connected_peers().is_empty());
+        pool_c.close();
+        hub.close();
+    }
+}
+
+/// A list some other paired host sent names a group member: it says nothing about this host's
+/// groups, so the member stays connected.
+#[tokio::test]
+async fn a_list_from_another_host_does_not_cut_a_group_member() {
+    let mut a = Node::new(0).await;
+    let mut b = Node::new(1).await;
+    let other = Node::new(5).await;
+    let (gid, _, _) = seed_group(&[&a, &b], 1, true);
+    pair(&other, &a, None);
+    pair(&a, &b, None);
+    let pool_a = serve_pool(&mut a, &gid, GroupPoolConfig::new(direct_dialers()));
+    let pool_b = serve_pool(&mut b, &gid, GroupPoolConfig::new(direct_dialers()));
+    assert_eq!(pool_a.sync().await.unwrap().delivered, ids([b.id()]));
+
+    let crl = crl_from(&other, &b);
+    let other_pub = other.identity.signing_key().public_key().clone();
+    a.store
+        .update_roster(|r| {
+            r.ingest_received_crl(crl, &other.id(), &other_pub)
+                .map_err(Into::into)
+        })
+        .unwrap();
+    let report = pool_a.broadcast(None, b"still here").await.unwrap();
+    assert_eq!(report.delivered, ids([b.id()]), "{report:?}");
+    let report = pool_b.broadcast(None, b"me too").await.unwrap();
+    assert_eq!(report.delivered, ids([a.id()]), "{report:?}");
+    assert!(pool_a.connected_peers().contains(&b.id()));
+    pool_a.close();
+    pool_b.close();
+}

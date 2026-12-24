@@ -1182,6 +1182,73 @@ impl Roster {
         self.crl_revokes_identity(&entry.device_id, &entry.static_pub)
     }
 
+    /// Whether this roster revokes the device that `device_id`, `static_pub`, and the Ed25519 half
+    /// of its signing key describe. One match is enough, so a revoked device stays revoked under
+    /// another label, after a key rotation, or as a former trust anchor. A list received from
+    /// another host ([`Self::ingest_received_crl`]) counts only against that host.
+    #[must_use]
+    pub fn revokes_device(
+        &self,
+        device_id: &str,
+        static_pub: &[u8; 32],
+        signing_ed25519: Option<&[u8; 32]>,
+    ) -> bool {
+        let same_signer = |key: &HybridSigningPublicKey| {
+            signing_ed25519.is_some_and(|sig| key.ed25519_bytes() == sig)
+        };
+        // A host chooses its label, so a label counts only for the key an entry had before it
+        // rotated, and only while no entry pins that key.
+        let known = self.entries.values().any(|e| e.static_pub == *static_pub);
+        self.crl_revokes_identity(device_id, static_pub)
+            || self.entries.values().any(|e| {
+                e.state == PeerState::Revoked
+                    && (e.static_pub == *static_pub
+                        || (!known
+                            && e.rotation_seq > 0
+                            && e.device_id == device_id
+                            && !self.revoked_by_its_own_list(e))
+                        || e.signing_pub.as_ref().is_some_and(same_signer))
+            })
+            || self
+                .trust_anchors
+                .values()
+                .any(|a| a.state == AnchorState::Revoked && same_signer(&a.signing_pub))
+    }
+
+    /// Whether this roster revokes the paired peer known here as `id`, by its label or by the
+    /// `device_id` of its key ([`Self::revokes_device`]).
+    #[must_use]
+    pub fn revokes_peer(&self, id: &str) -> bool {
+        self.entries.iter().any(|(label, e)| {
+            (label == id || device_id(&e.static_pub) == id)
+                && self.revokes_device(
+                    &e.device_id,
+                    &e.static_pub,
+                    e.signing_pub
+                        .as_ref()
+                        .map(HybridSigningPublicKey::ed25519_bytes),
+                )
+        })
+    }
+
+    /// Whether this roster revokes the device whose key derives `id`, for a caller that knows no
+    /// key. A label another host chose does not count.
+    #[must_use]
+    pub fn revokes_device_id(&self, id: &str) -> bool {
+        self.crl_revokes_widely(id)
+            || self.entries.values().any(|e| {
+                let derived = device_id(&e.static_pub) == id;
+                (derived || (e.rotation_seq > 0 && e.device_id == id))
+                    && self.revokes_device(
+                        &e.device_id,
+                        &e.static_pub,
+                        e.signing_pub
+                            .as_ref()
+                            .map(HybridSigningPublicKey::ed25519_bytes),
+                    )
+            })
+    }
+
     fn revoked_key_conflict(
         &self,
         skip_key: &str,

@@ -35,11 +35,12 @@ use zeroize::Zeroizing;
 
 use super::admin::{GroupV2GrantSender, group_v2_ingest_local_grant};
 use super::v2_gossip::{
-    BundlePacer, PlannedBundle, V2AdmitKind, build_group_v2_msg1_candidates,
+    BundlePacer, PlannedBundle, V2AdmitKind, build_group_v2_msg1_candidates, candidate_revoked,
     direction_allows_connect, find_clean_roster_entry, find_roster_v2_secret_match,
     group_seq_v2_for, has_active_roster_pair, is_edge_mode,
     is_syntactically_valid_superseded_grant, local_group_mode, local_v2_groups,
-    member_static_matches_v2, plan_responder_gossip, plan_summary_reply,
+    member_static_matches_v2, peer_revoked_here, plan_responder_gossip, plan_summary_reply,
+    roster_revokes,
 };
 use super::v2_secrets::EdgePeerSecretCache;
 use super::v2_stream::{
@@ -742,8 +743,7 @@ impl GroupPoolV2 {
             if local_group_mode(&book, group_id, &local_id, &local_static, now).is_none() {
                 Vec::new()
             } else {
-                book.verified_member_pins_v2(group_id, now)
-                    .unwrap_or_default()
+                unrevoked_member_pins(&book, &roster, group_id, &local_id, now).unwrap_or_default()
             };
         let (pins_tx, _pins_rx) = watch::channel(initial_pins);
         let pool = Self {
@@ -843,7 +843,8 @@ impl GroupPoolV2 {
         Ok(())
     }
 
-    /// Returns the active verified inline member pins for this group.
+    /// Returns the active verified inline member pins for this group, without the members the
+    /// local roster revokes.
     pub fn verified_member_pins(&self) -> Result<Vec<VerifiedMemberPinV2>, RuntimeError> {
         self.inner.ensure_open()?;
         let now = current_unix_secs();
@@ -864,7 +865,13 @@ impl GroupPoolV2 {
                 .into());
             }
             self.inner.publish_pins_locked(st, now);
-            Ok(st.book.verified_member_pins_v2(&self.inner.group_id, now)?)
+            Ok(unrevoked_member_pins(
+                &st.book,
+                &st.roster,
+                &self.inner.group_id,
+                &self.inner.local_id,
+                now,
+            )?)
         })
     }
 
@@ -903,6 +910,7 @@ impl GroupPoolV2 {
         let recv_cap = format!("group.recv:{}", self.inner.group_id);
         let now = current_unix_secs();
         self.inner.refresh_with_state(|st| {
+            self.inner.roster_ok_locked(st, peer_id)?;
             let session_grant = st
                 .slots
                 .get(peer_id)
@@ -1088,7 +1096,7 @@ impl GroupPoolV2 {
                 .ok_or_else(|| CoreError::GroupNotFound(gid.clone()))?;
             let mut peers: BTreeSet<String> = BTreeSet::new();
             for member in &manifest.members {
-                if member.device_id == self.inner.local_id {
+                if member.device_id == self.inner.local_id || roster_revokes(&st.roster, member) {
                     continue;
                 }
                 if direction_allows_connect(
@@ -1194,7 +1202,7 @@ impl GroupPoolV2 {
             let mut peers: BTreeSet<String> = BTreeSet::new();
             if local_mode.is_hub() {
                 for m in &manifest.members {
-                    if m.device_id == self.inner.local_id {
+                    if m.device_id == self.inner.local_id || roster_revokes(&st.roster, m) {
                         continue;
                     }
                     if direction_allows_connect(
@@ -1431,10 +1439,12 @@ impl GroupPoolV2 {
             .map(|(outcome, _)| outcome)
     }
 
-    /// Checks `authorize_group_v2` for `peer_id` holding `cap` at the current wall clock.
+    /// Checks `authorize_group_v2` for `peer_id` holding `cap` at the current wall clock, and that
+    /// the local roster does not revoke it.
     pub fn authorize_peer(&self, peer_id: &str, cap: &str) -> Result<(), RuntimeError> {
         let now = current_unix_secs();
         self.inner.refresh_with_state(|st| {
+            self.inner.roster_ok_locked(st, peer_id)?;
             let session_grant = st
                 .slots
                 .get(peer_id)
@@ -1805,9 +1815,19 @@ impl InnerV2 {
         {
             return Vec::new();
         }
-        st.book
-            .verified_member_pins_v2(&self.group_id, now)
+        unrevoked_member_pins(&st.book, &st.roster, &self.group_id, &self.local_id, now)
             .unwrap_or_default()
+    }
+
+    /// Fails when the local roster revokes the member `peer_id`.
+    fn roster_ok_locked(&self, st: &PoolStateV2, peer_id: &str) -> Result<(), RuntimeError> {
+        let manifest = st.book.manifest_v2(&self.group_id);
+        let revoked = peer_id != self.local_id
+            && manifest.is_some_and(|m| peer_revoked_here(&st.roster, m, peer_id, None));
+        if revoked {
+            return Err(CoreError::GroupMemberRevoked(peer_id.to_owned()).into());
+        }
+        Ok(())
     }
 
     fn publish_pins_locked(&self, st: &PoolStateV2, now: u64) {
@@ -2477,6 +2497,7 @@ impl InnerV2 {
             }
             if manifest.revoked_members.iter().any(|r| r == peer_id)
                 || active_crl.is_some_and(|c| c.revoked_devices.iter().any(|r| r == peer_id))
+                || peer_revoked_here(&st.roster, &manifest, peer_id, Some(&link.peer_static))
             {
                 doomed.push(peer_id.clone());
                 continue;
@@ -2892,6 +2913,7 @@ impl InnerV2 {
                         .book
                         .active_crl_v2(&self.group_id)
                         .is_some_and(|c| c.revoked_devices.iter().any(|r| r == peer_id))
+                    || peer_revoked_here(&st.roster, manifest, peer_id, None)
                 {
                     return Err(RuntimeError::Protocol("peer revoked".to_owned()));
                 }
@@ -3520,6 +3542,11 @@ impl InnerV2 {
                     Some(&self.group_id),
                     now,
                 );
+                let (cands, meta) = cands
+                    .into_iter()
+                    .zip(meta)
+                    .filter(|(_, m)| !candidate_revoked(&st.roster, &st.book, m))
+                    .unzip();
                 Ok((roster, cands, meta))
             } else {
                 let revoked_keys: BTreeSet<String> = roster
@@ -3538,6 +3565,7 @@ impl InnerV2 {
                         || active_crl.is_some_and(|c| {
                             c.revoked_devices.iter().any(|r| r == &member.device_id)
                         })
+                        || roster_revokes(&st.roster, member)
                     {
                         continue;
                     }
@@ -3870,6 +3898,7 @@ impl InnerV2 {
         };
         if manifest.revoked_members.iter().any(|r| r == peer_id)
             || active_crl.is_some_and(|c| c.revoked_devices.iter().any(|r| r == peer_id))
+            || peer_revoked_here(&st.roster, manifest, peer_id, Some(peer_static))
         {
             return Err(CoreError::GroupMemberRevoked(peer_id.to_owned()).into());
         }
@@ -4938,12 +4967,37 @@ impl InnerV2 {
     }
 
     async fn handle_event(self: &Arc<Self>, link: &Arc<LinkV2>, event: SessionEvent) -> bool {
+        let control = match event {
+            SessionEvent::GroupRendezvousReceived(_) => Some("group.rendezvous"),
+            SessionEvent::GroupEdgeBootstrapReceived(_) => Some("group.edge_bootstrap"),
+            SessionEvent::GroupBundleReceived(_) => Some("group.bundle"),
+            _ => None,
+        };
+        if let Some(cap) = control {
+            // State that cannot be read may hide a revocation: drop the frame, keep the link.
+            if let Err(err) = self.refresh_with_state(|_| Ok(())) {
+                self.emit_control(self.audit(&link.peer_id, cap, err.to_string()));
+                return !link.is_closed();
+            }
+            if link.is_closed() {
+                return false;
+            }
+        }
         match event {
             SessionEvent::AppData(payload) => {
                 let cap = format!("group.send:{}", self.group_id);
                 let (deliver, migrated) = {
                     let mut st = self.lock_state();
-                    let migrated = self.refresh_locked(&mut st).unwrap_or_default();
+                    let migrated = match self.refresh_locked(&mut st) {
+                        Ok(migrated) => migrated,
+                        Err(err) => {
+                            drop(st);
+                            self.emit_control(self.audit(&link.peer_id, &cap, err.to_string()));
+                            // A stream must not lose a chunk in silence: ending the link gives its
+                            // reader an error.
+                            return link.stream_attach().is_none() && !link.is_closed();
+                        }
+                    };
                     let now = current_unix_secs();
                     let grant = link.lock_meta().session_grant.clone();
                     let verdict = st
@@ -5378,6 +5432,23 @@ impl InnerV2 {
     }
 }
 
+/// The verified member pins of `group_id` without the members the local roster revokes.
+fn unrevoked_member_pins(
+    book: &GroupBook,
+    roster: &Roster,
+    group_id: &str,
+    local_id: &str,
+    now: u64,
+) -> Result<Vec<VerifiedMemberPinV2>, CoreError> {
+    let mut pins = book.verified_member_pins_v2(group_id, now)?;
+    if let Some(manifest) = book.manifest_v2(group_id) {
+        pins.retain(|pin| {
+            pin.device_id == local_id || !peer_revoked_here(roster, manifest, &pin.device_id, None)
+        });
+    }
+    Ok(pins)
+}
+
 fn dial_mailbox_for_plan(
     book: &GroupBook,
     group_id: &str,
@@ -5461,6 +5532,7 @@ fn reverify_link_authorized(
     let active_crl = book.active_crl_v2(group_id);
     if manifest.revoked_members.iter().any(|r| r == &link.peer_id)
         || active_crl.is_some_and(|c| c.revoked_devices.iter().any(|r| r == &link.peer_id))
+        || peer_revoked_here(roster, manifest, &link.peer_id, Some(&link.peer_static))
     {
         return Err(CoreError::GroupMemberRevoked(link.peer_id.clone()).into());
     }
@@ -5869,6 +5941,40 @@ mod round1_tests {
         .unwrap();
         let resp = acc.await.unwrap();
         (init, resp)
+    }
+
+    #[test]
+    fn a_peer_the_manifest_does_not_list_is_checked_by_its_id() {
+        let now = now_secs();
+        let (_da, _sa, root) = make_node(91);
+        let (_db, _sb, edge) = make_node(92);
+        let (_dc, _sc, host) = make_node(93);
+        let (_dd, _sd, other) = make_node(94);
+        let (_, _, m1) = build_m1(
+            &root,
+            &[(&root, GroupMemberMode::Root, "direct:127.0.0.1:1".into())],
+            [0x95; 32],
+            now,
+        );
+        let mut roster = Roster::new();
+        // `edge` is paired under a name of its own; `host` took the id of `other` as its name.
+        for (label, id) in [("tablet".to_owned(), &edge), (other.device_id(), &host)] {
+            roster
+                .insert_pinned_host(
+                    label.clone(),
+                    "peer".into(),
+                    *id.static_key().public_bytes(),
+                    Some(id.signing_key().public_key().clone()),
+                    0,
+                    Vec::new(),
+                )
+                .unwrap();
+            assert!(!peer_revoked_here(&roster, &m1, &id.device_id(), None));
+            roster.revoke_peer(&label).unwrap();
+            assert!(peer_revoked_here(&roster, &m1, &id.device_id(), None));
+        }
+        assert!(!peer_revoked_here(&roster, &m1, &other.device_id(), None));
+        assert!(!peer_revoked_here(&roster, &m1, &root.device_id(), None));
     }
 
     #[tokio::test]
@@ -6987,7 +7093,7 @@ mod round1_tests {
             .err()
             .expect("revoked peer must fail");
         assert!(
-            matches!(err, RuntimeError::Core(CoreError::GroupUnauthorized(_))),
+            matches!(err, RuntimeError::Core(CoreError::GroupMemberRevoked(_))),
             "unexpected install error: {err}"
         );
 
@@ -7042,7 +7148,7 @@ mod round1_tests {
             .err()
             .expect("revoked inbound peer must fail");
         assert!(
-            matches!(err2, RuntimeError::Core(CoreError::GroupUnauthorized(_))),
+            matches!(err2, RuntimeError::Core(CoreError::GroupMemberRevoked(_))),
             "unexpected install_inbound error: {err2}"
         );
         pool_a.close();

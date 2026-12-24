@@ -542,6 +542,27 @@ fn admin_check(group_id: &str, local_id: &str) -> Arc<AuthorityCheck> {
     })
 }
 
+/// Fails when the local roster revokes the member of `manifest` named `peer`: a device the owner
+/// revoked gets nothing from this host, whatever the manifest still lists.
+fn roster_ok(roster: &Roster, manifest: &GroupManifest, peer: &str) -> Result<(), RuntimeError> {
+    let revoked = manifest.members.iter().any(|m| {
+        m.device_id == peer
+            && core_group::roster_revokes_member(roster, peer, &m.static_pub, &m.relay_pub)
+    });
+    if revoked {
+        return Err(CoreError::GroupMemberRevoked(peer.to_owned()).into());
+    }
+    Ok(())
+}
+
+/// Fails when the local roster revokes the ordinarily paired peer `sender`.
+fn sender_ok(roster: &Roster, sender: &str) -> Result<(), RuntimeError> {
+    if roster.revokes_peer(sender) {
+        return Err(CoreError::PeerRevoked(sender.to_owned()).into());
+    }
+    Ok(())
+}
+
 fn crl_revokes(crl: Option<&RevocationList>, device_id: &str) -> bool {
     crl.is_some_and(|c| c.revoked_devices.iter().any(|d| d == device_id))
 }
@@ -867,7 +888,8 @@ enum DialError {
     Failed(String),
 }
 
-/// The stored book and founding-root CRL as one coherent authority view, plus live slots.
+/// The stored book, founding-root CRL, and local roster as one coherent authority view, plus live
+/// slots.
 ///
 /// Both files are tracked by stamp; on any change every slot is re-checked against the new view
 /// in the same critical section.
@@ -875,6 +897,7 @@ struct PoolState {
     book: GroupBook,
     stamp: Option<RosterStamp>,
     crl: Option<RevocationList>,
+    roster: Arc<Roster>,
     roster_stamp: Option<RosterStamp>,
     slots: HashMap<String, Arc<Link>>,
 }
@@ -1157,7 +1180,6 @@ impl GroupPool {
             .ok_or_else(|| CoreError::GroupNotFound(group_id.to_owned()))?;
         let (roster, roster_stamp) = store.load_roster_with_stamp()?;
         let crl = core_group::root_crl(&roster, &root_id, &root_pub, Some(&local_id))?;
-        drop(roster);
         let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE_CAP);
         let v2_state = V2ResponderState::with_config(crate::v2_driver::V2ResponderConfig {
             padding: config.padding.clone(),
@@ -1185,6 +1207,7 @@ impl GroupPool {
                     book,
                     stamp,
                     crl,
+                    roster: Arc::new(roster),
                     roster_stamp,
                     slots: HashMap::new(),
                 }),
@@ -1316,7 +1339,7 @@ impl GroupPool {
 
     /// Returns a copy of the stored manifest.
     pub fn manifest(&self) -> Result<GroupManifest, RuntimeError> {
-        let (book, _) = self.inner.view()?;
+        let (book, ..) = self.inner.view()?;
         book.manifest(&self.inner.group_id)
             .cloned()
             .ok_or_else(|| CoreError::GroupNotFound(self.inner.group_id.clone()).into())
@@ -1364,7 +1387,7 @@ impl GroupPool {
         };
         let recv_cap = Capability::parse(&format!("group.recv:{gid}"))?;
         let now = current_unix_secs();
-        let (book, crl) = self.inner.view()?;
+        let (book, crl, roster) = self.inner.view()?;
         book.authorize_group(&gid, &self.inner.local_id, &send_cap, now, crl.as_ref())?;
         let manifest = book
             .manifest(&gid)
@@ -1374,8 +1397,10 @@ impl GroupPool {
             .iter()
             .filter(|m| m.device_id != self.inner.local_id)
             .filter(|m| {
-                book.authorize_group(&gid, &m.device_id, &recv_cap, now, crl.as_ref())
-                    .is_ok()
+                roster_ok(&roster, manifest, &m.device_id).is_ok()
+                    && book
+                        .authorize_group(&gid, &m.device_id, &recv_cap, now, crl.as_ref())
+                        .is_ok()
             })
             .cloned()
             .collect();
@@ -1427,7 +1452,7 @@ impl GroupPool {
         let gid = self.inner.group_id.clone();
         let local_id = self.inner.local_id.clone();
         let now = current_unix_secs();
-        let (book, crl) = self.inner.view()?;
+        let (book, crl, roster) = self.inner.view()?;
         let manifest = book
             .manifest(&gid)
             .cloned()
@@ -1441,10 +1466,12 @@ impl GroupPool {
             .members
             .iter()
             .filter(|m| m.device_id != local_id)
-            .filter(|m| recipient_ok(&book, &gid, crl.as_ref(), &local_id, &m.device_id).is_ok())
+            .filter(|m| {
+                recipient_ok(&book, &gid, crl.as_ref(), &local_id, &m.device_id).is_ok()
+                    && roster_ok(&roster, &manifest, &m.device_id).is_ok()
+            })
             .cloned()
             .collect();
-        let roster = self.inner.store.load_roster()?;
         let recipient = recipient_check(&gid, &local_id);
         let admin = admin_check(&gid, &local_id);
         let results = futures_util::future::join_all(targets.into_iter().map(|member| {
@@ -1533,11 +1560,11 @@ impl GroupPool {
         }
     }
 
-    /// Checks whether `peer_id` currently holds `cap` in the stored manifest and is not revoked
-    /// by the root CRL.
+    /// Checks whether `peer_id` currently holds `cap` in the stored manifest and is revoked
+    /// neither by the root CRL nor in the local roster.
     pub fn authorize_peer(&self, peer_id: &str, cap: &str) -> Result<(), RuntimeError> {
         let cap = Capability::parse(cap)?;
-        let (book, crl) = self.inner.view()?;
+        let (book, crl, roster) = self.inner.view()?;
         book.authorize_group(
             &self.inner.group_id,
             peer_id,
@@ -1545,7 +1572,10 @@ impl GroupPool {
             current_unix_secs(),
             crl.as_ref(),
         )?;
-        Ok(())
+        match book.manifest(&self.inner.group_id) {
+            Some(m) if peer_id != self.inner.local_id => roster_ok(&roster, m, peer_id),
+            _ => Ok(()),
+        }
     }
 
     /// Accepts one inbound stream through this pool's pre-auth admission limiter.
@@ -2026,7 +2056,8 @@ impl GroupHub {
                     continue;
                 }
             };
-            let pins = match group_pins(&book, gid, &local_id, crl.as_ref(), now) {
+            let pins = match group_pins(&book, gid, &local_id, crl.as_ref(), &persisted_roster, now)
+            {
                 Ok(pins) => pins,
                 Err(err) => {
                     tracing::debug!(group = %gid, error = %err, "group pins skipped");
@@ -2068,7 +2099,9 @@ impl GroupHub {
             let mut filtered_cands = Vec::new();
             let mut filtered_meta = Vec::new();
             for (cand, m) in cands.into_iter().zip(meta) {
-                if open_v2.contains(&m.0) {
+                if open_v2.contains(&m.0)
+                    && !v2_gossip::candidate_revoked(&persisted_roster, &book, &m)
+                {
                     filtered_cands.push(cand);
                     filtered_meta.push(m);
                 }
@@ -2100,6 +2133,7 @@ impl GroupHub {
                             || active_crl.is_some_and(|c| {
                                 c.revoked_devices.iter().any(|r| r == &member.device_id)
                             })
+                            || v2_gossip::roster_revokes(&persisted_roster, member)
                         {
                             continue;
                         }
@@ -2553,6 +2587,7 @@ pub fn ingest_pushed_manifest(
 ) -> Result<GroupIngestOutcome, RuntimeError> {
     let now = current_unix_secs();
     let roster = store.load_roster()?;
+    sender_ok(&roster, sender_device_id)?;
     let book = store.load_group_book()?;
     let known = book.manifest(&manifest.group_id).is_some();
     let pinned_by = if known {
@@ -2637,12 +2672,9 @@ pub fn ingest_pushed_rendezvous(
     let (root_id, root_pub) = root_device_of(&book, manifest)
         .zip(book.root_signing_pub(&frame.group_id).cloned())
         .ok_or_else(|| CoreError::GroupUnauthorized("founding root missing".to_owned()))?;
-    let crl = core_group::root_crl(
-        &store.load_roster()?,
-        &root_id,
-        &root_pub,
-        Some(local_device_id),
-    )?;
+    let roster = store.load_roster()?;
+    sender_ok(&roster, sender_device_id)?;
+    let crl = core_group::root_crl(&roster, &root_id, &root_pub, Some(local_device_id))?;
     store.update_group_book(|book| {
         core_group::check_rendezvous_local_membership(book, local_device_id, &frame.group_id)?;
         book.ingest_group_rendezvous_frame(sender_device_id, frame, now, crl.as_ref())
@@ -3133,13 +3165,15 @@ pub fn check_group_capacity(
     core_group::check_group_capacity(book, local_device_id, group_id).map_err(Into::into)
 }
 
-/// Pins for every active, CRL-clean sibling of `group_id`; a member whose pin cannot be built is
+/// Pins for every active sibling of `group_id` that neither the root CRL nor `roster` revokes; a
+/// member whose pin cannot be built is
 /// skipped.
 fn group_pins(
     book: &GroupBook,
     group_id: &str,
     local_id: &str,
     crl: Option<&RevocationList>,
+    roster: &Roster,
     now: u64,
 ) -> Result<Vec<MemberPin>, RuntimeError> {
     let manifest = book
@@ -3151,7 +3185,11 @@ fn group_pins(
     let mut pins = Vec::new();
     for member in &manifest.members {
         let id = member.device_id.as_str();
-        if id == local_id || !is_active_member(manifest, id) || crl_revokes(crl, id) {
+        if id == local_id
+            || !is_active_member(manifest, id)
+            || crl_revokes(crl, id)
+            || roster_ok(roster, manifest, id).is_err()
+        {
             continue;
         }
         match member_pin(book, manifest, local_id, member, now) {
@@ -3526,7 +3564,7 @@ impl Inner {
             let roster = self.store.load_roster()?;
             match core_group::root_crl(&roster, &self.root_id, &self.root_pub, Some(&self.local_id))
             {
-                Ok(crl) => Some(crl),
+                Ok(crl) => Some((crl, roster)),
                 Err(err) => {
                     for (_, link) in std::mem::take(&mut st.slots) {
                         link.close_transport();
@@ -3543,8 +3581,9 @@ impl Inner {
         if crl.is_none() && book.is_none() {
             return Ok(());
         }
-        if let Some(crl) = crl {
+        if let Some((crl, roster)) = crl {
             st.crl = crl;
+            st.roster = Arc::new(roster);
             st.roster_stamp = roster_stamp;
         }
         if let Some(book) = book {
@@ -3602,7 +3641,8 @@ impl Inner {
     }
 
     /// Checks `peer` against the current view: both ends active members, neither revoked by the
-    /// root CRL, and `peer_static` equal to the manifest pin.
+    /// root CRL, the peer not revoked in the local roster, and `peer_static` equal to the
+    /// manifest pin.
     fn admit_locked(
         &self,
         st: &PoolState,
@@ -3620,6 +3660,7 @@ impl Inner {
             .book
             .manifest(&self.group_id)
             .ok_or_else(|| CoreError::GroupNotFound(self.group_id.clone()))?;
+        roster_ok(&st.roster, manifest, peer)?;
         if member_static(manifest, peer) != Some(*peer_static) {
             return Err(CoreError::HostKeyUnverified.into());
         }
@@ -3675,11 +3716,12 @@ impl Inner {
         Ok(())
     }
 
-    /// Returns the current book and founding-root CRL as one coherent view.
-    fn view(&self) -> Result<(GroupBook, Option<RevocationList>), RuntimeError> {
+    /// Returns the current book, founding-root CRL, and local roster as one coherent view.
+    #[allow(clippy::type_complexity)]
+    fn view(&self) -> Result<(GroupBook, Option<RevocationList>, Arc<Roster>), RuntimeError> {
         let mut st = self.lock_state();
         self.refresh_locked(&mut st)?;
-        Ok((st.book.clone(), st.crl.clone()))
+        Ok((st.book.clone(), st.crl.clone(), Arc::clone(&st.roster)))
     }
 
     /// Returns the current founding-root CRL.
@@ -3875,6 +3917,9 @@ impl Inner {
         self.ensure_open()?;
         let mut st = self.lock_state();
         self.refresh_locked(&mut st)?;
+        if let Some(manifest) = st.book.manifest(&self.group_id) {
+            roster_ok(&st.roster, manifest, peer)?;
+        }
         check(&st.book, st.crl.as_ref(), peer)
     }
 
@@ -4094,11 +4139,12 @@ impl Inner {
     async fn dial(self: &Arc<Self>, peer: &str) -> Result<Arc<Link>, DialError> {
         let failed = |e: RuntimeError| DialError::Failed(e.to_string());
         let now = current_unix_secs();
-        let (book, crl) = self.view().map_err(failed)?;
+        let (book, crl, roster) = self.view().map_err(failed)?;
         recipient_ok(&book, &self.group_id, crl.as_ref(), &self.local_id, peer).map_err(failed)?;
         let manifest = book
             .manifest(&self.group_id)
             .ok_or_else(|| DialError::Failed("group not found".to_owned()))?;
+        roster_ok(&roster, manifest, peer).map_err(failed)?;
         let member = manifest
             .members
             .iter()
@@ -4472,7 +4518,7 @@ impl Inner {
     /// admin, the current rendezvous key. Each frame re-checks the recipient (and admin
     /// authority for the key) under the writer lock right before sealing.
     async fn initial_push(self: &Arc<Self>, link: &Arc<Link>, initiator: bool) {
-        let Ok((book, crl)) = self.view() else {
+        let Ok((book, crl, _)) = self.view() else {
             self.remove_slot(link);
             link.close_transport();
             return;
@@ -4538,15 +4584,20 @@ impl Inner {
             ));
         }
         let now = current_unix_secs();
-        let (book, crl) = self.view()?;
+        let (book, crl, persisted) = self.view()?;
         let floor = book
             .manifest(&self.group_id)
             .map_or(1, |m| m.min_wire_version);
         let wire = if preamble.version >= 2 { 2 } else { 1 };
         let group_wire = if floor >= 2 { 2 } else { 1 };
-        let pins = group_pins(&book, &self.group_id, &self.local_id, crl.as_ref(), now)?;
-        let store = self.store.clone();
-        let persisted = blocking(move || store.load_roster()).await?;
+        let pins = group_pins(
+            &book,
+            &self.group_id,
+            &self.local_id,
+            crl.as_ref(),
+            &persisted,
+            now,
+        )?;
         let mut roster = admin_roster(&persisted, &book, &self.group_id, crl.as_ref(), wire, now);
         drop((persisted, book));
         if wire < group_wire && !roster.entries().any(|(_, e)| e.state == PeerState::Active) {
@@ -4667,6 +4718,7 @@ impl Inner {
         if !is_active_member(manifest, &self.local_id) || crl_revokes(crl, &self.local_id) {
             return Err(CoreError::GroupMemberRevoked(self.local_id.clone()).into());
         }
+        roster_ok(&st.roster, manifest, &device)?;
         let admin = !crl_revokes(crl, &device)
             && member_static(manifest, &device) == Some(accepted.peer_static)
             && st
@@ -4715,6 +4767,9 @@ impl Inner {
             };
             match (control, event) {
                 (Some(true), event) => {
+                    if self.control_authority(&sender, &|_, _, _| Ok(())).is_err() {
+                        break;
+                    }
                     idle_since = Instant::now();
                     self.apply_control_frame(&sender, event).await;
                 }
@@ -4778,6 +4833,15 @@ impl Inner {
     }
 
     async fn handle_event(self: &Arc<Self>, link: &Arc<Link>, event: SessionEvent) -> bool {
+        if matches!(
+            event,
+            SessionEvent::GroupManifestReceived(_) | SessionEvent::GroupRendezvousReceived(_)
+        ) {
+            let _ = self.refresh_locked(&mut self.lock_state());
+            if link.is_closed() {
+                return false;
+            }
+        }
         match event {
             SessionEvent::AppData(payload) => {
                 let cap_text = format!("group.send:{}", self.group_id);

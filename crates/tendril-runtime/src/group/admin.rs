@@ -639,7 +639,8 @@ pub fn group_v2_ingest_local_grant(
     })
 }
 
-/// Installs `0x0B` group rendezvous secrets for a v2 group after core R11 verification.
+/// Installs `0x0B` group rendezvous secrets for a v2 group after core R11 verification. Refuses a
+/// sender the local roster revokes.
 pub fn group_v2_install_secrets(
     store: &StateStore,
     group_id: &str,
@@ -649,6 +650,9 @@ pub fn group_v2_install_secrets(
     secrets: V2GroupSecrets,
     now_unix: u64,
 ) -> Result<(), RuntimeError> {
+    if sender_device_id != local_device_id {
+        super::sender_ok(&store.load_roster()?, sender_device_id)?;
+    }
     store.update_group_book(|book| {
         Ok(book.install_secrets_v2(
             group_id,
@@ -685,12 +689,15 @@ pub fn group_v2_install_edge_secrets(
 
 /// Removes a stored v2 group record while preserving durable R12 `signing_guards_v2`.
 ///
-/// Refuses active unrevoked `root`s with [`CoreError::GroupUnauthorized`].
+/// Refuses active unrevoked `root`s with [`CoreError::GroupUnauthorized`], unless the local
+/// roster revokes the peer that pushed the group or the roots it needs
+/// ([`GroupBook::root_may_leave_v2`]).
 pub fn group_v2_forget(
     store: &StateStore,
     local_device_id: &str,
     group_id: &str,
 ) -> Result<(), RuntimeError> {
+    let roster = store.load_roster()?;
     store.update_group_book(|book| {
         let manifest = book
             .manifest_v2(group_id)
@@ -710,7 +717,7 @@ pub fn group_v2_forget(
                 .members
                 .iter()
                 .any(|m| m.device_id == local_device_id && m.mode == GroupMemberMode::Root);
-        if is_active_root {
+        if is_active_root && !book.root_may_leave_v2(&roster, group_id) {
             return Err(CoreError::GroupUnauthorized(format!(
                 "an active root cannot forget {group_id}"
             ))

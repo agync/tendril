@@ -8,7 +8,7 @@ use serde::Serialize;
 use subtle::ConstantTimeEq;
 use tendril_core::crypto::b64url_decode_array;
 use tendril_core::error::CoreError;
-use tendril_core::group::GroupBook;
+use tendril_core::group::{GroupBook, roster_revokes_member};
 use tendril_core::group_v2::{
     BUNDLE_TX_RATE_WINDOW_MS, EpochBatch, GROUP_V2_VERSION, GroupBundleArtifact, GroupBundleKind,
     GroupManifestV2, GroupMemberMode, GroupMemberV2, GroupSeqV2, GroupSyncSummary,
@@ -237,6 +237,51 @@ pub(crate) fn group_seq_v2_for(book: &GroupBook, group_id: &str) -> Option<Group
         crl_epoch,
         crl_seq,
     })
+}
+
+/// Whether the local roster revokes `member`, whatever the manifest still lists.
+pub(crate) fn roster_revokes(roster: &Roster, member: &GroupMemberV2) -> bool {
+    roster_revokes_member(
+        roster,
+        &member.device_id,
+        &member.static_pub,
+        &member.relay_pub,
+    )
+}
+
+/// Whether the local roster revokes `peer_id`, as `manifest` lists it or by the static key its
+/// link authenticated. A peer known by neither is looked up by its id.
+pub(crate) fn peer_revoked_here(
+    roster: &Roster,
+    manifest: &GroupManifestV2,
+    peer_id: &str,
+    peer_static: Option<&[u8; 32]>,
+) -> bool {
+    let member = manifest.members.iter().find(|m| m.device_id == peer_id);
+    match (member, peer_static) {
+        (None, None) => roster.revokes_device_id(peer_id),
+        (member, key) => {
+            member.is_some_and(|m| roster_revokes(roster, m))
+                || key.is_some_and(|key| roster.revokes_device(peer_id, key, None))
+        }
+    }
+}
+
+/// Whether the peer a `msg1` candidate names is revoked in the local roster. An edge bootstrap
+/// candidate names no peer; admission checks that one.
+pub(crate) fn candidate_revoked(
+    roster: &Roster,
+    book: &GroupBook,
+    (group_id, kind): &(String, V2AdmitKind),
+) -> bool {
+    match kind {
+        V2AdmitKind::WireV2InlinePairwise { peer_device_id }
+        | V2AdmitKind::WireV2PairBootstrap { peer_device_id, .. }
+        | V2AdmitKind::WireV2EdgeCache { peer_device_id } => book
+            .manifest_v2(group_id)
+            .is_some_and(|m| peer_revoked_here(roster, m, peer_device_id, None)),
+        _ => false,
+    }
 }
 
 /// Returns the roster key of an `Active`, v1-CRL-clean ordinary entry matching `peer_static`
@@ -696,55 +741,68 @@ pub fn handle_session_group_v2_frame(
     event: &SessionEvent,
 ) -> Option<GroupV2FrameOutcome> {
     let now = current_unix_secs();
+    let admit = || {
+        store
+            .load_roster()
+            .and_then(|roster| super::sender_ok(&roster, sender_device_id))
+    };
     let (kind, group_id, res): (GroupV2FrameKind, String, Result<(), RuntimeError>) = match event {
         SessionEvent::GroupBundleReceived(artifact) => match artifact.as_ref() {
             GroupBundleArtifact::ManifestV2(manifest) => (
                 GroupV2FrameKind::ManifestV2,
                 manifest.group_id.clone(),
-                group_v2_ingest_manifest(
-                    store,
-                    manifest,
-                    local_device_id,
-                    local_static_pub,
-                    now,
-                    None,
-                    Some(sender_device_id),
-                )
-                .map(|_| ()),
+                admit().and_then(|()| {
+                    group_v2_ingest_manifest(
+                        store,
+                        manifest,
+                        local_device_id,
+                        local_static_pub,
+                        now,
+                        None,
+                        Some(sender_device_id),
+                    )
+                    .map(|_| ())
+                }),
             ),
             GroupBundleArtifact::EpochBatch(batch) => (
                 GroupV2FrameKind::EpochBatch,
                 batch.group_id.clone(),
-                group_v2_ingest_epoch_batch(
-                    store,
-                    0,
-                    batch,
-                    local_device_id,
-                    local_static_pub,
-                    now,
-                    None,
-                    Some(sender_device_id),
-                    None,
-                )
-                .map(|_| ()),
+                admit().and_then(|()| {
+                    group_v2_ingest_epoch_batch(
+                        store,
+                        0,
+                        batch,
+                        local_device_id,
+                        local_static_pub,
+                        now,
+                        None,
+                        Some(sender_device_id),
+                        None,
+                    )
+                    .map(|_| ())
+                }),
             ),
             GroupBundleArtifact::QuorumCrl(crl) => (
                 GroupV2FrameKind::QuorumCrl,
                 crl.group_id.clone(),
-                group_v2_ingest_crl(store, crl, local_device_id, now).map(|_| ()),
+                admit().and_then(|()| {
+                    group_v2_ingest_crl(store, crl, local_device_id, now).map(|_| ())
+                }),
             ),
             GroupBundleArtifact::QuorumGrant(grant) => (
                 GroupV2FrameKind::QuorumGrant,
                 grant.group_id.clone(),
-                group_v2_ingest_local_grant(
-                    store,
-                    grant,
-                    local_device_id,
-                    local_static_pub,
-                    GroupV2GrantSender::UnboundPaired { sender_device_id },
-                    now,
-                )
-                .map(|_| ()),
+                admit().and_then(|()| {
+                    group_v2_ingest_local_grant(
+                        store,
+                        grant,
+                        local_device_id,
+                        local_static_pub,
+                        GroupV2GrantSender::UnboundPaired { sender_device_id },
+                        now,
+                    )
+                    .map(|_| ())
+                }),
             ),
             GroupBundleArtifact::GroupSyncSummary(summary) => (
                 GroupV2FrameKind::GroupSyncSummary,
@@ -758,15 +816,17 @@ pub fn handle_session_group_v2_frame(
         SessionEvent::GroupEdgeBootstrapReceived(frame) => (
             GroupV2FrameKind::EdgeBootstrap,
             frame.group_id().to_owned(),
-            group_v2_install_edge_secrets(
-                store,
-                frame.group_id(),
-                sender_device_id,
-                local_device_id,
-                local_static_pub,
-                frame.secrets(),
-                now,
-            ),
+            admit().and_then(|()| {
+                group_v2_install_edge_secrets(
+                    store,
+                    frame.group_id(),
+                    sender_device_id,
+                    local_device_id,
+                    local_static_pub,
+                    frame.secrets(),
+                    now,
+                )
+            }),
         ),
         _ => return None,
     };

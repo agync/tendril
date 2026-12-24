@@ -899,6 +899,62 @@ const FIXTURE_PATH: &str = concat!(
 );
 const FIXTURE_ENV: &str = "TENDRIL_REGEN_WEB_GROUP_FIXTURE";
 
+#[test]
+fn member_revoked_in_the_roster_is_blocked() {
+    let m = mesh();
+    let (mut book, mut roster) = pinned(&m);
+    pin(&mut roster, &m.sibling);
+    let sib = m.sibling.device_id();
+    let send = format!("group.send:{}", m.group_id);
+    let targets = |book: &WasmGroupBook, roster: &Roster| {
+        book.broadcast_targets_inner(roster, &m.group_id, None, NOW)
+            .unwrap()
+    };
+
+    // A list another host sent says nothing about the members of this group.
+    let other = Actor::new("other-host");
+    pin(&mut roster, &other);
+    let list = sign_crl(
+        RevocationListUnsigned {
+            v: 1,
+            issuer: "other-host".to_owned(),
+            seq: 1,
+            revoked_devices: vec![sib.clone(), "sibling-host".to_owned()],
+            revoked_nonces: Vec::new(),
+            ts: CRL_TS.to_owned(),
+        },
+        other.id.signing_key(),
+    )
+    .unwrap();
+    roster
+        .ingest_received_crl(list, "other-host", other.id.signing_key().public_key())
+        .unwrap();
+    assert_eq!(targets(&book, &roster), vec![sib.clone()]);
+
+    roster.revoke_peer("sibling-host").unwrap();
+    assert!(targets(&book, &roster).is_empty());
+    assert!(
+        book.authorize_inner(&roster, &m.group_id, &sib, &send, NOW)
+            .is_err()
+    );
+    assert!(
+        book.authorize_inbound_inner(&roster, &m.group_id, &sib, &send, NOW)
+            .is_err()
+    );
+    assert!(
+        book.sibling_endpoints_inner(&roster, &m.group_id, &sib)
+            .is_err()
+    );
+    assert!(
+        book.ingest_manifest_inner(&roster, &sib, &m.manifest, NOW)
+            .is_err()
+    );
+    let root = m.root.device_id();
+    book.check_local_member_inner(&roster, &m.group_id).unwrap();
+    book.ingest_manifest_inner(&roster, &root, &m.manifest, NOW)
+        .unwrap();
+}
+
 /// Builds the signed material the Web SDK tests replay: one group with a root, the browser
 /// identity, and three siblings, plus a revocation of sibling `a` and an unrelated group.
 fn build_web_fixture() -> Value {

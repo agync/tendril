@@ -16,7 +16,7 @@ use tendril_core::group::{
     GroupBook, GroupIngestOutcome, GroupIngestStatus, GroupManifest, GroupRendezvousFrame,
     check_first_contact, check_group_capacity, check_rendezvous_local_membership,
     derive_group_mailbox_secret, drop_secrets_if_left, is_active_member,
-    root_crl as resolve_root_crl, root_device_in,
+    root_crl as resolve_root_crl, root_device_in, roster_revokes_member,
 };
 pub use tendril_core::group::{MAX_GROUPS_PER_SIGNER, MAX_LOCAL_GROUPS, MAX_STORED_GROUPS};
 use tendril_core::pairing::{classify_endpoint_hint, is_v2_p2p_hint};
@@ -53,6 +53,27 @@ fn root_crl(
 
 fn crl_revokes(crl: Option<&RevocationList>, device_id: &str) -> bool {
     crl.is_some_and(|c| c.revoked_devices.iter().any(|d| d == device_id))
+}
+
+/// Fails when the roster of this endpoint revokes the member of `manifest` named `device_id`,
+/// whatever the manifest still lists.
+fn roster_ok(roster: &Roster, manifest: &GroupManifest, device_id: &str) -> Result<(), String> {
+    let revoked = manifest.members.iter().any(|m| {
+        m.device_id == device_id
+            && roster_revokes_member(roster, device_id, &m.static_pub, &m.relay_pub)
+    });
+    if revoked {
+        return Err(CoreError::GroupMemberRevoked(device_id.to_owned()).to_string());
+    }
+    Ok(())
+}
+
+/// Fails when the roster of this endpoint revokes the session peer `sender`.
+fn sender_ok(roster: &Roster, sender: &str) -> Result<(), CoreError> {
+    if roster.revokes_peer(sender) {
+        return Err(CoreError::PeerRevoked(sender.to_owned()));
+    }
+    Ok(())
 }
 
 fn group_json(manifest: &GroupManifest) -> Value {
@@ -135,6 +156,7 @@ impl WasmGroupBook {
         manifest: &GroupManifest,
         now_unix: u64,
     ) -> Result<GroupIngestOutcome, String> {
+        sender_ok(roster, sender_device_id).map_err(|e| e.to_string())?;
         let known = self.inner.manifest(&manifest.group_id).is_some();
         let pinned_by = if known {
             None
@@ -199,6 +221,9 @@ impl WasmGroupBook {
             .root_signing_pub(group_id)
             .ok_or_else(|| CoreError::GroupNotFound(group_id.to_owned()).to_string())?;
         let crl = root_crl(roster, manifest, root_pub)?;
+        if peer_device_id != self.local_device_id {
+            roster_ok(roster, manifest, peer_device_id)?;
+        }
         self.inner
             .authorize_group(group_id, peer_device_id, cap, now_unix, crl.as_ref())
             .map_err(|e| e.to_string())
@@ -338,6 +363,7 @@ impl WasmGroupBook {
         if self.inner.manifest_v2(&frame.group_id).is_some() {
             return Err(v2::observer_no_0x0b_error());
         }
+        sender_ok(roster, sender).map_err(|e| e.to_string())?;
         check_rendezvous_local_membership(&self.inner, &self.local_device_id, &frame.group_id)
             .map_err(|e| e.to_string())?;
         let crl = match (
@@ -407,6 +433,7 @@ impl WasmGroupBook {
         {
             return Err(CoreError::GroupMemberRevoked(member_device_id.to_owned()).to_string());
         }
+        roster_ok(roster, manifest, member_device_id)?;
         let member_exists = manifest
             .members
             .iter()
@@ -464,6 +491,7 @@ impl WasmGroupBook {
         {
             return Err(CoreError::GroupMemberRevoked(member_device_id.to_owned()).to_string());
         }
+        roster_ok(roster, manifest, member_device_id)?;
         let member = manifest
             .members
             .iter()

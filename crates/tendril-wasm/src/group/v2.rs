@@ -610,7 +610,7 @@ impl WasmGroupBook {
         for (frame_seq, frame) in edge_frames {
             let outcome = match sender_device_id {
                 None => Err(WasmError::generic("session has no authenticated peer")),
-                Some(sender) => self.apply_one_edge_bootstrap(sender, frame, now_unix),
+                Some(sender) => self.apply_one_edge_bootstrap(roster, sender, frame, now_unix),
             };
             match outcome {
                 Ok(()) => {
@@ -664,6 +664,7 @@ impl WasmGroupBook {
         bundle: &GroupBundleArtifact,
         now_unix: u64,
     ) -> Result<Value, WasmError> {
+        super::sender_ok(roster, sender).map_err(WasmError::from)?;
         match bundle {
             GroupBundleArtifact::ManifestV2(manifest) => {
                 self.ingest_manifest_v2_inner(roster, manifest, None, Some(sender), now_unix)
@@ -690,10 +691,12 @@ impl WasmGroupBook {
 
     fn apply_one_edge_bootstrap(
         &mut self,
+        roster: &Roster,
         sender: &str,
         frame: &GroupEdgeBootstrapFrame,
         now_unix: u64,
     ) -> Result<(), WasmError> {
+        super::sender_ok(roster, sender).map_err(WasmError::from)?;
         self.check_local_observer_v2_inner(frame.group_id(), now_unix)?;
         self.inner
             .install_edge_secrets_v2(

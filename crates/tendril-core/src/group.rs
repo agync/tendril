@@ -1952,6 +1952,195 @@ pub(crate) fn peer_handles(roster: &Roster, key: &str, entry: &RosterEntry) -> B
     handles
 }
 
+/// Whether `roster` revokes the group member (v1 or v2) with these manifest fields, by
+/// [`Roster::revokes_device`]. `relay_pub` is the Ed25519 half of the member's signing key. A
+/// member whose static key does not decode counts as revoked.
+#[must_use]
+pub fn roster_revokes_member(
+    roster: &Roster,
+    device_id: &str,
+    static_pub: &str,
+    relay_pub: &str,
+) -> bool {
+    let Ok(static_pub) = b64url_decode_array::<32>(static_pub) else {
+        return true;
+    };
+    let signing = b64url_decode_array::<32>(relay_pub).ok();
+    roster.revokes_device(device_id, &static_pub, signing.as_ref())
+}
+
+/// How a group that still lists a revoked device can be freed of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevokedMemberAction {
+    /// The local device can remove the member.
+    Remove,
+    /// Another root must remove the member.
+    AskRoot,
+    /// Without the revoked device the group has no working root, so the local device can only
+    /// leave.
+    Leave,
+}
+
+/// A stored group that still lists a device the local roster revokes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokedMembership {
+    pub group_id: String,
+    pub name: String,
+    /// `1` for a group with one founding root, `2` for a quorum group.
+    pub version: u8,
+    /// The `device_id` the manifest lists.
+    pub member: String,
+    /// Roots the local roster does not revoke.
+    pub roots: Vec<String>,
+    pub action: RevokedMemberAction,
+}
+
+impl GroupBook {
+    /// Lists the stored groups of `local_device_id` that still list the peer `peer_id`, a roster
+    /// label or `device_id`, which `roster` revokes.
+    #[must_use]
+    pub fn revoked_memberships(
+        &self,
+        roster: &Roster,
+        local_device_id: &str,
+        peer_id: &str,
+    ) -> Vec<RevokedMembership> {
+        // A revoked unconfirmed claim is stored under a key of its own, not under its device id.
+        let revoked = |e: &RosterEntry| e.state == PeerState::Revoked;
+        let Some((key, peer)) = roster
+            .entries()
+            .find(|(key, e)| *key == peer_id && revoked(e))
+            .or_else(|| {
+                roster
+                    .entries()
+                    .find(|(_, e)| revoked(e) && device_id(&e.static_pub) == peer_id)
+            })
+        else {
+            return Vec::new();
+        };
+        let handles = peer_handles(roster, key, peer);
+        let signer = peer
+            .signing_pub
+            .as_ref()
+            .map(|key| b64url_encode(key.ed25519_bytes()));
+        let is_peer = |id: &str, static_pub: &str, relay_pub: &str| {
+            (handles.contains(id) || signer.as_deref() == Some(relay_pub))
+                && roster_revokes_member(roster, id, static_pub, relay_pub)
+        };
+        let mut out = Vec::new();
+        for (group_id, record) in &self.groups {
+            let manifest = &record.manifest;
+            if !is_active_member(manifest, local_device_id) {
+                continue;
+            }
+            let Some(member) = manifest.members.iter().find(|m| {
+                is_active_member(manifest, &m.device_id)
+                    && is_peer(&m.device_id, &m.static_pub, &m.relay_pub)
+            }) else {
+                continue;
+            };
+            let root = self.root_device_id(group_id);
+            let action = if root.as_deref() == Some(local_device_id) {
+                RevokedMemberAction::Remove
+            } else if root.as_ref() == Some(&member.device_id) {
+                RevokedMemberAction::Leave
+            } else {
+                RevokedMemberAction::AskRoot
+            };
+            out.push(RevokedMembership {
+                group_id: group_id.clone(),
+                name: manifest.name.clone(),
+                version: 1,
+                member: member.device_id.clone(),
+                roots: root
+                    .into_iter()
+                    .filter(|id| *id != member.device_id)
+                    .collect(),
+                action,
+            });
+        }
+        for (group_id, record) in &self.groups_v2 {
+            let manifest = &record.manifest;
+            let active = |id: &str| {
+                !manifest.revoked_members.iter().any(|r| r == id)
+                    && !record
+                        .active_crl
+                        .as_ref()
+                        .is_some_and(|c| c.revoked_devices.iter().any(|r| r == id))
+            };
+            if !active(local_device_id) {
+                continue;
+            }
+            let Some(member) = manifest.members.iter().find(|m| {
+                active(&m.device_id) && is_peer(&m.device_id, &m.static_pub, &m.relay_pub)
+            }) else {
+                continue;
+            };
+            let (roots, votes) = unrevoked_roots_v2(record, roster);
+            let own_votes = manifest
+                .roots
+                .iter()
+                .find(|r| r.device_id == local_device_id)
+                .map_or(0, |r| u32::from(r.votes));
+            let threshold = u32::from(manifest.threshold);
+            let action = if own_votes >= threshold {
+                RevokedMemberAction::Remove
+            } else if votes < threshold {
+                RevokedMemberAction::Leave
+            } else {
+                RevokedMemberAction::AskRoot
+            };
+            out.push(RevokedMembership {
+                group_id: group_id.clone(),
+                name: manifest.name.clone(),
+                version: 2,
+                member: member.device_id.clone(),
+                roots,
+                action,
+            });
+        }
+        out
+    }
+
+    /// Whether the local device may leave the v2 group `group_id` although it is one of its
+    /// roots: `roster` revokes the peer that pushed the group here, or so many roots that the
+    /// others no longer reach the threshold.
+    #[must_use]
+    pub fn root_may_leave_v2(&self, roster: &Roster, group_id: &str) -> bool {
+        let Some(record) = self.groups_v2.get(group_id) else {
+            return false;
+        };
+        let pinned_by_revoked = roster.entries().any(|(label, e)| {
+            e.state == PeerState::Revoked
+                && (record.pinned_by.contains(label)
+                    || record.pinned_by.contains(&e.device_id)
+                    || record.pinned_by.contains(&device_id(&e.static_pub)))
+        });
+        pinned_by_revoked
+            || unrevoked_roots_v2(record, roster).1 < u32::from(record.manifest.threshold)
+    }
+}
+
+/// The roots of a v2 group that `roster` does not revoke, and the votes they hold together.
+fn unrevoked_roots_v2(record: &GroupRecordV2, roster: &Roster) -> (Vec<String>, u32) {
+    let kept: Vec<_> = record
+        .manifest
+        .roots
+        .iter()
+        .filter(|root| {
+            !record.manifest.members.iter().any(|m| {
+                m.device_id == root.device_id
+                    && roster_revokes_member(roster, &m.device_id, &m.static_pub, &m.relay_pub)
+            })
+        })
+        .collect();
+    (
+        kept.iter().map(|r| r.device_id.clone()).collect(),
+        kept.iter().map(|r| u32::from(r.votes)).sum(),
+    )
+}
+
 /// Refuses to store `group_id` when it is new and `local_device_id` already holds
 /// [`MAX_LOCAL_GROUPS`] groups or [`MAX_STORED_GROUPS`] records exist.
 ///

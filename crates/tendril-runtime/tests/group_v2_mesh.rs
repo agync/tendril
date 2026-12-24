@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 use tendril_core::crypto::{SigningKeypair, StaticKeypair, b64url_encode};
 use tendril_core::error::{CoreError, RefusalReason};
+use tendril_core::grants::{RevocationListUnsigned, sign_crl};
 use tendril_core::group::V2GroupSecrets;
 use tendril_core::group_v2::{
     EpochBatch, EpochBatchOutcome, GenesisAnchor, GenesisRoot, GroupBundleKind, GroupManifestV2,
@@ -25,8 +26,9 @@ use tendril_core::v2::PaddingPolicy;
 use tendril_runtime::{
     DirectDialer, DirectListener, GroupHub, GroupPoolConfig, GroupPoolV2, GroupV2Event,
     GroupV2FrameKind, InboundSession, PathDialer, PathListener, RuntimeError, SessionDriver,
-    SessionEvent, StateStore, V1GroupV2Init, V2GroupV2Init, V2ResponderState, V2SessionDriver,
-    group_v2_ingest_manifest, group_v2_install_secrets, handle_session_group_v2_frame,
+    SessionEvent, StateStore, TendrilStreamConfig, V1GroupV2Init, V2GroupV2Init, V2ResponderState,
+    V2SessionDriver, group_v2_ingest_manifest, group_v2_install_secrets,
+    handle_session_group_v2_frame,
 };
 
 fn now_secs() -> u64 {
@@ -2169,4 +2171,523 @@ async fn a_grant_link_survives_rekey_with_a_held_cap_no_request_may_name() {
     );
     assert_eq!(pool.connected_peers(), vec![edge.id()]);
     pool.close();
+}
+
+/// Revokes `peer` in the roster of `host` as an owner does, through a store of its own.
+fn revoke_in_roster(host: &Node, peer: &Node) {
+    StateStore::open_or_create(host.store.dir())
+        .unwrap()
+        .update_roster(|r| r.revoke_peer(&peer.id()).map_err(Into::into))
+        .unwrap();
+}
+
+fn open_pool(node: &Node, gid: &str) -> GroupPoolV2 {
+    GroupPoolV2::open(
+        node.store.clone(),
+        Arc::clone(&node.identity),
+        gid,
+        node.cfg(),
+        None,
+    )
+    .unwrap()
+}
+
+async fn wait_disconnected(pool: &GroupPoolV2, peer: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while pool.connected_peers().iter().any(|p| p == peer) {
+        assert!(tokio::time::Instant::now() < deadline, "link still open");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn no_app_data_from(pool: &GroupPoolV2, sender: &str, wait: Duration) {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match pool.poll_event(left).await {
+            Some(GroupV2Event::AppData {
+                sender_device_id, ..
+            }) => assert_ne!(sender_device_id, sender, "data from a blocked member"),
+            Some(_) => {}
+            None => return,
+        }
+    }
+}
+
+/// A device the owner revoked in the roster is still listed by the manifest. The host drops the
+/// open link, never dials or admits the device again and sends it nothing, while another member
+/// keeps talking to it.
+async fn roster_revocation_cuts_a_group_v2_member(wire: u8) {
+    let now = now_secs();
+    let mut a = Node::new(0x21).await;
+    let mut b = Node::new(0x22).await;
+    let mut c = Node::new(0x23).await;
+    let rv = [0x9A; 32];
+    let (_, gid, m1) = build_genesis(
+        &[(&a, 1)],
+        1,
+        &[
+            (&a, GroupMemberMode::Root),
+            (&b, GroupMemberMode::Mesh),
+            (&c, GroupMemberMode::Mesh),
+        ],
+        [0x9B; 16],
+        rv,
+        wire,
+        now,
+    );
+    for n in [&a, &b, &c] {
+        install_m_and_rv(n, &m1, rv, now);
+    }
+    pair_ordinary(&a, &c, None);
+    let pools = [
+        open_pool(&a, &gid),
+        open_pool(&b, &gid),
+        open_pool(&c, &gid),
+    ];
+    let [pool_a, pool_b, pool_c] = &pools;
+    pool_a.serve(Box::new(a.listener.take().unwrap())).unwrap();
+    pool_b.serve(Box::new(b.listener.take().unwrap())).unwrap();
+    pool_c.serve(Box::new(c.listener.take().unwrap())).unwrap();
+
+    pool_c.send_to(&a.id(), None, b"before").await.unwrap();
+    assert_eq!(
+        wait_app_data(pool_a, Duration::from_secs(5)).await,
+        (c.id(), b"before".to_vec())
+    );
+    assert!(pool_a.connected_peers().contains(&c.id()));
+
+    revoke_in_roster(&a, &c);
+    wait_disconnected(pool_a, &c.id()).await;
+
+    let recv = format!("group.recv:{gid}");
+    assert!(pool_a.authorize_peer(&c.id(), &recv).is_err());
+    assert!(pool_a.authorize_peer(&b.id(), &recv).is_ok());
+    let pins = pool_a.verified_member_pins().unwrap();
+    assert!(pins.iter().all(|p| p.device_id != c.id()));
+    assert!(pins.iter().any(|p| p.device_id == b.id()));
+    let report = pool_a.broadcast(None, b"private").await.unwrap();
+    assert_eq!(report.delivered, vec![b.id()], "{report:?}");
+    assert!(report.offline.is_empty() && report.failed.is_empty());
+    let report = pool_a.sync().await.unwrap();
+    assert_eq!(report.delivered, vec![b.id()], "{report:?}");
+    assert!(report.offline.is_empty() && report.failed.is_empty());
+    assert!(pool_a.send_to(&c.id(), None, b"private").await.is_err());
+    assert!(pool_a.open_stream(&c.id(), None).await.is_err());
+
+    // On Wire v1 the sender writes before it learns of the refusal, so its own result says
+    // nothing: what counts is that nothing arrives.
+    let _ = pool_c.send_to(&a.id(), None, b"after").await;
+    no_app_data_from(pool_a, &c.id(), Duration::from_millis(300)).await;
+    no_app_data_from(pool_c, &a.id(), Duration::from_millis(300)).await;
+    assert!(!pool_a.connected_peers().contains(&c.id()));
+
+    pool_c.send_to(&b.id(), None, b"sibling").await.unwrap();
+    loop {
+        let (from, data) = wait_app_data(pool_b, Duration::from_secs(5)).await;
+        if from == c.id() {
+            assert_eq!(data, b"sibling");
+            break;
+        }
+    }
+    for pool in &pools {
+        pool.close();
+    }
+}
+
+#[tokio::test]
+async fn roster_revocation_cuts_a_group_v2_member_on_wire_1() {
+    roster_revocation_cuts_a_group_v2_member(1).await;
+}
+
+#[tokio::test]
+async fn roster_revocation_cuts_a_group_v2_member_on_wire_2() {
+    roster_revocation_cuts_a_group_v2_member(2).await;
+}
+
+/// The hub that serves ordinary sessions and groups on one listener refuses the group session
+/// of a device the roster revokes.
+#[tokio::test]
+async fn hub_refuses_the_group_v2_session_of_a_revoked_device() {
+    for wire in [1, 2] {
+        let now = now_secs();
+        let mut a = Node::new(0x24).await;
+        let c = Node::new(0x25).await;
+        let rv = [0x9C; 32];
+        let (_, gid, m1) = build_genesis(
+            &[(&a, 1)],
+            1,
+            &[(&a, GroupMemberMode::Root), (&c, GroupMemberMode::Mesh)],
+            [0x9D; 16],
+            rv,
+            wire,
+            now,
+        );
+        install_m_and_rv(&a, &m1, rv, now);
+        install_m_and_rv(&c, &m1, rv, now);
+        pair_ordinary(&a, &c, None);
+        revoke_in_roster(&a, &c);
+        let hub = Arc::new(GroupHub::new(
+            a.store.clone(),
+            Arc::clone(&a.identity),
+            a.cfg(),
+            None,
+        ));
+        hub.sync_v2().unwrap();
+        let accept = spawn_hub_accept_loop(Arc::clone(&hub), a.listener.take().unwrap());
+        let pool_c = open_pool(&c, &gid);
+        let _ = pool_c.send_to(&a.id(), None, b"x").await;
+        let pool_a = hub.pool_v2(&gid).unwrap();
+        no_app_data_from(&pool_a, &c.id(), Duration::from_millis(200)).await;
+        assert!(pool_a.connected_peers().is_empty(), "wire {wire}");
+        pool_c.close();
+        accept.abort();
+        hub.close();
+    }
+}
+
+/// A list some other paired host sent names a group member: it says nothing about this host's
+/// groups, so the member stays connected.
+#[tokio::test]
+async fn a_list_from_another_host_does_not_cut_a_group_v2_member() {
+    let now = now_secs();
+    let mut a = Node::new(0x26).await;
+    let c = Node::new(0x27).await;
+    let other = Node::new(0x28).await;
+    let rv = [0x9E; 32];
+    let (_, gid, m1) = build_genesis(
+        &[(&a, 1)],
+        1,
+        &[(&a, GroupMemberMode::Root), (&c, GroupMemberMode::Mesh)],
+        [0x9F; 16],
+        rv,
+        2,
+        now,
+    );
+    install_m_and_rv(&a, &m1, rv, now);
+    install_m_and_rv(&c, &m1, rv, now);
+    pair_ordinary(&a, &c, None);
+    pair_ordinary(&a, &other, None);
+    let pool_a = open_pool(&a, &gid);
+    let pool_c = open_pool(&c, &gid);
+    pool_a.serve(Box::new(a.listener.take().unwrap())).unwrap();
+    pool_c.send_to(&a.id(), None, b"one").await.unwrap();
+    wait_app_data(&pool_a, Duration::from_secs(5)).await;
+
+    let crl = sign_crl(
+        RevocationListUnsigned {
+            v: 1,
+            issuer: other.id(),
+            seq: 1,
+            revoked_devices: vec![c.id()],
+            revoked_nonces: vec![],
+            ts: rfc3339(now),
+        },
+        other.identity.signing_key(),
+    )
+    .unwrap();
+    let other_pub = other.identity.signing_key().public_key().clone();
+    a.store
+        .update_roster(|r| {
+            r.ingest_received_crl(crl, &other.id(), &other_pub)
+                .map_err(Into::into)
+        })
+        .unwrap();
+    pool_c.send_to(&a.id(), None, b"two").await.unwrap();
+    assert_eq!(
+        wait_app_data(&pool_a, Duration::from_secs(5)).await,
+        (c.id(), b"two".to_vec())
+    );
+    assert!(pool_a.connected_peers().contains(&c.id()));
+    pool_a.close();
+    pool_c.close();
+}
+
+/// Ingests `m1` at `host` as a push from the paired root `peer`, the first contact with the group.
+fn plant(host: &Node, peer: &Node, m1: &GroupManifestV2, now: u64) {
+    pair_ordinary(host, peer, None);
+    group_v2_ingest_manifest(
+        &host.store,
+        m1,
+        &host.id(),
+        &host.static_pub(),
+        now,
+        None,
+        Some(&peer.id()),
+    )
+    .unwrap();
+}
+
+/// A host leaves a group planted by a peer it later revoked, even though that peer made it a root
+/// with enough votes of its own. The guard against signing twice outlives the group, so after
+/// joining again the host cannot sign another body at a `seq` it signed before.
+#[tokio::test]
+async fn a_listed_root_can_forget_a_group_from_a_revoked_peer() {
+    let now = now_secs();
+    let host = Node::new(0x29).await;
+    let peer = Node::new(0x2A).await;
+    let rv = [0xA1; 32];
+    let (gh, gid, m1) = build_genesis(
+        &[(&host, 3), (&peer, 2)],
+        3,
+        &[
+            (&host, GroupMemberMode::Root),
+            (&peer, GroupMemberMode::Root),
+        ],
+        [0xA2; 16],
+        rv,
+        2,
+        now,
+    );
+    plant(&host, &peer, &m1, now);
+    let forget = || tendril_runtime::group_v2_forget(&host.store, &host.id(), &gid);
+    assert!(forget().is_err(), "a healthy group keeps its roots");
+
+    let sign = |ts: u64| {
+        let draft = build_same_epoch_update(
+            &m1,
+            &[&host],
+            2,
+            1,
+            rv,
+            &gh,
+            m1.members.clone(),
+            Vec::new(),
+            ts,
+        )
+        .unsigned();
+        host.store.update_group_book(|b| {
+            b.prepare_manifest_share(&draft, &host.id(), &[], now + 2)
+                .map(|_| ())
+                .map_err(Into::into)
+        })
+    };
+    sign(now + 1).unwrap();
+
+    revoke_in_roster(&host, &peer);
+    forget().unwrap();
+    let book = host.store.load_group_book().unwrap();
+    assert!(book.manifest_v2(&gid).is_none());
+
+    install_m_and_rv(&host, &m1, rv, now);
+    assert!(sign(now + 2).is_err(), "a second body at the same seq");
+    sign(now + 1).unwrap();
+}
+
+/// A co-root of a healthy group cannot leave it, but it can once the roots it has not revoked no
+/// longer reach the threshold.
+#[tokio::test]
+async fn a_root_can_forget_a_group_whose_other_roots_cannot_sign() {
+    let now = now_secs();
+    let host = Node::new(0x2B).await;
+    let peer = Node::new(0x2C).await;
+    let rv = [0xA3; 32];
+    let (_, gid, m1) = build_genesis(
+        &[(&host, 1), (&peer, 3)],
+        3,
+        &[
+            (&host, GroupMemberMode::Root),
+            (&peer, GroupMemberMode::Root),
+        ],
+        [0xA4; 16],
+        rv,
+        2,
+        now,
+    );
+    install_m_and_rv(&host, &m1, rv, now);
+    pair_ordinary(&host, &peer, None);
+    let forget = || tendril_runtime::group_v2_forget(&host.store, &host.id(), &gid);
+    assert!(forget().is_err(), "a healthy group keeps its roots");
+    revoke_in_roster(&host, &peer);
+    forget().unwrap();
+}
+
+/// A root revoked here cannot install the group's rendezvous secrets over an ordinary session.
+#[tokio::test]
+async fn a_revoked_root_cannot_install_group_secrets() {
+    let now = now_secs();
+    let host = Node::new(0x2D).await;
+    let peer = Node::new(0x2E).await;
+    let rv = [0xA5; 32];
+    let (_, gid, m1) = build_genesis(
+        &[(&host, 1), (&peer, 2)],
+        2,
+        &[
+            (&host, GroupMemberMode::Root),
+            (&peer, GroupMemberMode::Root),
+        ],
+        [0xA6; 16],
+        rv,
+        2,
+        now,
+    );
+    install_m_and_rv(&host, &m1, rv, now);
+    pair_ordinary(&host, &peer, None);
+    let install = |sender: &str| {
+        group_v2_install_secrets(
+            &host.store,
+            &gid,
+            sender,
+            &host.id(),
+            &host.static_pub(),
+            V2GroupSecrets::new(rv, 1),
+            now,
+        )
+    };
+    install(&peer.id()).unwrap();
+    revoke_in_roster(&host, &peer);
+    assert!(matches!(
+        install(&peer.id()),
+        Err(RuntimeError::Core(CoreError::PeerRevoked(_)))
+    ));
+
+    // A revoked host that took this device's id as its label does not stop a local call.
+    let namesake = Node::new(0x2F).await;
+    host.store
+        .update_roster(|r| {
+            r.insert_pinned_host(
+                host.id(),
+                "namesake".into(),
+                namesake.static_pub(),
+                Some(namesake.identity.signing_key().public_key().clone()),
+                0,
+                vec![],
+            )?;
+            r.revoke_peer(&host.id())?;
+            Ok(())
+        })
+        .unwrap();
+    install(&host.id()).unwrap();
+}
+
+/// The bytes of `host`'s roster after revoking `peer`, without touching the live state.
+fn roster_revoking(host: &Node, peer: &Node) -> Vec<u8> {
+    let copy = tempfile::tempdir().unwrap();
+    for file in std::fs::read_dir(host.store.dir()).unwrap() {
+        let file = file.unwrap();
+        if file.file_type().unwrap().is_file() {
+            std::fs::copy(file.path(), copy.path().join(file.file_name())).unwrap();
+        }
+    }
+    let store = StateStore::open_or_create(copy.path()).unwrap();
+    store
+        .update_roster(|r| r.revoke_peer(&peer.id()).map_err(Into::into))
+        .unwrap();
+    std::fs::read(store.roster_path()).unwrap()
+}
+
+/// While the roster file cannot be read, nothing a member sends is delivered and no link closes.
+/// Once it reads again, a member revoked meanwhile is cut and the others go on.
+#[tokio::test]
+async fn an_unreadable_roster_holds_back_group_data_and_keeps_the_links() {
+    let now = now_secs();
+    let mut a = Node::new(0x30).await;
+    let b = Node::new(0x31).await;
+    let c = Node::new(0x32).await;
+    let rv = [0xA7; 32];
+    let (_, gid, m1) = build_genesis(
+        &[(&a, 1)],
+        1,
+        &[
+            (&a, GroupMemberMode::Root),
+            (&b, GroupMemberMode::Mesh),
+            (&c, GroupMemberMode::Mesh),
+        ],
+        [0xA8; 16],
+        rv,
+        2,
+        now,
+    );
+    for n in [&a, &b, &c] {
+        install_m_and_rv(n, &m1, rv, now);
+    }
+    pair_ordinary(&a, &c, None);
+    let (pool_a, pool_b, pool_c) = (
+        open_pool(&a, &gid),
+        open_pool(&b, &gid),
+        open_pool(&c, &gid),
+    );
+    pool_a.serve(Box::new(a.listener.take().unwrap())).unwrap();
+    for (pool, node) in [(&pool_b, &b), (&pool_c, &c)] {
+        pool.send_to(&a.id(), None, b"before").await.unwrap();
+        assert_eq!(
+            wait_app_data(&pool_a, Duration::from_secs(5)).await,
+            (node.id(), b"before".to_vec())
+        );
+    }
+
+    let revoked = roster_revoking(&a, &c);
+    std::fs::write(a.store.roster_path(), b"unreadable").unwrap();
+    pool_c.send_to(&a.id(), None, b"held").await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match pool_a.poll_event(left).await {
+            Some(GroupV2Event::AppData { payload, .. }) => panic!("delivered {payload:?}"),
+            Some(GroupV2Event::Audit(ev)) if ev.subject == c.id() => {
+                assert!(!ev.allow);
+                break;
+            }
+            Some(_) => {}
+            None => panic!("no audit event"),
+        }
+    }
+    let linked = pool_a.connected_peers();
+    assert!(linked.contains(&b.id()) && linked.contains(&c.id()));
+
+    std::fs::write(a.store.roster_path(), revoked).unwrap();
+    pool_b.send_to(&a.id(), None, b"after").await.unwrap();
+    assert_eq!(
+        wait_app_data(&pool_a, Duration::from_secs(5)).await,
+        (b.id(), b"after".to_vec())
+    );
+    wait_disconnected(&pool_a, &c.id()).await;
+    for pool in [&pool_a, &pool_b, &pool_c] {
+        pool.close();
+    }
+}
+
+/// A stream must not lose a chunk in silence: when the roster file cannot be read, the reader gets
+/// an error and the link ends.
+#[tokio::test]
+async fn an_unreadable_roster_ends_a_group_stream_with_an_error() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let now = now_secs();
+    let mut a = Node::new(0x33).await;
+    let c = Node::new(0x34).await;
+    let rv = [0xA9; 32];
+    let (_, gid, m1) = build_genesis(
+        &[(&a, 1)],
+        1,
+        &[(&a, GroupMemberMode::Root), (&c, GroupMemberMode::Mesh)],
+        [0xAA; 16],
+        rv,
+        2,
+        now,
+    );
+    install_m_and_rv(&a, &m1, rv, now);
+    install_m_and_rv(&c, &m1, rv, now);
+    pair_ordinary(&a, &c, None);
+    let (pool_a, pool_c) = (open_pool(&a, &gid), open_pool(&c, &gid));
+    let mut inbound = pool_a.inbound_streams(TendrilStreamConfig::new()).unwrap();
+    pool_a.serve(Box::new(a.listener.take().unwrap())).unwrap();
+    let mut client = pool_c.open_stream(&a.id(), None).await.unwrap();
+    let mut server = tokio::time::timeout(Duration::from_secs(5), inbound.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut buf = [0u8; 3];
+    client.write_all(b"one").await.unwrap();
+    server.read_exact(&mut buf).await.unwrap();
+
+    std::fs::write(a.store.roster_path(), b"unreadable").unwrap();
+    let _ = client.write_all(b"two").await;
+    let read = tokio::time::timeout(Duration::from_secs(5), server.read(&mut buf))
+        .await
+        .unwrap();
+    assert!(read.is_err(), "{read:?}");
+    wait_disconnected(&pool_a, &c.id()).await;
+    pool_a.close();
+    pool_c.close();
 }
