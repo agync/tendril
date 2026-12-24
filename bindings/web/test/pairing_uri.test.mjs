@@ -461,7 +461,7 @@ test("relay credentials reach URI relays only when their origin is configured", 
         relayUrl: "wss://relay-c.example/v1/relay",
         targetPub: host.info.relay_pub,
         code: "TND-ABCD-EFGH-JKLM",
-        relayAuthTicket: JSON.stringify({ v: 1 }),
+        relayAuthTicket: JSON.stringify({ v: 1, relay_host: "relay-c.example" }),
         timeoutMs: 5000,
       })
     );

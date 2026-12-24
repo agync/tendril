@@ -532,6 +532,18 @@ function validateRelayAuthSecretInput(relayAuthSecret) {
   throw new TypeError("relayAuthSecret must be a Uint8Array or string");
 }
 
+/** Compares the hosts as the relay does when it verifies the ticket. */
+function ticketNamesRelay(ticket, challengeHost) {
+  try {
+    return (
+      typeof ticket.relay_host === "string" &&
+      canonical_relay_host(ticket.relay_host) === canonical_relay_host(challengeHost)
+    );
+  } catch {
+    return false;
+  }
+}
+
 function buildRelayDialAuth({ relayAuthTicket, relayAuthSecret, challenge, targetBytes }) {
   const authRequired =
     Array.isArray(challenge.auth_required) && challenge.auth_required.includes("dial");
@@ -544,7 +556,8 @@ function buildRelayDialAuth({ relayAuthTicket, relayAuthSecret, challenge, targe
     if (!ticket || typeof ticket !== "object") {
       throw new Error("relayAuthTicket must be a JSON string or ticket object");
     }
-    return { kind: "ticket", ticket };
+    // Any other relay gets no ticket and decides for itself.
+    return ticketNamesRelay(ticket, challenge.host) ? { kind: "ticket", ticket } : null;
   }
   if (relayAuthSecret !== null && relayAuthSecret !== undefined) {
     let secretBytes;

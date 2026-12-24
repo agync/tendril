@@ -1452,6 +1452,59 @@ test("dialRelayStream and dialRelayV2Stream enforce dial auth, zeroize secrets, 
   }
 });
 
+test("a relay ticket goes only to the relay it names", async () => {
+  await ensureWasm();
+  const serverEpoch = Math.floor(Date.now() / 1000 / 3600);
+  const sent = [];
+  const mock = await startMockRelayWsServer((reqUrl) => ({
+    challenge: {
+      op: "challenge",
+      host: "localhost",
+      nonce: b64urlEncode(crypto.randomBytes(32)),
+      max_frame: MAX_RELAY_FRAME_LEN,
+      auth_required: ["dial"],
+      ...(reqUrl.startsWith("/v2/relay") ? { epoch: serverEpoch } : {}),
+    },
+    handleDial: (msg) => {
+      sent.push(msg.auth?.kind ?? null);
+      return { op: "ready", conn_id: msg.conn_id };
+    },
+  }));
+  const client = await TendrilWebClient.create({ hostId: "web-ticket-host" });
+  try {
+    const minted = JSON.parse(client.mintRelayTicket("localhost", "dial", "*", 900));
+    const mailboxSecret = new Uint8Array(32).fill(0x31);
+    const dialBoth = async (relayHost) => {
+      const relayAuthTicket = { ...minted, relay_host: relayHost };
+      const common = { expectedHost: "localhost", allowInsecureWs: true, relayAuthTicket };
+      sent.length = 0;
+      const v1 = await dialRelayStream({
+        ...common,
+        relayUrl: `ws://127.0.0.1:${mock.port}/v1/relay`,
+        targetPub: b64urlEncode(crypto.randomBytes(32)),
+      });
+      v1.close();
+      const v2 = await dialRelayV2Stream({
+        ...common,
+        relayUrl: `ws://127.0.0.1:${mock.port}/v2/relay`,
+        deriveV2Dial: ({ relayHost: asking, nonceBytes, connIdBytes }) =>
+          deriveV2RelayDial(mailboxSecret, asking, serverEpoch * 3600, nonceBytes, connIdBytes),
+      });
+      v2.close();
+      return [...sent];
+    };
+    for (const other of ["relay.example", "127.0.0.1", "not a host", undefined]) {
+      assert.deepEqual(await dialBoth(other), [null, null], `ticket for ${other}`);
+    }
+    for (const same of ["localhost", "LocalHost."]) {
+      assert.deepEqual(await dialBoth(same), ["ticket", "ticket"], `ticket for ${same}`);
+    }
+  } finally {
+    client.free();
+    await mock.close();
+  }
+});
+
 test("W2-0RTT dialRelayStream and dialRelayV2Stream gate init_frame on Challenge.fast_open", async () => {
   await ensureWasm();
   const nonceBytes = crypto.randomBytes(32);
