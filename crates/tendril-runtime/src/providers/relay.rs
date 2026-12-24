@@ -16,6 +16,7 @@ use tendril_core::policy::ProviderId;
 use tendril_core::relay_auth::{
     RelayAuthProof, RelayAuthSecret, RelayTicket, compute_relay_auth_hmac_b64, origin_allowed,
 };
+use tendril_core::v2::canonical_relay_host;
 use tendril_relay::protocol::{
     MAX_RELAY_FRAME_LEN, RelayClientMsg, RelayServerMsg, sign_relay_accept, sign_relay_register,
 };
@@ -234,10 +235,27 @@ pub(crate) fn build_relay_auth_proof(
             )?;
             Ok(Some(RelayAuthProof::Hmac { mac }))
         }
-        RelayClientAuth::Ticket(ticket) => Ok(Some(RelayAuthProof::Ticket {
-            ticket: ticket.clone(),
-        })),
+        RelayClientAuth::Ticket(ticket) if names_relay(ticket, challenge_host) => {
+            Ok(Some(RelayAuthProof::Ticket {
+                ticket: ticket.clone(),
+            }))
+        }
+        RelayClientAuth::Ticket(_) => {
+            tracing::debug!("relay ticket names another relay host and is not sent");
+            Ok(None)
+        }
     }
+}
+
+/// Compares the hosts as the relay does when it verifies the ticket.
+fn names_relay(ticket: &RelayTicket, challenge_host: &str) -> bool {
+    matches!(
+        (
+            canonical_relay_host(&ticket.relay_host),
+            canonical_relay_host(challenge_host),
+        ),
+        (Ok(named), Ok(asking)) if named == asking
+    )
 }
 
 fn client_ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
