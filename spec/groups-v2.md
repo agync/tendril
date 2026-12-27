@@ -585,6 +585,8 @@ Execution order for the cascading sweep:
    - On a non-revoking `manifest.seq` advance (`rv_seq` unchanged), rotate/tear down only the `seq`-keyed sibling `group_mailbox` `P2pV2Listener` while leaving the `rv_seq`-keyed `group_edge_mailbox` `P2pV2Listener` bound.
    - Update `session.set_group_session_binding(Some(group_id), Some(new_local_mode), Some(new_peer_mode))` on every surviving group-bound session whose local or peer mode changed. On demotion or routing disablement above, tear down corresponding active and hourly-draining `P2pV2Listener` endpoints immediately as well (`spec/groups-v1.md` Section 8.2).
 
+**Leaving a group.** Local `forget` refuses an active `root`, which keeps its signing duty. It is allowed when the local roster revokes the peer that pushed the group on first contact, or when the roots the local roster does not revoke hold fewer votes than `threshold`. `R12` signing guards always stay.
+
 ### 6.6 Catch-Up With an Expired Manifest
 
 An endpoint is **lapsed** when `now_unix >= local_manifest.expires_at` and it would hold the group if the manifest were still live: an inline member that is not revoked and whose static key matches, or the subject of a stored `QuorumGrant` that is still before its own `not_after`. A lapsed endpoint MAY fetch the manifest that replaces the expired one. Everything else about expiry stays as it is.
@@ -607,8 +609,6 @@ An endpoint is **lapsed** when `now_unix >= local_manifest.expires_at` and it wo
 - **Retries.** A lapsed endpoint SHOULD ask by itself and MUST back off between failed rounds. It has at most one dial or catch-up link per peer in flight, and a peer that sends nothing new MUST NOT delay the others. After the first failed round of a lapse the runtime reports the expiry once as an audit event. Two lapsed endpoints refuse each other. When every endpoint is lapsed, only a new manifest from the `root`s helps.
 
 ---
-
-**Leaving a group.** Local `forget` refuses an active `root`, which keeps its signing duty. It is allowed when the local roster revokes the peer that pushed the group on first contact, or when the roots the local roster does not revoke hold fewer votes than `threshold`. `R12` signing guards always stay.
 
 ## 7. Wire Framing and Handshake Negotiation
 
