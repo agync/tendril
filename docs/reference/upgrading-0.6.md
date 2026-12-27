@@ -98,6 +98,12 @@ A host can now [grant on an open session](ffi-and-bindings.md#granting-on-an-ope
 - **Two events moved.** A WebRTC offer event arrives before the answer is sent, and a `PONG` can leave after data that is sent right after its `PING` was read. A `PONG` still owed may be dropped when the application closes the session right after an event.
 - **`send_close` and `tick` return within about 4 s.** They no longer wait for a blocked send whose future is not polled: beside one they return after about 2 s. The link stays open until that future is polled or dropped.
 
+## Byte stream sessions
+
+For Rust callers of `tendril-runtime`.
+
+- `RuntimeError` has a new variant, `Stream`, so a `match` without a wildcard arm needs one more. Its `code()` is a `stream_*` code, `peer_revoked`, or the `refused_*` code of the host.
+
 ## Typed pairing errors in Go, Swift and Kotlin
 
 The pair, enroll and confirm calls now raise a typed error when the failure has a stable code. A failure without a code is raised as before. The new session grant call has its own typed error, and Swift `TendrilError` gains `grant(code:message:)` for it: **breaking** for an exhaustive `switch`.

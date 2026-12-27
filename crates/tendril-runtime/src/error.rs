@@ -2,6 +2,7 @@
 
 use tendril_core::RefusalReason;
 use tendril_core::error::CoreError;
+use tendril_core::stream::StreamError;
 use thiserror::Error;
 
 use crate::providers::egress::SkipReason;
@@ -55,6 +56,10 @@ pub enum RuntimeError {
     /// text is [`RelayOffline::message`], unchanged from the untyped error it replaces.
     #[error("{}", .0.message())]
     RelayOffline(RelayOffline),
+
+    /// A byte stream (`stream/v1`) could not be opened, was refused, or ended early.
+    #[error(transparent)]
+    Stream(#[from] StreamError),
 }
 
 /// Which relay refusal a [`RuntimeError::RelayOffline`] reports.
@@ -102,8 +107,8 @@ impl RuntimeError {
     /// The stable machine code of this error.
     ///
     /// A refusal reports its [`RefusalReason::code`] (`refused_revoked`, `refused_pending` or
-    /// `refused`), a [`RuntimeError::Core`] its [`CoreError::code`], and an initiator close that
-    /// is not a refusal `session_closed`. The other variants report a fixed lowercase name.
+    /// `refused`), a [`RuntimeError::Core`] its [`CoreError::code`], a [`RuntimeError::Stream`]
+    /// its [`StreamError::code`], and an initiator close that is not a refusal `session_closed`. The other variants report a fixed lowercase name.
     #[must_use]
     pub const fn code(&self) -> &'static str {
         if let Some(reason) = self.refusal() {
@@ -123,18 +128,20 @@ impl RuntimeError {
             Self::Storage(_) => "storage",
             Self::Egress { .. } => "egress",
             Self::RelayOffline(_) => "relay_offline",
+            Self::Stream(err) => err.code(),
         }
     }
 
     /// The reason of an authenticated refusal, `None` for every other error.
     ///
-    /// A refusal is [`CoreError::PeerRefused`], or a peer close with a refusal code seen on an
+    /// A refusal is [`CoreError::PeerRefused`], a stream that ended with one, or a peer close with a refusal code seen on an
     /// initiator-role session ([`RuntimeError::InitiatorClosed`]). The same close code on a
     /// responder, or on a plain [`CoreError::SessionClosed`], is not a refusal.
     #[must_use]
     pub const fn refusal(&self) -> Option<RefusalReason> {
         match self {
-            Self::Core(CoreError::PeerRefused { reason }) => Some(*reason),
+            Self::Core(CoreError::PeerRefused { reason })
+            | Self::Stream(StreamError::Refused(reason)) => Some(*reason),
             Self::InitiatorClosed { code, .. } => RefusalReason::from_close_code(*code),
             _ => None,
         }
@@ -177,6 +184,15 @@ mod tests {
             reason: RefusalReason::Pending,
         });
         assert_eq!(err.refusal(), Some(RefusalReason::Pending));
+    }
+
+    #[test]
+    fn a_stream_error_keeps_its_code_and_its_refusal() {
+        let busy = RuntimeError::from(StreamError::Busy);
+        assert_eq!((busy.code(), busy.refusal()), ("stream_busy", None));
+        let refused = RuntimeError::from(StreamError::Refused(RefusalReason::Revoked));
+        assert_eq!(refused.code(), "refused_revoked");
+        assert_eq!(refused.refusal(), Some(RefusalReason::Revoked));
     }
 
     #[test]

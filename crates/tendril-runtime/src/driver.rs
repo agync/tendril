@@ -3991,6 +3991,7 @@ pub(crate) fn clone_runtime_error(err: &RuntimeError) -> RuntimeError {
             reason: reason.clone(),
         },
         RuntimeError::CapacityExceeded(m) => RuntimeError::CapacityExceeded(m),
+        RuntimeError::Stream(e) => RuntimeError::Stream(*e),
     }
 }
 
