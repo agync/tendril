@@ -2,6 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
+use tendril_core::crypto::StaticKeypair;
 use tendril_core::session::StreamClose;
 use tokio::time::sleep;
 
@@ -847,5 +848,32 @@ async fn an_ignored_grant_is_logged_once_without_the_text_of_the_host() {
         assert_eq!(logged.len(), 1, "{wire:?}: {logged:?}");
         assert!(logged[0].contains("grant_denied"), "{logged:?}");
         assert!(!logged[0].contains("forged"), "{logged:?}");
+    }
+}
+
+/// `roster` as it is stored, with an entry of other static keys that shares the signing identity
+/// of `peer` and is revoked. No public call leaves the entry of `peer` active beside it.
+fn with_revoked_sibling(roster: &Roster, peer: &str) -> Roster {
+    let mut json = serde_json::to_value(roster).unwrap();
+    let mut sibling = json["entries"][peer].clone();
+    let other = StaticKeypair::from_scalar([0x33; 32])
+        .public_bytes()
+        .to_owned();
+    sibling["static_pub"] = serde_json::to_value(other).unwrap();
+    sibling["device_id"] = "sibling".into();
+    sibling["state"] = "revoked".into();
+    json["entries"]["sibling"] = sibling;
+    serde_json::from_value(json).unwrap()
+}
+
+#[tokio::test]
+async fn a_host_that_shares_a_revoked_signing_identity_is_cut_off() {
+    for wire in WIRES {
+        let (_host, client) = connect(wire, None, |listen| listen).await;
+        let host_id = identities().0.host_id().to_owned();
+        let edited = with_revoked_sibling(&lock(&client.roster), &host_id);
+        *lock(&client.roster) = edited;
+        let err = client.session.tick(now(), &client.roster).await;
+        assert_eq!(err.unwrap_err().code(), "peer_revoked", "{wire:?}");
     }
 }

@@ -1239,6 +1239,17 @@ enum SessionRole {
     },
 }
 
+impl SessionRole {
+    fn peer(&self) -> SessionPeer<'_> {
+        match self {
+            Self::Initiator { target_host_id, .. } => SessionPeer::Host(target_host_id),
+            Self::Responder {
+                peer_static_pub, ..
+            } => SessionPeer::Device(peer_static_pub),
+        }
+    }
+}
+
 pub(crate) struct V2TransportCore {
     sealed: SealedSession,
     role: SessionRole,
@@ -1361,20 +1372,7 @@ impl V2TransportCore {
                 local_device_id,
                 target_host_id,
             } => {
-                let entry = roster
-                    .get(target_host_id)
-                    .ok_or_else(|| roster.missing_peer_error(target_host_id))?;
-                match entry.state {
-                    PeerState::Pending => {
-                        return Err(CoreError::PeerPending(target_host_id.clone()));
-                    }
-                    PeerState::Revoked => {
-                        return Err(CoreError::PeerRevoked(target_host_id.clone()));
-                    }
-                    PeerState::Active => {
-                        entry.require_complete_pin()?;
-                    }
-                }
+                self.role.peer().check_active(roster)?;
                 let crl = roster.crl(target_host_id);
                 if let Some(list) = crl
                     && list
@@ -1399,10 +1397,9 @@ impl V2TransportCore {
             SessionRole::Responder {
                 local_host_id,
                 peer_device_id,
-                peer_static_pub,
                 ..
             } => {
-                roster.lookup_active_by_static(peer_static_pub)?;
+                self.role.peer().check_active(roster)?;
                 let crl = roster.crl(local_host_id);
                 if let Some(list) = crl
                     && list.revoked_devices.iter().any(|d| d == peer_device_id)

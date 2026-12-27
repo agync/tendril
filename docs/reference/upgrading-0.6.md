@@ -78,6 +78,7 @@ A host can now [grant on an open session](ffi-and-bindings.md#granting-on-an-ope
 | A connect to a peer whose static key is revoked under another entry fails with `peer_revoked` before anything is sent, on Wire v1 and v2 | Expect the refusal; pair the device again if it should work |
 | `CoreError::pair_error_code()`, the reason a refused client is told, is `unauthorized` for an expired or burned code | Do not tell these apart from a wrong code |
 | A peer paired in both directions, one of them under a custom host id, is reported to the host by its device id (`dev_...`), in session events and as the grant subject | Mint grants and keep allowlists under the device id. A grant minted for the host id no longer authorizes that peer |
+| A dialed Wire v2 session ends when the host shares its signing identity with a revoked entry of the client's roster, as a Wire v1 session does | Expect `peer_revoked`; pair the host again if it should work |
 
 ## Write limits
 
