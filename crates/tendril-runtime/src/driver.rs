@@ -49,7 +49,7 @@ use crate::error::{RelayOffline, RuntimeError};
 use crate::power::{IdleActivity, PowerProfile};
 use crate::provider::{
     DEFAULT_SESSION_WRITE_TIMEOUT, DEFAULT_WRITE_TIMEOUT, MAX_OUTER_FRAME_LEN, PathDialer,
-    PathReader, PathStream, PathWriter, clamp_session_write_timeout,
+    PathStream, PathWriter, clamp_session_write_timeout,
 };
 use crate::providers::egress::{
     EgressKind, HintSource, HostResolver, LocalReachability, SkipReason, SkippedHint,
@@ -62,7 +62,9 @@ use crate::providers::hints::{
 #[cfg(feature = "webrtc")]
 use crate::providers::webrtc::WebRtcUpgradeHandle;
 use crate::rate_limit::{HalfOpenGuard, PreAuthRateLimiter, RefusalState};
-use crate::session_jobs::{Batch, RosterView, SessionCore, Shared, SplitFrom, lock};
+use crate::session_jobs::{
+    Batch, Fed, PollContext, ReadHalf, RosterView, SessionCore, Shared, SplitFrom, Stop,
+};
 use crate::store::StateStore;
 use zeroize::Zeroizing;
 
@@ -146,6 +148,48 @@ fn into_batch(actions: Vec<SessionAction>) -> Batch {
 }
 
 impl SessionCore for SessionMachine {
+    /// The machine reassembles frames itself.
+    type Framing = ();
+    /// How many bytes were received.
+    type Input = usize;
+
+    fn next_input(
+        &mut self,
+        _framing: &mut (),
+        _buf: &[u8],
+        received: Option<usize>,
+    ) -> Result<Option<usize>, RuntimeError> {
+        Ok(received)
+    }
+
+    fn feed(
+        &mut self,
+        received: usize,
+        buf: &[u8],
+        now_unix: u64,
+        now_ms: u64,
+        roster: &mut Roster,
+    ) -> Fed {
+        let res = self.feed_bytes(&buf[..received], now_unix, now_ms, roster);
+        let crls = fed_crls(res.as_deref().ok(), self.peer_device_id(), roster);
+        let fed = Fed {
+            crls,
+            route_sets: self.take_route_sets(),
+            ..Fed::default()
+        };
+        match res {
+            Ok(actions) => Fed {
+                events: into_batch(actions).events,
+                ..fed
+            },
+            Err(err) => Fed {
+                route_sets: Vec::new(),
+                error: Some(self.runtime_error(err)),
+                ..fed
+            },
+        }
+    }
+
     fn is_closed(&self) -> bool {
         Self::is_closed(self)
     }
@@ -162,8 +206,21 @@ impl SessionCore for SessionMachine {
         self.send_next_pong(now_ms).map(into_batch)
     }
 
+    fn close_is_pending(&self) -> bool {
+        self.pending_close().is_some()
+    }
+
+    fn seal_pending_close(&mut self) -> Result<Batch, CoreError> {
+        self.send_pending_close().map(into_batch)
+    }
+
     fn seal_close(&mut self, code: u16, reason: &str, _now_ms: u64) -> Result<Batch, CoreError> {
         self.send_close(code, reason).map(into_batch)
+    }
+
+    #[cfg(feature = "webrtc")]
+    fn seal_path_upgrade(&mut self, msg: &PathUpgradeMsg, now_ms: u64) -> Result<Batch, CoreError> {
+        self.send_path_upgrade(msg, now_ms).map(into_batch)
     }
 
     /// At time 0 no rekey is due, as the machine keeps the rekey age above zero.
@@ -1505,6 +1562,9 @@ async fn dispatch_pair_actions(
 }
 
 /// Async transport driver owning one authenticated [`SessionMachine`] and its [`PathStream`].
+///
+/// Polls write their answers themselves, and a poll dropped in the middle of a write ends the
+/// session. To poll with a limit, use [`Self::into_concurrent`].
 pub struct SessionDriver {
     stream: Box<dyn PathStream>,
     machine: SessionMachine,
@@ -2445,10 +2505,7 @@ impl SessionDriver {
                 drain_until: self.drain_until,
                 started_at: self.started_at,
             })),
-            reader: Arc::new(AsyncMutex::new(SessionReadHalf {
-                reader,
-                recv_buf: self.recv_buf,
-            })),
+            reader: Arc::new(AsyncMutex::new(ReadHalf::new(reader, (), self.recv_buf))),
             provider_id,
             _half_open: self._half_open,
             route_ingest: self.route_ingest,
@@ -2634,9 +2691,15 @@ impl SessionDriver {
             let actions = self
                 .feed_with_roster(&chunk, now_unix, now_ms, &mut roster)
                 .await?;
-            let applied = self.apply_actions(actions).await;
+            // A dropped poll keeps the events.
+            let Batch { records, events } = into_batch(actions);
+            self.pending_events.extend(events);
+            let written = self.write_records(&records).await;
+            if self.machine.is_closed() {
+                let _ = timeout(DEFAULT_WRITE_TIMEOUT, self.stream.close()).await;
+            }
             self.drain_route_sets().await;
-            applied?;
+            written?;
         }
     }
 
@@ -2837,6 +2900,13 @@ impl SessionDriver {
         Ok(Some((peer, code)))
     }
 
+    async fn write_records(&mut self, records: &[Vec<u8>]) -> Result<(), RuntimeError> {
+        for record in records {
+            self.write_sealed(record).await?;
+        }
+        Ok(())
+    }
+
     async fn apply_actions(&mut self, actions: Vec<SessionAction>) -> Result<(), RuntimeError> {
         let mut should_close = false;
         for action in actions {
@@ -2896,12 +2966,12 @@ impl SessionDriver {
     }
 }
 
-struct SessionReadHalf {
-    reader: Box<dyn PathReader>,
-    recv_buf: Vec<u8>,
-}
-
 /// Full-duplex concurrent driver for one established [`SessionMachine`].
+///
+/// Reading and writing are independent: `next_event_*` waits for no write, and a caller can drop
+/// it at any time without losing an event. Tasks of the session answer PINGs and WebRTC offers,
+/// store revocation lists and close the transport. Dropping a `send_*` call that has started to
+/// write ends the session.
 ///
 /// Locks follow a strict total order: `reader` -> `writer` -> `machine` -> `roster` ->
 /// `pending_events`. Neither `machine`, `roster`, nor `pending_events` is held across `.await`.
@@ -2909,7 +2979,7 @@ struct SessionReadHalf {
 /// its blocking task takes the ingest, then the roster file lock, then the in-memory roster.
 pub struct ConcurrentSession {
     pub(crate) shared: Arc<Shared<SessionMachine>>,
-    reader: Arc<AsyncMutex<SessionReadHalf>>,
+    pub(crate) reader: Arc<AsyncMutex<ReadHalf<SessionMachine>>>,
     provider_id: ProviderId,
     _half_open: Option<HalfOpenGuard>,
     route_ingest: IngestSlot,
@@ -2939,7 +3009,7 @@ impl ConcurrentSession {
     /// Signals any parked `next_event_*` callers to exit immediately with `Ok(None)` and aborts
     /// a blocked write, which closes the session.
     pub fn shutdown(&self) {
-        self.shared.shutdown();
+        self.shared.stop(Stop::Shutdown);
     }
 
     /// Evaluates default-deny capability authorization without waiting on session I/O.
@@ -3079,36 +3149,6 @@ impl ConcurrentSession {
             .webrtc_upgrade_handle
             .lock()
             .expect("webrtc handle mutex poisoned") = handle;
-    }
-
-    #[cfg(feature = "webrtc")]
-    async fn maybe_auto_respond_offer(&self, upgrade_id: u64, protocol: &str, sdp: &str) {
-        let handle = {
-            self.webrtc_upgrade_handle
-                .lock()
-                .expect("webrtc handle mutex poisoned")
-                .clone()
-        };
-        let Some(handle) = handle else {
-            return;
-        };
-        if protocol != UPGRADE_CAP_WEBRTC_V1 {
-            return;
-        }
-        let reply = match handle.accept_offer(sdp).await {
-            Ok(answer_sdp) => PathUpgradeMsg::Answer {
-                upgrade_id,
-                protocol: protocol.to_owned(),
-                sdp: answer_sdp,
-            },
-            Err(err) => PathUpgradeMsg::Reject {
-                upgrade_id,
-                reason: webrtc_reject_reason(&err),
-            },
-        };
-        if let Err(err) = self.send_path_upgrade(&reply).await {
-            tracing::debug!(error = %err, "failed to send auto WebRTC path upgrade reply");
-        }
     }
 
     /// Like [`Self::send_data`], but evaluates `authority` while holding the writer lock and
@@ -3308,112 +3348,19 @@ impl ConcurrentSession {
     pub async fn next_event_with_clock(
         &self,
         roster: &Mutex<Roster>,
-        mut now_fn: impl FnMut() -> u64,
+        now_fn: impl FnMut() -> u64,
     ) -> Result<Option<SessionEvent>, RuntimeError> {
-        let mut read_half = self.reader.lock().await;
-        let mut shutdown_rx = self.shared.shutdown_tx.subscribe();
-        loop {
-            let notified = self.shared.event_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-
-            if *shutdown_rx.borrow() {
-                return Ok(None);
-            }
-            let event = lock(&self.shared.pending_events).pop_front();
-            if let Some(ev) = event {
-                if is_application_event(&ev) {
-                    self.activity.touch();
-                }
-                #[cfg(feature = "webrtc")]
-                if let SessionEvent::PathUpgrade(PathUpgradeMsg::Offer {
-                    upgrade_id,
-                    ref protocol,
-                    ref sdp,
-                }) = ev
-                {
-                    self.maybe_auto_respond_offer(upgrade_id, protocol, sdp)
-                        .await;
-                }
-                return Ok(Some(ev));
-            }
-            if self
-                .shared
-                .core
-                .lock()
-                .expect("session machine mutex poisoned")
-                .is_closed()
-            {
-                return Ok(None);
-            }
-
-            let read_half_ref = &mut *read_half;
-            let drain = self.shared.drain_until.get().copied();
-            let idle_dl = self.activity.deadline();
-            let n = tokio::select! {
-                biased;
-                _ = shutdown_rx.changed() => {
-                    return Ok(None);
-                }
-                _ = &mut notified => continue,
-                () = sleep_until_some(drain) => {
-                    self.shared.finish_lost_write();
-                    continue;
-                }
-                () = sleep_until_some(idle_dl) => {
-                    if self.activity.deadline().is_some_and(|dl| TokioInstant::now() >= dl) {
-                        let _ = self.send_close(1000, "idle_timeout").await;
-                        return Ok(None);
-                    }
-                    continue;
-                }
-                res = read_half_ref.reader.recv_chunk(&mut read_half_ref.recv_buf) => match res {
-                    Ok(0) | Err(_) if self.shared.is_lost() => {
-                        self.shared.finish_lost_write();
-                        continue;
-                    }
-                    res => res?,
-                },
-            };
-            if n == 0 {
-                return Ok(None);
-            }
-
-            let now_unix = now_fn();
-            let now_ms = self.shared.elapsed_ms();
-            let (feed_res, route_sets, crls, owes_pong) = {
-                let mut machine = lock(&self.shared.core);
-                let mut roster_guard = lock(roster);
-                let res = machine.feed_bytes(
-                    &read_half_ref.recv_buf[..n],
-                    now_unix,
-                    now_ms,
-                    &mut roster_guard,
-                );
-                let crls = fed_crls(res.as_deref().ok(), machine.peer_device_id(), &roster_guard);
-                let sets = machine.take_route_sets();
-                (res, sets, crls, machine.owes_pong())
-            };
-            // Taken only after the machine and roster mutexes are released (lock order).
-            self.route_ingest.note_crls(crls);
-            match feed_res {
-                Ok(actions) => {
-                    self.shared.push_events(into_batch(actions).events);
-                    if owes_pong {
-                        self.shared.start_pongs();
-                    }
-                    if lock(&self.shared.core).is_closed() {
-                        self.shared.close_transport().await;
-                    }
-                    self.route_ingest.run(route_sets).await;
-                }
-                Err(err) => {
-                    self.shared.close_transport().await;
-                    self.route_ingest.run(Vec::new()).await;
-                    return Err(self.shared.wrap(&lock(&self.shared.core), err));
-                }
-            }
-        }
+        let mut read = self.reader.lock().await;
+        let ctx = PollContext {
+            activity: &self.activity,
+            ingest: &self.route_ingest,
+            store: None,
+            #[cfg(feature = "webrtc")]
+            webrtc: &self.webrtc_upgrade_handle,
+        };
+        self.shared
+            .next_event(&mut read, &ctx, roster, now_fn)
+            .await
     }
 
     async fn run_write_op<F>(&self, op: F) -> Result<(), RuntimeError>
@@ -3895,7 +3842,7 @@ fn exhausted_error(
 }
 
 /// A best-effort copy of `err` for the per-candidate report (I/O errors keep kind and text).
-fn clone_runtime_error(err: &RuntimeError) -> RuntimeError {
+pub(crate) fn clone_runtime_error(err: &RuntimeError) -> RuntimeError {
     match err {
         RuntimeError::Core(e) => RuntimeError::Core(e.clone()),
         RuntimeError::Io(e) => RuntimeError::Io(std::io::Error::new(e.kind(), e.to_string())),
@@ -3990,11 +3937,17 @@ impl IngestSlot {
         }
     }
 
+    /// Whether [`Self::run`] has anything to do.
+    pub(crate) fn has_work(&self, sets: &[RouteSet]) -> bool {
+        self.lock()
+            .as_ref()
+            .is_some_and(|ingest| !sets.is_empty() || !ingest.pending_crls.is_empty())
+    }
+
     /// Persists queued CRLs, then ingests `sets` ([`RouteIngest::ingest`]) on the blocking pool.
     pub(crate) async fn run(&self, sets: Vec<RouteSet>) {
-        match self.lock().as_ref() {
-            Some(ingest) if !sets.is_empty() || !ingest.pending_crls.is_empty() => {}
-            _ => return,
+        if !self.has_work(&sets) {
+            return;
         }
         let slot = self.clone();
         let task = tokio::task::spawn_blocking(move || {
@@ -6113,7 +6066,9 @@ mod tests {
             self.0.close().await
         }
 
-        fn into_split(self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>) {
+        fn into_split(
+            self: Box<Self>,
+        ) -> (Box<dyn crate::provider::PathReader>, Box<dyn PathWriter>) {
             split_path_stream_fallback(self)
         }
     }

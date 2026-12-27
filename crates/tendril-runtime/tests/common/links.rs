@@ -125,6 +125,13 @@ impl Session {
         }
     }
 
+    pub fn set_write_timeout(&self, limit: Duration) {
+        match self {
+            Self::V1(s) => s.set_write_timeout(limit),
+            Self::V2(s) => s.set_write_timeout(limit),
+        }
+    }
+
     pub async fn ping(&self, cookie: u64) -> Result<(), RuntimeError> {
         match self {
             Self::V1(s) => s.send_ping(cookie).await,

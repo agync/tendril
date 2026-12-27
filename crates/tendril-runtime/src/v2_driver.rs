@@ -63,14 +63,17 @@ use crate::error::RuntimeError;
 use crate::power::IdleActivity;
 use crate::provider::{
     DEFAULT_SESSION_WRITE_TIMEOUT, DEFAULT_WRITE_TIMEOUT, MAX_OUTER_FRAME_LEN, PathDialer,
-    PathReader, PathStream, clamp_session_write_timeout, recv_tendril_frame,
+    PathStream, clamp_session_write_timeout, recv_tendril_frame,
 };
 use crate::providers::egress::SkippedHint;
 use crate::providers::hints::DialWire;
 #[cfg(feature = "webrtc")]
 use crate::providers::webrtc::WebRtcUpgradeHandle;
 use crate::rate_limit::{HalfOpenGuard, PreAuthRateLimiter, RefusalState};
-use crate::session_jobs::{Batch, RosterView, SessionCore, Shared, SplitFrom, lock};
+use crate::session_jobs::{
+    Batch, Fed, IngestedCrl, PollContext, ReadHalf, RosterView, SessionCore, Shared, SplitFrom,
+    Stop, persist_ingested_crl,
+};
 use crate::store::StateStore;
 use crate::wake::{DEFAULT_WAKE_TIMEOUT, WakeOutcome, WakeProvider, WakeSecret, WakeTarget};
 
@@ -1658,6 +1661,11 @@ impl V2TransportCore {
         encode_frame(&outcome.ciphertext)
     }
 
+    #[cfg(test)]
+    pub(crate) fn request_close(&mut self, close: tendril_core::session::StreamClose) {
+        self.sealed.request_close(close);
+    }
+
     /// Closes the core when the peer or the grant no longer passes. Seals nothing, so it needs
     /// no writer.
     fn check_authority(&mut self, now_unix: u64, roster: &Roster) -> Result<(), CoreError> {
@@ -1866,7 +1874,7 @@ impl V2TransportCore {
 struct WireHandleOutcome {
     events: Vec<SessionEvent>,
     should_close: bool,
-    ingested_crl: Option<(RevocationList, String, HybridSigningPublicKey)>,
+    ingested_crl: Option<IngestedCrl>,
     post_verify_err: Option<CoreError>,
 }
 
@@ -1883,7 +1891,76 @@ fn into_batch((records, rekeyed): (Vec<Vec<u8>>, bool)) -> Batch {
     }
 }
 
+/// One frame for [`V2TransportCore`].
+pub(crate) enum V2Input {
+    Staged(V2InnerFrame),
+    Sealed(Vec<u8>),
+}
+
 impl SessionCore for V2TransportCore {
+    type Framing = ResumableFrameReader;
+    type Input = V2Input;
+
+    fn next_input(
+        &mut self,
+        framing: &mut ResumableFrameReader,
+        buf: &[u8],
+        received: Option<usize>,
+    ) -> Result<Option<V2Input>, RuntimeError> {
+        if let Some(frame) = self.staged.take() {
+            return Ok(Some(V2Input::Staged(frame)));
+        }
+        if let Some(received) = received {
+            framing.push(&buf[..received])?;
+        }
+        Ok(framing.next_frame()?.map(V2Input::Sealed))
+    }
+
+    fn feed(
+        &mut self,
+        input: V2Input,
+        _buf: &[u8],
+        now_unix: u64,
+        now_ms: u64,
+        roster: &mut Roster,
+    ) -> Fed {
+        let res = match input {
+            V2Input::Staged(frame) => self.handle_decoded(frame, now_unix, now_ms, roster),
+            V2Input::Sealed(body) => self.handle_wire_body(&body, now_unix, now_ms, roster),
+        };
+        let out = match res {
+            Ok(out) => out,
+            Err(err) => {
+                return Fed {
+                    error: Some(err.into()),
+                    ..Fed::default()
+                };
+            }
+        };
+        let crls = out
+            .ingested_crl
+            .iter()
+            .map(|(crl, issuer, _)| (issuer.clone(), crl.clone()))
+            .collect();
+        let fed = Fed {
+            crls,
+            ingested: out.ingested_crl,
+            ..Fed::default()
+        };
+        match out.post_verify_err {
+            // The error alone tells that the list revoked the peer or this device.
+            Some(err) => Fed {
+                error: Some(err.into()),
+                ..fed
+            },
+            None => Fed {
+                events: out.events,
+                route_sets: std::mem::take(&mut self.route_sets),
+                ..fed
+            },
+        }
+    }
+
     fn is_closed(&self) -> bool {
         self.closed
     }
@@ -1903,6 +1980,21 @@ impl SessionCore for V2TransportCore {
                 .map(into_batch),
             None => Ok(Batch::default()),
         }
+    }
+
+    fn close_is_pending(&self) -> bool {
+        self.sealed.pending_close().is_some()
+    }
+
+    fn seal_pending_close(&mut self) -> Result<Batch, CoreError> {
+        let sealed = self.sealed.seal_pending_close()?;
+        self.closed = true;
+        Ok(into_batch((vec![encode_frame(&sealed)?], false)))
+    }
+
+    #[cfg(feature = "webrtc")]
+    fn seal_path_upgrade(&mut self, msg: &PathUpgradeMsg, now_ms: u64) -> Result<Batch, CoreError> {
+        Self::seal_path_upgrade(self, msg, now_ms).map(into_batch)
     }
 
     fn seal_close(&mut self, code: u16, reason: &str, now_ms: u64) -> Result<Batch, CoreError> {
@@ -1993,23 +2085,12 @@ async fn write_protocol_bytes_timed(
 
 async fn persist_ingested_crl_if_stored(
     store: Option<&StateStore>,
-    ingested: Option<(RevocationList, String, HybridSigningPublicKey)>,
+    ingested: Option<IngestedCrl>,
 ) -> Result<(), RuntimeError> {
-    let Some(s) = store.cloned() else {
-        return Ok(());
-    };
-    let Some((crl, root_id, root_pub)) = ingested else {
-        return Ok(());
-    };
-    tokio::task::spawn_blocking(move || {
-        s.update_roster(|rst| match rst.ingest_crl(crl, &root_id, &root_pub) {
-            Ok(()) | Err(CoreError::CrlStaleSeq { .. }) => Ok(()),
-            Err(err) => Err(err.into()),
-        })
-    })
-    .await
-    .map_err(|err| RuntimeError::Storage(format!("CRL persist task failed: {err}")))??;
-    Ok(())
+    match store.cloned().zip(ingested) {
+        Some((store, crl)) => persist_ingested_crl(store, crl).await,
+        None => Ok(()),
+    }
 }
 
 /// Drives a Wire v2 (`0x02`) pseudonymous reconnect session initiator to `Established`.
@@ -2122,6 +2203,9 @@ impl V2GroupV2Init {
 
 /// Async transport driver owning one established Wire v2 (`0x02`) [`SealedSession`]
 /// and its [`PathStream`].
+///
+/// Polls write their answers themselves, and a poll dropped in the middle of a write ends the
+/// session. To poll with a limit, use [`Self::into_concurrent`].
 pub struct V2SessionDriver {
     stream: Box<dyn PathStream>,
     core: V2TransportCore,
@@ -4182,11 +4266,11 @@ impl V2SessionDriver {
                 drain_until: self.drain_until,
                 started_at: self.started_at,
             })),
-            reader: Arc::new(AsyncMutex::new(V2SessionReadHalf {
+            reader: Arc::new(AsyncMutex::new(ReadHalf::new(
                 reader,
-                frame_reader: self.frame_reader,
-                recv_buf: vec![0u8; MAX_OUTER_FRAME_LEN],
-            })),
+                self.frame_reader,
+                vec![0u8; MAX_OUTER_FRAME_LEN],
+            ))),
             provider_id,
             peer_device_id,
             peer_groups: self.peer_groups,
@@ -4252,13 +4336,12 @@ enum V2AcceptBackend<'a> {
     },
 }
 
-struct V2SessionReadHalf {
-    reader: Box<dyn PathReader>,
-    frame_reader: ResumableFrameReader,
-    recv_buf: Vec<u8>,
-}
-
 /// Full-duplex concurrent driver for one established Wire v2 (`0x02`) [`SealedSession`].
+///
+/// Reading and writing are independent: `next_event_*` waits for no write, and a caller can drop
+/// it at any time without losing an event. Tasks of the session answer PINGs and WebRTC offers,
+/// store revocation lists and close the transport. Dropping a `send_*` call that has started to
+/// write ends the session.
 ///
 /// Locks follow a strict total order: `reader` -> `writer` -> `core` -> `roster` ->
 /// `pending_events`. Neither `core`, `roster`, nor `pending_events` is held across `.await`.
@@ -4266,7 +4349,7 @@ struct V2SessionReadHalf {
 /// `driver::IngestSlot`).
 pub struct ConcurrentV2Session {
     pub(crate) shared: Arc<Shared<V2TransportCore>>,
-    reader: Arc<AsyncMutex<V2SessionReadHalf>>,
+    pub(crate) reader: Arc<AsyncMutex<ReadHalf<V2TransportCore>>>,
     provider_id: ProviderId,
     peer_device_id: String,
     peer_groups: Option<Vec<GroupSeq>>,
@@ -4303,7 +4386,7 @@ impl ConcurrentV2Session {
     /// Signals any parked `next_event_*` callers to exit immediately with `Ok(None)` and aborts
     /// a blocked write, which closes the session.
     pub fn shutdown(&self) {
-        self.shared.shutdown();
+        self.shared.stop(Stop::Shutdown);
     }
 
     /// Evaluates default-deny capability authorization without waiting on session I/O.
@@ -4409,36 +4492,6 @@ impl ConcurrentV2Session {
     pub async fn send_path_upgrade(&self, msg: &PathUpgradeMsg) -> Result<(), RuntimeError> {
         self.run_write_op(|core, now_ms| core.seal_path_upgrade(msg, now_ms))
             .await
-    }
-
-    #[cfg(feature = "webrtc")]
-    async fn maybe_auto_respond_offer(&self, upgrade_id: u64, protocol: &str, sdp: &str) {
-        let handle = {
-            self.webrtc_upgrade_handle
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-        };
-        let Some(handle) = handle else {
-            return;
-        };
-        if protocol != tendril_core::UPGRADE_CAP_WEBRTC_V1 {
-            return;
-        }
-        let reply = match handle.accept_offer(sdp).await {
-            Ok(answer_sdp) => PathUpgradeMsg::Answer {
-                upgrade_id,
-                protocol: protocol.to_owned(),
-                sdp: answer_sdp,
-            },
-            Err(err) => PathUpgradeMsg::Reject {
-                upgrade_id,
-                reason: crate::driver::webrtc_reject_reason(&err),
-            },
-        };
-        if let Err(err) = self.send_path_upgrade(&reply).await {
-            tracing::debug!(error = %err, "failed to send auto WebRTC path upgrade reply");
-        }
     }
 
     /// Returns the exported v2 `(reconnect_secret, mailbox_secret)` derived at establish.
@@ -4740,158 +4793,19 @@ impl ConcurrentV2Session {
     pub async fn next_event_with_clock(
         &self,
         roster: &Mutex<Roster>,
-        mut now_fn: impl FnMut() -> u64,
+        now_fn: impl FnMut() -> u64,
     ) -> Result<Option<SessionEvent>, RuntimeError> {
-        let mut read_half = self.reader.lock().await;
-        let mut shutdown_rx = self.shared.shutdown_tx.subscribe();
-        loop {
-            let notified = self.shared.event_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-
-            if *shutdown_rx.borrow() {
-                return Ok(None);
-            }
-            let event = lock(&self.shared.pending_events).pop_front();
-            if let Some(ev) = event {
-                if is_application_event(&ev) {
-                    self.activity.touch();
-                }
-                #[cfg(feature = "webrtc")]
-                if let SessionEvent::PathUpgrade(PathUpgradeMsg::Offer {
-                    upgrade_id,
-                    ref protocol,
-                    ref sdp,
-                }) = ev
-                {
-                    self.maybe_auto_respond_offer(upgrade_id, protocol, sdp)
-                        .await;
-                }
-                return Ok(Some(ev));
-            }
-            let staged = {
-                let mut core = self
-                    .shared
-                    .core
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if core.closed {
-                    return Ok(None);
-                }
-                core.staged.take()
-            };
-
-            let body = if staged.is_some() {
-                Vec::new()
-            } else if let Some(b) = read_half.frame_reader.next_frame()? {
-                b
-            } else {
-                let read_half_ref = &mut *read_half;
-                let drain = self.shared.drain_until.get().copied();
-                let idle_dl = self.activity.deadline();
-                let n = tokio::select! {
-                    biased;
-                    _ = shutdown_rx.changed() => return Ok(None),
-                    _ = &mut notified => continue,
-                    () = sleep_until_some(drain) => {
-                        self.shared.finish_lost_write();
-                        continue;
-                    }
-                    () = async {
-                        match idle_dl {
-                            Some(dl) => tokio::time::sleep_until(dl).await,
-                            None => std::future::pending().await,
-                        }
-                    } => {
-                        if self.activity.deadline().is_some_and(|dl| TokioInstant::now() >= dl) {
-                            let _ = self.send_close(1000, "idle_timeout").await;
-                            return Ok(None);
-                        }
-                        continue;
-                    }
-                    res = read_half_ref.reader.recv_chunk(&mut read_half_ref.recv_buf) => match res {
-                        Ok(0) | Err(_) if self.shared.is_lost() => {
-                            self.shared.finish_lost_write();
-                            continue;
-                        }
-                        res => res?,
-                    },
-                };
-                if n == 0 {
-                    return Ok(None);
-                }
-                read_half_ref
-                    .frame_reader
-                    .push(&read_half_ref.recv_buf[..n])?;
-                continue;
-            };
-
-            let now_unix = now_fn();
-            let now_ms = self.shared.elapsed_ms();
-            let (feed_res, route_sets, owes_pong) = {
-                let mut core = self
-                    .shared
-                    .core
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let mut roster_guard = roster
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let res = match staged {
-                    Some(frame) => core.handle_decoded(frame, now_unix, now_ms, &mut roster_guard),
-                    None => core.handle_wire_body(&body, now_unix, now_ms, &mut roster_guard),
-                };
-                {
-                    let sets = std::mem::take(&mut core.route_sets);
-                    (res, sets, core.owes_pong())
-                }
-            };
-            match feed_res {
-                Ok(WireHandleOutcome {
-                    mut events,
-                    should_close,
-                    ingested_crl,
-                    post_verify_err,
-                }) => {
-                    if let Some((crl, issuer, _)) = ingested_crl.as_ref() {
-                        self.route_ingest
-                            .note_crls(vec![(issuer.clone(), crl.clone())]);
-                    }
-                    if owes_pong {
-                        self.shared.start_pongs();
-                    }
-                    if let Err(err) =
-                        persist_ingested_crl_if_stored(self.store.as_ref(), ingested_crl).await
-                    {
-                        lock(&self.shared.core).closed = true;
-                        self.shared.close_transport().await;
-                        self.route_ingest.run(Vec::new()).await;
-                        return Err(err);
-                    }
-                    // A poll dropped while it waits for the writer must not lose the last frames.
-                    if should_close && post_verify_err.is_none() {
-                        self.shared.push_events(std::mem::take(&mut events));
-                    }
-                    if should_close || post_verify_err.is_some() {
-                        self.shared.close_transport().await;
-                    }
-                    if let Some(err) = post_verify_err {
-                        // A CRL that revoked the peer or this device is persisted before the
-                        // session ends.
-                        self.route_ingest.run(Vec::new()).await;
-                        return Err(err.into());
-                    }
-                    self.shared.push_events(events);
-                    self.route_ingest.run(route_sets).await;
-                }
-                Err(err) => {
-                    lock(&self.shared.core).closed = true;
-                    self.shared.close_transport().await;
-                    self.route_ingest.run(Vec::new()).await;
-                    return Err(err.into());
-                }
-            }
-        }
+        let mut read = self.reader.lock().await;
+        let ctx = PollContext {
+            activity: &self.activity,
+            ingest: &self.route_ingest,
+            store: self.store.as_ref(),
+            #[cfg(feature = "webrtc")]
+            webrtc: &self.webrtc_upgrade_handle,
+        };
+        self.shared
+            .next_event(&mut read, &ctx, roster, now_fn)
+            .await
     }
 
     async fn run_write_op<F>(&self, op: F) -> Result<(), RuntimeError>

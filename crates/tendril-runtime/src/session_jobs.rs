@@ -1,5 +1,8 @@
 //! What a split session shares with the short tasks that work for it.
 //!
+//! `next_event` only reads. It hands every write, store and close to one of these tasks, so a
+//! caller that drops a poll cancels none of them, and a peer that does not read blocks no poll.
+//!
 //! Locks are taken in the order `reader` -> `writer` -> `core` -> `roster` -> `pending_events`,
 //! and only `reader` and `writer` are held across an `.await`. A frame is sealed only by code
 //! that holds `writer`, and is written before that lock is released.
@@ -9,18 +12,35 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use tendril_core::crypto::HybridSigningPublicKey;
 use tendril_core::error::CoreError;
+use tendril_core::grants::RevocationList;
 use tendril_core::roster::Roster;
+use tendril_core::routes::RouteSet;
+#[cfg(feature = "webrtc")]
+use tendril_core::wire::PathUpgradeMsg;
+use tokio::runtime::Handle;
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
-use tokio::time::{Instant as TokioInstant, timeout};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant as TokioInstant, sleep_until, timeout};
 
-use crate::driver::{SessionEvent, limit_ms, write_failed_event, write_protocol_chunks};
+use crate::driver::{
+    IngestSlot, SessionEvent, clone_runtime_error, is_application_event, limit_ms,
+    sleep_until_some, write_failed_event, write_protocol_chunks,
+};
 use crate::error::RuntimeError;
-use crate::provider::{DEFAULT_WRITE_TIMEOUT, PathWriter};
+use crate::power::IdleActivity;
+use crate::provider::{DEFAULT_WRITE_TIMEOUT, PathReader, PathWriter};
+#[cfg(feature = "webrtc")]
+use crate::providers::webrtc::WebRtcUpgradeHandle;
+use crate::store::StateStore;
 
 type Writer = Box<dyn PathWriter>;
 
-pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+/// How a session ends for the poll: `None` is a plain end of the event stream.
+type End = Option<RuntimeError>;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -34,15 +54,60 @@ pub(crate) struct Batch {
     pub(crate) events: Vec<SessionEvent>,
 }
 
+/// An accepted revocation list with its issuer and the issuer's key.
+pub(crate) type IngestedCrl = (RevocationList, String, HybridSigningPublicKey);
+
+/// What a core made of the bytes one feed gave it.
+#[derive(Default)]
+pub(crate) struct Fed {
+    pub(crate) events: Vec<SessionEvent>,
+    /// Lists for the client route ingest.
+    pub(crate) crls: Vec<(String, RevocationList)>,
+    /// A list for the session's own store.
+    pub(crate) ingested: Option<IngestedCrl>,
+    pub(crate) route_sets: Vec<RouteSet>,
+    /// The error that ends the session.
+    pub(crate) error: Option<RuntimeError>,
+}
+
 /// The protocol state of one established session: the Wire v1 machine or the Wire v2 core.
 /// It is the only gate before sealing; once closed, every seal fails.
 pub(crate) trait SessionCore: Send + 'static {
+    /// Splits received bytes into inputs.
+    type Framing: Send;
+    /// What one [`Self::feed`] takes.
+    type Input: Send;
+
+    /// The next input, from the first `received` bytes of `buf` when bytes have just arrived,
+    /// else from what is held already.
+    fn next_input(
+        &mut self,
+        framing: &mut Self::Framing,
+        buf: &[u8],
+        received: Option<usize>,
+    ) -> Result<Option<Self::Input>, RuntimeError>;
+
+    /// Seals nothing: it queues what a PING is owed and records a close.
+    fn feed(
+        &mut self,
+        input: Self::Input,
+        buf: &[u8],
+        now_unix: u64,
+        now_ms: u64,
+        roster: &mut Roster,
+    ) -> Fed;
+
     fn is_closed(&self) -> bool;
     /// Closes without sealing a CLOSE.
     fn mark_closed(&mut self);
     fn owes_pong(&self) -> bool;
     fn seal_pong(&mut self, now_ms: u64) -> Result<Batch, CoreError>;
+    /// Whether a feed recorded a close that is not sealed yet. Every other seal then fails.
+    fn close_is_pending(&self) -> bool;
+    fn seal_pending_close(&mut self) -> Result<Batch, CoreError>;
     fn seal_close(&mut self, code: u16, reason: &str, now_ms: u64) -> Result<Batch, CoreError>;
+    #[cfg(feature = "webrtc")]
+    fn seal_path_upgrade(&mut self, msg: &PathUpgradeMsg, now_ms: u64) -> Result<Batch, CoreError>;
     /// Checks the peer and the grant without sealing anything; a failure closes the core.
     fn check_authority(
         &mut self,
@@ -61,19 +126,73 @@ pub(crate) trait SessionCore: Send + 'static {
     fn runtime_error(&self, err: CoreError) -> RuntimeError;
 }
 
+/// What the session is told to stop. It only ever rises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Stop {
+    Run,
+    /// A close cuts the write that is in its way. Queued events are still delivered.
+    AbortWrite,
+    /// Polls end at once and nothing more is sealed, except by a close job.
+    Shutdown,
+}
+
+async fn stopped(stop: &mut watch::Receiver<Stop>, level: Stop) {
+    if stop.wait_for(|now| *now >= level).await.is_err() {
+        std::future::pending().await
+    }
+}
+
+/// A CLOSE for [`Shared::start_close`].
+enum CloseFrame {
+    /// No CLOSE, only the end of the transport.
+    Bare,
+    /// The one the core recorded.
+    Pending,
+    Send {
+        code: u16,
+        reason: String,
+        /// Whether the core's own `Closed` event is delivered.
+        report: bool,
+    },
+}
+
+/// The outcome of a close job. Any number of callers can wait, and a dropped wait loses nothing.
+#[derive(Clone)]
+struct CloseWait(watch::Receiver<Option<Result<(), RuntimeError>>>);
+
+impl CloseWait {
+    async fn wait(&mut self) -> Result<(), RuntimeError> {
+        match self.0.wait_for(Option::is_some).await.as_deref() {
+            Ok(Some(Ok(()))) => Ok(()),
+            Ok(Some(Err(err))) => Err(clone_runtime_error(err)),
+            Ok(None) | Err(_) => Err(RuntimeError::Closed),
+        }
+    }
+}
+
+enum CloseState {
+    Open,
+    /// A CLOSE is on its way.
+    Sending(CloseWait),
+    /// The transport is closed without a CLOSE.
+    Bare(CloseWait),
+    Done,
+}
+
 /// Everything of a split session except its read half.
 pub(crate) struct Shared<C> {
     pub(crate) core: Mutex<C>,
     writer: Arc<AsyncMutex<Writer>>,
-    pub(crate) pending_events: Mutex<VecDeque<SessionEvent>>,
-    pub(crate) event_notify: Notify,
-    pub(crate) shutdown_tx: watch::Sender<bool>,
+    pending_events: Mutex<VecDeque<SessionEvent>>,
+    event_notify: Notify,
+    stop: watch::Sender<Stop>,
     write_limit_ms: AtomicU64,
     /// Set by the write that broke the frame stream or the nonce sequence: until when the peer's
     /// last frames are still read.
-    pub(crate) drain_until: OnceLock<TokioInstant>,
+    drain_until: OnceLock<TokioInstant>,
     /// Whether the one PONG task runs.
     pong_busy: Mutex<bool>,
+    close: Mutex<CloseState>,
     /// The failed peer or grant check of a tick.
     unauthorized: OnceLock<CoreError>,
     started_at: Instant,
@@ -94,16 +213,21 @@ pub(crate) struct SplitFrom<C> {
 
 impl<C: SessionCore> Shared<C> {
     pub(crate) fn new(from: SplitFrom<C>) -> Self {
-        let shut_down = from.core.is_closed();
+        let stop = if from.core.is_closed() {
+            Stop::Shutdown
+        } else {
+            Stop::Run
+        };
         Self {
             core: Mutex::new(from.core),
             writer: Arc::new(AsyncMutex::new(from.writer)),
             pending_events: Mutex::new(from.pending_events),
             event_notify: Notify::new(),
-            shutdown_tx: watch::Sender::new(shut_down),
+            stop: watch::Sender::new(stop),
             write_limit_ms: AtomicU64::new(limit_ms(from.write_limit)),
             drain_until: from.drain_until.map_or_else(OnceLock::new, OnceLock::from),
             pong_busy: Mutex::new(false),
+            close: Mutex::new(CloseState::Open),
             unauthorized: OnceLock::new(),
             started_at: from.started_at,
             #[cfg(test)]
@@ -127,17 +251,26 @@ impl<C: SessionCore> Shared<C> {
         now_ms
     }
 
-    pub(crate) fn shutdown(&self) {
-        self.shutdown_tx.send_replace(true);
+    /// Raises the stop signal and wakes parked polls. Works without a receiver.
+    pub(crate) fn stop(&self, level: Stop) {
+        self.stop.send_if_modified(|now| {
+            let raised = *now < level;
+            *now = level.max(*now);
+            raised
+        });
         self.event_notify.notify_waiters();
     }
 
+    fn is_shut_down(&self) -> bool {
+        *self.stop.borrow() == Stop::Shutdown
+    }
+
     /// Whether a write failed or was dropped part way.
-    pub(crate) fn is_lost(&self) -> bool {
+    fn is_lost(&self) -> bool {
         self.drain_until.get().is_some()
     }
 
-    pub(crate) fn push_events(&self, events: Vec<SessionEvent>) {
+    fn push_events(&self, events: Vec<SessionEvent>) {
         if events.is_empty() {
             return;
         }
@@ -145,7 +278,7 @@ impl<C: SessionCore> Shared<C> {
         self.event_notify.notify_waiters();
     }
 
-    pub(crate) fn wrap(&self, core: &C, err: CoreError) -> RuntimeError {
+    fn wrap(&self, core: &C, err: CoreError) -> RuntimeError {
         if self.is_lost() {
             RuntimeError::Closed
         } else {
@@ -155,7 +288,7 @@ impl<C: SessionCore> Shared<C> {
 
     /// Nothing may be sealed after a lost write or a stop. Call it under the writer lock.
     fn check_writable(&self) -> Result<(), RuntimeError> {
-        if self.is_lost() || *self.shutdown_tx.borrow() {
+        if self.is_lost() || *self.stop.borrow() != Stop::Run {
             return Err(RuntimeError::Closed);
         }
         Ok(())
@@ -176,29 +309,18 @@ impl<C: SessionCore> Shared<C> {
             seal(&mut core, self.elapsed_ms()).map_err(|err| self.wrap(&core, err))?
         };
         let lost = LostWrite::armed(self);
-        self.write_batch(&mut writer, batch, lost, false).await
+        self.write_batch(&mut writer, batch, lost).await
     }
 
-    /// A CLOSE keeps the short limit and is what `shutdown` follows, so nothing aborts it.
     async fn write_batch(
         &self,
         writer: &mut Writer,
         batch: Batch,
         mut lost: LostWrite<C>,
-        closing: bool,
     ) -> Result<(), RuntimeError> {
+        let mut stop = self.stop.subscribe();
         for record in &batch.records {
-            let res = if closing {
-                write_record(writer, record, DEFAULT_WRITE_TIMEOUT, None).await
-            } else {
-                let mut stop = self.shutdown_tx.subscribe();
-                write_record(writer, record, self.write_limit(), Some(&mut stop)).await
-            };
-            if res.is_err() {
-                drop(lost);
-                close_writer(writer.as_mut()).await;
-                return res;
-            }
+            write_record(writer, record, self.write_limit(), Some(&mut stop)).await?;
         }
         lost.armed = false;
         self.push_events(batch.events);
@@ -208,7 +330,7 @@ impl<C: SessionCore> Shared<C> {
     /// Starts the PONG task unless it runs. Call it after the core has queued the cookie and is
     /// unlocked: the task looks at the queue under `pong_busy` before it ends, so no cookie is
     /// left behind.
-    pub(crate) fn start_pongs(self: &Arc<Self>) {
+    fn start_pongs(self: &Arc<Self>) {
         {
             let mut busy = lock(&self.pong_busy);
             if *busy {
@@ -223,6 +345,50 @@ impl<C: SessionCore> Shared<C> {
         tokio::spawn(task.run());
     }
 
+    /// Ends the session's transport, once, in a task of its own. Without a CLOSE it is not
+    /// waited for. For a CLOSE this returns the running job, which can be an earlier one.
+    fn start_close(self: &Arc<Self>, frame: CloseFrame) -> Option<CloseWait> {
+        let bare = matches!(frame, CloseFrame::Bare);
+        let (done, wait) = watch::channel(None);
+        let wait = CloseWait(wait);
+        {
+            let mut state = lock(&self.close);
+            match &*state {
+                CloseState::Sending(running) => return (!bare).then(|| running.clone()),
+                CloseState::Bare(_) | CloseState::Done => return None,
+                CloseState::Open if bare => *state = CloseState::Bare(wait.clone()),
+                CloseState::Open => *state = CloseState::Sending(wait.clone()),
+            }
+        }
+        // After a lost write the core stays open while the peer's last frames are read.
+        if bare && !self.is_lost() {
+            lock(&self.core).mark_closed();
+        }
+        self.event_notify.notify_waiters();
+        let job = CloseJob {
+            shared: Arc::clone(self),
+            done,
+            result: Err(RuntimeError::Closed),
+            reopen: false,
+        };
+        tokio::spawn(job.run(frame));
+        (!bare).then_some(wait)
+    }
+
+    fn running_close(&self, with_bare: bool) -> Option<CloseWait> {
+        match &*lock(&self.close) {
+            CloseState::Sending(wait) => Some(wait.clone()),
+            CloseState::Bare(wait) if with_bare => Some(wait.clone()),
+            _ => None,
+        }
+    }
+
+    async fn transport_closed(&self) {
+        if let Some(mut wait) = self.running_close(true) {
+            let _ = wait.wait().await;
+        }
+    }
+
     /// Sends a CLOSE and ends the transport. After `shutdown` only a `farewell` is still sent.
     pub(crate) async fn send_close(
         self: &Arc<Self>,
@@ -230,32 +396,28 @@ impl<C: SessionCore> Shared<C> {
         reason: &str,
         farewell: bool,
     ) -> Result<(), RuntimeError> {
-        let mut writer = self.lock_writer_to_close().await;
-        let shut = !farewell && *self.shutdown_tx.borrow();
-        if shut || self.is_lost() {
-            close_writer(writer.as_mut()).await;
-            self.event_notify.notify_waiters();
+        let frame = if self.is_shut_down() && !farewell {
+            CloseFrame::Bare
+        } else {
+            CloseFrame::Send {
+                code,
+                reason: reason.to_owned(),
+                report: true,
+            }
+        };
+        if let Some(mut wait) = self.start_close(frame) {
+            return wait.wait().await;
+        }
+        self.transport_closed().await;
+        self.event_notify.notify_waiters();
+        let mut core = lock(&self.core);
+        if !core.is_closed() || (self.is_shut_down() && !farewell) {
             return Err(RuntimeError::Closed);
         }
-        let (sealed, closed) = {
-            let mut core = lock(&self.core);
-            let sealed = core
-                .seal_close(code, reason, self.elapsed_ms())
-                .map_err(|err| self.wrap(&core, err));
-            (sealed, core.is_closed())
-        };
-        let res = match sealed {
-            Ok(batch) => {
-                let lost = LostWrite::armed(self);
-                self.write_batch(&mut writer, batch, lost, true).await
-            }
-            Err(err) => Err(err),
-        };
-        if closed {
-            close_writer(writer.as_mut()).await;
-            self.event_notify.notify_waiters();
+        match core.seal_close(code, reason, self.elapsed_ms()) {
+            Err(err) => Err(self.wrap(&core, err)),
+            Ok(_) => Err(RuntimeError::Closed),
         }
-        res
     }
 
     /// Takes the writer lock to end the session. A write that holds it past one short limit is
@@ -264,26 +426,21 @@ impl<C: SessionCore> Shared<C> {
         if let Ok(writer) = timeout(DEFAULT_WRITE_TIMEOUT, self.writer.lock()).await {
             return writer;
         }
-        self.shutdown();
+        self.stop(Stop::AbortWrite);
         self.writer.lock().await
-    }
-
-    /// Closes the transport without a CLOSE.
-    pub(crate) async fn close_transport(&self) {
-        let mut writer = self.lock_writer_to_close().await;
-        close_writer(writer.as_mut()).await;
-        drop(writer);
-        self.event_notify.notify_waiters();
     }
 
     /// Ends the read side after a lost write: reports the `write failed` close unless a CLOSE of
     /// either side has already ended the session.
-    pub(crate) fn finish_lost_write(&self) {
+    fn finish_lost_write(&self) {
+        let ours = self.running_close(false).is_some();
         {
             let mut core = lock(&self.core);
             if !core.is_closed() {
                 core.mark_closed();
-                lock(&self.pending_events).push_back(write_failed_event());
+                if !ours {
+                    lock(&self.pending_events).push_back(write_failed_event());
+                }
             }
         }
         self.event_notify.notify_waiters();
@@ -301,13 +458,13 @@ impl<C: SessionCore> Shared<C> {
             .try_lock_owned()
             .ok()
             .filter(|_| self.check_writable().is_ok());
-        let busy = writer.is_none();
         let checked = {
             let mut core = lock(&self.core);
             let now_ms = self.elapsed_ms();
             roster.with(|roster| {
                 core.check_authority(now_unix, now_ms, roster)?;
                 writer
+                    .filter(|_| !core.close_is_pending())
                     .map(|writer| {
                         core.seal_due_rekey(now_unix, now_ms, roster)
                             .map(|batch| (writer, batch))
@@ -320,14 +477,16 @@ impl<C: SessionCore> Shared<C> {
                 let shared = Arc::clone(self);
                 let lost = LostWrite::armed(self);
                 tokio::spawn(async move {
-                    if let Err(err) = shared.write_batch(&mut writer, batch, lost, false).await {
+                    if let Err(err) = shared.write_batch(&mut writer, batch, lost).await {
                         tracing::debug!(error = %err, "rekey not written");
                     }
                 });
                 Ok(())
             }
-            Ok(_) if busy => self.abort_if_closed(),
-            Ok(_) => Ok(()),
+            Ok(_) => match self.unauthorized.get() {
+                Some(err) => Err(err.clone().into()),
+                None => Ok(()),
+            },
             Err(err) => {
                 let _ = self.unauthorized.set(err.clone());
                 self.end_transport().await;
@@ -343,22 +502,242 @@ impl<C: SessionCore> Shared<C> {
             shared: self,
             armed: true,
         };
+        self.start_close(CloseFrame::Bare);
         self.event_notify.notify_waiters();
-        self.close_transport().await;
+        self.transport_closed().await;
         abort.armed = false;
     }
 
-    /// Aborts the write that keeps a closed session's writer busy.
-    fn abort_if_closed(&self) -> Result<(), RuntimeError> {
-        if !lock(&self.core).is_closed() {
-            return Ok(());
-        }
-        self.shutdown();
-        Err(self
-            .unauthorized
-            .get()
-            .map_or(RuntimeError::Closed, |err| err.clone().into()))
+    #[cfg(feature = "webrtc")]
+    fn start_offer(self: &Arc<Self>, handle: WebRtcUpgradeHandle, upgrade_id: u64, sdp: String) {
+        let shared = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut stop = shared.stop.subscribe();
+            let answer = tokio::select! {
+                biased;
+                () = stopped(&mut stop, Stop::AbortWrite) => return,
+                answer = handle.accept_offer(&sdp) => answer,
+            };
+            let reply = match answer {
+                Ok(sdp) => PathUpgradeMsg::Answer {
+                    upgrade_id,
+                    protocol: tendril_core::UPGRADE_CAP_WEBRTC_V1.to_owned(),
+                    sdp,
+                },
+                Err(err) => PathUpgradeMsg::Reject {
+                    upgrade_id,
+                    reason: crate::driver::webrtc_reject_reason(&err),
+                },
+            };
+            let sent = shared
+                .write(
+                    || Ok(()),
+                    |core, now_ms| core.seal_path_upgrade(&reply, now_ms),
+                )
+                .await;
+            if let Err(err) = sent {
+                tracing::debug!(error = %err, "failed to send auto WebRTC path upgrade reply");
+            }
+        });
     }
+
+    /// The next event of the session. A caller may drop this future at any time: from "bytes
+    /// received" to "results stored in the session" there is no `.await`, and what a task still
+    /// has to finish stays in `read`.
+    pub(crate) async fn next_event(
+        self: &Arc<Self>,
+        read: &mut ReadHalf<C>,
+        ctx: &PollContext<'_>,
+        roster: &Mutex<Roster>,
+        mut now_fn: impl FnMut() -> u64,
+    ) -> Result<Option<SessionEvent>, RuntimeError> {
+        let mut stop = self.stop.subscribe();
+        if self.is_lost() {
+            self.start_close(CloseFrame::Bare);
+        }
+        loop {
+            let notified = self.event_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if self.is_shut_down() || !read.after.settle(self, &mut stop).await {
+                return Ok(None);
+            }
+            let event = lock(&self.pending_events).pop_front();
+            if let Some(event) = event {
+                self.delivers(&event, ctx);
+                return Ok(Some(event));
+            }
+            if let Some(end) = read.after.take_end() {
+                return end.map_or(Ok(None), Err);
+            }
+            if lock(&self.core).is_closed() {
+                if let Some(close) = self.running_close(false) {
+                    read.after = After::Closing { close, end: None };
+                    continue;
+                }
+                // The close can have queued its event since the last look.
+                if lock(&self.pending_events).is_empty() {
+                    return Ok(None);
+                }
+                continue;
+            }
+
+            // A session that lost a write ends with its drain, not with its idle limit.
+            let idle = ctx.activity.deadline().filter(|_| !self.is_lost());
+            let mut next = self.next_input(read, None);
+            if let Ok(None) = next {
+                let received = tokio::select! {
+                    biased;
+                    _ = stop.changed() => continue,
+                    () = &mut notified => continue,
+                    () = sleep_until_some(idle) => {
+                        if ctx.activity.deadline().is_some_and(|dl| TokioInstant::now() >= dl) {
+                            let close = self.start_close(CloseFrame::Send {
+                                code: 1000,
+                                reason: "idle_timeout".to_owned(),
+                                report: false,
+                            });
+                            read.after = After::next(close, Some(None));
+                        }
+                        continue;
+                    }
+                    received = read.reader.recv_chunk(&mut read.recv_buf) => match received {
+                        Ok(0) | Err(_) if self.is_lost() => {
+                            self.finish_lost_write();
+                            continue;
+                        }
+                        received => received?,
+                    },
+                };
+                if received == 0 {
+                    return Ok(None);
+                }
+                next = self.next_input(read, Some(received));
+            }
+            match next {
+                Ok(Some(input)) => self.feed(read, ctx, input, now_fn(), roster),
+                Ok(None) => {}
+                Err(err) => {
+                    self.start_close(CloseFrame::Bare);
+                    lock(&self.core).mark_closed();
+                    read.after = After::Ended(Some(err));
+                }
+            }
+        }
+    }
+
+    fn next_input(
+        &self,
+        read: &mut ReadHalf<C>,
+        received: Option<usize>,
+    ) -> Result<Option<C::Input>, RuntimeError> {
+        lock(&self.core).next_input(&mut read.framing, &read.recv_buf, received)
+    }
+
+    /// Runs right before `event` is handed to the application.
+    fn delivers(self: &Arc<Self>, event: &SessionEvent, ctx: &PollContext<'_>) {
+        if is_application_event(event) {
+            ctx.activity.touch();
+        }
+        #[cfg(feature = "webrtc")]
+        if let SessionEvent::PathUpgrade(PathUpgradeMsg::Offer {
+            upgrade_id,
+            protocol,
+            sdp,
+        }) = event
+            && protocol == tendril_core::UPGRADE_CAP_WEBRTC_V1
+        {
+            let handle = lock(ctx.webrtc).clone();
+            if let Some(handle) = handle {
+                self.start_offer(handle, *upgrade_id, sdp.clone());
+            }
+        }
+    }
+
+    /// Takes one input from the read half into the session. Not `async`, so nothing can be
+    /// dropped half way.
+    fn feed(
+        self: &Arc<Self>,
+        read: &mut ReadHalf<C>,
+        ctx: &PollContext<'_>,
+        input: C::Input,
+        now_unix: u64,
+        roster: &Mutex<Roster>,
+    ) {
+        let now_ms = self.elapsed_ms();
+        let fed = {
+            let mut core = lock(&self.core);
+            let mut roster = lock(roster);
+            core.feed(input, &read.recv_buf, now_unix, now_ms, &mut roster)
+        };
+        self.keep(read, ctx.ingest, ctx.store, fed);
+    }
+
+    /// Stores what one feed returned in the session and starts the jobs it asks for.
+    fn keep(
+        self: &Arc<Self>,
+        read: &mut ReadHalf<C>,
+        ingest: &IngestSlot,
+        store: Option<&StateStore>,
+        fed: Fed,
+    ) {
+        let (owes_pong, closed, pending) = {
+            let core = lock(&self.core);
+            (core.owes_pong(), core.is_closed(), core.close_is_pending())
+        };
+        // Taken only after the core and roster mutexes are released (lock order).
+        ingest.note_crls(fed.crls);
+        if owes_pong && !closed && !pending {
+            self.start_pongs();
+        }
+        let close = if pending {
+            let close = self.start_close(CloseFrame::Pending);
+            if close.is_none() {
+                lock(&self.core).mark_closed();
+            }
+            close
+        } else {
+            if closed || fed.error.is_some() {
+                self.start_close(CloseFrame::Bare);
+                lock(&self.core).mark_closed();
+            }
+            None
+        };
+        let end = match fed.error {
+            Some(err) => Some(Some(err)),
+            None => pending.then_some(None),
+        };
+        let store = store.cloned().zip(fed.ingested);
+        if store.is_none() && !ingest.has_work(&fed.route_sets) {
+            self.push_events(fed.events);
+            read.after = After::next(close, end);
+            return;
+        }
+        let must_store = store.is_some();
+        let job = DiskJob {
+            store,
+            ingest: ingest.clone(),
+            route_sets: fed.route_sets,
+        };
+        read.after = After::Storing {
+            job: tokio::spawn(job.run()),
+            must_store,
+            events: fed.events,
+            close,
+            end,
+        };
+    }
+}
+
+/// What a poll borrows from its session.
+pub(crate) struct PollContext<'a> {
+    pub(crate) activity: &'a IdleActivity,
+    pub(crate) ingest: &'a IngestSlot,
+    /// Where a received revocation list is stored before its event is delivered.
+    pub(crate) store: Option<&'a StateStore>,
+    #[cfg(feature = "webrtc")]
+    pub(crate) webrtc: &'a Mutex<Option<WebRtcUpgradeHandle>>,
 }
 
 /// A roster for [`Shared::tick`], locked only for the check.
@@ -374,6 +753,183 @@ impl RosterView<'_> {
             Self::Locked(roster) => check(&lock(roster)),
         }
     }
+}
+
+/// The read half of a session, used by whoever holds its lock.
+pub(crate) struct ReadHalf<C: SessionCore> {
+    reader: Box<dyn PathReader>,
+    framing: C::Framing,
+    recv_buf: Vec<u8>,
+    after: After,
+}
+
+impl<C: SessionCore> ReadHalf<C> {
+    pub(crate) const fn new(
+        reader: Box<dyn PathReader>,
+        framing: C::Framing,
+        recv_buf: Vec<u8>,
+    ) -> Self {
+        Self {
+            reader,
+            framing,
+            recv_buf,
+            after: After::Reading,
+        }
+    }
+}
+
+/// What must finish before the next frame is read. The handles are awaited in place and the
+/// stage changes only once they are ready, so a dropped poll loses neither.
+#[derive(Default)]
+enum After {
+    #[default]
+    Reading,
+    Storing {
+        job: JoinHandle<Result<(), RuntimeError>>,
+        /// Whether the job carries a list this session must store, so a panic is a failure.
+        must_store: bool,
+        events: Vec<SessionEvent>,
+        close: Option<CloseWait>,
+        end: Option<End>,
+    },
+    Closing {
+        close: CloseWait,
+        end: End,
+    },
+    Ended(End),
+}
+
+impl After {
+    fn next(close: Option<CloseWait>, end: Option<End>) -> Self {
+        match (close, end) {
+            (Some(close), end) => Self::Closing {
+                close,
+                end: end.flatten(),
+            },
+            (None, Some(end)) => Self::Ended(end),
+            (None, None) => Self::Reading,
+        }
+    }
+
+    fn take_end(&mut self) -> Option<End> {
+        match std::mem::take(self) {
+            Self::Ended(end) => Some(end),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+
+    /// Waits for the running job and moves to the stage after it. Returns `false` when the
+    /// session was shut down first; the stage is then unchanged.
+    async fn settle<C: SessionCore>(
+        &mut self,
+        shared: &Arc<Shared<C>>,
+        stop: &mut watch::Receiver<Stop>,
+    ) -> bool {
+        loop {
+            match self {
+                Self::Reading | Self::Ended(_) => return true,
+                Self::Storing { job, .. } => {
+                    let stored = tokio::select! {
+                        biased;
+                        () = stopped(stop, Stop::Shutdown) => return false,
+                        stored = job => stored,
+                    };
+                    self.stored(shared, stored);
+                }
+                Self::Closing { close, .. } => {
+                    tokio::select! {
+                        biased;
+                        () = stopped(stop, Stop::Shutdown) => return false,
+                        _ = close.wait() => {}
+                    }
+                    if let Self::Closing { end, .. } = std::mem::take(self) {
+                        *self = Self::Ended(end);
+                    }
+                }
+            }
+        }
+    }
+
+    fn stored<C: SessionCore>(
+        &mut self,
+        shared: &Arc<Shared<C>>,
+        stored: Result<Result<(), RuntimeError>, tokio::task::JoinError>,
+    ) {
+        let Self::Storing {
+            must_store,
+            events,
+            close,
+            mut end,
+            ..
+        } = std::mem::take(self)
+        else {
+            return;
+        };
+        let failed = match stored {
+            Ok(stored) => stored.err(),
+            Err(err) if must_store => Some(RuntimeError::Storage(format!(
+                "CRL persist task failed: {err}"
+            ))),
+            Err(err) => {
+                tracing::warn!(%err, "route ingest task failed");
+                None
+            }
+        };
+        if let Some(err) = failed {
+            shared.start_close(CloseFrame::Bare);
+            end = Some(Some(err));
+        } else {
+            shared.push_events(events);
+        }
+        *self = Self::next(close, end);
+    }
+}
+
+/// Stores what one feed received. It holds no part of the session, so it can outlive it.
+struct DiskJob {
+    store: Option<(StateStore, IngestedCrl)>,
+    ingest: IngestSlot,
+    route_sets: Vec<RouteSet>,
+}
+
+impl DiskJob {
+    /// Fails only when the session's own store did not take the list; no route set is then
+    /// ingested.
+    async fn run(self) -> Result<(), RuntimeError> {
+        let stored = match self.store {
+            Some((store, crl)) => persist_ingested_crl(store, crl).await,
+            None => Ok(()),
+        };
+        let route_sets = if stored.is_ok() {
+            self.route_sets
+        } else {
+            Vec::new()
+        };
+        self.ingest.run(route_sets).await;
+        stored
+    }
+}
+
+/// Merges an accepted list into the stored roster on the blocking pool. A stored list that is
+/// as new is kept.
+pub(crate) async fn persist_ingested_crl(
+    store: StateStore,
+    (crl, issuer, issuer_key): IngestedCrl,
+) -> Result<(), RuntimeError> {
+    tokio::task::spawn_blocking(move || {
+        store.update_roster(
+            |roster| match roster.ingest_crl(crl, &issuer, &issuer_key) {
+                Ok(()) | Err(CoreError::CrlStaleSeq { .. }) => Ok(()),
+                Err(err) => Err(err.into()),
+            },
+        )
+    })
+    .await
+    .map_err(|err| RuntimeError::Storage(format!("CRL persist task failed: {err}")))??;
+    Ok(())
 }
 
 /// The only sender of PONGs. It answers one cookie per writer lock, so it alternates with
@@ -416,11 +972,105 @@ impl<C: SessionCore> Drop for PongTask<C> {
     }
 }
 
+/// Runs one close. However it ends, the session is closed and every waiter is told.
+struct CloseJob<C: SessionCore> {
+    shared: Arc<Shared<C>>,
+    done: watch::Sender<Option<Result<(), RuntimeError>>>,
+    result: Result<(), RuntimeError>,
+    /// The CLOSE could not be sealed and the session goes on.
+    reopen: bool,
+}
+
+impl<C: SessionCore> CloseJob<C> {
+    async fn run(mut self, frame: CloseFrame) {
+        let shared = Arc::clone(&self.shared);
+        let bare = matches!(frame, CloseFrame::Bare);
+        {
+            let mut writer = shared.lock_writer_to_close().await;
+            self.result = Self::send(&shared, &mut writer, frame).await;
+            self.reopen = self.result.is_err()
+                && shared.check_writable().is_ok()
+                && !lock(&shared.core).is_closed();
+            if !self.reopen {
+                close_writer(writer.as_mut()).await;
+            }
+        }
+        drop(self);
+        if bare
+            && !lock(&shared.core).is_closed()
+            && let Some(until) = shared.drain_until.get()
+        {
+            let mut stop = shared.stop.subscribe();
+            tokio::select! {
+                () = stopped(&mut stop, Stop::Shutdown) => {}
+                () = sleep_until(*until) => {}
+            }
+            shared.finish_lost_write();
+        }
+    }
+
+    async fn send(
+        shared: &Arc<Shared<C>>,
+        writer: &mut Writer,
+        frame: CloseFrame,
+    ) -> Result<(), RuntimeError> {
+        if matches!(frame, CloseFrame::Bare) {
+            return Ok(());
+        }
+        if shared.is_lost() {
+            return Err(RuntimeError::Closed);
+        }
+        let (batch, report) = {
+            let mut core = lock(&shared.core);
+            let sealed = match frame {
+                CloseFrame::Bare | CloseFrame::Pending => (core.seal_pending_close(), false),
+                CloseFrame::Send {
+                    code,
+                    reason,
+                    report,
+                } => (core.seal_close(code, &reason, shared.elapsed_ms()), report),
+            };
+            (sealed.0.map_err(|err| shared.wrap(&core, err))?, sealed.1)
+        };
+        let mut lost = LostWrite::armed(shared);
+        for record in &batch.records {
+            write_record(writer, record, DEFAULT_WRITE_TIMEOUT, None).await?;
+        }
+        lost.armed = false;
+        if report {
+            shared.push_events(batch.events);
+        }
+        Ok(())
+    }
+}
+
+impl<C: SessionCore> Drop for CloseJob<C> {
+    fn drop(&mut self) {
+        let result = std::mem::replace(&mut self.result, Err(RuntimeError::Closed));
+        let state = if self.reopen {
+            CloseState::Open
+        } else {
+            // A lost write keeps the core open until its drain ends.
+            let draining =
+                matches!(*lock(&self.shared.close), CloseState::Bare(_)) && self.shared.is_lost();
+            if !draining {
+                lock(&self.shared.core).mark_closed();
+            }
+            CloseState::Done
+        };
+        *lock(&self.shared.close) = state;
+        self.done.send_replace(Some(result));
+        self.shared.event_notify.notify_waiters();
+    }
+}
+
 /// Held while sealed records are written. Dropped while armed (the write failed, its future was
 /// dropped or it panicked) it ends the write side: the frame stream or the nonce sequence is
-/// broken, so nothing more may be written. The peer's last frames are read for one short limit.
+/// broken, so nothing more may be written. The transport is closed and the peer's last frames
+/// are read for one short limit.
 struct LostWrite<C: SessionCore> {
     shared: Arc<Shared<C>>,
+    runtime: Handle,
     armed: bool,
 }
 
@@ -428,6 +1078,7 @@ impl<C: SessionCore> LostWrite<C> {
     fn armed(shared: &Arc<Shared<C>>) -> Self {
         Self {
             shared: Arc::clone(shared),
+            runtime: Handle::current(),
             armed: true,
         }
     }
@@ -442,7 +1093,9 @@ impl<C: SessionCore> Drop for LostWrite<C> {
             .shared
             .drain_until
             .set(TokioInstant::now() + DEFAULT_WRITE_TIMEOUT);
-        self.shared.event_notify.notify_waiters();
+        // The caller can drop its future outside the runtime.
+        let _entered = self.runtime.enter();
+        self.shared.start_close(CloseFrame::Bare);
     }
 }
 
@@ -456,7 +1109,7 @@ struct ShutdownOnDrop<'a, C: SessionCore> {
 impl<C: SessionCore> Drop for ShutdownOnDrop<'_, C> {
     fn drop(&mut self) {
         if self.armed {
-            self.shared.shutdown();
+            self.shared.stop(Stop::Shutdown);
         }
     }
 }
@@ -466,16 +1119,11 @@ async fn write_record(
     writer: &mut Writer,
     bytes: &[u8],
     limit: Duration,
-    stop: Option<&mut watch::Receiver<bool>>,
+    stop: Option<&mut watch::Receiver<Stop>>,
 ) -> Result<(), RuntimeError> {
-    if stop.as_ref().is_some_and(|stop| *stop.borrow()) {
-        return Err(RuntimeError::Closed);
-    }
     let aborted = async {
         match stop {
-            Some(stop) => {
-                let _ = stop.wait_for(|stop| *stop).await;
-            }
+            Some(stop) => stopped(stop, Stop::AbortWrite).await,
             None => std::future::pending().await,
         }
     };

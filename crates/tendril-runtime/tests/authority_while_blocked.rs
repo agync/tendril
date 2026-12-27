@@ -115,28 +115,36 @@ async fn a_dropped_tick_still_cuts_a_revoked_peer() {
     }
 }
 
-/// Only v2 closes a session while a write holds the writer: v1 feeds frames under it.
 #[tokio::test]
-async fn a_tick_ends_a_closed_session_whose_write_is_blocked() {
-    let gate = Gate::default();
-    let (host, client) = connect_gated_host(Wire::V2, &gate, None).await;
-    gate.set(Writes::Hold);
-    let session = Arc::clone(&host.session);
-    let send = tokio::spawn(async move { session.send(b"blocked").await });
-    gate.held().await;
-    client.session.send_close(1000, "bye").await.unwrap();
-    let poll = host.session.next(&host.roster);
-    assert!(timeout(Duration::from_millis(300), poll).await.is_err());
+async fn a_peer_close_ends_a_blocked_write_and_a_tick_returns_at_once() {
+    for wire in [Wire::V1, Wire::V2] {
+        let gate = Gate::default();
+        let (host, client) = connect_gated_host(wire, &gate, None).await;
+        gate.set(Writes::Hold);
+        let session = Arc::clone(&host.session);
+        let send = tokio::spawn(async move { session.send(b"blocked").await });
+        gate.held().await;
+        client.session.send_close(1000, "bye").await.unwrap();
 
-    let tick = host.session.tick(now(), &host.roster);
-    let ticked = timeout(Duration::from_secs(3), tick).await.unwrap();
-
-    assert!(matches!(ticked, Err(RuntimeError::Closed)), "{ticked:?}");
-    let blocked = timeout(Duration::from_secs(1), send)
+        let poll = timeout(Duration::from_millis(900), host.session.next(&host.roster));
+        let polled = poll.await.expect("the poll does not wait for the write");
+        assert!(
+            matches!(&polled, Ok(Some(SessionEvent::Closed { code: 1000, reason })) if reason == "bye"),
+            "{wire:?}: {polled:?}"
+        );
+        timeout(
+            Duration::from_millis(900),
+            host.session.tick(now(), &host.roster),
+        )
         .await
-        .unwrap()
+        .expect("the tick does not wait for the write")
         .unwrap();
-    assert!(blocked.is_err());
+        let blocked = timeout(Duration::from_secs(3), send)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(blocked.is_err(), "{wire:?}");
+    }
 }
 
 #[tokio::test]
