@@ -1660,7 +1660,8 @@ func (s *Session) Authorize(requestedCap string) (bool, error) {
 // uppercase hex and leave A-Z a-z 0-9 - . _ ~ and "/" as they are (spec/grants-v1.md:
 // https://github.com/agync/tendril/blob/main/spec/grants-v1.md). The text is never decoded, so
 // make the grant and the check with the same encoder, such as
-// (&url.URL{Path: p}).EscapedPath(). Decode exactly once, after the check.
+// (&url.URL{Path: p}).EscapedPath(). Decode the checked text itself, exactly once, after the
+// check, with url.PathUnescape, and never parse it as a URL.
 func (s *Session) AuthorizePath(action, path string) (bool, error) {
 	var allowedBool bool
 	err := s.withHandle(func(h *C.TendrilSession) error {

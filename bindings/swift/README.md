@@ -42,8 +42,8 @@ QR code or typed code. In short:
 take the result. After its error `storage` the pairing may exist: read `peers()`.
 
 Encode the grant and the check the same way, for example with
-`addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)`, and decode exactly once, after the
-check.
+`addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)`. Decode the checked text itself,
+exactly once, after the check, with `removingPercentEncoding`, and never parse it as a URL.
 
 A minted grant stays on the host until your application delivers it. After a typed code
 (`pairInitiate`), the client also calls `confirmPeer` with the host id and connects with the host's

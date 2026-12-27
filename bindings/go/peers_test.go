@@ -128,7 +128,12 @@ func TestPeersAfterPairingRevokeAndReopen(t *testing.T) {
 
 func TestSessionPathAndAuthorizePath(t *testing.T) {
 	encode := func(path string) string { return (&url.URL{Path: path}).EscapedPath() }
-	const name = "/docs/Summer 2026 ~ été (1)+.txt"
+	const name = "/docs/Summer 2026 ~ été (1)+?#%.txt"
+	for _, p := range []string{name, "/docs/a+b c", "/docs/what?", "/docs/#1", "/docs/100%", "/docs/été"} {
+		if got, err := url.PathUnescape(encode(p)); err != nil || got != p {
+			t.Fatalf("PathUnescape(%q) = %q, %v, want %q", encode(p), got, err, p)
+		}
+	}
 
 	host := newPeer(t, "", "go-path-host")
 	client := newPeer(t, "", "go-path-client")

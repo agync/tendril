@@ -150,9 +150,13 @@ struct PeersTests {
     try host.confirmPeer(peerId: paired.peerId, sas: paired.sas)
     try client.confirmPeer(peerId: paired.hostId, sas: paired.sas)
 
-    let name = "/docs/Summer 2026 ~ \u{e9}t\u{e9} (1)+.txt"
+    let name = "/docs/Summer 2026 ~ \u{e9}t\u{e9} (1)+?#%.txt"
     let encoded = try #require(name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed))
     #expect(encoded.removingPercentEncoding == name)
+    for other in ["/docs/a+b c", "/docs/what?", "/docs/#1", "/docs/100%", "/docs/\u{e9}t\u{e9}"] {
+      let text = try #require(other.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed))
+      #expect(text.removingPercentEncoding == other)
+    }
     let caps = try JSONSerialization.data(
       withJSONObject: ["fs.read:/photos/*", "fs.read:\(encoded)"])
     let grant = try host.mintGrant(

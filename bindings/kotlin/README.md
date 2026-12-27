@@ -57,7 +57,9 @@ SDK calls are in one file that a desktop JVM also runs, shown in the
 take the result. After its error `storage` the pairing may exist: read `peers()`.
 
 Encode the grant and the check the same way, with `URI(null, null, path, null).toASCIIString()`,
-not `URLEncoder`, which writes a space as `+`. Decode exactly once, after the check.
+not `URLEncoder`, which writes a space as `+`. Decode the checked text itself, exactly once, after
+the check, with `URLDecoder.decode(encoded.replace("+", "%2B"), "UTF-8")`, and never parse it as a
+URL.
 
 Calls block, so run them off the main thread. One message holds [at most 65,499 bytes](https://github.com/agync/tendril/blob/main/docs/usage/layering-sync-engines.md#2-frame-or-chunk-sync-messages-within-data-limits).
 

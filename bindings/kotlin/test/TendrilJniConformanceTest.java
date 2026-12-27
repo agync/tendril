@@ -1000,16 +1000,29 @@ public final class TendrilJniConformanceTest {
     }
   }
 
+  private static String decodeCheckedPath(String encoded) throws Exception {
+    return java.net.URLDecoder.decode(encoded.replace("+", "%2B"), "UTF-8");
+  }
+
   private static void verifyPathChecks(long host, long client, String peerId, String addr)
       throws Exception {
-    // The encoder the Kotlin docs name. URLEncoder writes a space as "+", a plain plus sign here.
-    String path = "/docs/Summer 2026 ~ \u00e9t\u00e9 (1)+.txt";
+    // The encoder and decoder the Kotlin docs name. URLEncoder writes a space as "+", a plain
+    // plus sign here.
+    String path = "/docs/Summer 2026 ~ \u00e9t\u00e9 (1)+?#%.txt";
+    for (String name :
+        List.of(path, "/docs/a+b c", "/docs/what?", "/docs/#1", "/docs/100%", "/docs/\u00e9t\u00e9")) {
+      String text = new java.net.URI(null, null, name, null).toASCIIString();
+      check(name.equals(decodeCheckedPath(text)), "decoded once: " + text);
+    }
+    // The decoder must not read checked text as a URL, which would end this one at "..".
+    for (String text : List.of("/photos/..?x", "/photos/..#x")) {
+      check(text.equals(decodeCheckedPath(text)), "decoded as text: " + decodeCheckedPath(text));
+    }
     String encoded = new java.net.URI(null, null, path, null).toASCIIString();
     String formEncoded =
         "/docs/"
             + java.net.URLEncoder.encode(path.substring("/docs/".length()), StandardCharsets.UTF_8);
     check(formEncoded.startsWith("/docs/Summer+2026"), "URLEncoder form: " + formEncoded);
-    check(path.equals(new java.net.URI(encoded).getPath()), "decoded once: " + encoded);
 
     String grant =
         TendrilNative.endpointMintGrant(

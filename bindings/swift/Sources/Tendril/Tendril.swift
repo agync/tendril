@@ -2735,8 +2735,9 @@ public final class TendrilSession: @unchecked Sendable {
   /// ([spec/grants-v1.md](https://github.com/agync/tendril/blob/main/spec/grants-v1.md)).
   ///
   /// The text is never decoded, so make the grant and the check with the same encoder, such as
-  /// `path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)`. Decode exactly once,
-  /// after the check, with `removingPercentEncoding`.
+  /// `path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)`. Decode the checked text
+  /// itself, exactly once, after the check, with `removingPercentEncoding`, and never parse it as
+  /// a URL.
   public func authorizePath(_ action: String, path: String) throws -> Bool {
     try withHandle { h in
       var allowed: UInt8 = 0

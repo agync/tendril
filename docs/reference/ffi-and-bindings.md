@@ -69,7 +69,7 @@ The list is a JSON array, oldest first, of `{"host_id", "device_id", "name", "st
 
 `spec/grants-v1.md` and the comment on `tendril_session_authorize_path` in `tendril.h` give the whole rule for `%` escapes. Make the grant and the check with the same encoder: a character such as `(` may be written raw or as `%28`, and the two do not match. Grants issued before 0.6 may need to be minted again ([upgrading](upgrading-0.6.md#percent-escapes-in-path-capabilities)).
 
-**Decoding.** The library compares the encoded text and never decodes it. An app that opens a file decodes the path exactly once, after the check, and uses the decoded name only as the sequence of path components that was checked. It uses a percent decoder on that text and never parses it as a URL. It does not Unicode-normalize or case-fold the decoded names before it opens them. Check paths with `tendril_session_authorize_path`: `tendril_session_authorize` compares capability text and does no path check.
+**Decoding.** The library compares the encoded text and never decodes it. An app that opens a file decodes the path exactly once, after the check, and uses the decoded name only as the sequence of path components that was checked. Decode the checked text itself and never parse it as a URL, which cuts at `?` and `#`: use `url.PathUnescape` (Go), `urllib.parse.unquote` (Python), `decodeURIComponent` (Node and web), `URLDecoder.decode(p.replace("+", "%2B"), "UTF-8")` (Kotlin and Java) or `removingPercentEncoding` (Swift). Do not Unicode-normalize or case-fold the decoded names before opening them. Check paths with `tendril_session_authorize_path`: `tendril_session_authorize` compares capability text and does no path check.
 
 #### Per-language peer and path surface
 

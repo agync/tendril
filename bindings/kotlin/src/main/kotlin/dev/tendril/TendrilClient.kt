@@ -1224,8 +1224,9 @@ class TendrilSession internal constructor(handle: Long) : Closeable {
    * The text is never decoded, so make the grant and the check with the same encoder:
    * `java.net.URI(null, null, path, null).toASCIIString()`, which writes non-ASCII names in
    * Unicode NFC. Do not use `java.net.URLEncoder`: it writes a space as `+`, a literal plus sign
-   * here, and encodes `~` and `/`. Decode exactly once, after the check, with
-   * `java.net.URI(encoded).path`.
+   * here, and encodes `~` and `/`. Decode the checked text itself, exactly once, after the check,
+   * with `java.net.URLDecoder.decode(encoded.replace("+", "%2B"), "UTF-8")`, and never parse it as
+   * a URL: a URL parser cuts at `?` and `#` and can turn a checked name into `..`.
    */
   fun authorizePath(action: String, path: String): Boolean =
     withHandle { TendrilNative.sessionAuthorizePath(it, action, path) }
