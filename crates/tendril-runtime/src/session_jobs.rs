@@ -31,7 +31,7 @@ use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, Notify, wa
 use tokio::task::JoinHandle;
 use tokio::time::{Instant as TokioInstant, timeout};
 
-use crate::announce::RosterAccess;
+use crate::announce::{RosterAccess, roster_changes};
 use crate::driver::{
     IngestSlot, SessionEvent, clone_runtime_error, current_unix_secs, is_application_event,
     limit_ms, sleep_until_some, write_failed_event, write_protocol_chunks,
@@ -234,6 +234,16 @@ pub(crate) fn seal_stream_refusal(
         .chain(close)
         .flat_map(|batch| batch.records)
         .collect()
+}
+
+/// Resolves when an in-memory roster has changed; never without a receiver.
+async fn changed(rosters: &mut Option<watch::Receiver<u64>>) {
+    if let Some(rosters) = rosters
+        && rosters.changed().await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
 }
 
 async fn stopped(stop: &mut watch::Receiver<Stop>, level: Stop) {
@@ -516,7 +526,8 @@ impl<C: SessionCore> Shared<C> {
         .await
     }
 
-    /// Checks the peer of a stream session without a frame to send. Waits for no write. On failure the returned job sends the CLOSE; so does one for a CLOSE that
+    /// Checks the peer of a stream session without a frame to send, for a roster change. Waits
+    /// for no write. On failure the returned job sends the CLOSE; so does one for a CLOSE that
     /// was recorded before.
     fn check_stream_peer(
         self: &Arc<Self>,
@@ -922,6 +933,8 @@ impl<C: SessionCore> Shared<C> {
         mut now_fn: impl FnMut() -> u64,
     ) -> Result<Option<SessionEvent>, RuntimeError> {
         let mut stop = self.stop.subscribe();
+        // Subscribed before the first check, so no change is missed.
+        let mut rosters = self.is_stream.then(roster_changes);
         let mut check_peer = self.is_stream;
         if self.is_lost() {
             self.start_close(CloseFrame::Bare);
@@ -990,6 +1003,10 @@ impl<C: SessionCore> Shared<C> {
                     biased;
                     _ = stop.changed() => continue,
                     () = &mut notified => continue,
+                    () = changed(&mut rosters) => {
+                        check_peer = true;
+                        continue;
+                    }
                     () = sleep_until_some(idle) => {
                         if ctx.activity.deadline().is_some_and(|dl| TokioInstant::now() >= dl) {
                             let close = self.start_close(CloseFrame::Send {

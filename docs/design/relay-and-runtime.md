@@ -98,7 +98,7 @@ It works the same on every path, P2P included; only `webrtc/v1` is left out ther
 
 **Limits.** An endpoint holds at most 64 accepted stream sessions, and 8 of one peer (`V2ResponderState::set_stream_limits`). The slot is taken when the handshake completes, both limits at once, so a refused attempt takes nothing from another peer. One over a limit gets `RESET` 4 and `CLOSE` 1000 and reads as `stream_busy`; the accept fails with `capacity_exceeded`. The slot is free again when the session ends, even while the application keeps its handle, provided that it still polls the session, closes it or has a write fail. Streams that this side dials do not count.
 
-**Revocation.** The peer is looked up in the in-memory roster before each stream frame is sealed, for each one received, and at the start of a poll of a split session. The grant is not checked. After a revoke is visible no stream frame is sealed, and one `CLOSE` ends the session:
+**Revocation.** The peer is looked up in the in-memory roster before each stream frame is sealed, before anything received is handled, on each tick, and, in a split session, whenever `RosterAccess` of the same process replaces that roster. The grant is not checked. After a revoke is visible no stream frame is sealed, and one `CLOSE` ends the session:
 
 | Who revoked | Code | The peer reads |
 |---|---|---|
@@ -106,7 +106,7 @@ It works the same on every path, P2P included; only `webrtc/v1` is left out ther
 | The host, silently or with a notice time of 0 | 1000 | `stream_reset` |
 | The client, its host | 1008 | `stream_denied` |
 
-A change is seen at the next frame or poll, and one made by another process once this process has loaded it. Bytes that the operating system already took cannot be recalled.
+A change that edits the roster mutex without `RosterAccess` is seen at the next frame or poll, and one made by another process once this process has loaded it. Bytes that the operating system already took cannot be recalled. One case has no `CLOSE`: a received `REVOCATION` whose own list revokes the peer or this device ends the session at once. The peer then reads `stream_reset` and learns the reason from its next handshake, as after a cut connection.
 
 ## Meeting host and client (`tendril_runtime::meeting`)
 

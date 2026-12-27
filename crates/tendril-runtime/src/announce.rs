@@ -37,7 +37,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -52,7 +52,7 @@ use tendril_core::pairing::{
 };
 use tendril_core::roster::{PeerState, Roster, RouteSetIgnored, RouteSetOutcome};
 use tendril_core::routes::RouteSet;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
 use crate::advertise::{
@@ -93,6 +93,22 @@ pub struct LastRouteSet {
     /// `applied` or a `route_set_ignored` reason.
     pub outcome: &'static str,
     pub seq: u64,
+}
+
+/// Counts the changes of every in-memory roster of this process.
+static ROSTER_CHANGES: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::Sender::new(0));
+
+/// Wakes when a [`RosterAccess`] of this process has replaced its in-memory roster. Look the
+/// peer up again then: the change can be about another peer or another endpoint.
+///
+/// It is not a field of [`RosterAccess`], because a binding builds a short-lived one for each
+/// change.
+pub(crate) fn roster_changes() -> watch::Receiver<u64> {
+    ROSTER_CHANGES.subscribe()
+}
+
+fn note_roster_change() {
+    ROSTER_CHANGES.send_modify(|changes| *changes = changes.wrapping_add(1));
 }
 
 type CachedLocalRoutes = Option<(Option<RosterStamp>, Option<LocalRouteState>)>;
@@ -166,6 +182,8 @@ impl RosterAccess {
         let mut guard = lock(&self.roster);
         committed.absorb_held_revocations(&guard, self.local_signer());
         *guard = committed;
+        drop(guard);
+        note_roster_change();
     }
 
     /// A store-backed handle seeded with the store's current roster.
@@ -275,6 +293,8 @@ impl RosterAccess {
                 let mut working = guard.clone();
                 let out = f(&mut working)?;
                 *guard = working;
+                drop(guard);
+                note_roster_change();
                 Ok(out)
             }
         }
@@ -305,6 +325,8 @@ impl RosterAccess {
                 let (out, changed) = f(&mut working)?;
                 if changed {
                     *guard = working;
+                    drop(guard);
+                    note_roster_change();
                 }
                 Ok(out)
             }
@@ -1407,6 +1429,28 @@ mod tests {
                 .expect("fresh check")
                 .is_some()
         );
+    }
+
+    /// Other tests of the process bump the same counter, so one that must not change is not
+    /// tested.
+    #[test]
+    fn every_replaced_roster_wakes_the_watchers() {
+        let id = EndpointIdentity::generate().expect("id");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(StateStore::open_sealed(dir.path(), &id).expect("open"));
+        for access in [
+            RosterAccess::from_store(store).expect("access"),
+            RosterAccess::memory(Roster::new()),
+        ] {
+            let mut changes = roster_changes();
+            access.update(|_| Ok(())).expect("update");
+            assert!(changes.has_changed().expect("a sender"));
+            changes.mark_unchanged();
+            access
+                .update_if_changed(|_| Ok(((), true)))
+                .expect("update");
+            assert!(changes.has_changed().expect("a sender"));
+        }
     }
 
     #[tokio::test]

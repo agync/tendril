@@ -335,6 +335,7 @@ impl Revoke {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum While {
+    Idle,
     Sending,
     Receiving,
 }
@@ -349,7 +350,7 @@ async fn a_revoke_ends_the_stream_with_its_close_code() {
             Revoke::NoTtl,
             Revoke::OfTheHost,
         ] {
-            for when in [While::Sending, While::Receiving] {
+            for when in [While::Idle, While::Sending, While::Receiving] {
                 let case = format!("{wire:?} {revoke:?} {when:?}");
                 let (host, client) = pair(wire).await;
                 let (local, peer) = if revoke == Revoke::OfTheHost {
@@ -358,6 +359,18 @@ async fn a_revoke_ends_the_stream_with_its_close_code() {
                     (host, client)
                 };
                 let ended = match when {
+                    While::Idle => {
+                        let mut rest = pin!(local.rest());
+                        assert!(rest.as_mut().now_or_never().is_none(), "{case}: parked");
+                        local
+                            .access
+                            .update(|roster| {
+                                revoke.apply(roster);
+                                Ok(())
+                            })
+                            .unwrap();
+                        rest.await
+                    }
                     While::Sending => {
                         revoke.apply(&mut lock(local.access.roster()));
                         let err = local.frame(OPEN).await.unwrap_err();
