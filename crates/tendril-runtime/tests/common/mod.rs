@@ -4,10 +4,15 @@
 
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tendril_core::policy::ProviderId;
-use tendril_runtime::{PathReader, PathStream, PathWriter, RuntimeError};
+use tendril_runtime::{
+    DirectListener, PathListener, PathReader, PathStream, PathWriter, PrefixedPathStream,
+    RuntimeError, peek_exact,
+};
+use tokio::time::timeout;
 
 /// Returns a local IPC endpoint path: a socket under `dir` on Unix, a unique named pipe on
 /// Windows.
@@ -27,6 +32,19 @@ pub fn ipc_path(dir: &tempfile::TempDir, name: &str) -> PathBuf {
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ))
+    }
+}
+
+/// The next connection that speaks Tendril. A local daemon may probe a new loopback port.
+pub async fn accept_tendril(listener: &mut DirectListener) -> Box<dyn PathStream> {
+    loop {
+        let mut stream = listener.accept().await.unwrap();
+        let peeked = timeout(Duration::from_secs(2), peek_exact(stream.as_mut(), 3)).await;
+        if let Ok(Ok(prefix)) = peeked
+            && prefix.starts_with(b"TND")
+        {
+            return Box::new(PrefixedPathStream::new(stream, prefix));
+        }
     }
 }
 

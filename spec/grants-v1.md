@@ -189,6 +189,10 @@ A client presents a held grant only when all of these hold. It checks them when 
 
 When the second check fails, `SessionHello` carries no grant and the client has no active grant for the session. So a client connects with no grant rather than with a bad one. A grant that the application passes itself wins over a held one and is not filtered by these checks.
 
+A failed check does not delete the held grant. Neither does a lost connection: it is not authenticated, so it says nothing about the grant.
+
+A host can still end a session over a held grant that passes these checks, for example when it revoked the nonce and the client has not received that list, or when the clocks differ. The client cannot tell this from a network failure. An implementation that presents held grants MUST let the application connect without the held grant. That connect leaves it stored, and the next delivery replaces it.
+
 ### 6.3 Lifecycle
 
 | Event | Effect on the held grant |

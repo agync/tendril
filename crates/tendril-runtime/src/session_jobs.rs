@@ -34,6 +34,7 @@ use crate::driver::{
     limit_ms, sleep_until_some, write_failed_event, write_protocol_chunks,
 };
 use crate::error::RuntimeError;
+use crate::held_grant::HeldGrants;
 use crate::power::IdleActivity;
 use crate::provider::{DEFAULT_WRITE_TIMEOUT, PathReader, PathWriter};
 #[cfg(feature = "webrtc")]
@@ -241,6 +242,8 @@ pub(crate) struct Shared<C: SessionCore> {
     close: Mutex<CloseState>,
     /// Set while the frame of a delivered grant is written.
     undo: Mutex<Option<C::Undo>>,
+    /// The grant a client keeps from its host.
+    pub(crate) held: HeldGrants,
     /// The failed peer or grant check of a tick.
     unauthorized: OnceLock<CoreError>,
     started_at: Instant,
@@ -257,6 +260,7 @@ pub(crate) struct SplitFrom<C> {
     /// Set when a write was lost before the split.
     pub(crate) drain_until: Option<TokioInstant>,
     pub(crate) started_at: Instant,
+    pub(crate) held: HeldGrants,
 }
 
 impl<C: SessionCore> Shared<C> {
@@ -277,6 +281,7 @@ impl<C: SessionCore> Shared<C> {
             pong_busy: Mutex::new(false),
             close: Mutex::new(CloseState::Open),
             undo: Mutex::new(None),
+            held: from.held,
             unauthorized: OnceLock::new(),
             started_at: from.started_at,
             #[cfg(test)]
@@ -308,6 +313,9 @@ impl<C: SessionCore> Shared<C> {
             raised
         });
         self.event_notify.notify_waiters();
+        if level == Stop::Shutdown {
+            self.held.end();
+        }
     }
 
     fn is_shut_down(&self) -> bool {
@@ -528,6 +536,20 @@ impl<C: SessionCore> Shared<C> {
         if let Some(mut wait) = self.running_close(true) {
             let _ = wait.wait().await;
         }
+    }
+
+    /// [`Self::send_close`] of the application, which also waits for what a client still has to
+    /// store. A close that leaves the session open ends nothing.
+    pub(crate) async fn close_and_store(
+        self: &Arc<Self>,
+        code: u16,
+        reason: &str,
+    ) -> Result<(), RuntimeError> {
+        let sent = self.send_close(code, reason, false).await;
+        if self.check_open().is_err() {
+            self.held.flush().await;
+        }
+        sent
     }
 
     /// Sends a CLOSE and ends the transport. After `shutdown` only a `farewell` is still sent.
@@ -752,6 +774,13 @@ impl<C: SessionCore> Shared<C> {
             if self.is_shut_down() || !read.after.settle(self, &mut stop).await {
                 return Ok(None);
             }
+            // What the client has to store comes before the event of it and before the end.
+            let over = read.after.is_ended() || lock(&self.core).is_closed();
+            tokio::select! {
+                biased;
+                () = stopped(&mut stop, Stop::Shutdown) => return Ok(None),
+                () = self.held.settle(over) => {}
+            }
             let event = lock(&self.pending_events).pop_front();
             if let Some(event) = event {
                 self.delivers(&event, ctx);
@@ -812,7 +841,15 @@ impl<C: SessionCore> Shared<C> {
                         }
                         // Our own close can end both directions of the path.
                         Ok(0) | Err(_) if lock(&self.core).is_closed() => continue,
-                        received => received?,
+                        Ok(0) => {
+                            read.after = After::Ended(None);
+                            continue;
+                        }
+                        Err(err) => {
+                            read.after = After::Ended(Some(err));
+                            continue;
+                        }
+                        Ok(received) => received,
                     },
                     () = sleep_until_some(drain) => {
                         if read.last_look.is_some() {
@@ -823,9 +860,6 @@ impl<C: SessionCore> Shared<C> {
                 };
                 if self.is_past_drain() {
                     read.late_bytes += received;
-                }
-                if received == 0 {
-                    return Ok(None);
                 }
                 next = self.next_input(read, Some(received));
             }
@@ -937,6 +971,7 @@ impl<C: SessionCore> Shared<C> {
             None => pending.then_some(None),
         };
         let store = store.cloned().zip(fed.ingested);
+        self.held.received(&fed.events);
         if store.is_none() && !ingest.has_work(&fed.route_sets) {
             self.push_events(fed.events);
             read.after = After::next(close, end);
@@ -1055,6 +1090,10 @@ impl After {
             (None, Some(end)) => Self::Ended(end),
             (None, None) => Self::Reading,
         }
+    }
+
+    const fn is_ended(&self) -> bool {
+        matches!(self, Self::Ended(_))
     }
 
     fn take_end(&mut self) -> Option<End> {

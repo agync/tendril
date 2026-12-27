@@ -61,6 +61,7 @@ use crate::driver::{
     write_failed_event, write_protocol_bytes,
 };
 use crate::error::RuntimeError;
+use crate::held_grant::{HeldGrants, Offer, warn_ignored};
 use crate::power::IdleActivity;
 use crate::provider::{
     DEFAULT_SESSION_WRITE_TIMEOUT, DEFAULT_WRITE_TIMEOUT, MAX_OUTER_FRAME_LEN, PathDialer,
@@ -1244,6 +1245,8 @@ pub(crate) struct V2TransportCore {
     active_grant: Option<Grant>,
     /// Counts the grants installed by a delivery or a received frame.
     grants_installed: u64,
+    /// Whether a delivered grant that did not verify was logged. The first one is.
+    grant_ignored: bool,
     closed: bool,
     /// A sealed record was not fully written; operations then fail with
     /// [`RuntimeError::Closed`].
@@ -1760,16 +1763,27 @@ impl V2TransportCore {
                             ..
                         } => (peer_device_id.as_str(), local_host_id.as_str()),
                     };
-                    verify_grant_with_chain(
+                    let verdict = verify_grant_with_chain(
                         &grant,
                         subject,
                         root_id,
                         now_unix,
                         roster.crl(root_id),
                         |issuer| self.lookup_issuer_key(roster, issuer),
-                    )?;
-                    self.install_grant(grant.clone());
-                    events.push(SessionEvent::GrantUpdated(grant));
+                    );
+                    match (verdict, &self.role) {
+                        (Ok(()), _) => {
+                            self.install_grant(grant.clone());
+                            events.push(SessionEvent::GrantUpdated(grant));
+                        }
+                        // A client keeps the grant it has (`spec/wire-v1.md` Section 5.6).
+                        (Err(err), SessionRole::Initiator { target_host_id, .. }) => {
+                            if !std::mem::replace(&mut self.grant_ignored, true) {
+                                warn_ignored(target_host_id, &err);
+                            }
+                        }
+                        (Err(err), SessionRole::Responder { .. }) => return Err(err),
+                    }
                 }
                 InnerFrameType::Revocation => {
                     let crl: RevocationList = serde_json::from_slice(&payload)
@@ -2317,6 +2331,7 @@ pub struct V2SessionDriver {
     _half_open: Option<HalfOpenGuard>,
     verified_recovery: Option<Box<VerifiedRouteStatement>>,
     route_ingest: IngestSlot,
+    held: HeldGrants,
     activity: IdleActivity,
     /// Set by [`Self::set_write_timeout`]; `None` keeps the short default.
     write_timeout: Option<Duration>,
@@ -2807,6 +2822,9 @@ impl V2SessionDriver {
         } else {
             machine.set_local_groups(groups)?;
         }
+        if let Some(held) = route.held_grant {
+            machine.set_held_grant(held)?;
+        }
         let start_actions = machine.start(now_unix)?;
         let init_bytes = match start_actions.as_slice() {
             [V2SessionAction::WriteBytes(bytes)] if !bytes.is_empty() => Some(bytes.as_slice()),
@@ -2927,6 +2945,7 @@ impl V2SessionDriver {
                 },
                 active_grant,
                 grants_installed: 0,
+                grant_ignored: false,
                 closed: false,
                 write_failed: false,
                 staged: None,
@@ -2959,6 +2978,7 @@ impl V2SessionDriver {
             _half_open: None,
             verified_recovery,
             route_ingest: IngestSlot::default(),
+            held: HeldGrants::dialed(local_identity),
             activity: IdleActivity::default(),
             write_timeout: None,
             drain_until: None,
@@ -3504,6 +3524,7 @@ impl V2SessionDriver {
                 },
                 active_grant,
                 grants_installed: 0,
+                grant_ignored: false,
                 closed: false,
                 write_failed: false,
                 staged: None,
@@ -3536,6 +3557,7 @@ impl V2SessionDriver {
             _half_open: half_open,
             verified_recovery: None,
             route_ingest: IngestSlot::default(),
+            held: HeldGrants::default(),
             activity: IdleActivity::default(),
             write_timeout: None,
             drain_until: None,
@@ -3795,6 +3817,7 @@ impl V2SessionDriver {
             .write_wire_frames_within(std::slice::from_ref(&wire), DEFAULT_WRITE_TIMEOUT)
             .await;
         let _ = timeout(DEFAULT_WRITE_TIMEOUT, self.stream.close()).await;
+        self.held.flush().await;
         res
     }
 
@@ -4219,6 +4242,7 @@ impl V2SessionDriver {
     ) -> Result<Option<SessionEvent>, RuntimeError> {
         let mut recv_buf = vec![0u8; MAX_OUTER_FRAME_LEN];
         loop {
+            self.held.settle(self.core.closed).await;
             if let Some(ev) = self.pending_events.pop_front() {
                 if is_application_event(&ev) {
                     self.activity.touch();
@@ -4269,12 +4293,17 @@ impl V2SessionDriver {
                             self.core.finish_lost_write(&mut self.pending_events);
                             continue;
                         }
-                        res => res?,
+                        Ok(0) => {
+                            self.held.flush().await;
+                            return Ok(None);
+                        }
+                        Err(err) => {
+                            self.held.flush().await;
+                            return Err(err);
+                        }
+                        Ok(received) => received,
                     },
                 };
-                if n == 0 {
-                    return Ok(None);
-                }
                 self.frame_reader.push(&recv_buf[..n])?;
                 continue;
             };
@@ -4299,6 +4328,7 @@ impl V2SessionDriver {
                     ingested_crl,
                     post_verify_err,
                 }) => {
+                    self.held.received(&events);
                     if post_verify_err.is_none() {
                         self.pending_events.extend(events);
                     }
@@ -4359,6 +4389,7 @@ impl V2SessionDriver {
                 write_limit,
                 drain_until: self.drain_until,
                 started_at: self.started_at,
+                held: self.held,
             })),
             reader: Arc::new(AsyncMutex::new(ReadHalf::new(
                 reader,
@@ -4390,8 +4421,12 @@ impl V2SessionDriver {
     /// Routes every `0x0C` route set this initiator session receives to
     /// [`crate::announce::ingest_route_sets`] for its peer under `policy`. Sets arrive only when
     /// the session sent `SessionHello.route_seq`; they never reach the event stream.
+    ///
+    /// The session also keeps the grants its host delivers in `access`
+    /// ([`Roster::held_grant`]), as one from [`Self::connect_with_policy_and_store`] does.
     pub fn set_route_ingest(&mut self, access: RosterAccess, policy: RoutePolicy) {
         let peer = self.core.peer_device_id().to_owned();
+        self.held.keep_in(access.clone(), peer.clone());
         self.route_ingest
             .set(RouteIngest::new(access, peer, policy));
     }
@@ -4900,8 +4935,11 @@ impl ConcurrentV2Session {
     /// Returns within about 4 s. A send that is still blocked after 1 s is aborted; when nobody
     /// polls or drops its future, this returns after about 2 s and the transport stays open until
     /// somebody does.
+    ///
+    /// A client that still has to store a grant of its host waits for that, at most 2 s more. The
+    /// write goes on without this call.
     pub async fn send_close(&self, code: u16, reason: &str) -> Result<(), RuntimeError> {
-        self.shared.send_close(code, reason, false).await
+        self.shared.close_and_store(code, reason).await
     }
 
     /// [`Self::send_close`] for a group pool, which shuts a link down to stop its readers and
@@ -4978,11 +5016,10 @@ impl ConcurrentV2Session {
     /// Routes received `0x0C` route sets to the client ingest; see
     /// [`V2SessionDriver::set_route_ingest`].
     pub fn set_route_ingest(&self, access: RosterAccess, policy: RoutePolicy) {
-        self.route_ingest.set(RouteIngest::new(
-            access,
-            self.peer_device_id.clone(),
-            policy,
-        ));
+        let peer = self.peer_device_id.clone();
+        self.shared.held.keep_in(access.clone(), peer.clone());
+        self.route_ingest
+            .set(RouteIngest::new(access, peer, policy));
     }
 }
 
@@ -5217,6 +5254,8 @@ struct V2RouteInit {
     route_seq: Option<u64>,
     /// Day-2 evidence sink and the CRL sequence the snapshot held.
     evidence: Option<(SharedEvidence, Option<u64>)>,
+    /// The grant held from this host, for a connect without one of its own.
+    held_grant: Option<Grant>,
 }
 
 /// Wire v2 pairing rung budget for `Local`, `Direct` and `Overlay` candidates (transport plus
@@ -5552,9 +5591,9 @@ impl V2SessionDriver {
         } = plan;
         let mut skipped = set.skipped.clone();
         let evidence = SharedEvidence::default();
+        let offer = Offer::choose(&opts, &roster, target, &identity);
         let roster = Arc::new(roster);
         let target_owned = target.to_owned();
-        let grant = opts.grant.clone();
         let ev = Arc::clone(&evidence);
         let race = race_candidates(
             &set.dialers,
@@ -5563,12 +5602,13 @@ impl V2SessionDriver {
             move |cand, dialer| {
                 let identity = Arc::clone(&identity);
                 let mut roster = (*roster).clone();
-                let (target, grant, expectation) =
-                    (target_owned.clone(), grant.clone(), expectation.clone());
+                let (target, offer, expectation) =
+                    (target_owned.clone(), offer.clone(), expectation.clone());
                 let ev = Arc::clone(&ev);
                 async move {
                     let res = async {
                         let secret = extract_v2_reconnect_secret(&roster, &target)?;
+                        let (given, held) = offer.split();
                         let driver = Self::connect_with_source(
                             StreamSource::Dial {
                                 dialer: &*dialer,
@@ -5577,7 +5617,7 @@ impl V2SessionDriver {
                             &identity,
                             &target,
                             secret,
-                            grant,
+                            given,
                             crl_seq,
                             PaddingPolicy::v2_default(),
                             V2RosterRef::Direct(&mut roster),
@@ -5587,6 +5627,7 @@ impl V2SessionDriver {
                                 expectation,
                                 route_seq,
                                 evidence: Some((Arc::clone(&ev), crl_seq)),
+                                held_grant: held,
                             },
                             Vec::new(),
                             None,

@@ -17,12 +17,14 @@ use tendril_core::roster::{OperatorEndpoint, Roster, V2PeerSecrets};
 use tendril_runtime::providers::hints::{HintDialerConfig, HintDialers};
 use tendril_runtime::{
     ConnectOpts, DEFAULT_PRE_AUTH_TIMEOUT, DirectDialer, DirectListener, GroupHub, GroupPoolConfig,
-    InboundSession, PathDialer, PathListener, PathReader, PathStream, PathWriter,
-    PrefixedPathStream, RosterAccess, RuntimeError, SessionEvent, StateStore, V2ResponderState,
-    V2SessionDriver, peek_exact,
+    InboundSession, PathDialer, PathReader, PathStream, PathWriter, RosterAccess, RuntimeError,
+    SessionEvent, StateStore, V2ResponderState, V2SessionDriver,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
+
+mod common;
+use common::accept_tendril;
 
 fn now() -> u64 {
     SystemTime::now()
@@ -158,18 +160,8 @@ async fn accept(
     mut listener: DirectListener,
     after_msg2: impl FnOnce() + Send + Sync + 'static,
 ) -> Result<V2SessionDriver, RuntimeError> {
-    // A local daemon may probe a new loopback port; only a Tendril preamble counts.
-    let stream = loop {
-        let mut stream = listener.accept().await.unwrap();
-        let peeked = timeout(Duration::from_secs(2), peek_exact(stream.as_mut(), 3)).await;
-        if let Ok(Ok(prefix)) = peeked
-            && prefix.starts_with(b"TND")
-        {
-            break PrefixedPathStream::new(stream, prefix);
-        }
-    };
     let stream = Box::new(AfterFirstSend {
-        inner: Box::new(stream),
+        inner: accept_tendril(&mut listener).await,
         hook: Some(after_msg2),
     });
     let state = V2ResponderState::new();

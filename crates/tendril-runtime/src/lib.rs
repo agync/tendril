@@ -9,6 +9,7 @@ pub mod announce;
 pub mod driver;
 pub mod error;
 pub mod group;
+mod held_grant;
 pub mod meeting;
 pub mod pair_accept;
 pub mod power;

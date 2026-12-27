@@ -46,6 +46,7 @@ use tokio::time::{Instant as TokioInstant, timeout, timeout_at};
 
 use crate::announce::{RosterAccess, RouteSetLimiter, RouteSetSink, ingest_route_sets, unix_ms};
 use crate::error::{RelayOffline, RuntimeError};
+use crate::held_grant::{HeldGrants, Offer, warn_ignored};
 use crate::power::{IdleActivity, PowerProfile};
 use crate::provider::{
     DEFAULT_SESSION_WRITE_TIMEOUT, DEFAULT_WRITE_TIMEOUT, MAX_OUTER_FRAME_LEN, PathDialer,
@@ -148,6 +149,12 @@ fn into_batch(actions: Vec<SessionAction>) -> Batch {
     }
 }
 
+fn warn_if_ignored(machine: &mut SessionMachine) {
+    if let Some(err) = machine.take_ignored_grant() {
+        warn_ignored(machine.peer_device_id().unwrap_or_default(), &err);
+    }
+}
+
 impl SessionCore for SessionMachine {
     /// The machine reassembles frames itself.
     type Framing = ();
@@ -173,6 +180,7 @@ impl SessionCore for SessionMachine {
         roster: &mut Roster,
     ) -> Fed {
         let res = self.feed_bytes(&buf[..received], now_unix, now_ms, roster);
+        warn_if_ignored(self);
         let crls = fed_crls(res.as_deref().ok(), self.peer_device_id(), roster);
         let fed = Fed {
             crls,
@@ -1597,6 +1605,7 @@ pub struct SessionDriver {
     started_at: Instant,
     _half_open: Option<HalfOpenGuard>,
     route_ingest: IngestSlot,
+    held: HeldGrants,
     activity: IdleActivity,
     /// `true` for a session this side dialed: only an initiator maps a refusal close code.
     initiator: bool,
@@ -1915,6 +1924,7 @@ impl SessionDriver {
             started_at: Instant::now(),
             _half_open: None,
             route_ingest: IngestSlot::default(),
+            held: HeldGrants::dialed(local_identity),
             activity: IdleActivity::default(),
             initiator: true,
             refusal: None,
@@ -2138,6 +2148,7 @@ impl SessionDriver {
             started_at: Instant::now(),
             _half_open: half_open,
             route_ingest: IngestSlot::default(),
+            held: HeldGrants::default(),
             activity: IdleActivity::default(),
             initiator: false,
             refusal,
@@ -2373,9 +2384,12 @@ impl SessionDriver {
         if self.write_timeout.is_some() {
             self.set_write_timeout_exact(DEFAULT_WRITE_TIMEOUT);
         }
-        self.apply_actions(actions).await?;
-        let _ = timeout(DEFAULT_WRITE_TIMEOUT, self.stream.close()).await;
-        Ok(())
+        let sent = self.apply_actions(actions).await;
+        if sent.is_ok() {
+            let _ = timeout(DEFAULT_WRITE_TIMEOUT, self.stream.close()).await;
+        }
+        self.held.flush().await;
+        sent
     }
 
     /// Advances rekey/grant expiration checks against `roster`.
@@ -2528,6 +2542,7 @@ impl SessionDriver {
                 write_limit,
                 drain_until: self.drain_until,
                 started_at: self.started_at,
+                held: self.held,
             })),
             reader: Arc::new(AsyncMutex::new(ReadHalf::new(reader, (), self.recv_buf))),
             provider_id,
@@ -2644,6 +2659,7 @@ impl SessionDriver {
                 self.refresh_then_tick(&mut refresh, &mut roster, false)
                     .await?;
             }
+            self.held.settle(self.machine.is_closed()).await;
             if let Some(ev) = self.pending_events.pop_front() {
                 if is_application_event(&ev) {
                     self.activity.touch();
@@ -2696,7 +2712,15 @@ impl SessionDriver {
                         finish_lost_write(&mut self.machine, &mut self.pending_events);
                         continue;
                     }
-                    res => res?,
+                    Ok(0) => {
+                        self.held.flush().await;
+                        return Ok(None);
+                    }
+                    Err(err) => {
+                        self.held.flush().await;
+                        return Err(err);
+                    }
+                    Ok(received) => received,
                 },
                 () = sleep_until_some(poll) => {
                     self.refresh_then_tick(&mut refresh, &mut roster, true)
@@ -2704,9 +2728,6 @@ impl SessionDriver {
                     continue;
                 }
             };
-            if n == 0 {
-                return Ok(None);
-            }
             self.refresh_then_tick(&mut refresh, &mut roster, false)
                 .await?;
             let now_unix = now_fn();
@@ -2717,6 +2738,7 @@ impl SessionDriver {
                 .await?;
             // A dropped poll keeps the events.
             let Batch { records, events } = into_batch(actions);
+            self.held.received(&events);
             self.pending_events.extend(events);
             let written = self.write_records(&records).await;
             if self.machine.is_closed() {
@@ -2817,6 +2839,7 @@ impl SessionDriver {
                 (res, crls)
             }
         };
+        warn_if_ignored(&mut self.machine);
         self.route_ingest.note_crls(crls);
         if res.is_err() {
             self.route_ingest.run(Vec::new()).await;
@@ -2962,12 +2985,16 @@ impl SessionDriver {
     /// Routes every `0x0C` route set this initiator session receives to
     /// [`crate::announce::ingest_route_sets`] for its peer under `policy`. Sets arrive only when
     /// the session sent `SessionHello.route_seq`; they never reach the event stream.
+    ///
+    /// The session also keeps the grants its host delivers in `access`
+    /// ([`Roster::held_grant`]), as one from [`Self::connect_with_policy_and_store`] does.
     pub fn set_route_ingest(&mut self, access: RosterAccess, policy: RoutePolicy) {
         let peer = self
             .machine
             .peer_device_id()
             .map(ToOwned::to_owned)
             .unwrap_or_default();
+        self.held.keep_in(access.clone(), peer.clone());
         self.route_ingest
             .set(RouteIngest::new(access, peer, policy));
     }
@@ -3379,8 +3406,11 @@ impl ConcurrentSession {
     /// Returns within about 4 s. A send that is still blocked after 1 s is aborted; when nobody
     /// polls or drops its future, this returns after about 2 s and the transport stays open until
     /// somebody does.
+    ///
+    /// A client that still has to store a grant of its host waits for that, at most 2 s more. The
+    /// write goes on without this call.
     pub async fn send_close(&self, code: u16, reason: &str) -> Result<(), RuntimeError> {
-        self.shared.send_close(code, reason, false).await
+        self.shared.close_and_store(code, reason).await
     }
 
     /// [`Self::send_close`] for a group pool, which shuts a link down to stop its readers and
@@ -3466,6 +3496,7 @@ impl ConcurrentSession {
     /// [`SessionDriver::set_route_ingest`].
     pub fn set_route_ingest(&self, access: RosterAccess, policy: RoutePolicy) {
         let peer = self.peer_device_id().unwrap_or_default();
+        self.shared.held.keep_in(access.clone(), peer.clone());
         self.route_ingest
             .set(RouteIngest::new(access, peer, policy));
     }
@@ -4630,7 +4661,13 @@ impl RouteSetSink for ConcurrentSession {
 /// Options of a Day-2 connect.
 #[derive(Clone)]
 pub struct ConnectOpts {
+    /// The grant to present, sent as it is. `None` presents the one held from this host
+    /// ([`Roster::held_grant`]), if it is still usable.
     pub grant: Option<Grant>,
+    /// Leaves the held grant out of this connect; it stays stored. For a host that ends every
+    /// session over that grant: the connect succeeds, and the session then ends before anything
+    /// of the host arrives. A `grant` given above is presented all the same.
+    pub skip_held_grant: bool,
     /// A fresh pairing URI of this peer, exactly as scanned. Its code is never sent; its `k` and
     /// `sh` (and `rp`, `rs`) are checked before session `msg3` on every candidate.
     pub recovery_uri: Option<String>,
@@ -4660,6 +4697,7 @@ pub struct ConnectOpts {
 impl std::fmt::Debug for ConnectOpts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConnectOpts")
+            .field("skip_held_grant", &self.skip_held_grant)
             .field("recovery_uri", &self.recovery_uri.is_some())
             .field("replace_routes", &self.replace_routes)
             .field("policy", &self.policy)
@@ -4679,6 +4717,7 @@ impl ConnectOpts {
     pub fn new(dialers: Arc<HintDialers>) -> Self {
         Self {
             grant: None,
+            skip_held_grant: false,
             recovery_uri: None,
             replace_routes: false,
             policy: RoutePolicy::default(),
@@ -4693,6 +4732,13 @@ impl ConnectOpts {
             idle_timeout: None,
             write_timeout: DEFAULT_SESSION_WRITE_TIMEOUT,
         }
+    }
+
+    /// Sets [`Self::skip_held_grant`].
+    #[must_use]
+    pub const fn with_skip_held_grant(mut self, skip: bool) -> Self {
+        self.skip_held_grant = skip;
+        self
     }
 
     /// Prioritizes `hint` as a last-known-good route within the path planner.
@@ -5064,9 +5110,9 @@ impl SessionDriver {
         } = plan;
         let mut skipped = set.skipped.clone();
         let evidence = SharedEvidence::default();
+        let offer = Offer::choose(&opts, &roster, target, &identity);
         let roster = Arc::new(roster);
         let target_owned = target.to_owned();
-        let grant = opts.grant.clone();
         let ev = Arc::clone(&evidence);
         let race = race_candidates(
             &set.dialers,
@@ -5075,8 +5121,8 @@ impl SessionDriver {
             move |cand, dialer| {
                 let identity = Arc::clone(&identity);
                 let roster = (*roster).clone();
-                let (target, grant, expectation) =
-                    (target_owned.clone(), grant.clone(), expectation.clone());
+                let (target, offer, expectation) =
+                    (target_owned.clone(), offer.clone(), expectation.clone());
                 let ev = Arc::clone(&ev);
                 async move {
                     Self::day2_candidate(
@@ -5086,7 +5132,7 @@ impl SessionDriver {
                         },
                         &identity,
                         &target,
-                        grant,
+                        offer,
                         crl_seq,
                         expectation,
                         route_seq,
@@ -5183,14 +5229,18 @@ impl SessionDriver {
         source: StreamSource<'_>,
         identity: &EndpointIdentity,
         target: &str,
-        grant: Option<Grant>,
+        offer: Offer,
         crl_seq: Option<u64>,
         expectation: Option<RouteExpectation>,
         route_seq: Option<u64>,
         mut roster: Roster,
         evidence: &SharedEvidence,
     ) -> Result<(Self, Roster), RuntimeError> {
-        let mut machine = SessionMachine::new_initiator(identity, target, grant, crl_seq, None)?;
+        let (given, held) = offer.split();
+        let mut machine = SessionMachine::new_initiator(identity, target, given, crl_seq, None)?;
+        if let Some(held) = held {
+            machine.set_held_grant(held)?;
+        }
         if let Some(expectation) = expectation {
             machine = machine.with_route_expectation(expectation)?;
         }
@@ -5209,6 +5259,7 @@ impl SessionDriver {
             started_at: Instant::now(),
             _half_open: None,
             route_ingest: IngestSlot::default(),
+            held: HeldGrants::dialed(identity),
             activity: IdleActivity::default(),
             initiator: true,
             refusal: None,
