@@ -2726,8 +2726,9 @@ impl Endpoint {
         } else {
             Ok(())
         };
-        let res = pair_accept_result(res, "timed out accepting pair")?;
+        // A commit that failed wins over the result: it must not read as a timeout.
         synced.map_err(|e| meeting::coded("storage", &e.reason))?;
+        let res = pair_accept_result(res, "timed out accepting pair")?;
 
         match res.outcome {
             PairOutcome::ResponderPending {
@@ -3480,8 +3481,8 @@ impl Endpoint {
         } else {
             Ok(())
         };
-        let pair_res = pair_accept_result(res, "timed out accepting v2 pair")?;
         synced.map_err(|e| meeting::coded("storage", &e.reason))?;
+        let pair_res = pair_accept_result(res, "timed out accepting v2 pair")?;
 
         match pair_res.outcome {
             V2PairOutcome::ResponderPending {

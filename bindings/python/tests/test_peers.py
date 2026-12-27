@@ -2,6 +2,7 @@
 
 import base64
 import json
+import os
 import tempfile
 import threading
 import time
@@ -213,6 +214,38 @@ class PairingCodeTest(PeersTestCase):
         with self.assertRaises(RuntimeError) as ctx:
             host.pair_accept(100)
         self.assertNotIsInstance(ctx.exception, tendril.PairingError)
+
+
+class AcceptEndTest(PeersTestCase):
+    def test_five_wrong_codes_end_the_accept_call(self) -> None:
+        host = self.endpoint(None, "burn-host")
+        cli = self.endpoint(None, "burn-cli")
+        addr = host.serve_direct("127.0.0.1:0")
+        accept = Accept(host.pair_accept)
+        code = host.issue_code("lan")
+        for _ in range(5):
+            self.assert_code("pairing_auth_failed", cli.pair_initiate, addr, wrong(code))
+        with self.assertRaises(tendril.PairingError) as ctx:
+            accept.done()
+        self.assertEqual(ctx.exception.code, "pairing_code_burned")
+
+    def test_a_failed_store_commit_is_not_reported_as_a_timeout(self) -> None:
+        for wire in (1, 2):
+            with self.subTest(wire=wire):
+                host_dir = self.state_dir()
+                host = self.endpoint(host_dir, f"store-host-{wire}")
+                cli = self.endpoint(None, f"store-cli-{wire}")
+                addr = host.serve_direct("127.0.0.1:0")
+                accept = Accept(host.pair_accept if wire == 1 else host.pair_v2_accept, 4000)
+                initiate = cli.pair_initiate if wire == 1 else cli.pair_v2_initiate
+                code = host.issue_code("lan")
+                self.assert_code("pairing_auth_failed", initiate, addr, wrong(code))
+                # The attempt is over; the commit at the end of the call now fails.
+                with open(os.path.join(host_dir, "roster.json"), "w", encoding="utf-8") as f:
+                    f.write("not a roster")
+                with self.assertRaises(RuntimeError) as ctx:
+                    accept.done()
+                self.assertEqual(getattr(ctx.exception, "code", None), "storage", str(ctx.exception))
 
 
 class ConfirmTest(PeersTestCase):

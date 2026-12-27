@@ -367,3 +367,33 @@ for (const wire of [1, 2]) {
     });
   }
 }
+
+test("five wrong codes end the accept call", async (t) => {
+  const s = scope(t);
+  const host = s.endpoint(null, "burn-host");
+  const cli = s.endpoint(null, "burn-cli");
+  const addr = await host.serveDirect("127.0.0.1:0");
+  const accept = watch(host.pairAccept(15000));
+  const code = host.issueCode("lan");
+  for (let i = 0; i < 5; i += 1) {
+    await assert.rejects(cli.pairInitiate(addr, wrong(code)), { code: "pairing_auth_failed" });
+  }
+  await assert.rejects(accept.result, { code: "pairing_code_burned" });
+});
+
+for (const wire of [1, 2]) {
+  test(`a failed store commit is not reported as a timeout, wire ${wire}`, async (t) => {
+    const s = scope(t);
+    const hostDir = s.stateDir();
+    const host = s.endpoint(hostDir, `store-host-${wire}`);
+    const cli = s.endpoint(null, `store-cli-${wire}`);
+    const addr = await host.serveDirect("127.0.0.1:0");
+    const accept = watch(wire === 1 ? host.pairAccept(4000) : host.pairV2Accept(4000));
+    const code = host.issueCode("lan");
+    const initiate = (c) => (wire === 1 ? cli.pairInitiate(addr, c) : cli.pairV2Initiate(addr, c));
+    await assert.rejects(initiate(wrong(code)), { code: "pairing_auth_failed" });
+    // The attempt is over; the commit at the end of the call now fails.
+    fs.writeFileSync(path.join(hostDir, "roster.json"), "not a roster");
+    await assert.rejects(accept.result, { code: "storage" });
+  });
+}

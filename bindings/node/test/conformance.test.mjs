@@ -376,7 +376,8 @@ test("Node binding pairs and connects over local P2p (disabled relay mode)", asy
     const accepting = hostEp.pairAccept(15000);
     const lanCode = hostEp.issueCode("lan");
     await assert.rejects(
-      cliEp.pairInitiate(p2pAddr, lanCode, "disabled", "node-p2p-lan", "node")
+      cliEp.pairInitiate(p2pAddr, lanCode, "disabled", "node-p2p-lan", "node"),
+      { code: "pairing_path_disallowed" }
     );
 
     const code = hostEp.issueCode("remote");
