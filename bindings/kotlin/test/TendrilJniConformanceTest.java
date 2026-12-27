@@ -1001,6 +1001,38 @@ public final class TendrilJniConformanceTest {
     }
   }
 
+  /** Closing an endpoint ends a waiting accept, and the free comes after the call returned. */
+  private static void verifyCloseEndsWaitingAccept() throws Exception {
+    String dir = Files.createTempDirectory("tendril-jni-close").toString();
+    List<java.util.function.LongConsumer> accepts =
+        List.of(
+            ep -> TendrilNative.endpointPairAccept(ep, 60000),
+            ep -> TendrilNative.sessionAccept(ep, 60000));
+    for (java.util.function.LongConsumer accept : accepts) {
+      long ep = TendrilNative.endpointNew(dir, "jni-close-host");
+      TendrilNative.endpointServeDirect(ep, "127.0.0.1:0");
+      boolean[] failed = {false};
+      Thread waiting =
+          new Thread(
+              () -> {
+                try {
+                  accept.accept(ep);
+                } catch (RuntimeException e) {
+                  failed[0] = true;
+                }
+              });
+      waiting.setDaemon(true);
+      waiting.start();
+      Thread.sleep(200);
+      check(waiting.isAlive(), "the accept waits");
+      TendrilNative.endpointClose(ep);
+      waiting.join(10000);
+      check(!waiting.isAlive(), "close ends the accept");
+      TendrilNative.endpointFree(ep);
+      check(failed[0], "an accept on a closed endpoint fails");
+    }
+  }
+
   /** The transport key that configureRoutes(sessionWriteTimeoutMs) sends. */
   private static void verifyWriteLimitKey(long host) {
     TendrilNative.endpointConfigureTransportsJson(host, "{\"session_write_timeout_ms\":1000}");
@@ -2898,6 +2930,7 @@ public final class TendrilJniConformanceTest {
     verifyM2mEnrollment();
     System.out.println("JNI_M2M_OK=true");
     verifyPeersPathAndPairingCodes();
+    verifyCloseEndsWaitingAccept();
     System.out.println("JNI_PEERS_PATH_OK=true");
     verifyConfigureTransportsAndRelayAdmission(root);
     verifyWireV2ConformancePeer(peerBin);

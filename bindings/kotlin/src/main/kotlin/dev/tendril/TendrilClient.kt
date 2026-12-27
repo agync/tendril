@@ -195,6 +195,26 @@ private class StrictJson(private val s: String) {
  * `p2p_api_secret`, `wake_secret_b64`, `relay_ticket`). The JVM cannot zeroize them, so the
  * endpoint [clear]s the cache on close and the copy lives no longer than the endpoint.
  */
+/** The transport keys [TendrilEndpoint.configureRoutes] sends; a null argument is left out. */
+internal fun routeKeys(
+  advertisedEndpoints: List<String>? = null,
+  relayAuthOrigins: List<String>? = null,
+  advertise: Advertise? = null,
+  routePolicy: RoutePolicy? = null,
+  signRoutes: Boolean? = null,
+  sessionWriteTimeoutMs: Long? = null,
+): Map<String, Any> =
+  listOf(
+      "advertised_endpoints" to advertisedEndpoints,
+      "relay_auth_origins" to relayAuthOrigins,
+      "advertise" to advertise?.wire,
+      "route_policy" to routePolicy?.wire,
+      "sign_routes" to signRoutes,
+      "session_write_timeout_ms" to sessionWriteTimeoutMs,
+    )
+    .mapNotNull { (k, v) -> v?.let { k to it } }
+    .toMap()
+
 internal class TransportConfigCache {
   private val lock = Any()
   private var config: JSONObject? = null
@@ -946,16 +966,14 @@ class TendrilEndpoint private constructor(handle: Long) : Closeable {
     sessionWriteTimeoutMs: Long? = null,
   ) {
     val keys =
-      listOf(
-          "advertised_endpoints" to advertisedEndpoints,
-          "relay_auth_origins" to relayAuthOrigins,
-          "advertise" to advertise?.wire,
-          "route_policy" to routePolicy?.wire,
-          "sign_routes" to signRoutes,
-          "session_write_timeout_ms" to sessionWriteTimeoutMs,
-        )
-        .mapNotNull { (k, v) -> v?.let { k to it } }
-        .toMap()
+      routeKeys(
+        advertisedEndpoints,
+        relayAuthOrigins,
+        advertise,
+        routePolicy,
+        signRoutes,
+        sessionWriteTimeoutMs,
+      )
     if (keys.isEmpty()) return
     transportConfig.merge(keys) { json ->
       withHandle { TendrilNative.endpointConfigureTransportsJson(it, json) }

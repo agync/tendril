@@ -29,6 +29,20 @@ class TendrilClientUnitTest {
   }
 
   @Test
+  fun configureRoutesSendsTheKeysOfItsArguments() {
+    assertEquals(emptyMap<String, Any>(), routeKeys())
+    assertEquals(
+      mapOf<String, Any>("session_write_timeout_ms" to 5000L),
+      routeKeys(sessionWriteTimeoutMs = 5000),
+    )
+    // Zero is sent, so the library refuses it.
+    assertEquals(
+      mapOf<String, Any>("route_policy" to "none", "session_write_timeout_ms" to 0L),
+      routeKeys(routePolicy = RoutePolicy.NONE, sessionWriteTimeoutMs = 0),
+    )
+  }
+
+  @Test
   fun keystoreCipherRejectsShortPayload() {
     val cipher = KeystoreStateCipher("tendril.unit.test.v1")
     val err =

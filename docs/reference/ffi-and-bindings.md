@@ -82,7 +82,7 @@ The list is a JSON array, oldest first, of `{"host_id", "device_id", "name", "st
 | Swift | `func peers() throws -> String` (JSON) | `func path() throws -> String` | `func authorizePath(_ action: String, path: String) throws -> Bool` | `TendrilError.pairing(code: String, message: String)` |
 | Web | `peers(): Peer[]` | `readonly path: ProviderName` | `authorizePath(action: string, path: string): boolean` | `Error` with `.code` |
 
-The session write limit is the transport configuration key `session_write_timeout_ms` (1000 to 120000, default 30000; refused outside). It limits one write on a session opened after the call. C, Python and Node pass it in the transport configuration JSON; Go has `RouteConfig.SessionWriteTimeoutMs`, and Kotlin and Swift have `configureRoutes(sessionWriteTimeoutMs)`. Web has its own transport and no such key.
+The session write limit is the transport configuration key `session_write_timeout_ms` (1000 to 120000, default 30000; refused outside). It limits one write on a session opened after the call. C, Python and Node pass it in the transport configuration JSON; Go has `RouteConfig.SessionWriteTimeoutMs`, and Kotlin and Swift have `configureRoutes(sessionWriteTimeoutMs)`. A value of 0 means unchanged in Go's `RouteConfig` and is refused in Kotlin and Swift. Web has its own transport and no such key.
 
 Node `authorize(requestedCap: string)` returns a plain `boolean`. In every binding `authorize` compares capability text only: use the path check for paths.
 
