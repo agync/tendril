@@ -295,7 +295,9 @@ export class Endpoint {
    * camelCase `powerProfile`), `session_write_timeout_ms` (number from 1000 to 120000, default
    * 30000, camelCase `sessionWriteTimeoutMs`: how long one write on a session may wait before
    * the session's write side ends; applies to sessions connected or accepted after this call),
-   * and `wake_retry_max_delay_ms` (number, camelCase `wakeRetryMaxDelayMs`). A changed advertise set is published off the calling thread, and the
+   * and `wake_retry_max_delay_ms` (number, camelCase `wakeRetryMaxDelayMs`). The call replaces
+   * the whole configuration: pass every key you use each time, because a key left out returns to
+   * its default (the write limit to 30 s, relay credentials to none). A changed advertise set is published off the calling thread, and the
    * next `issuePairingUri` or `refreshRoutes` waits for that publish; a publish error is not an
    * error of this call (the issuance or refresh reports it).
    */

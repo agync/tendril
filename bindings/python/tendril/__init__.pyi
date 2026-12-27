@@ -264,7 +264,8 @@ class Endpoint:
     def configure_transports_json(self, transport_config_json: str) -> None:
         """Replaces the transport configuration. `session_write_timeout_ms` (1000 to 120000,
         default 30000) is how long one write on a session may wait before the session's write
-        side ends; it applies to sessions connected or accepted after the call."""
+        side ends; it applies to sessions connected or accepted after the call. Pass every key
+        you use each time: a key left out returns to its default."""
     def mint_relay_ticket(
         self,
         relay_host: str,

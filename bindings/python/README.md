@@ -170,7 +170,7 @@ except tendril.PairingError as err:
 
 ## Write limit
 
-One write on a session waits up to 30 s for the path to take it, then the session's write side ends and later sends fail. Set another limit, from 1000 to 120000 ms, with `configure_transports_json('{"session_write_timeout_ms": 60000}')`. It applies to sessions connected or accepted after the call, and a value outside the range raises `ValueError`.
+One write on a session waits up to 30 s for the path to take it, then the session's write side ends and later sends fail. Set another limit, from 1000 to 120000 ms, with `configure_transports_json('{"session_write_timeout_ms": 60000}')`. It applies to sessions connected or accepted after the call, and a value outside the range raises `ValueError`. The call replaces the whole transport configuration: pass every key you use in it (relay credentials, `route_policy`, `sign_routes`, ...), and without this key the limit is 30 s again.
 
 ## Refusals
 

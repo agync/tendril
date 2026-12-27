@@ -537,7 +537,7 @@ await first.sendData(Buffer.from(grant));
 // grant hand-over: end
 
 const session = await host.acceptSession(5000); // the client reconnects with the grant
-await session.authorize(&quot;notes.sync&quot;); // true</code></pre>
+session.authorize(&quot;notes.sync&quot;); // true</code></pre>
 </div>
 <div class="code-panel" role="tabpanel" id="panel-go" aria-labelledby="tab-go" data-lang="go">
 <div class="install"><code><span class="c-p" aria-hidden="true">$ </span>go get github.com/agync/tendril/bindings/go</code><button type="button" class="copy" data-copy="go get github.com/agync/tendril/bindings/go">Copy</button></div>

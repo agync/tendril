@@ -113,6 +113,8 @@ session.authorizePath("fs.read", "/photos/Summer%202026.jpg");
 
 A failed pairing or `confirmPeer` carries a stable `code`, such as `pairing_code_invalid` (refused before anything is dialed), `pairing_auth_failed` or `pairing_sas_mismatch`. The browser client only pairs, so it has no accept call.
 
+The web client sets no write limit: a send waits until the browser transport takes it or fails.
+
 ## Refusals
 
 A host that knows this device and refuses it says so. A refused Wire v2 `connectV2` rejects with a `TendrilAttemptError` whose `code` is `refused_revoked` (the host blocks this device key for good, so re-pairing needs a new device identity), `refused_pending` (the host has not confirmed this device yet, so retry with backoff) or `refused`. A Wire v1 `connect` resolves before the refusal arrives and never rejects with it: `session.pollEvent()` then returns a `closed` event whose `refusal` is `"revoked"`, `"pending"` or `"other"`. A host sends at most one notice per peer in a short window, so a rapid retry can fail with another code.
