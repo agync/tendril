@@ -85,3 +85,11 @@ The pair, enroll and confirm calls now raise a typed error when the failure has 
 ## Python, Node and web bindings
 
 **Node `Session.authorize()` is synchronous and returns a boolean.** It returned a Promise before. A Promise is always truthy, so code that forgot `await` allowed everything. `await session.authorize(cap)` still works; `.then()` on the result no longer does.
+
+| Change | What to do |
+|---|---|
+| Python `pair_accept` and `pair_v2_accept`, and Node `pairAccept` and `pairV2Accept`, no longer end on a rejected attempt | Make one long accept call. With several at once, any of them may take the result. Over Wire v1 the call ends with `pairing_code_burned` once wrong guesses have left no live code (with M2M enrollment off) |
+| A failed pairing or confirm raises `tendril.PairingError`, a `RuntimeError` (Python), or carries `err.code` (Node, web) | Match on the code, not on the message |
+| A code of the wrong shape fails with `pairing_code_invalid` before anything is dialed | Treat it as bad input, not as a refused pairing |
+| The web client records the check string of a Wire v1 pairing whose host key a pairing URI pinned | `confirmPeer` with that SAS now succeeds; before, it failed with `pairing_sas_mismatch` |
+| `session.authorize` matches a capability as text and checks no path | Use `authorize_path` (Python) or `authorizePath` (Node, web) for paths |
