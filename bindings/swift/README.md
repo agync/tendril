@@ -45,6 +45,9 @@ Encode the grant and the check the same way, for example with
 `addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)`. Decode the checked text itself,
 exactly once, after the check, with `removingPercentEncoding`, and never parse it as a URL.
 
+`configureRoutes(sessionWriteTimeoutMs:)` limits one write on later sessions, 1000 to 120000 ms
+(default 30000).
+
 A minted grant stays on the host until your application delivers it. After a typed code
 (`pairInitiate`), the client also calls `confirmPeer` with the host id and connects with the host's
 address. One message holds [at most 65,499 bytes](https://github.com/agync/tendril/blob/main/docs/usage/layering-sync-engines.md#2-frame-or-chunk-sync-messages-within-data-limits).

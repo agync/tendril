@@ -2281,21 +2281,25 @@ public final class TendrilEndpoint: @unchecked Sendable {
     }
   }
 
-  /// Sets the route keys of the transport configuration. `advertise` is `"auto"` or
+  /// Sets the route and session keys of the transport configuration. `advertise` is `"auto"` or
   /// `"explicit"`, `routePolicy` is `"all_signed"`, `"committed_only"` or `"none"`, and
   /// `relayAuthOrigins` are `scheme://host[:port]` origins that may receive relay admission
-  /// material. Only the arguments passed change; every other key of the last transport
+  /// material. `sessionWriteTimeoutMs` (`session_write_timeout_ms`, 1000 to 120000, default
+  /// 30000) limits one write on a session opened after the call; a write that exceeds it ends the
+  /// write side. Only the arguments passed change; every other key of the last transport
   /// configuration sent (relay credentials, P2P, wake) is kept.
   public func configureRoutes(
     advertisedEndpoints: [String]? = nil,
     relayAuthOrigins: [String]? = nil,
     advertise: String? = nil,
     routePolicy: String? = nil,
-    signRoutes: Bool? = nil
+    signRoutes: Bool? = nil,
+    sessionWriteTimeoutMs: UInt64? = nil
   ) throws {
     try mergeTransportConfig([
       "advertised_endpoints": advertisedEndpoints, "relay_auth_origins": relayAuthOrigins,
       "advertise": advertise, "route_policy": routePolicy, "sign_routes": signRoutes,
+      "session_write_timeout_ms": sessionWriteTimeoutMs,
     ])
   }
 

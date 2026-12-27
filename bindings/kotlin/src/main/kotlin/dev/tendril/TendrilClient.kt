@@ -931,15 +931,19 @@ class TendrilEndpoint private constructor(handle: Long) : Closeable {
     withHandle { TendrilNative.endpointSetExternalPathMonitor(it, active) }
 
   /**
-   * Sets the pairing-URI and route keys of the transport configuration, keeping every other key
-   * (relay credentials, P2P, wake) of the last configuration sent.
+   * Sets the pairing-URI, route and session keys of the transport configuration, keeping every
+   * other key (relay credentials, P2P, wake) of the last configuration sent.
+   * [sessionWriteTimeoutMs] (`session_write_timeout_ms`, 1000 to 120000, default 30000) limits one
+   * write on a session opened after the call; a write that exceeds it ends the write side.
    */
+  @JvmOverloads
   fun configureRoutes(
     advertisedEndpoints: List<String>? = null,
     relayAuthOrigins: List<String>? = null,
     advertise: Advertise? = null,
     routePolicy: RoutePolicy? = null,
     signRoutes: Boolean? = null,
+    sessionWriteTimeoutMs: Long? = null,
   ) {
     val keys =
       listOf(
@@ -948,6 +952,7 @@ class TendrilEndpoint private constructor(handle: Long) : Closeable {
           "advertise" to advertise?.wire,
           "route_policy" to routePolicy?.wire,
           "sign_routes" to signRoutes,
+          "session_write_timeout_ms" to sessionWriteTimeoutMs,
         )
         .mapNotNull { (k, v) -> v?.let { k to it } }
         .toMap()

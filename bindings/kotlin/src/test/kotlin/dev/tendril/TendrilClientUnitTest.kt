@@ -20,6 +20,12 @@ class TendrilClientUnitTest {
     assertTrue(endpoint.contains("peers"))
     val session = TendrilSession::class.java.declaredMethods.map { it.name }.toSet()
     assertTrue(session.containsAll(listOf("path", "authorizePath")))
+    // With the write limit, and still without it for Java callers.
+    val arities =
+      TendrilEndpoint::class.java.declaredMethods
+        .filter { it.name == "configureRoutes" }
+        .map { it.parameterTypes.size }
+    assertTrue(arities.containsAll(listOf(5, 6)))
   }
 
   @Test

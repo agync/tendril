@@ -972,6 +972,7 @@ public final class TendrilJniConformanceTest {
       TendrilNative.endpointConfirmPeer(client, "jni-peers-host", sas);
       check("active".equals(onlyPeer(host).get("state")), "active peer");
 
+      verifyWriteLimitKey(host);
       verifyPathChecks(host, client, peerId, addr);
 
       TendrilNative.endpointRevokePeer(host, peerId);
@@ -997,6 +998,23 @@ public final class TendrilJniConformanceTest {
         TendrilNative.endpointFree(host);
       }
       TendrilNative.endpointFree(client);
+    }
+  }
+
+  /** The transport key that configureRoutes(sessionWriteTimeoutMs) sends. */
+  private static void verifyWriteLimitKey(long host) {
+    TendrilNative.endpointConfigureTransportsJson(host, "{\"session_write_timeout_ms\":1000}");
+    for (int ms : new int[] {999, 120001}) {
+      String refusal = null;
+      try {
+        TendrilNative.endpointConfigureTransportsJson(
+            host, "{\"session_write_timeout_ms\":" + ms + "}");
+      } catch (RuntimeException e) {
+        refusal = e.getMessage();
+      }
+      check(
+          refusal != null && refusal.contains("session_write_timeout_ms"),
+          "write limit " + ms + " must be refused: " + refusal);
     }
   }
 

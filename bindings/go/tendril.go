@@ -2098,8 +2098,8 @@ func (g *Group) AuthorizePeer(peerID, capability string) error {
 	})
 }
 
-// RouteConfig holds the route and power keys of the transport configuration. Nil and empty-string
-// fields are left unchanged, so the endpoint keeps its defaults ("auto" advertising, "all_signed"
+// RouteConfig holds the route, power and session keys of the transport configuration. Nil, zero
+// and empty-string fields are left unchanged, so the endpoint keeps its defaults ("auto" advertising, "all_signed"
 // policy, signed routes). For the list fields, nil leaves the current value and a pointer to an
 // empty slice clears it.
 type RouteConfig struct {
@@ -2115,6 +2115,9 @@ type RouteConfig struct {
 	SignRoutes *bool `json:"sign_routes,omitempty"`
 	// PowerProfile selects "standard" or "low_power" background socket/probe policy.
 	PowerProfile string `json:"power_profile,omitempty"`
+	// SessionWriteTimeoutMs limits one write on a session opened after the call, 1000 to 120000
+	// (default 30000). A write that exceeds it ends the write side of the session.
+	SessionWriteTimeoutMs uint64 `json:"session_write_timeout_ms,omitempty"`
 }
 
 // ConfigureRoutes merges the set route keys of c into the last full transport configuration

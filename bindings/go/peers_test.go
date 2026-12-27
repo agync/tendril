@@ -332,3 +332,22 @@ func TestCloseEndsWaitingCalls(t *testing.T) {
 		})
 	}
 }
+
+func TestSessionWriteLimitIsRefusedOutsideItsRange(t *testing.T) {
+	ep := newPeer(t, "", "go-limit-host")
+	for _, ms := range []uint64{1000, 120000} {
+		if err := ep.ConfigureRoutes(tendril.RouteConfig{SessionWriteTimeoutMs: ms}); err != nil {
+			t.Fatalf("ConfigureRoutes(%d): %v", ms, err)
+		}
+	}
+	for _, ms := range []uint64{999, 120001} {
+		err := ep.ConfigureRoutes(tendril.RouteConfig{SessionWriteTimeoutMs: ms})
+		if err == nil || !strings.Contains(err.Error(), "session_write_timeout_ms") {
+			t.Fatalf("ConfigureRoutes(%d) = %v, want a refusal naming the key", ms, err)
+		}
+	}
+	// A refused value is not kept for the next merge.
+	if err := ep.ConfigureRoutes(tendril.RouteConfig{RoutePolicy: "committed_only"}); err != nil {
+		t.Fatalf("ConfigureRoutes after a refusal: %v", err)
+	}
+}

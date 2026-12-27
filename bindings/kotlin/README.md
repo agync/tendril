@@ -61,6 +61,9 @@ not `URLEncoder`, which writes a space as `+`. Decode the checked text itself, e
 the check, with `URLDecoder.decode(encoded.replace("+", "%2B"), "UTF-8")`, and never parse it as a
 URL.
 
+`configureRoutes(sessionWriteTimeoutMs = ...)` limits one write on later sessions, 1000 to 120000 ms
+(default 30000).
+
 Calls block, so run them off the main thread. One message holds [at most 65,499 bytes](https://github.com/agync/tendril/blob/main/docs/usage/layering-sync-engines.md#2-frame-or-chunk-sync-messages-within-data-limits).
 
 License: Apache-2.0

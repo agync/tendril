@@ -82,6 +82,8 @@ The list is a JSON array, oldest first, of `{"host_id", "device_id", "name", "st
 | Swift | `func peers() throws -> String` (JSON) | `func path() throws -> String` | `func authorizePath(_ action: String, path: String) throws -> Bool` | `TendrilError.pairing(code: String, message: String)` |
 | Web | `peers(): Peer[]` | `readonly path: ProviderName` | `authorizePath(action: string, path: string): boolean` | `Error` with `.code` |
 
+The session write limit is the transport configuration key `session_write_timeout_ms` (1000 to 120000, default 30000; refused outside). It limits one write on a session opened after the call. C, Python and Node pass it in the transport configuration JSON; Go has `RouteConfig.SessionWriteTimeoutMs`, and Kotlin and Swift have `configureRoutes(sessionWriteTimeoutMs)`. Web has its own transport and no such key.
+
 Node `authorize(requestedCap: string)` returns a plain `boolean`. In every binding `authorize` compares capability text only: use the path check for paths.
 
 Path encoders differ in what they leave raw: `(` may come out as `(` or `%28`. Make the grant and the check with the same one, also when they run in different languages. In Go use `(&url.URL{Path: p}).EscapedPath()`. In Kotlin and Java use `java.net.URI(null, null, p, null).toASCIIString()`, which writes non-ASCII names in Unicode NFC, and not `URLEncoder`, which writes a space as `+`. In Swift use `p.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)`.

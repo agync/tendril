@@ -139,6 +139,21 @@ struct PeersTests {
   #endif
 
   @Test
+  func sessionWriteLimitIsRefusedOutsideItsRange() throws {
+    let ep = try TendrilEndpoint(hostId: "swift-limit-host")
+    defer { ep.close() }
+    for ms: UInt64 in [1000, 120_000] {
+      try ep.configureRoutes(sessionWriteTimeoutMs: ms)
+    }
+    for ms: UInt64 in [999, 120_001] {
+      #expect(throws: TendrilError.self) { try ep.configureRoutes(sessionWriteTimeoutMs: ms) }
+    }
+    // A refused value is not kept for the next merge.
+    #expect(ep.cachedTransportValue("session_write_timeout_ms") as? Int == 120_000)
+    try ep.configureRoutes(routePolicy: "committed_only")
+  }
+
+  @Test
   func sessionReportsItsPathAndChecksScopedPaths() throws {
     let host = try TendrilEndpoint(hostId: "swift-path-host")
     let client = try TendrilEndpoint(hostId: "swift-path-client")
