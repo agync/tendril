@@ -71,6 +71,21 @@ The list is a JSON array, oldest first, of `{"host_id", "device_id", "name", "st
 
 **Decoding.** The library compares the encoded text and never decodes it. An app that opens a file decodes the path exactly once, after the check, and uses the decoded name only as the sequence of path components that was checked. It uses a percent decoder on that text and never parses it as a URL. It does not Unicode-normalize or case-fold the decoded names before it opens them. Check paths with `tendril_session_authorize_path`: `tendril_session_authorize` compares capability text and does no path check.
 
+#### Per-language peer and path surface
+
+| Binding | Peers | Path | Path check | Pairing error |
+|---|---|---|---|---|
+| Go | `(*Endpoint) Peers() ([]Peer, error)` | `(*Session) Path() (string, error)` | `(*Session) AuthorizePath(action, path string) (bool, error)` | `*PairingError{Code, Message string}` |
+| Python | `Endpoint.peers() -> str` (JSON) | `Session.path` property -> `str` | `Session.authorize_path(action, path) -> bool` | `PairingError(RuntimeError)` with `.code` |
+| Node | `peers(): Promise<string>` | `readonly path: string` | `authorizePath(action: string, path: string): boolean` | `Error` with `.code` |
+| Kotlin | `fun peers(): String` (JSON) | `fun path(): String` | `fun authorizePath(action: String, path: String): Boolean` | `TendrilPairingException : IllegalStateException`, `getCode()` |
+| Swift | `func peers() throws -> String` (JSON) | `func path() throws -> String` | `func authorizePath(_ action: String, path: String) throws -> Bool` | `TendrilError.pairing(code: String, message: String)` |
+| Web | `peers(): Peer[]` | `readonly path: ProviderName` | `authorizePath(action: string, path: string): boolean` | `Error` with `.code` |
+
+Node `authorize(requestedCap: string)` returns a plain `boolean`. In every binding `authorize` compares capability text only: use the path check for paths.
+
+Path encoders differ in what they leave raw: `(` may come out as `(` or `%28`. Make the grant and the check with the same one, also when they run in different languages. In Go use `(&url.URL{Path: p}).EscapedPath()`. In Kotlin and Java use `java.net.URI(null, null, p, null).toASCIIString()`, which writes non-ASCII names in Unicode NFC, and not `URLEncoder`, which writes a space as `+`. In Swift use `p.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)`.
+
 ### Pairing calls and failure codes
 
 `tendril_endpoint_pair_accept` and `tendril_endpoint_pair_v2_accept` wait up to `timeout_ms` for a pairing that succeeds. A wrong code, bad frame, hang-up, handshake timeout or rate limit is logged and the call keeps waiting. Once a claim is accepted the call returns it, even if the reply to the peer cannot be sent. Use one long accept call: with several at once, any of them may take the result. The call also ends:
@@ -98,6 +113,8 @@ A pairing that the code check, the protocol or the roster refuses sets a stable 
 | The host gave a reason this build does not know | `pairing_rejected` |
 
 A typed code may be in any case, with or without hyphens. Confirming an `active` peer again succeeds without a SAS or with the pairing SAS, and fails with any other one.
+
+The bindings raise their pairing error, listed [per language](#per-language-peer-and-path-surface), from the pair, enroll and confirm calls that fail with a code. A refusal stays the refusal error, a failure with no code stays the generic one, and the meeting calls keep their meeting error.
 
 ### Pairing URIs and routes
 

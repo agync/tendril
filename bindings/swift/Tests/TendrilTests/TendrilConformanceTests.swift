@@ -308,7 +308,7 @@ struct TendrilConformanceTests {
 
     let repSem = DispatchSemaphore(value: 0)
     queue.async {
-      _ = try? host.pairAccept(timeoutMs: 5000)
+      _ = try? host.pairAccept(timeoutMs: 3000)
       repSem.signal()
     }
     #expect(throws: Error.self) {
@@ -320,7 +320,7 @@ struct TendrilConformanceTests {
         tokenJson: tokJson
       )
     }
-    #expect(repSem.wait(timeout: .now() + 5.0) == .success)
+    #expect(repSem.wait(timeout: .now() + 10.0) == .success)
 
     let clientDevId = try #require(initObj["device_id"] as? String)
     let grantJson = try host.mintGrant(peerId: clientDevId, capsJson: "[\"fs.read\"]", ttlSecs: 3600)

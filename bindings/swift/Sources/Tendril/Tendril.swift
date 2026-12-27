@@ -27,6 +27,13 @@ public enum TendrilError: Error, Equatable, Sendable {
   /// with no stable code is `ffi` or `invalidArgument`; timeouts are `wouldBlock`, close wakeup
   /// is `eof`, and peer refusals are `refused`.
   case groupV2(code: String, message: String)
+  /// A pairing, enrollment or confirmation failed with a stable core code, such as
+  /// `pairing_auth_failed` (a wrong, expired, used or burned code, not told apart),
+  /// `pairing_code_invalid` (a malformed code, refused before any dial), `pairing_code_burned`,
+  /// `pairing_sas_mismatch`, `pairing_sas_required`, `peer_not_found` or `storage`; more may be
+  /// added. A failure with no stable code is `ffi` or `invalidArgument`, a refusal is `refused`
+  /// and an accept that times out is `wouldBlock`.
+  case pairing(code: String, message: String)
 }
 
 /// Why a host refused this device. Read the app guidance on each case.
@@ -335,6 +342,28 @@ private func meetingError(_ code: Int32, fallback: String) -> TendrilError {
     return .meeting(code: stableCode)
   }
   return .ffi(code: code, message: msg.isEmpty ? fallback : msg)
+}
+
+/// `ffiError` for the pairing, enrollment and confirm calls: a failure with a stable core code
+/// that is no refusal is `.pairing(code:message:)`.
+private func pairingError(_ code: Int32, fallback: String) -> TendrilError {
+  if code == TENDRIL_WOULD_BLOCK.rawValue {
+    return .wouldBlock
+  }
+  if code == TENDRIL_EOF.rawValue {
+    return .eof
+  }
+  // Both reads happen back to back on the failing thread; every other FFI call clears them.
+  let msg = lastFfiError()
+  let stableCode = lastFfiErrorCode()
+  if let refusal = TendrilRefusal(code: stableCode) {
+    return .refused(refusal)
+  }
+  let message = msg.isEmpty ? fallback : msg
+  if !stableCode.isEmpty {
+    return .pairing(code: stableCode, message: message)
+  }
+  return .ffi(code: code, message: message)
 }
 
 /// `ffiError` for groups-v2 calls: preserves `.wouldBlock`, `.eof`, and `.refused`, and maps
@@ -1580,20 +1609,25 @@ public final class TendrilEndpoint: @unchecked Sendable {
           }
         }
         guard rc == TENDRIL_OK.rawValue else {
-          throw ffiError(rc, fallback: "tendril_endpoint_pair_initiate failed")
+          throw pairingError(rc, fallback: "tendril_endpoint_pair_initiate failed")
         }
         return takeOutCString(out)
       }
     }
   }
 
+  /// Waits up to `timeoutMs` for a pairing that succeeds and throws `.wouldBlock` when the time
+  /// is used up. A bad attempt (wrong code, bad frame, hang-up) does not end the call. Use one
+  /// long call: with several at once, any of them may take the result. After
+  /// `.pairing(code: "storage", message:)` the pairing may exist: read `peers()`. The code is
+  /// `pairing_code_burned` once failed guesses left no live code.
   public func pairAccept(timeoutMs: UInt64) throws -> String {
     try withExpiringStateActivityIfNeeded(allowExpireClose: true) {
       try self.withHandle { h in
         var out: UnsafeMutablePointer<CChar>?
         let rc = tendril_endpoint_pair_accept(h, timeoutMs, &out)
         guard rc == TENDRIL_OK.rawValue else {
-          throw ffiError(rc, fallback: "tendril_endpoint_pair_accept failed")
+          throw pairingError(rc, fallback: "tendril_endpoint_pair_accept failed")
         }
         return takeOutCString(out)
       }
@@ -1625,20 +1659,22 @@ public final class TendrilEndpoint: @unchecked Sendable {
           }
         }
         guard rc == TENDRIL_OK.rawValue else {
-          throw ffiError(rc, fallback: "tendril_endpoint_pair_v2_initiate failed")
+          throw pairingError(rc, fallback: "tendril_endpoint_pair_v2_initiate failed")
         }
         return takeOutCString(out)
       }
     }
   }
 
+  /// `pairAccept` for Wire v2 PAKE pairing: make one long call. A wrong guess burns no code, so
+  /// it never fails with `pairing_code_burned`.
   public func pairV2Accept(timeoutMs: UInt64) throws -> String {
     try withExpiringStateActivityIfNeeded(allowExpireClose: true) {
       try self.withHandle { h in
         var out: UnsafeMutablePointer<CChar>?
         let rc = tendril_endpoint_pair_v2_accept(h, timeoutMs, &out)
         guard rc == TENDRIL_OK.rawValue else {
-          throw ffiError(rc, fallback: "tendril_endpoint_pair_v2_accept failed")
+          throw pairingError(rc, fallback: "tendril_endpoint_pair_v2_accept failed")
         }
         return takeOutCString(out)
       }
@@ -1746,6 +1782,8 @@ public final class TendrilEndpoint: @unchecked Sendable {
     return try decodeMeetingJson(json, as: TendrilMeetingPairResult.self)
   }
 
+  /// Promotes a pending peer. A wrong SAS is `.pairing` with code `pairing_sas_mismatch`, and a
+  /// missing one that is needed `pairing_sas_required`.
   public func confirmPeer(peerId: String, sas: String? = nil) throws {
     try withExpiringStateActivityIfNeeded {
       try self.withHandle { h in
@@ -1755,8 +1793,25 @@ public final class TendrilEndpoint: @unchecked Sendable {
           }
         }
         guard rc == TENDRIL_OK.rawValue else {
-          throw ffiError(rc, fallback: "tendril_endpoint_confirm_peer failed")
+          throw pairingError(rc, fallback: "tendril_endpoint_confirm_peer failed")
         }
+      }
+    }
+  }
+
+  /// The roster's peers as a JSON array ordered by `peer_id`, the key to pass to connect,
+  /// confirm and revoke. Each row has `peer_id`, `device_id`, `name`, `kind`, `state`
+  /// (`pending`, `active` or `revoked`), `fingerprint`, `min_wire_version` and `has_routes`.
+  /// `name` and `kind` are chosen by the peer: treat them as untrusted display text.
+  public func peers() throws -> String {
+    try withExpiringStateActivityIfNeeded {
+      try self.withHandle { h in
+        var out: UnsafeMutablePointer<CChar>?
+        let rc = tendril_endpoint_peers(h, &out)
+        guard rc == TENDRIL_OK.rawValue else {
+          throw ffiError(rc, fallback: "tendril_endpoint_peers failed")
+        }
+        return takeOutCString(out)
       }
     }
   }
@@ -1939,7 +1994,7 @@ public final class TendrilEndpoint: @unchecked Sendable {
           }
         }
         guard rc == TENDRIL_OK.rawValue else {
-          throw ffiError(rc, fallback: "tendril_endpoint_enroll_initiate failed")
+          throw pairingError(rc, fallback: "tendril_endpoint_enroll_initiate failed")
         }
         return takeOutCString(out)
       }
@@ -2074,7 +2129,7 @@ public final class TendrilEndpoint: @unchecked Sendable {
           }
         }
         guard rc == TENDRIL_OK.rawValue else {
-          throw ffiError(rc, fallback: "\(fnName) failed")
+          throw pairingError(rc, fallback: "\(fnName) failed")
         }
         return takeOutCString(out)
       }
@@ -2658,6 +2713,8 @@ public final class TendrilSession: @unchecked Sendable {
     }
   }
 
+  /// Default-deny check of capability text such as `shell.exec`. The text is matched as it is,
+  /// with no path rules: check a path with `authorizePath(_:path:)`.
   public func authorize(_ requestedCap: String) throws -> Bool {
     try withHandle { h in
       var allowed: UInt8 = 0
@@ -2668,6 +2725,43 @@ public final class TendrilSession: @unchecked Sendable {
         throw ffiError(rc, fallback: "tendril_session_authorize failed")
       }
       return allowed == 1
+    }
+  }
+
+  /// Default-deny check of `action` (such as `fs.read`, with no `:`) on an absolute `path`
+  /// against the grant of the session. A `.` or `..` segment, `//`, `*`, a backslash, a space or
+  /// a non-ASCII character is refused: percent-encode such names with uppercase hex and leave
+  /// `A-Z a-z 0-9 - . _ ~` and `/` as they are
+  /// ([spec/grants-v1.md](https://github.com/agync/tendril/blob/main/spec/grants-v1.md)).
+  ///
+  /// The text is never decoded, so make the grant and the check with the same encoder, such as
+  /// `path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)`. Decode exactly once,
+  /// after the check, with `removingPercentEncoding`.
+  public func authorizePath(_ action: String, path: String) throws -> Bool {
+    try withHandle { h in
+      var allowed: UInt8 = 0
+      let rc = try withValidatedCString(action, name: "action") { cAction in
+        try withValidatedCString(path, name: "path") { cPath in
+          tendril_session_authorize_path(h, cAction, cPath, &allowed)
+        }
+      }
+      guard rc == TENDRIL_OK.rawValue else {
+        throw ffiError(rc, fallback: "tendril_session_authorize_path failed")
+      }
+      return allowed == 1
+    }
+  }
+
+  /// The path provider of the session: `local`, `direct`, `overlay`, `p2p`, `relay` or `broker`,
+  /// and more may be added. It is not the network: `p2p` may still pass through a relay.
+  public func path() throws -> String {
+    try withHandle { h in
+      var out: UnsafeMutablePointer<CChar>?
+      let rc = tendril_session_path(h, &out)
+      guard rc == TENDRIL_OK.rawValue else {
+        throw ffiError(rc, fallback: "tendril_session_path failed")
+      }
+      return takeOutCString(out)
     }
   }
 

@@ -71,3 +71,13 @@ A `%` in a path is now checked strictly, in grants and in checks alike. The rule
 - **Relay bridges wait up to 30 s.** `RelayConfig::bridge_write_timeout` and `tendril-relay --write-timeout-secs` set it (`1..=120 s`). A stalled receiver now holds its bridge for 30 s instead of 1 s. Relay control messages keep `RelayConfig::write_timeout` (1 s).
 - **Short relay idle timeouts are refused.** `RelayConfig::idle_timeout` (`--idle-secs`) must be greater than the bridge limit, or `bind` returns `InvalidConfig`. A relay with an idle timeout of `30 s` or less must raise it or lower `--write-timeout-secs`.
 - **Source changes.** `ConnectOpts` and `RelayConfig` have a new public field, so a struct literal that names every field must add it. `RelayConfig` literals can end with `..Default::default()`; build `ConnectOpts` with `ConnectOpts::new`, which has every default, then set fields. A custom `PathStream` or `PathWriter` keeps its own limit unless it implements the new `set_write_timeout`.
+
+## Typed pairing errors in Go, Swift and Kotlin
+
+The pair, enroll and confirm calls now raise a typed error when the failure has a stable code. A failure without a code is raised as before.
+
+| Binding | Change | What to do |
+|---|---|---|
+| Go | These calls return `*PairingError`, and its text starts with `tendril: pairing (<code>)` instead of `tendril ffi error` | Match with `errors.As` and `Code`, not the text |
+| Swift | `TendrilError` gains `pairing(code:message:)` | **Breaking:** add the case to an exhaustive `switch`. A `catch` of `.ffi` around these calls no longer matches a coded failure |
+| Kotlin | These calls throw `TendrilPairingException`, a subclass of `IllegalStateException` | Existing catches keep working. Use `code` to tell failures apart |

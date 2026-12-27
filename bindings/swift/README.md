@@ -30,6 +30,21 @@ QR code or typed code. In short:
 | Grant | `mintGrant`, send it over a first session | receive it, close |
 | Talk | `acceptSession`, `authorize` | `connect(targetHostId:grantJson:)`, `sendData` |
 
+| Also | Call | Note |
+|---|---|---|
+| List peers | `peers()` | JSON ordered by `peer_id`. `name` and `kind` are peer-chosen text |
+| Show the path | `session.path()` | `direct`, `p2p`, `relay` and so on |
+| Check a capability | `authorize(_:)` | The text is matched as it is, with no path rules |
+| Check a path | `authorizePath(_:path:)` | Percent-encode spaces and non-ASCII with uppercase hex ([rule](https://github.com/agync/tendril/blob/main/spec/grants-v1.md)) |
+| Handle a failed pairing | `TendrilError.pairing(code:message:)` | For example `pairing_auth_failed`, `pairing_sas_mismatch` |
+
+`pairAccept` waits past a bad attempt, so make one long call: with several at once, any of them may
+take the result. After its error `storage` the pairing may exist: read `peers()`.
+
+Encode the grant and the check the same way, for example with
+`addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)`, and decode exactly once, after the
+check.
+
 A minted grant stays on the host until your application delivers it. After a typed code
 (`pairInitiate`), the client also calls `confirmPeer` with the host id and connects with the host's
 address. One message holds [at most 65,499 bytes](https://github.com/agync/tendril/blob/main/docs/usage/layering-sync-engines.md#2-frame-or-chunk-sync-messages-within-data-limits).
