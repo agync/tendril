@@ -33,6 +33,7 @@ namespace.verb:resource
 | `group.admin:<group_id>/<hex_lower(SHA-256(signer_signing_pub))>` | Co-sign group manifests and deliver `0x0B` rendezvous keys, bound to one signing key; issued only as a root-signed grant, never inside a manifest (`spec/groups-v1.md`) |
 | `group.send:<group_id>` | Send application data to the peers of one group |
 | `group.recv:<group_id>` | Receive application data from the peers of one group |
+| `pipe.open:<name>` | Open a byte stream to the service `<name>` that a host exposes (`spec/wire-v1.md` Section 5.5). `<name>` MUST match `^[a-z0-9][a-z0-9-]{0,31}$`. Pairing alone permits no service |
 
 ### 1.1.1 Group-Scoped Capabilities
 

@@ -128,6 +128,22 @@ Inside `intent = session`, decrypted Noise transport frames (`<= 65503` bytes) c
 
 Key rotations carry a strictly monotonic `seq` counter and a `3373`-byte hybrid `Ed25519 || ML-DSA-65` signature (`ctx = "tendril-hybrid-v1"`) over the `4031`-byte payload (`"tendril-rot-v1\0" || seq_be8 || prev_signing_pub (1984 B) || new_signing_pub (1984 B) || new_static_pub (32 B) || ts_be8`). Any conflicting valid record at the same `seq` moves the peer entry immediately to `revoked`.
 
+## Byte streams
+
+A session can carry one byte stream instead of messages. `DATA` messages have no flow control: a sender that is faster than the link fills the socket until a write limit ends the session. The stream adds a window in each direction, so a sender stops at the amount the receiver agreed to buffer, and `PING`, grants and revocations still get through.
+
+| Topic | Rule |
+|---|---|
+| Negotiation | The host offers `stream/v1` in `HostHello.upgrade`, the client answers with `stream/v1` alone. Mixed with a path upgrade or a group field it is a violation. |
+| Frames | `OPEN`, `BYTES`, `ACK`, `FIN`, `RESET` inside `0x01 DATA`. There is no new inner frame type. |
+| Credit | `ACK` carries an absolute position, never an increment. It cannot overflow, and an `ACK` above what was sent is a violation. |
+| End | A clean end needs an authenticated `FIN`, so a relay that cuts the connection cannot fake one. Each side acknowledges the `FIN` of the other before the session closes. |
+| Memory | The stream keeps at most one window of received data and `256 KiB` of unsent data. The session can hold up to one read buffer (`262084` bytes) of received payloads on top, until the driver hands them to the stream, which it does after every read. No length named by the peer drives an allocation. |
+| Revocation | The peer is checked on every stream frame, in both directions. `4001` needs a listener that may refuse and a live notice. A silent revocation and a group listener close with `1000`. |
+| Violation | Receiving never seals. The core records the `CLOSE`, refuses every other frame, and the caller seals it under the lock that orders its writes. |
+
+The state machine is `tendril_core::stream::ByteStream`. It has no clock, lock or I/O, so every runtime and binding uses the same one. The exact rules are in `spec/wire-v1.md` Section 5.5.
+
 ## Group frames
 
 Two further inner frame types serve small peer mesh groups: `0x0A GROUP_MANIFEST` (a compact signed manifest, at most `32768` bytes) and `0x0B GROUP_RENDEZVOUS` (exactly `60` bytes: `group_id`, `seq`, and the 32-byte rendezvous key). A receiver closes the session on a `0x0A` above `32768` bytes or a `0x0B` of any other length. The initiator's optional `SessionHello.groups` lists `{group_id, seq}` gossip for the one group it is dialing (at most `16` entries, omitted when empty), which lets a responder holding a newer manifest queue it as `0x0A`. Core never ingests these frames on its own: the runtime hands them to `GroupBook`, which verifies and authorizes them. See [Small peer mesh groups](groups.md) and `spec/groups-v1.md`.

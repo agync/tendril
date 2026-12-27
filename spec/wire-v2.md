@@ -310,6 +310,10 @@ Standard bucket sizes for total inner plaintext length (before adding the 16-byt
   - Verify every byte in `plaintext[1..]` equals `0x00` in constant time; reject any non-zero byte.
   - Advance the Noise RX nonce as normal for AEAD decryption and discard the frame without emitting application data.
 
+### 5.3 Byte Stream (`stream/v1`)
+
+`spec/wire-v1.md` Section 5.5 applies unchanged. Each stream frame is a `0x01 DATA` payload sealed inside `0x09 PADDED`, so an `ACK` or a one-byte write costs the smallest bucket that fits. A `BYTES` frame carries at most `32763` data bytes: `4 + 1 + 32763` fills the `32768` bucket. A custom padding policy with a smaller largest bucket `B` limits it to `B - 5`; a `B` below `13` cannot carry an `ACK`, so no stream is possible. A session with padding disabled negotiates no upgrade capability and therefore no stream.
+
 ---
 
 ## 6. Jittered Keepalive and Rekey Scheduling

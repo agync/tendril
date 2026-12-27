@@ -76,7 +76,7 @@ SessionHello = {
   "crl_seq"?: uint64,               // highest CRL sequence already cached by initiator
   "groups"?: [{ "group_id": string, "seq": uint64 }],  // group gossip summary (groups-v1 Section 9), 1..=16 entries, omitted when empty
   "route_seq"?: uint64,             // 0..=2^53-1; opt-in to 0x0C ROUTE_SET announcements (Section 5.2), omitted otherwise
-  "upgrade"?: [string]              // negotiated upgrade capabilities (local ∩ HostHello.upgrade, 1..=4 items); omitted when empty
+  "upgrade"?: [string]              // negotiated upgrade capabilities (local ∩ HostHello.upgrade, 1..=4 items); omitted when empty; "stream/v1" is always the only entry (Section 5.5.1)
 }
 
 // msg3 payload, intent = pair (initiator -> responder)
@@ -118,7 +118,7 @@ For human pairing, confirming the peer (`pair.confirm`) and minting capabilities
 
 **Initiator at `msg2` (before writing `msg3`):**
 
-1. Decrypt `msg2` and decode `HostHello`; verify `proto_version == 1` and decode `HostHello.signing_pub` as a valid `1984`-byte hybrid signing key (`current_signing`). If `intent == 0x02` (`pair`), `HostHello.upgrade` MUST be empty or omitted. For `intent = session`, validate `HostHello.upgrade` and compute `local ∩ HostHello.upgrade` to send in `SessionHello.upgrade` (omitting `upgrade` when empty).
+1. Decrypt `msg2` and decode `HostHello`; verify `proto_version == 1` and decode `HostHello.signing_pub` as a valid `1984`-byte hybrid signing key (`current_signing`). If `intent == 0x02` (`pair`), `HostHello.upgrade` MUST be empty or omitted. For `intent = session`, validate `HostHello.upgrade` and compute `local ∩ HostHello.upgrade` to send in `SessionHello.upgrade` (omitting `upgrade` when empty). When that set contains `stream/v1`, send `stream/v1` alone (Section 5.5.1).
 2. For `intent = session`: verify responder static `s` (`current_static`) and `current_signing` against the stored pin `(pinned_signing, pinned_static, pinned_seq)` (where `pinned_signing` may be a full `1984`-byte key or a `32`-byte `SHA-256` hash pin): either `current_static == pinned_static` AND `pinned_signing` matches `current_signing`, OR `HostHello.rotation` is a valid, contiguous `RotationRecord` chain linking `(pinned_signing, pinned_static)` at `pinned_seq` to `(current_signing, current_static)` (where `current_static == rotation.last().new_static_pub` and `current_signing == rotation.last().new_signing_pub`). If neither holds, MUST abort immediately (`HostKeyUnverified`) before sending `msg3` so the initiator's static key is never disclosed to an unverified peer.
 3. For `intent = pair`: if a pinned host key was supplied out of band (for example via QR URI `sh=` hash pin or mandatory M2M enrollment configuration), apply the same check as step 2 before sending `msg3` (and persist the newly resolved full `1984`-byte `current_signing` key when verified from a hash pin). M2M enrollment MUST NOT use unpinned TOFU. On manual human pairing with no pin, proceed using the post-`msg2` handshake hash `h` to bind `code_mac` and verify the transcript SAS.
 4. When the pin comes from a pairing URI that carries `rp`, `rq` or `rs`, or the connect supplies an operator relay key (`URL#key`), run the relay key check (`spec/pairing-v1.md` Section 6.4) against the authenticated `HostHello.signing_pub` and then the route statement check (Section 6.5), in that order and after step 3, before sending `msg3`. For `intent = session` with a recovery URI or an operator relay key, run the session variant of those checks (`spec/pairing-v1.md` Section 6.5): the relay key check applies to the operator `URL#key` even when no URI is supplied, and runs after the rotation chain verifies and before applying the rotation or sending `msg3`. A failure aborts without writing `msg3`.
@@ -127,7 +127,7 @@ For human pairing, confirming the peer (`pair.confirm`) and minting capabilities
 
 1. Validate the 6-byte preamble; drop and rate-limit on any invalid field.
 2. Execute Noise `msg1`..`msg3`. Any AEAD failure drops the connection before interpreting payload fields.
-3. For `intent = session`: verify `SessionHello.device_id` equals the derived `device_id` of the peer static key `s` from `msg3`, then resolve `s` as below and act on the first matching row of the table. Only an `active` resolution continues. Reject `SessionHello.upgrade` if it contains any capability not advertised in `HostHello.upgrade`.
+3. For `intent = session`: verify `SessionHello.device_id` equals the derived `device_id` of the peer static key `s` from `msg3`, then resolve `s` as below and act on the first matching row of the table. Only an `active` resolution continues. Reject `SessionHello.upgrade` if it contains any capability not advertised in `HostHello.upgrade`. For an `active` peer, answer a `SessionHello` that mixes `stream/v1` with another upgrade or a group field with `0x07 CLOSE` code `1002` (Section 5.5.1).
 
    Resolution of `s` considers every roster entry and every pending host claim (`spec/pairing-v1.md` Section 5) whose static key is `s`, and never depends on roster key order:
 
@@ -200,7 +200,7 @@ Receivers MUST close the session immediately on a 0-byte transport plaintext or 
 
 | `frame_type` | Name | Payload Layout | Semantics |
 |---|---|---|---|
-| `0x01` | `DATA` | `0..=65502 B` opaque app bytes | Delivered to application `recv()` stream |
+| `0x01` | `DATA` | `0..=65502 B` opaque app bytes | Delivered to application `recv()` stream; on a stream session, one stream frame (Section 5.5) |
 | `0x02` | `GRANT` | Compact UTF-8 JSON `Grant` | Presents or updates a signed capability grant |
 | `0x03` | `REVOCATION` | Compact UTF-8 JSON `RevocationList` | Synchronizes signed device/nonce revocations |
 | `0x04` | `REKEY` | Empty (`0` bytes) | Triggers Noise `CipherState::rekey()` |
@@ -279,9 +279,9 @@ Semantic rejections (rate-limit drops, bad signature, key mismatch, stale sequen
 
 An initiator and responder connected over a non-direct path (such as a relay) may negotiate in-band direct upgrade signaling inside the authenticated Noise session (`UPGRADE_CAP_WEBRTC_V1 = "webrtc/v1"`):
 
-1. **Negotiation (`HostHello.upgrade` / `SessionHello.upgrade`):** The responder advertises its enabled upgrade capabilities (up to `MAX_UPGRADE_CAPS = 4` distinct ASCII strings, each `1..=32` bytes matching `[a-z0-9._/-]`) in `HostHello.upgrade`, omitting the field when empty (`intent = pair` MUST keep `HostHello.upgrade` empty/omitted). The initiator computes `local ∩ HostHello.upgrade` and sends the negotiated subset in `SessionHello.upgrade` (omitted when empty), and the responder MUST fail closed if `SessionHello.upgrade` contains any capability not offered in `HostHello.upgrade`. An explicit `"upgrade": []` JSON array is invalid and rejected by decoders (`upgrade` MUST be omitted when empty).
-2. **Framing and Limits:** `0x0D PATH_UPGRADE` carries a compact UTF-8 JSON `PathUpgradeMsg` (`type: "offer" | "answer" | "reject"`, `upgrade_id` in `1..=2^53-1`, `protocol` matching `[a-z0-9._/-]`, `sdp` `1..=MAX_PATH_UPGRADE_SDP_LEN` (`15360` bytes, no NUL bytes), or `reason` `1..=256` bytes without ASCII control characters) whose serialized JSON size is `1..=MAX_PATH_UPGRADE_LEN` (`16384` bytes).
-3. **Direction, Correlation, and Rate Limits:** `Offer` is initiator -> responder only; `Answer` and `Reject` are responder -> initiator only. An initiator MAY send at most `MAX_PATH_UPGRADE_OFFERS_PER_SESSION = 4` offers per session; peers correlate pending `(upgrade_id, protocol)` pairs (`Answer.protocol` MUST match the pending offer's `protocol`) and fail closed (`InvalidInnerFramePayload` or `ProtocolViolation`) on wrong-direction frames, unnegotiated or mismatched protocols, stale/unsolicited `upgrade_id` replies, or excess offers.
+1. **Negotiation (`HostHello.upgrade` / `SessionHello.upgrade`):** The responder advertises its enabled upgrade capabilities (up to `MAX_UPGRADE_CAPS = 4` distinct ASCII strings, each `1..=32` bytes matching `[a-z0-9._/-]`) in `HostHello.upgrade`, omitting the field when empty (`intent = pair` MUST keep `HostHello.upgrade` empty/omitted). The initiator computes `local ∩ HostHello.upgrade` and sends the result in `SessionHello.upgrade` (omitted when empty); a result that contains `stream/v1` is sent as `stream/v1` alone (Section 5.5.1). The responder MUST fail closed if `SessionHello.upgrade` contains any capability not offered in `HostHello.upgrade`. An explicit `"upgrade": []` JSON array is invalid and rejected by decoders (`upgrade` MUST be omitted when empty). The defined capabilities are `webrtc/v1` (this section) and `stream/v1` (Section 5.5), which is not a path upgrade and never enables `0x0D`.
+2. **Framing and Limits:** `0x0D PATH_UPGRADE` carries a compact UTF-8 JSON `PathUpgradeMsg` (`type: "offer" | "answer" | "reject"`, `upgrade_id` in `1..=2^53-1`, `protocol` `1..=32` bytes matching `[a-z0-9._/-]`, `sdp` `1..=MAX_PATH_UPGRADE_SDP_LEN` (`15360` bytes, no NUL bytes), or `reason` `1..=256` bytes without ASCII control characters) whose serialized JSON size is `1..=MAX_PATH_UPGRADE_LEN` (`16384` bytes).
+3. **Direction, Correlation, and Rate Limits:** `Offer` is initiator -> responder only; `Answer` and `Reject` are responder -> initiator only. An initiator MAY send at most `MAX_PATH_UPGRADE_OFFERS_PER_SESSION = 4` offers per session, each with an `upgrade_id` that no earlier offer of the session used; peers correlate pending `(upgrade_id, protocol)` pairs (`Answer.protocol` MUST match the pending offer's `protocol`) and fail closed (`InvalidInnerFramePayload` or `ProtocolViolation`) on wrong-direction frames, unnegotiated or mismatched protocols, stale/unsolicited `upgrade_id` replies, a repeated offer `upgrade_id`, or excess offers.
 4. **Cutover Security:** For `"webrtc/v1"`, the initiator opens an ordered binary DataChannel named `"tendril/v1"` (`WEBRTC_DATACHANNEL_LABEL`), then runs a fresh `Noise_XXhfs` session handshake against the same pinned peer identity over that DataChannel before cutting over traffic. ICE and DTLS alone never replace Tendril's end-to-end Noise identity and AEAD confidentiality.
 5. **Egress:** Tendril treats every ICE candidate and datagram source as hostile input. A responder and an initiator MUST NOT bind a local address in the Blocked set of `spec/pairing-v1.md` plus site-local `fec0::/10`, local-use NAT64 `64:ff9b:1::/48` and Teredo `2001::/32` (an unspecified address binds every interface and stays allowed), MUST NOT advertise a Blocked local address as a host candidate, MUST drop remote ICE candidates whose transport is not UDP, whose connection address is not an IP literal, or whose address is Blocked, MUST NOT send a datagram to a Blocked destination, and MUST discard a received datagram whose source is Blocked before ICE processing. Loopback, LAN, overlay and public addresses stay allowed, because the upgrade is a direct path. A responder MUST NOT refuse an offer because every candidate was dropped: an ICE-lite responder needs no remote candidate and answers checks from the initiator's source. An initiator that receives an answer with candidates, none of which survive filtering, MUST fail the upgrade instead of waiting for the handshake timeout.
 6. **Compatibility:** Because `HostHello` enforces `deny_unknown_fields`, enabling responder `upgrade` advertisement is opt-in and requires clients that recognize `HostHello.upgrade`. Conversely, upgrade-capable initiators remain backward-compatible with older hosts that omit `HostHello.upgrade`, because `SessionHello.upgrade` carries only the intersection and omits the field when empty.
@@ -335,3 +335,87 @@ After writing the refusal frame, a Wire v1 responder:
 4. Reports the refusal to the embedder as a failed accept (`PeerRevoked` or `PeerPending`) and continues accepting.
 
 The same sequence applies to a Wire v2 responder that refuses at `msg3` time (`spec/wire-v2.md` Section 3.1.4). A Wire v2 refusal at `msg2` does not use it: that responder keeps the decoy path timing (`spec/wire-v2.md` Section 3.1.3.3).
+
+### 5.5 Byte Stream (`stream/v1`)
+
+A session may carry one full-duplex, half-closable byte stream instead of application messages. The stream has a receive window per direction, so a sender never has more data in flight than the receiver agreed to buffer. The rules are the same on Wire v1 and Wire v2.
+
+#### 5.5.1 Negotiation
+
+1. A responder offers `stream/v1` in `HostHello.upgrade` only when its application accepts streams. It MAY offer other capabilities beside it, because it does not know yet what the initiator wants.
+2. An initiator sends `stream/v1` in `SessionHello.upgrade` only when its application asked for a stream and the host offered it. It is then the only `upgrade` entry, and `groups`, `group_v2`, `groups_v2` and `quorum_grant` MUST be absent.
+3. A `SessionHello` that breaks rule 2 is a violation. A `SessionHello` that an earlier check refuses, for example a capability the host never offered or an invalid group field, keeps that outcome: the connection is dropped without a `CLOSE`. The responder then resolves the peer (Section 3.3 step 3). Only a peer that resolves as `active` gets a `0x07 CLOSE` with code `1002`, sent instead of admitting the session. For every other resolution the outcome is the one of that step, unchanged. A session admitted through a group rendezvous is dropped without a frame.
+4. After negotiation every `0x01 DATA` payload, in both directions, is one stream frame. An implementation MUST NOT deliver it as an application message and MUST refuse to send application messages.
+5. `stream/v1` never enables `0x0D PATH_UPGRADE` (Section 5.5.5).
+6. All other inner frames keep their rules. The group frames follow those of a session without group fields: a valid `0x0A` or `0x0B` is surfaced to the caller; an initiator drops `0x0E` and `0x0F` unread, and a responder ends the session on them without a `CLOSE` (`spec/groups-v2.md` Section 7.3 step 2). None of them reaches the stream.
+
+When the host does not offer `stream/v1`, the initiator completes the handshake without it, sends `0x07 CLOSE` with code `1000` and reports that streams are not supported.
+
+#### 5.5.2 Stream Frames
+
+All integers are big-endian. The length counts the whole `DATA` payload.
+
+| Type | Name | Body | Length | Rule |
+|---|---|---|---|---|
+| `0x01` | `OPEN` | `window: u32` | 5 | Exactly once per side, before every other frame except `RESET`. `65536..=16777216` |
+| `0x02` | `BYTES` | data | `2..=65502` | At least one data byte |
+| `0x03` | `ACK` | `seq: u64` | 9 | Position consumed (Section 5.5.3) |
+| `0x04` | `FIN` | none | 1 | Once, after the last `BYTES`. Needs no credit |
+| `0x05` | `RESET` | `code: u16` | 3 | Ends both directions. MAY be the first frame, when a side refuses the stream |
+
+`RESET` codes are `1` cancelled, `2` capability denied, `3` internal and `4` busy. A receiver reads any other code as `3`.
+
+A sender puts at most `32763` data bytes in one `BYTES` frame, which fills the `32768` bucket of `spec/wire-v2.md` Section 5.2 exactly. A receiver accepts every length up to the frame limit.
+
+#### 5.5.3 Positions, Credit and Acknowledgement
+
+In each direction data byte `n` (counted from 1) takes position `n`, and `FIN` takes the position after the last data byte.
+
+- `seq_sent` is the number of data bytes sent, plus 1 once `FIN` was sent.
+- `ACK.seq` is the number of data bytes consumed, plus 1 once `FIN` is consumed. An `ACK` is valid only if `last_ack < seq <= seq_sent`, where `last_ack` starts at 0.
+- Data bytes are consumed when the application read or discarded them. `FIN` is consumed when every byte before it was consumed; the application need not read the end of the stream.
+- A sender MAY send `min(peer window, own cap) - (data_sent - min(last_ack, data_sent))` more data bytes. The own cap is a local limit of at least `65536`.
+- A receiver MUST send an `ACK` when `window / 4` bytes, rounded down, were consumed since its last `ACK`, when its buffer is empty and at least `16384` consumed bytes are unacknowledged, and when `FIN` is consumed. The second case keeps a sender going whose own cap is far below the window.
+
+Example: 5 data bytes and `FIN` give `seq_sent = 6`. The peer may send `ACK 5` and then `ACK 6`. A `FIN` alone is answered by `ACK 1`.
+
+A side MUST NOT send `BYTES`, `ACK` or `FIN` before both `OPEN` frames were exchanged. A side sends `OPEN` when its application attached to the stream. Until then it holds one received `OPEN`, one `RESET`, or an `OPEN` followed by a `RESET`; the `RESET` wins, even when the session closed after it.
+
+#### 5.5.4 End of the Stream
+
+- `FIN` ends one direction. The other direction continues.
+- A side is done when the other side acknowledged its `FIN` and it sent the `ACK` for the `FIN` of the other side. Each side that is done sends `0x07 CLOSE` with code `1000` as its last frame, unless a `CLOSE` from the other side arrived first. A `RESET` received by a side that is done is ignored.
+- A receiver reports the end of the data only after an authenticated `FIN`. A connection that ends without it is an error, never a clean end. Data already received before a `FIN` stays readable when the connection ends after that `FIN`.
+- A side that cancels sends `RESET`, which overtakes unsent data, and then `0x07 CLOSE` with code `1000` as its last frame. It waits at most `1` second for the `0x07 CLOSE` of the other side, then drops the transport.
+- A side that receives `RESET` drops the data its application has not read, also when `FIN` arrived before the `RESET`. It sends no `RESET` and no other stream frame, only `0x07 CLOSE` with code `1000` as its last frame.
+- After a `RESET`, sent or received, a side ignores every further stream frame, whatever it holds and whether or not the application attached. It MUST NOT treat one as a violation and MUST NOT keep any of it.
+- When a received `CLOSE` or the end of the connection ends the stream, no `CLOSE` is sent.
+
+#### 5.5.5 Violations
+
+The receiver sends `0x07 CLOSE` with code `1002` as its last frame and drops the stream on: an empty payload; an unknown frame type; a wrong length; an `OPEN` window out of range; a second `OPEN` or `FIN`; `BYTES` after `FIN`; more data than its last sent `ACK` plus its window allows; an invalid `ACK`; `BYTES`, `ACK` or `FIN` before both `OPEN` frames were exchanged; any stream frame except `RESET` after the stream is done; a `0x0D PATH_UPGRADE` frame that passes the checks of Section 5.3 item 2. Consumed data that is not acknowledged yet gives no credit.
+
+A `0x0D` frame that fails the checks of Section 5.3 item 2 is an invalid inner frame, as on every session: the receiver ends the session without a `CLOSE`.
+
+#### 5.5.6 Revocation
+
+A side checks the roster for its peer on every received stream frame and before it seals one. When the peer is no longer `active`, it seals no further stream frame, drops buffered input and sends exactly one `0x07 CLOSE` with empty text:
+
+| Closing side | Code |
+|---|---|
+| Responder on a refusal-enabled listener (Section 5.4.3), and the peer resolves as revoked with a live notice (Section 3.3 step 3) | `4001` |
+| Responder, otherwise (for example a silent revocation or a group listener) | `1000` |
+| Initiator, whatever makes the entry of its host inactive (revoked, pending, removed, or without a complete pin) | `1008` |
+
+The refusal limiter (Section 5.4.2) does not apply: the peer was admitted, and this close is sent at most once per session.
+
+#### 5.5.7 Received Close Codes
+
+A close that arrives before the stream is done ends it. The first cause stays.
+
+| Received | Meaning for the stream |
+|---|---|
+| `1002` | Protocol violation; do not retry |
+| `1008` | Not permitted; do not retry |
+| `4001`, `4004`, `4400..=4499`, on the initiator | Refusal (Section 5.4.1); do not retry |
+| The same codes on the responder, any other code, or a connection that ends without a close | The stream was cut; a retry may succeed |
