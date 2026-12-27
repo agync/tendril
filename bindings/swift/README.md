@@ -41,9 +41,20 @@ QR code or typed code. In short:
 `pairAccept` waits past a bad attempt, so make one long call: with several at once, any of them may
 take the result. After its error `storage` the pairing may exist: read `peers()`.
 
-Encode the grant and the check the same way, for example with
-`addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)`. Decode the checked text itself,
-exactly once, after the check, with `removingPercentEncoding`, and never parse it as a URL.
+Encode the grant and the check the same way in every language: JavaScript's `encodeURIComponent`
+on each path segment, joined with `/`.
+
+```swift
+let unreserved = CharacterSet(
+  charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~'()")
+let encoded = path.unicodeScalars
+  .split(separator: "/", omittingEmptySubsequences: false)
+  .map { String($0).addingPercentEncoding(withAllowedCharacters: unreserved)! }
+  .joined(separator: "/")
+```
+
+A name with `*` has no accepted form. Decode the checked text itself, exactly once, after the
+check, with `removingPercentEncoding`, and never parse it as a URL.
 
 `configureRoutes(sessionWriteTimeoutMs:)` limits one write on later sessions, 1000 to 120000 ms
 (default 30000).

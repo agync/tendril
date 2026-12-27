@@ -1054,29 +1054,58 @@ public final class TendrilJniConformanceTest {
     return java.net.URLDecoder.decode(encoded.replace("+", "%2B"), "UTF-8");
   }
 
+  /** The documented encoder: JavaScript's encodeURIComponent on each segment. */
+  private static String encodeCheckedPath(String path) throws Exception {
+    java.util.StringJoiner out = new java.util.StringJoiner("/");
+    for (String segment : path.split("/", -1)) {
+      out.add(
+          java.net.URLEncoder.encode(segment, "UTF-8")
+              .replace("+", "%20")
+              .replace("%21", "!")
+              .replace("%27", "'")
+              .replace("%28", "(")
+              .replace("%29", ")")
+              .replace("%7E", "~"));
+    }
+    return out.toString();
+  }
+
+  /** Names every binding encodes to the same text. */
+  private static final String[][] SHARED_PATHS = {
+    {"/docs/a&b (1)+\u00e9?#%'!~", "/docs/a%26b%20(1)%2B%C3%A9%3F%23%25'!~"},
+    {"/docs/e\u0301", "/docs/e%CC%81"}
+  };
+
   private static void verifyPathChecks(long host, long client, String peerId, String addr)
       throws Exception {
-    // The encoder and decoder the Kotlin docs name. URLEncoder writes a space as "+", a plain
-    // plus sign here.
+    // The encoder and decoder the Kotlin docs name. Plain URLEncoder output writes a space as
+    // "+", a plain plus sign here.
     String path = "/docs/Summer 2026 ~ \u00e9t\u00e9 (1)+?#%.txt";
+    List<String> caps = new ArrayList<>(List.of("fs.read:/photos/*"));
+    for (String[] shared : SHARED_PATHS) {
+      String text = encodeCheckedPath(shared[0]);
+      check(shared[1].equals(text), "shared encoding: " + text);
+      check(shared[0].equals(decodeCheckedPath(text)), "shared decoding: " + text);
+      caps.add("fs.read:" + text);
+    }
     for (String name :
         List.of(path, "/docs/a+b c", "/docs/what?", "/docs/#1", "/docs/100%", "/docs/\u00e9t\u00e9")) {
-      String text = new java.net.URI(null, null, name, null).toASCIIString();
+      String text = encodeCheckedPath(name);
       check(name.equals(decodeCheckedPath(text)), "decoded once: " + text);
     }
     // The decoder must not read checked text as a URL, which would end this one at "..".
     for (String text : List.of("/photos/..?x", "/photos/..#x")) {
       check(text.equals(decodeCheckedPath(text)), "decoded as text: " + decodeCheckedPath(text));
     }
-    String encoded = new java.net.URI(null, null, path, null).toASCIIString();
+    String encoded = encodeCheckedPath(path);
+    caps.add("fs.read:" + encoded);
     String formEncoded =
         "/docs/"
             + java.net.URLEncoder.encode(path.substring("/docs/".length()), StandardCharsets.UTF_8);
     check(formEncoded.startsWith("/docs/Summer+2026"), "URLEncoder form: " + formEncoded);
 
     String grant =
-        TendrilNative.endpointMintGrant(
-            host, peerId, Json.stringify(List.of("fs.read:/photos/*", "fs.read:" + encoded)), 3600);
+        TendrilNative.endpointMintGrant(host, peerId, Json.stringify(caps), 3600);
     long[] s =
         connectAndAccept(
             host,
@@ -1089,6 +1118,11 @@ public final class TendrilJniConformanceTest {
       long hostSess = s[1];
       check(TendrilNative.sessionAuthorizePath(hostSess, "fs.read", "/photos/a.jpg"), "allowed");
       check(TendrilNative.sessionAuthorizePath(hostSess, "fs.read", encoded), "encoded " + encoded);
+      for (String[] shared : SHARED_PATHS) {
+        check(
+            TendrilNative.sessionAuthorizePath(hostSess, "fs.read", shared[1]),
+            "shared " + shared[1]);
+      }
       for (String[] denied :
           new String[][] {
             {"fs.read", path},

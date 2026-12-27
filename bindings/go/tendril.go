@@ -1658,10 +1658,21 @@ func (s *Session) Authorize(requestedCap string) (bool, error) {
 // absolute path against the grant of the session. A "." or ".." segment, "//", "*", a
 // backslash, a space or a non-ASCII character is refused: percent-encode such names with
 // uppercase hex and leave A-Z a-z 0-9 - . _ ~ and "/" as they are (spec/grants-v1.md:
-// https://github.com/agync/tendril/blob/main/spec/grants-v1.md). The text is never decoded, so
-// make the grant and the check with the same encoder, such as
-// (&url.URL{Path: p}).EscapedPath(). Decode the checked text itself, exactly once, after the
-// check, with url.PathUnescape, and never parse it as a URL.
+// https://github.com/agync/tendril/blob/main/spec/grants-v1.md).
+//
+// The text is never decoded, so the grant and the check need one encoder, also across
+// languages: JavaScript's encodeURIComponent on each path segment, joined with "/". In Go:
+//
+//	fix := strings.NewReplacer("+", "%20", "%21", "!", "%27", "'", "%28", "(", "%29", ")")
+//	segments := strings.Split(path, "/")
+//	for i, s := range segments {
+//		segments[i] = fix.Replace(url.QueryEscape(s))
+//	}
+//	encoded := strings.Join(segments, "/")
+//
+// A name with "*" has no accepted form. Nothing normalizes Unicode, so an NFC and an NFD name
+// differ. Decode the checked text itself, exactly once, after the check, with url.PathUnescape,
+// and never parse it as a URL.
 func (s *Session) AuthorizePath(action, path string) (bool, error) {
 	var allowedBool bool
 	err := s.withHandle(func(h *C.TendrilSession) error {

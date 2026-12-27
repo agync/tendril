@@ -126,8 +126,32 @@ func TestPeersAfterPairingRevokeAndReopen(t *testing.T) {
 	}
 }
 
+// encodePath is the documented encoder: JavaScript's encodeURIComponent on each segment.
+func encodePath(path string) string {
+	fix := strings.NewReplacer("+", "%20", "%21", "!", "%27", "'", "%28", "(", "%29", ")")
+	segments := strings.Split(path, "/")
+	for i, s := range segments {
+		segments[i] = fix.Replace(url.QueryEscape(s))
+	}
+	return strings.Join(segments, "/")
+}
+
+// sharedPaths are encoded to the same text by every binding.
+var sharedPaths = []struct{ name, encoded string }{
+	{"/docs/a&b (1)+\u00e9?#%'!~", "/docs/a%26b%20(1)%2B%C3%A9%3F%23%25'!~"},
+	{"/docs/e\u0301", "/docs/e%CC%81"},
+}
+
 func TestSessionPathAndAuthorizePath(t *testing.T) {
-	encode := func(path string) string { return (&url.URL{Path: path}).EscapedPath() }
+	encode := encodePath
+	for _, p := range sharedPaths {
+		if got := encode(p.name); got != p.encoded {
+			t.Errorf("encode(%q) = %q, want %q", p.name, got, p.encoded)
+		}
+		if got, err := url.PathUnescape(p.encoded); err != nil || got != p.name {
+			t.Errorf("PathUnescape(%q) = %q, %v, want %q", p.encoded, got, err, p.name)
+		}
+	}
 	const name = "/docs/Summer 2026 ~ été (1)+?#%.txt"
 	for _, p := range []string{name, "/docs/a+b c", "/docs/what?", "/docs/#1", "/docs/100%", "/docs/été"} {
 		if got, err := url.PathUnescape(encode(p)); err != nil || got != p {
@@ -144,7 +168,11 @@ func TestSessionPathAndAuthorizePath(t *testing.T) {
 	if err := client.ConfirmPeer(init.HostID, init.SAS); err != nil {
 		t.Fatalf("client ConfirmPeer: %v", err)
 	}
-	grant, err := host.MintGrant(acc.DeviceID, []string{"fs.read:/photos/*", "fs.read:" + encode(name)}, 3600)
+	caps := []string{"fs.read:/photos/*", "fs.read:" + encode(name)}
+	for _, p := range sharedPaths {
+		caps = append(caps, "fs.read:"+p.encoded)
+	}
+	grant, err := host.MintGrant(acc.DeviceID, caps, 3600)
 	if err != nil {
 		t.Fatalf("MintGrant: %v", err)
 	}
@@ -180,6 +208,11 @@ func TestSessionPathAndAuthorizePath(t *testing.T) {
 		}
 		if got != c.want {
 			t.Errorf("AuthorizePath(%q, %q) = %v, want %v", c.action, c.path, got, c.want)
+		}
+	}
+	for _, p := range sharedPaths {
+		if ok, err := hs.AuthorizePath("fs.read", encode(p.name)); err != nil || !ok {
+			t.Errorf("AuthorizePath(%q) = %v, %v", encode(p.name), ok, err)
 		}
 	}
 	if _, err := hs.AuthorizePath("fs.read", "/photos/a\x00b"); err == nil {

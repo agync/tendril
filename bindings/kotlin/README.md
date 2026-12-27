@@ -56,10 +56,19 @@ SDK calls are in one file that a desktop JVM also runs, shown in the
 `pairAccept` waits past a bad attempt, so make one long call: with several at once, any of them may
 take the result. After its error `storage` the pairing may exist: read `peers()`.
 
-Encode the grant and the check the same way, with `URI(null, null, path, null).toASCIIString()`,
-not `URLEncoder`, which writes a space as `+`. Decode the checked text itself, exactly once, after
-the check, with `URLDecoder.decode(encoded.replace("+", "%2B"), "UTF-8")`, and never parse it as a
-URL.
+Encode the grant and the check the same way in every language: JavaScript's `encodeURIComponent`
+on each path segment, joined with `/`.
+
+```kotlin
+val encoded = path.split("/").joinToString("/") { segment ->
+  URLEncoder.encode(segment, "UTF-8")
+    .replace("+", "%20").replace("%21", "!").replace("%27", "'")
+    .replace("%28", "(").replace("%29", ")").replace("%7E", "~")
+}
+```
+
+A name with `*` has no accepted form. Decode the checked text itself, exactly once, after the
+check, with `URLDecoder.decode(encoded.replace("+", "%2B"), "UTF-8")`, and never parse it as a URL.
 
 `configureRoutes(sessionWriteTimeoutMs = ...)` limits one write on later sessions, 1000 to 120000 ms
 (default 30000).

@@ -42,6 +42,24 @@ class TendrilClientUnitTest {
     )
   }
 
+  /** The encoder of the `authorizePath` documentation. */
+  private fun encodeCheckedPath(path: String): String =
+    path.split("/").joinToString("/") { segment ->
+      java.net.URLEncoder.encode(segment, "UTF-8")
+        .replace("+", "%20").replace("%21", "!").replace("%27", "'")
+        .replace("%28", "(").replace("%29", ")").replace("%7E", "~")
+    }
+
+  @Test
+  fun documentedPathEncoderWritesTheSharedForm() {
+    assertEquals(
+      "/docs/a%26b%20(1)%2B%C3%A9%3F%23%25'!~",
+      encodeCheckedPath("/docs/a&b (1)+\u00e9?#%'!~"),
+    )
+    assertEquals("/docs/e%CC%81", encodeCheckedPath("/docs/e\u0301"))
+    assertEquals("/docs/a/", encodeCheckedPath("/docs/a/"))
+  }
+
   @Test
   fun keystoreCipherRejectsShortPayload() {
     val cipher = KeystoreStateCipher("tendril.unit.test.v1")

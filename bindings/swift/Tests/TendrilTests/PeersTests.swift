@@ -153,6 +153,22 @@ struct PeersTests {
     try ep.configureRoutes(routePolicy: "committed_only")
   }
 
+  /// The documented encoder: JavaScript's `encodeURIComponent` on each segment.
+  private func encodePath(_ path: String) -> String {
+    let unreserved = CharacterSet(
+      charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~'()")
+    return path.unicodeScalars
+      .split(separator: "/", omittingEmptySubsequences: false)
+      .map { String($0).addingPercentEncoding(withAllowedCharacters: unreserved)! }
+      .joined(separator: "/")
+  }
+
+  /// Names every binding encodes to the same text.
+  private let sharedPaths = [
+    ("/docs/a&b (1)+\u{e9}?#%'!~", "/docs/a%26b%20(1)%2B%C3%A9%3F%23%25'!~"),
+    ("/docs/e\u{301}", "/docs/e%CC%81"),
+  ]
+
   @Test
   func sessionReportsItsPathAndChecksScopedPaths() throws {
     let host = try TendrilEndpoint(hostId: "swift-path-host")
@@ -166,14 +182,18 @@ struct PeersTests {
     try client.confirmPeer(peerId: paired.hostId, sas: paired.sas)
 
     let name = "/docs/Summer 2026 ~ \u{e9}t\u{e9} (1)+?#%.txt"
-    let encoded = try #require(name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed))
+    let encoded = encodePath(name)
     #expect(encoded.removingPercentEncoding == name)
+    for (input, text) in sharedPaths {
+      #expect(encodePath(input) == text)
+      #expect(text.removingPercentEncoding == input)
+    }
     for other in ["/docs/a+b c", "/docs/what?", "/docs/#1", "/docs/100%", "/docs/\u{e9}t\u{e9}"] {
-      let text = try #require(other.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed))
-      #expect(text.removingPercentEncoding == other)
+      #expect(encodePath(other).removingPercentEncoding == other)
     }
     let caps = try JSONSerialization.data(
-      withJSONObject: ["fs.read:/photos/*", "fs.read:\(encoded)"])
+      withJSONObject: ["fs.read:/photos/*", "fs.read:\(encoded)"]
+        + sharedPaths.map { "fs.read:\($0.1)" })
     let grant = try host.mintGrant(
       peerId: paired.peerId, capsJson: String(decoding: caps, as: UTF8.self))
 
@@ -194,6 +214,9 @@ struct PeersTests {
     #expect(try session.path() == "direct")
     #expect(try session.authorizePath("fs.read", path: "/photos/a.jpg"))
     #expect(try session.authorizePath("fs.read", path: encoded))
+    for (_, text) in sharedPaths {
+      #expect(try session.authorizePath("fs.read", path: text))
+    }
     for (action, path) in [
       ("fs.read", name),
       ("fs.write", "/photos/a.jpg"),

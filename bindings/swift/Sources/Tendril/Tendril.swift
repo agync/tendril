@@ -2738,10 +2738,22 @@ public final class TendrilSession: @unchecked Sendable {
   /// `A-Z a-z 0-9 - . _ ~` and `/` as they are
   /// ([spec/grants-v1.md](https://github.com/agync/tendril/blob/main/spec/grants-v1.md)).
   ///
-  /// The text is never decoded, so make the grant and the check with the same encoder, such as
-  /// `path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)`. Decode the checked text
-  /// itself, exactly once, after the check, with `removingPercentEncoding`, and never parse it as
-  /// a URL.
+  /// The text is never decoded, so the grant and the check need one encoder, also across
+  /// languages: JavaScript's `encodeURIComponent` on each path segment, joined with `/`. In Swift
+  /// (not `.urlPathAllowed`, which leaves other characters raw):
+  ///
+  /// ```swift
+  /// let unreserved = CharacterSet(
+  ///   charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~'()")
+  /// let encoded = path.unicodeScalars
+  ///   .split(separator: "/", omittingEmptySubsequences: false)
+  ///   .map { String($0).addingPercentEncoding(withAllowedCharacters: unreserved)! }
+  ///   .joined(separator: "/")
+  /// ```
+  ///
+  /// A name with `*` has no accepted form. Nothing normalizes Unicode, so an NFC and an NFD name
+  /// differ. Decode the checked text itself, exactly once, after the check, with
+  /// `removingPercentEncoding`, and never parse it as a URL.
   public func authorizePath(_ action: String, path: String) throws -> Bool {
     try withHandle { h in
       var allowed: UInt8 = 0

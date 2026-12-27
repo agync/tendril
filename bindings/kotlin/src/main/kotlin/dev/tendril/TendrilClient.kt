@@ -1244,10 +1244,19 @@ class TendrilSession internal constructor(handle: Long) : Closeable {
    * `A-Z a-z 0-9 - . _ ~` and `/` as they are
    * ([spec/grants-v1.md](https://github.com/agync/tendril/blob/main/spec/grants-v1.md)).
    *
-   * The text is never decoded, so make the grant and the check with the same encoder:
-   * `java.net.URI(null, null, path, null).toASCIIString()`, which writes non-ASCII names in
-   * Unicode NFC. Do not use `java.net.URLEncoder`: it writes a space as `+`, a literal plus sign
-   * here, and encodes `~` and `/`. Decode the checked text itself, exactly once, after the check,
+   * The text is never decoded, so the grant and the check need one encoder, also across
+   * languages: JavaScript's `encodeURIComponent` on each path segment, joined with `/`. In Kotlin:
+   *
+   * ```
+   * path.split("/").joinToString("/") { segment ->
+   *   java.net.URLEncoder.encode(segment, "UTF-8")
+   *     .replace("+", "%20").replace("%21", "!").replace("%27", "'")
+   *     .replace("%28", "(").replace("%29", ")").replace("%7E", "~")
+   * }
+   * ```
+   *
+   * A name with `*` has no accepted form. Nothing normalizes Unicode, so an NFC and an NFD name
+   * differ. Decode the checked text itself, exactly once, after the check,
    * with `java.net.URLDecoder.decode(encoded.replace("+", "%2B"), "UTF-8")`, and never parse it as
    * a URL: a URL parser cuts at `?` and `#` and can turn a checked name into `..`.
    */

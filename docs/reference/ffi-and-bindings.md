@@ -69,7 +69,7 @@ The list is a JSON array, oldest first, of `{"host_id", "device_id", "name", "st
 
 `spec/grants-v1.md` and the comment on `tendril_session_authorize_path` in `tendril.h` give the whole rule for `%` escapes. Make the grant and the check with the same encoder: a character such as `(` may be written raw or as `%28`, and the two do not match. Grants issued before 0.6 may need to be minted again ([upgrading](upgrading-0.6.md#percent-escapes-in-path-capabilities)).
 
-**Decoding.** The library compares the encoded text and never decodes it. An app that opens a file decodes the path exactly once, after the check, and uses the decoded name only as the sequence of path components that was checked. Decode the checked text itself and never parse it as a URL, which cuts at `?` and `#`: use `url.PathUnescape` (Go), `urllib.parse.unquote` (Python), `decodeURIComponent` (Node and web), `URLDecoder.decode(p.replace("+", "%2B"), "UTF-8")` (Kotlin and Java) or `removingPercentEncoding` (Swift). Do not Unicode-normalize or case-fold the decoded names before opening them. Check paths with `tendril_session_authorize_path`: `tendril_session_authorize` compares capability text and does no path check.
+**Decoding.** The library compares the encoded text and never decodes it. An app that opens a file decodes the path exactly once, after the check, and uses the decoded name only as the sequence of path components that was checked. Decode the checked text itself and never parse it as a URL, which cuts at `?` and `#`: use `url.PathUnescape` (Go), `urllib.parse.unquote(p, errors="strict")` (Python), `decodeURIComponent` (Node and web), `URLDecoder.decode(p.replace("+", "%2B"), "UTF-8")` (Kotlin and Java) or `removingPercentEncoding` (Swift). Do not Unicode-normalize or case-fold the decoded names before opening them. Check paths with `tendril_session_authorize_path`: `tendril_session_authorize` compares capability text and does no path check.
 
 #### Per-language peer and path surface
 
@@ -86,7 +86,15 @@ The session write limit is the transport configuration key `session_write_timeou
 
 Node `authorize(requestedCap: string)` returns a plain `boolean`. In every binding `authorize` compares capability text only: use the path check for paths.
 
-Path encoders differ in what they leave raw: `(` may come out as `(` or `%28`. Make the grant and the check with the same one, also when they run in different languages. In Go use `(&url.URL{Path: p}).EscapedPath()`. In Kotlin and Java use `java.net.URI(null, null, p, null).toASCIIString()`, which writes non-ASCII names in Unicode NFC, and not `URLEncoder`, which writes a space as `+`. In Swift use `p.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)`.
+**One path encoder for every language.** The check compares text, so encode the grant and the check the same way, also when they run in different languages: JavaScript's `encodeURIComponent` on each path segment, the segments joined with `/`. It leaves `A-Z a-z 0-9 - _ . ! ~ ' ( )` raw and writes every other byte of the UTF-8 name as `%XX` in uppercase. A name with `*` has no accepted form in a path, raw or escaped. Nothing normalizes Unicode, so an NFC and an NFD name differ. For example, `a&b (1)+é` becomes `a%26b%20(1)%2B%C3%A9`.
+
+| Language | Encode one segment `s` |
+|---|---|
+| JavaScript (Node, web) | `encodeURIComponent(s)` |
+| Python | `urllib.parse.quote(s, safe="!'()")` |
+| Go | `url.QueryEscape(s)`, then `+` to `%20`, `%21` to `!`, `%27` to `'`, `%28` to `(`, `%29` to `)` |
+| Kotlin and Java | `URLEncoder.encode(s, "UTF-8")`, then the Go replacements and `%7E` to `~` |
+| Swift | `addingPercentEncoding` with exactly the raw characters above as the allowed set, not `.urlPathAllowed` |
 
 ### Pairing calls and failure codes
 
