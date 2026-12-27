@@ -1,0 +1,329 @@
+package tendril_test
+
+import (
+	"errors"
+	"io"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	tendril "github.com/agync/tendril/bindings/go"
+)
+
+// wrongCode is well formed, so it reaches the host and is refused there.
+const wrongCode = "TND-0000-0000"
+
+func newPeer(t *testing.T, stateDir, hostID string) *tendril.Endpoint {
+	t.Helper()
+	ep, err := tendril.NewEndpoint(stateDir, hostID)
+	if err != nil {
+		t.Fatalf("NewEndpoint %s: %v", hostID, err)
+	}
+	t.Cleanup(func() { _ = ep.Close() })
+	return ep
+}
+
+type acceptOutcome struct {
+	res tendril.PairAcceptResult
+	err error
+}
+
+// startAccept serves host and runs one long accept call.
+func startAccept(t *testing.T, host *tendril.Endpoint) (string, <-chan acceptOutcome) {
+	t.Helper()
+	addr, err := host.ServeDirect("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ServeDirect: %v", err)
+	}
+	ch := make(chan acceptOutcome, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		res, err := host.PairAccept(30_000)
+		ch <- acceptOutcome{res, err}
+	}()
+	t.Cleanup(func() {
+		_ = host.Close()
+		<-done
+	})
+	return addr, ch
+}
+
+// pairByCode leaves client and host pending on each other.
+func pairByCode(t *testing.T, host, client *tendril.Endpoint) (string, tendril.PairAcceptResult, tendril.PairInitiateResult) {
+	t.Helper()
+	code, err := host.IssueCode("lan")
+	if err != nil {
+		t.Fatalf("IssueCode: %v", err)
+	}
+	addr, ch := startAccept(t, host)
+	init, err := client.PairInitiate(addr, "", code, "go-phone", "go")
+	if err != nil {
+		t.Fatalf("PairInitiate: %v", err)
+	}
+	acc := <-ch
+	if acc.err != nil {
+		t.Fatalf("PairAccept: %v", acc.err)
+	}
+	return addr, acc.res, init
+}
+
+func onlyPeer(t *testing.T, ep *tendril.Endpoint) tendril.Peer {
+	t.Helper()
+	peers, err := ep.Peers()
+	if err != nil {
+		t.Fatalf("Peers: %v", err)
+	}
+	if len(peers) != 1 {
+		t.Fatalf("want one peer, got %+v", peers)
+	}
+	return peers[0]
+}
+
+func pairingCode(err error) string {
+	var pairing *tendril.PairingError
+	if errors.As(err, &pairing) {
+		return pairing.Code
+	}
+	return ""
+}
+
+func TestPeersAfterPairingRevokeAndReopen(t *testing.T) {
+	dir := t.TempDir()
+	host := newPeer(t, dir, "go-peers-host")
+	client := newPeer(t, "", "go-peers-client")
+	if peers, err := host.Peers(); err != nil || len(peers) != 0 {
+		t.Fatalf("a new roster has no peers: %+v, %v", peers, err)
+	}
+	_, acc, _ := pairByCode(t, host, client)
+
+	got := onlyPeer(t, host)
+	if got.PeerID != acc.DeviceID || got.DeviceID != acc.DeviceID || got.State != "pending" ||
+		got.Name != "go-phone" || got.Kind != "go" || got.MinWireVersion != 1 ||
+		got.Fingerprint == "" || got.HasRoutes {
+		t.Fatalf("unexpected pending peer: %+v", got)
+	}
+	if err := host.ConfirmPeer(acc.DeviceID, acc.SAS); err != nil {
+		t.Fatalf("ConfirmPeer: %v", err)
+	}
+	if got = onlyPeer(t, host); got.State != "active" {
+		t.Fatalf("unexpected confirmed peer: %+v", got)
+	}
+	if err := host.RevokePeer(acc.DeviceID); err != nil {
+		t.Fatalf("RevokePeer: %v", err)
+	}
+	if got = onlyPeer(t, host); got.State != "revoked" {
+		t.Fatalf("unexpected revoked peer: %+v", got)
+	}
+
+	if err := host.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	reopened := newPeer(t, dir, "go-peers-host")
+	if again := onlyPeer(t, reopened); again != got {
+		t.Fatalf("reopened peer %+v, want %+v", again, got)
+	}
+}
+
+func TestSessionPathAndAuthorizePath(t *testing.T) {
+	encode := func(path string) string { return (&url.URL{Path: path}).EscapedPath() }
+	const name = "/docs/Summer 2026 ~ été (1)+.txt"
+
+	host := newPeer(t, "", "go-path-host")
+	client := newPeer(t, "", "go-path-client")
+	addr, acc, init := pairByCode(t, host, client)
+	if err := host.ConfirmPeer(acc.DeviceID, acc.SAS); err != nil {
+		t.Fatalf("ConfirmPeer: %v", err)
+	}
+	if err := client.ConfirmPeer(init.HostID, init.SAS); err != nil {
+		t.Fatalf("client ConfirmPeer: %v", err)
+	}
+	grant, err := host.MintGrant(acc.DeviceID, []string{"fs.read:/photos/*", "fs.read:" + encode(name)}, 3600)
+	if err != nil {
+		t.Fatalf("MintGrant: %v", err)
+	}
+	cs, hs, err := connectPair(t, host, false, func() (*tendril.Session, error) {
+		return client.Connect(addr, "", init.HostID, grant)
+	})
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+
+	for _, s := range []*tendril.Session{cs, hs} {
+		if path, err := s.Path(); err != nil || path != "direct" {
+			t.Fatalf("Path() = %q, %v", path, err)
+		}
+	}
+	for _, c := range []struct {
+		action, path string
+		want         bool
+	}{
+		{"fs.read", "/photos/a.jpg", true},
+		{"fs.read", encode(name), true},
+		{"fs.read", name, false},
+		{"fs.write", "/photos/a.jpg", false},
+		{"fs.read", "/music/a.mp3", false},
+		{"fs.read", "/photos/../etc/passwd", false},
+		{"fs.read", "/photos/%2e%2e/x", false},
+		{"fs.read", "/photos/%c3%a9", false},
+		{"fs.read", "/photos/%", false},
+	} {
+		got, err := hs.AuthorizePath(c.action, c.path)
+		if err != nil {
+			t.Fatalf("AuthorizePath(%q, %q): %v", c.action, c.path, err)
+		}
+		if got != c.want {
+			t.Errorf("AuthorizePath(%q, %q) = %v, want %v", c.action, c.path, got, c.want)
+		}
+	}
+	if _, err := hs.AuthorizePath("fs.read", "/photos/a\x00b"); err == nil {
+		t.Error("a path with a NUL byte must be an error")
+	}
+
+	_ = hs.Close()
+	if _, err := hs.Path(); err == nil {
+		t.Error("Path on a closed session succeeded")
+	}
+	if _, err := hs.AuthorizePath("fs.read", "/photos/a.jpg"); err == nil {
+		t.Error("AuthorizePath on a closed session succeeded")
+	}
+}
+
+func TestPairingFailuresCarryStableCodes(t *testing.T) {
+	host := newPeer(t, "", "go-codes-host")
+	client := newPeer(t, "", "go-codes-client")
+
+	// A malformed code is refused before any dial: nothing listens on this address.
+	for _, v2 := range []bool{false, true} {
+		var err error
+		if v2 {
+			_, err = client.PairV2Initiate("127.0.0.1:9", "", "nonsense", "go", "go", "")
+		} else {
+			_, err = client.PairInitiate("127.0.0.1:9", "", "nonsense", "go", "go")
+		}
+		if got := pairingCode(err); got != "pairing_code_invalid" {
+			t.Errorf("malformed code (v2=%v): %q, %v", v2, got, err)
+		}
+	}
+
+	_, acc, _ := pairByCode(t, host, client)
+	for _, c := range []struct{ peer, sas, code string }{
+		{acc.DeviceID, "0000 0000 0000 0000", "pairing_sas_mismatch"},
+		{acc.DeviceID, "", "pairing_sas_required"},
+		{"dev_0000000000000000", "", "peer_not_found"},
+	} {
+		err := host.ConfirmPeer(c.peer, c.sas)
+		if got := pairingCode(err); got != c.code {
+			t.Errorf("ConfirmPeer(%q, %q): code %q, want %q (%v)", c.peer, c.sas, got, c.code, err)
+		}
+	}
+}
+
+func TestOnePairAcceptOutlivesAWrongCode(t *testing.T) {
+	host := newPeer(t, "", "go-wrong-host")
+	client := newPeer(t, "", "go-wrong-client")
+	code, err := host.IssueCode("lan")
+	if err != nil {
+		t.Fatalf("IssueCode: %v", err)
+	}
+	addr, ch := startAccept(t, host)
+
+	_, err = client.PairInitiate(addr, "", wrongCode, "go", "go")
+	if got := pairingCode(err); got != "pairing_auth_failed" {
+		t.Fatalf("wrong code: %q, %v", got, err)
+	}
+	if !strings.Contains(err.Error(), "unauthorized") {
+		t.Errorf("the message is lost: %v", err)
+	}
+	select {
+	case acc := <-ch:
+		t.Fatalf("a wrong code ended the accept call: %+v", acc)
+	default:
+	}
+	init, err := client.PairInitiate(addr, "", code, "go", "go")
+	if err != nil {
+		t.Fatalf("PairInitiate: %v", err)
+	}
+	if acc := <-ch; acc.err != nil || acc.res.SAS != init.SAS {
+		t.Fatalf("accept: %+v", acc)
+	}
+}
+
+// within fails the test when fn has not returned in time.
+func within(t *testing.T, what string, fn func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatalf("%s did not return", what)
+	}
+}
+
+func TestCloseEndsWaitingCalls(t *testing.T) {
+	host := newPeer(t, "", "go-close-host")
+	client := newPeer(t, "", "go-close-client")
+	addr, acc, init := pairByCode(t, host, client)
+	if err := host.ConfirmPeer(acc.DeviceID, acc.SAS); err != nil {
+		t.Fatalf("ConfirmPeer: %v", err)
+	}
+	if err := client.ConfirmPeer(init.HostID, init.SAS); err != nil {
+		t.Fatalf("client ConfirmPeer: %v", err)
+	}
+	cs, _, err := connectPair(t, host, false, func() (*tendril.Session, error) {
+		return client.Connect(addr, "", init.HostID, "")
+	})
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+
+	polled := make(chan error, 1)
+	go func() {
+		for {
+			if _, err := cs.PollEvent(60_000); err != nil {
+				polled <- err
+				return
+			}
+		}
+	}()
+	time.Sleep(200 * time.Millisecond)
+	within(t, "Session.Close", func() { _ = cs.Close() })
+	within(t, "PollEvent", func() {
+		if err := <-polled; !errors.Is(err, io.EOF) && !strings.Contains(err.Error(), "freed") {
+			t.Errorf("PollEvent after Close: %v", err)
+		}
+	})
+
+	for _, waiting := range []struct {
+		name string
+		wait func(*tendril.Endpoint) error
+	}{
+		{"PairAccept", func(ep *tendril.Endpoint) error {
+			_, err := ep.PairAccept(60_000)
+			return err
+		}},
+		{"AcceptSession", func(ep *tendril.Endpoint) error {
+			_, err := ep.AcceptSession(60_000)
+			return err
+		}},
+	} {
+		ep := newPeer(t, "", "go-close-wait")
+		if _, err := ep.ServeDirect("127.0.0.1:0"); err != nil {
+			t.Fatalf("ServeDirect: %v", err)
+		}
+		ended := make(chan error, 1)
+		go func() { ended <- waiting.wait(ep) }()
+		time.Sleep(200 * time.Millisecond)
+		within(t, "Endpoint.Close", func() { _ = ep.Close() })
+		within(t, waiting.name, func() {
+			if err := <-ended; err == nil {
+				t.Errorf("%s succeeded on a closed endpoint", waiting.name)
+			}
+		})
+	}
+}

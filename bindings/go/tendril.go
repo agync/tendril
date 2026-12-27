@@ -93,6 +93,36 @@ func refusalFromCode(code, msg string) *RefusedError {
 	return nil
 }
 
+// PairingError reports a pairing, enrollment or confirmation that failed with a stable code,
+// such as "pairing_auth_failed" (a wrong, expired, used or burned code, not told apart),
+// "pairing_code_invalid" (a malformed code, refused before any dial), "pairing_code_burned",
+// "pairing_sas_mismatch", "pairing_sas_required", "peer_not_found" or "storage". Match it with
+// errors.As. A refusal is a *RefusedError, and a failure without a code is a plain error.
+type PairingError struct {
+	Code string
+	// Message is the redacted last-error text of the failing call.
+	Message string
+}
+
+func (e *PairingError) Error() string {
+	return fmt.Sprintf("tendril: pairing (%s): %s", e.Code, e.Message)
+}
+
+// Peer is one roster entry, as Endpoint.Peers lists it.
+type Peer struct {
+	// PeerID is the roster key: pass it to connect, confirm and revoke.
+	PeerID   string `json:"peer_id"`
+	DeviceID string `json:"device_id"`
+	// Name and Kind are chosen by the peer: treat them as untrusted display text.
+	Name string `json:"name"`
+	Kind string `json:"kind"`
+	// State is "pending", "active" or "revoked".
+	State          string `json:"state"`
+	Fingerprint    string `json:"fingerprint"`
+	MinWireVersion uint8  `json:"min_wire_version"`
+	HasRoutes      bool   `json:"has_routes"`
+}
+
 // RevokeOptions tunes Endpoint.RevokePeerWithOptions.
 type RevokeOptions struct {
 	// Notify chooses whether to record a refusal notice. Nil follows the endpoint policy.
@@ -239,6 +269,16 @@ func ffiErr(rc C.int32_t) error {
 		msg = fmt.Sprintf("code %d", int(rc))
 	}
 	return fmt.Errorf("tendril ffi error (%d): %s", int(rc), msg)
+}
+
+// pairingErr is ffiErr for the pairing, enrollment and confirm calls: a failure with a stable
+// code that is no refusal is a *PairingError.
+func pairingErr(rc C.int32_t) error {
+	msg, code := failure()
+	if code == "" || refusalFromCode(code, msg) != nil {
+		return ffiErr(rc)
+	}
+	return &PairingError{Code: code, Message: msg}
 }
 
 // callFailed is the error of a pointer-returning call that returned NULL.
@@ -753,7 +793,8 @@ func (ep *Endpoint) IssueCode(kind string) (string, error) {
 }
 
 // PairInitiate dials endpoint with a pairing code and records the responder host pin
-// (`Pending` awaiting ConfirmPeer on manual pairing).
+// (`Pending` awaiting ConfirmPeer on manual pairing). A failure with a stable code is a
+// *PairingError.
 func (ep *Endpoint) PairInitiate(endpoint, relayHost, code, name, kind string) (PairInitiateResult, error) {
 	var res PairInitiateResult
 	err := ep.withHandle(func(h *C.TendrilEndpoint) error {
@@ -781,14 +822,18 @@ func (ep *Endpoint) PairInitiate(endpoint, relayHost, code, name, kind string) (
 			return err
 		}
 		if rc != C.TENDRIL_OK {
-			return ffiErr(rc)
+			return pairingErr(rc)
 		}
 		return json.Unmarshal([]byte(takeOutCStr(out)), &res)
 	})
 	return res, err
 }
 
-// PairAccept waits up to timeoutMs for an incoming pairing connection.
+// PairAccept waits up to timeoutMs for a pairing that succeeds and returns ErrWouldBlock when
+// the time is used up. A bad attempt (wrong code, bad frame, hang-up) does not end the call.
+// Use one long call: with several at once, any of them may take the result. A *PairingError
+// with code "storage" means the pairing may exist: read Peers. Its code is
+// "pairing_code_burned" once failed guesses left no live code.
 func (ep *Endpoint) PairAccept(timeoutMs uint64) (PairAcceptResult, error) {
 	var res PairAcceptResult
 	err := ep.withHandle(func(h *C.TendrilEndpoint) error {
@@ -798,7 +843,7 @@ func (ep *Endpoint) PairAccept(timeoutMs uint64) (PairAcceptResult, error) {
 			return ErrWouldBlock
 		}
 		if rc != C.TENDRIL_OK {
-			return ffiErr(rc)
+			return pairingErr(rc)
 		}
 		return json.Unmarshal([]byte(takeOutCStr(out)), &res)
 	})
@@ -835,14 +880,15 @@ func (ep *Endpoint) PairV2Initiate(endpoint, relayHost, code, name, kind, pinned
 			return err
 		}
 		if rc != C.TENDRIL_OK {
-			return ffiErr(rc)
+			return pairingErr(rc)
 		}
 		return json.Unmarshal([]byte(takeOutCStr(out)), &res)
 	})
 	return res, err
 }
 
-// PairV2Accept accepts the next incoming Wire v2 PAKE pairing connection within timeoutMs.
+// PairV2Accept is PairAccept for Wire v2 PAKE pairing: make one long call. A wrong guess burns
+// no code, so it never fails with "pairing_code_burned".
 func (ep *Endpoint) PairV2Accept(timeoutMs uint64) (PairAcceptResult, error) {
 	var res PairAcceptResult
 	err := ep.withHandle(func(h *C.TendrilEndpoint) error {
@@ -852,7 +898,7 @@ func (ep *Endpoint) PairV2Accept(timeoutMs uint64) (PairAcceptResult, error) {
 			return ErrWouldBlock
 		}
 		if rc != C.TENDRIL_OK {
-			return ffiErr(rc)
+			return pairingErr(rc)
 		}
 		return json.Unmarshal([]byte(takeOutCStr(out)), &res)
 	})
@@ -1128,7 +1174,9 @@ func meetingMailboxPub(code, relay string, epoch uint64, forURL bool) ([32]byte,
 	return out, nil
 }
 
-// ConfirmPeer promotes a paired peer to Active, asserting sas when non-empty.
+// ConfirmPeer promotes a paired peer to Active, asserting sas when non-empty. A wrong SAS is a
+// *PairingError with code "pairing_sas_mismatch", and a missing one that is needed
+// "pairing_sas_required".
 func (ep *Endpoint) ConfirmPeer(peerID, sas string) error {
 	return ep.withHandle(func(h *C.TendrilEndpoint) error {
 		cp, err := toCStr(peerID, "peerID")
@@ -1144,10 +1192,23 @@ func (ep *Endpoint) ConfirmPeer(peerID, sas string) error {
 			return err
 		}
 		if rc != C.TENDRIL_OK {
-			return ffiErr(rc)
+			return pairingErr(rc)
 		}
 		return nil
 	})
+}
+
+// Peers lists the roster's peers, ordered by PeerID. Unconfirmed host claims are not listed.
+func (ep *Endpoint) Peers() ([]Peer, error) {
+	var peers []Peer
+	err := ep.withHandle(func(h *C.TendrilEndpoint) error {
+		var out *C.char
+		if rc := C.tendril_endpoint_peers(h, &out); rc != C.TENDRIL_OK {
+			return ffiErr(rc)
+		}
+		return decodeOut(out, &peers)
+	})
+	return peers, err
 }
 
 // MintGrant signs and stores a capability grant JSON for an Active peer.
@@ -1370,7 +1431,7 @@ func (ep *Endpoint) EnrollInitiate(
 			return err
 		}
 		if rc != C.TENDRIL_OK {
-			return ffiErr(rc)
+			return pairingErr(rc)
 		}
 		return json.Unmarshal([]byte(takeOutCStr(out)), &res)
 	})
@@ -1573,7 +1634,8 @@ func (s *Session) PeerID() (string, error) {
 	return peerID, err
 }
 
-// Authorize checks requestedCap via default-deny evaluation on the session's roster state.
+// Authorize checks requestedCap via default-deny evaluation on the session's roster state. The
+// text is matched as it is, with no path rules: check a path with AuthorizePath.
 func (s *Session) Authorize(requestedCap string) (bool, error) {
 	var allowedBool bool
 	err := s.withHandle(func(h *C.TendrilSession) error {
@@ -1590,6 +1652,51 @@ func (s *Session) Authorize(requestedCap string) (bool, error) {
 		return nil
 	})
 	return allowedBool, err
+}
+
+// AuthorizePath is the default-deny check of action (such as "fs.read", with no ":") on an
+// absolute path against the grant of the session. A "." or ".." segment, "//", "*", a
+// backslash, a space or a non-ASCII character is refused: percent-encode such names with
+// uppercase hex and leave A-Z a-z 0-9 - . _ ~ and "/" as they are (spec/grants-v1.md:
+// https://github.com/agync/tendril/blob/main/spec/grants-v1.md). The text is never decoded, so
+// make the grant and the check with the same encoder, such as
+// (&url.URL{Path: p}).EscapedPath(). Decode exactly once, after the check.
+func (s *Session) AuthorizePath(action, path string) (bool, error) {
+	var allowedBool bool
+	err := s.withHandle(func(h *C.TendrilSession) error {
+		caction, err := toCStr(action, "action")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(caction))
+		cpath, err := toCStr(path, "path")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(cpath))
+		var allowed C.uint8_t
+		if rc := C.tendril_session_authorize_path(h, caction, cpath, &allowed); rc != C.TENDRIL_OK {
+			return ffiErr(rc)
+		}
+		allowedBool = allowed == 1
+		return nil
+	})
+	return allowedBool, err
+}
+
+// Path names the path provider of the session: "local", "direct", "overlay", "p2p", "relay" or
+// "broker", and more may be added. It is not the network: "p2p" may still pass through a relay.
+func (s *Session) Path() (string, error) {
+	var path string
+	err := s.withHandle(func(h *C.TendrilSession) error {
+		var out *C.char
+		if rc := C.tendril_session_path(h, &out); rc != C.TENDRIL_OK {
+			return ffiErr(rc)
+		}
+		path = takeOutCStr(out)
+		return nil
+	})
+	return path, err
 }
 
 // Rekey rotates outgoing session keys (0x04 REKEY).
@@ -2176,7 +2283,7 @@ func (ep *Endpoint) pairURI(v2 bool, uri, name, kind string, opts *PairURIOption
 			return err
 		}
 		if rc != C.TENDRIL_OK {
-			return ffiErr(rc)
+			return pairingErr(rc)
 		}
 		return decodeOut(out, &res)
 	})
