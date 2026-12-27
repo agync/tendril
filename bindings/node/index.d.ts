@@ -484,7 +484,8 @@ export class Session {
   readonly peerId: string;
   sendData(payload: Buffer): Promise<void>;
   pollEvent(timeoutMs?: number | null): Promise<string>;
-  authorize(requestedCap: string): Promise<boolean>;
+  /** Whether the grant of this session allows `requestedCap`. Returns at once, not a Promise. */
+  authorize(requestedCap: string): boolean;
   rekey(): Promise<void>;
   close(code?: number | null, reason?: string | null): Promise<void>;
 }

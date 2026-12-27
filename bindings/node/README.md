@@ -94,7 +94,7 @@ await nextData(first); // resolves null when the client closes
 // grant hand-over: end
 
 const session = await host.acceptSession(WAIT_MS);
-if (!(await session.authorize("notes.sync"))) throw new Error("no valid grant presented");
+if (!session.authorize("notes.sync")) throw new Error("no valid grant presented");
 console.log("authorize(notes.sync): true");
 console.log("received:", (await nextData(session)).toString());
 await session.sendData(Buffer.from("hello from the host"));

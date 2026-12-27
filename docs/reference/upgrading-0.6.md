@@ -81,3 +81,7 @@ The pair, enroll and confirm calls now raise a typed error when the failure has 
 | Go | These calls return `*PairingError`, and its text starts with `tendril: pairing (<code>)` instead of `tendril ffi error` | Match with `errors.As` and `Code`, not the text |
 | Swift | `TendrilError` gains `pairing(code:message:)` | **Breaking:** add the case to an exhaustive `switch`. A `catch` of `.ffi` around these calls no longer matches a coded failure |
 | Kotlin | These calls throw `TendrilPairingException`, a subclass of `IllegalStateException` | Existing catches keep working. Use `code` to tell failures apart |
+
+## Python, Node and web bindings
+
+**Node `Session.authorize()` is synchronous and returns a boolean.** It returned a Promise before. A Promise is always truthy, so code that forgot `await` allowed everything. `await session.authorize(cap)` still works; `.then()` on the result no longer does.

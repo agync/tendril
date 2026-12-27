@@ -4115,7 +4115,7 @@ impl Session {
     }
 
     #[napi]
-    pub async fn authorize(&self, requested_cap: String) -> bool {
+    pub fn authorize(&self, requested_cap: String) -> bool {
         self.session
             .authorize_locked(&requested_cap, now_unix(), &self.roster)
             .0
@@ -4741,7 +4741,7 @@ mod tests {
             closed_or_err,
             "expected mid-session CRL revocation to close or error session"
         );
-        assert!(!cli_sess.authorize("fs.read".to_owned()).await);
+        assert!(!cli_sess.authorize("fs.read".to_owned()));
         let _ = accept_handle.await;
         cli_ep.close();
 
