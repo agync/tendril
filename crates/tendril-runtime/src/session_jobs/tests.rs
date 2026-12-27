@@ -7,7 +7,8 @@ use tokio::time::sleep;
 
 use super::*;
 use links::{
-    Gate, Peer, Session, Wire, Writes, connect, connect_gated_host, grant, identities, now,
+    Gate, Peer, Session, Wire, Writes, connect, connect_gated_host, connect_sequential, grant,
+    identities, now,
 };
 
 #[allow(dead_code)]
@@ -31,6 +32,68 @@ macro_rules! with_shared {
             }
         }
     };
+}
+
+/// Waits until `$ready` holds for the shared state.
+macro_rules! until {
+    ($peer:expr, |$shared:ident| $ready:expr) => {
+        timeout(WAIT, async {
+            while !with_shared!($peer, |$shared| $ready) {
+                sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the session gets there")
+    };
+}
+
+/// Lets every task that is ready run up to its next wait. The tests have one thread.
+async fn let_tasks_run() {
+    for _ in 0..5 {
+        tokio::task::yield_now().await;
+    }
+}
+
+type Task<T> = JoinHandle<Result<T, RuntimeError>>;
+
+fn send(peer: &Peer, payload: &'static [u8]) -> Task<()> {
+    let session = Arc::clone(&peer.session);
+    tokio::spawn(async move { session.send(payload).await })
+}
+
+fn close(peer: &Peer, code: u16, reason: &'static str) -> Task<()> {
+    let session = Arc::clone(&peer.session);
+    tokio::spawn(async move { session.send_close(code, reason).await })
+}
+
+fn poll(peer: &Arc<Peer>) -> Task<Option<SessionEvent>> {
+    let peer = Arc::clone(peer);
+    tokio::spawn(async move { peer.session.next(&peer.roster).await })
+}
+
+/// A client whose first write is held at the gate, and that write.
+async fn blocked_client(wire: Wire) -> (Gate, Peer, Arc<Peer>, Task<()>) {
+    let gate = Gate::default();
+    let (host, client) = connect(wire, Some(&gate), |listen| listen).await;
+    gate.set(Writes::Hold);
+    let held = send(&client, b"held");
+    gate.held().await;
+    (gate, host, Arc::new(client), held)
+}
+
+fn show(polled: &Result<Option<SessionEvent>, RuntimeError>) -> String {
+    match polled {
+        Ok(Some(SessionEvent::AppData(data))) => String::from_utf8_lossy(data).into_owned(),
+        Ok(Some(SessionEvent::PongReceived(cookie))) => format!("pong {cookie}"),
+        Ok(Some(SessionEvent::Closed { code, reason })) => format!("closed {code} {reason}"),
+        Ok(Some(event)) => format!("{event:?}"),
+        Ok(None) => "end".to_owned(),
+        Err(err) => format!("error {err}"),
+    }
+}
+
+async fn show_to_end(peer: &Peer) -> Vec<String> {
+    read_to_end(peer).await.iter().map(show).collect()
 }
 
 /// Past the largest rekey age of either wire.
@@ -274,6 +337,309 @@ async fn a_panic_in_the_disk_job() {
     }
 }
 
+/// Two senders wait for the writer while a PING asks for a PONG.
+#[tokio::test]
+async fn a_pong_between_two_senders_keeps_the_frame_order() {
+    for wire in WIRES {
+        let (gate, host, client, held) = blocked_client(wire).await;
+        let queued = send(&client, b"queued");
+        let_tasks_run().await;
+        host.session.ping(7).await.unwrap();
+        let poll = poll(&client);
+        until!(client, |shared| *lock(&shared.pong_busy));
+        host.session.send(b"mark").await.unwrap();
+        gate.set(Writes::Pass);
+
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            let polled = timeout(WAIT, host.session.next(&host.roster)).await;
+            got.push(show(&polled.unwrap()));
+        }
+        got.sort();
+        assert_eq!(got, ["held", "pong 7", "queued"], "{wire:?}");
+        held.await.unwrap().unwrap();
+        queued.await.unwrap().unwrap();
+        assert_eq!(show(&poll.await.unwrap()), "mark", "{wire:?}");
+    }
+}
+
+/// A client with an idle limit whose write is held at the gate when the limit is over.
+async fn idle_client(wire: Wire) -> (Gate, Peer, Arc<Peer>, Task<()>) {
+    let gate = Gate::default();
+    let (host, client, roster) = connect_sequential(wire, &gate).await;
+    let client = client.with_idle_timeout(Duration::from_millis(100));
+    let client = Peer::new(client.into_session(), roster);
+    gate.set(Writes::Hold);
+    let held = send(&client, b"held");
+    gate.held().await;
+    (gate, host, Arc::new(client), held)
+}
+
+/// Polls with a 1 ms limit and drops each poll that is not ready.
+async fn drop_polls_until(client: &Peer, mut done: impl FnMut(&[String]) -> bool) -> Vec<String> {
+    let mut got = Vec::new();
+    let polls = async {
+        while !done(&got) {
+            let limit = Duration::from_millis(1);
+            if let Ok(polled) = timeout(limit, client.session.next(&client.roster)).await {
+                got.push(show(&polled));
+            }
+        }
+    };
+    timeout(WAIT, polls).await.expect("the polls get there");
+    got
+}
+
+#[tokio::test]
+async fn an_idle_close_survives_dropped_polls() {
+    for wire in WIRES {
+        let (gate, host, client, held) = idle_client(wire).await;
+        let closing =
+            |_: &[String]| with_shared!(client, |shared| shared.running_close(false).is_some());
+        assert!(
+            drop_polls_until(&client, closing).await.is_empty(),
+            "{wire:?}"
+        );
+        for _ in 0..20 {
+            let limit = Duration::from_millis(1);
+            let polled = timeout(limit, client.session.next(&client.roster)).await;
+            assert!(polled.is_err(), "{wire:?}: {polled:?}");
+        }
+        gate.set(Writes::Pass);
+
+        let got = drop_polls_until(&client, |got| !got.is_empty()).await;
+        assert_eq!(got, ["end"], "{wire:?}");
+        held.await.unwrap().unwrap();
+        assert_eq!(
+            show_to_end(&host).await,
+            ["held", "closed 1000 idle_timeout", "end"],
+            "{wire:?}"
+        );
+    }
+}
+
+/// The lost write is reported as without the idle close.
+#[tokio::test]
+async fn an_idle_close_cuts_a_write_that_stays_blocked() {
+    for wire in WIRES {
+        let (_gate, host, client, held) = idle_client(wire).await;
+        let got = drop_polls_until(&client, |got| got.last().is_some_and(|last| last == "end"));
+        assert_eq!(got.await, ["closed 1011 write failed", "end"], "{wire:?}");
+        assert!(held.await.unwrap().is_err(), "{wire:?}");
+        assert_eq!(read_to_end(&host).await.len(), 1, "{wire:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_close_during_an_idle_close_waits_for_the_same_frame() {
+    for wire in WIRES {
+        let (gate, host, client, held) = idle_client(wire).await;
+        let poll = poll(&client);
+        until!(client, |shared| shared.running_close(false).is_some());
+        let close = close(&client, 4000, "own");
+        let_tasks_run().await;
+        assert!(!poll.is_finished() && !close.is_finished(), "{wire:?}");
+        gate.set(Writes::Pass);
+
+        assert!(close.await.unwrap().is_ok(), "{wire:?}");
+        assert_eq!(show(&poll.await.unwrap()), "end", "{wire:?}");
+        held.await.unwrap().unwrap();
+        assert_eq!(
+            show_to_end(&host).await,
+            ["held", "closed 1000 idle_timeout", "end"],
+            "{wire:?}"
+        );
+    }
+}
+
+/// The session records a close of its own while the application's CLOSE waits for the writer.
+#[tokio::test]
+async fn a_recorded_close_goes_out_in_place_of_a_waiting_one() {
+    for wire in WIRES {
+        let (gate, host, client, held) = blocked_client(wire).await;
+        let own = close(&client, 4000, "own");
+        until!(client, |shared| shared.running_close(false).is_some());
+        let recorded = StreamClose {
+            code: 1002,
+            reason: "bad frame",
+        };
+        match &*client.session {
+            Session::V1(session) => lock(&session.shared.core).request_close(recorded),
+            Session::V2(session) => lock(&session.shared.core).request_close(recorded),
+        }
+        with_reader!(client, |shared, read| {
+            let fed = Fed {
+                events: vec![app_data("last")],
+                ..Fed::default()
+            };
+            shared.keep(read, &IngestSlot::default(), None, fed);
+        });
+        gate.set(Writes::Pass);
+
+        assert_eq!(show_to_end(&client).await, ["last", "end"], "{wire:?}");
+        held.await.unwrap().unwrap();
+        let own = own.await.unwrap();
+        assert!(
+            matches!(own, Err(RuntimeError::Closed)),
+            "{wire:?}: {own:?}"
+        );
+        assert_eq!(
+            show_to_end(&host).await,
+            ["held", "closed 1002 bad frame", "end"],
+            "{wire:?}"
+        );
+    }
+}
+
+/// A write is lost while the application's CLOSE waits for it.
+#[tokio::test]
+async fn a_lost_write_is_reported_beside_a_waiting_close() {
+    for wire in WIRES {
+        for peer_closes in [true, false] {
+            let (gate, host, client, held) = blocked_client(wire).await;
+            let own = close(&client, 4000, "own");
+            until!(client, |shared| shared.running_close(false).is_some());
+            host.session.send(b"last").await.unwrap();
+            if peer_closes {
+                host.session.send_close(4001, "bye").await.unwrap();
+            }
+            gate.set(Writes::Fail);
+            assert!(held.await.unwrap().is_err(), "{wire:?}");
+            let own = own.await.unwrap();
+            assert!(
+                matches!(own, Err(RuntimeError::Closed)),
+                "{wire:?}: {own:?}"
+            );
+            let end = if peer_closes {
+                "closed 4001 bye"
+            } else {
+                "closed 1011 write failed"
+            };
+            assert_eq!(show_to_end(&client).await, ["last", end, "end"], "{wire:?}");
+            let got = show_to_end(&host).await;
+            let ours = |seen: &String| seen == "held" || seen.contains("own");
+            assert!(!got.iter().any(ours), "{wire:?}: {got:?}");
+        }
+    }
+}
+
+/// No CLOSE holds this reason.
+fn oversized() -> &'static str {
+    "x".repeat(70_000).leak()
+}
+
+#[tokio::test]
+async fn a_close_that_cannot_be_sealed_leaves_a_healthy_session_open() {
+    for wire in WIRES {
+        let (gate, host, client, held) = blocked_client(wire).await;
+        let poll = poll(&client);
+        let own = close(&client, 4000, oversized());
+        until!(client, |shared| shared.running_close(false).is_some());
+        gate.set(Writes::Pass);
+        assert!(own.await.unwrap().is_err(), "{wire:?}");
+        held.await.unwrap().unwrap();
+
+        host.session.send(b"in").await.unwrap();
+        assert_eq!(show(&poll.await.unwrap()), "in", "{wire:?}");
+        client.session.send(b"out").await.unwrap();
+        client.session.send_close(4000, "own").await.unwrap();
+        assert_eq!(
+            show_to_end(&host).await,
+            ["held", "out", "closed 4000 own", "end"],
+            "{wire:?}"
+        );
+    }
+}
+
+/// The session fails while a CLOSE that cannot be sealed waits for the writer.
+#[tokio::test]
+async fn a_failed_session_does_not_open_again() {
+    for wire in WIRES {
+        for in_store in [true, false] {
+            let (gate, host, client, held) = blocked_client(wire).await;
+            let own = close(&client, 4000, oversized());
+            until!(client, |shared| shared.running_close(false).is_some());
+            with_reader!(client, |shared, read| {
+                let err = RuntimeError::Storage("as the test asks".to_owned());
+                if in_store {
+                    read.after = After::Storing {
+                        job: tokio::spawn(async { Err(err) }),
+                        must_store: true,
+                        events: Vec::new(),
+                        close: None,
+                        end: None,
+                    };
+                } else {
+                    let fed = Fed {
+                        error: Some(err),
+                        ..Fed::default()
+                    };
+                    shared.keep(read, &IngestSlot::default(), None, fed);
+                }
+            });
+            let got = show_to_end(&client).await;
+            assert!(got[0].starts_with("error"), "{wire:?} {in_store}: {got:?}");
+            gate.set(Writes::Pass);
+            held.await.unwrap().unwrap();
+            assert!(own.await.unwrap().is_err(), "{wire:?} {in_store}");
+            let got = show_to_end(&host).await;
+            assert_eq!(got.len(), 2, "{wire:?} {in_store}: {got:?}");
+            assert_eq!(show_to_end(&client).await, ["end"], "{wire:?} {in_store}");
+        }
+    }
+}
+
+/// Bytes arrive, and another task closes the session before the poll takes them in.
+#[tokio::test]
+async fn bytes_beside_a_close_end_the_poll_without_an_error() {
+    for wire in WIRES {
+        let (host, client) = connect(wire, None, |listen| listen).await;
+        host.session.send(b"late").await.unwrap();
+        macro_rules! feed_after_the_end {
+            ($session:expr) => {{
+                let shared = &$session.shared;
+                let read = &mut *$session.reader.lock().await;
+                let received = timeout(WAIT, read.reader.recv_chunk(&mut read.recv_buf)).await;
+                let received = received.unwrap().unwrap();
+                let input = shared.next_input(read, Some(received)).unwrap().unwrap();
+                lock(&shared.core).mark_closed();
+                let ctx = PollContext {
+                    activity: &IdleActivity::new(None),
+                    ingest: &IngestSlot::default(),
+                    store: None,
+                    #[cfg(feature = "webrtc")]
+                    webrtc: &Mutex::new(None),
+                };
+                shared.feed(read, &ctx, input, now(), &client.roster);
+            }};
+        }
+        match &*client.session {
+            Session::V1(session) => feed_after_the_end!(session),
+            Session::V2(session) => feed_after_the_end!(session),
+        }
+        assert_eq!(show_to_end(&client).await, ["end"], "{wire:?}");
+    }
+}
+
+/// Part of a batch was sealed when the rest of it failed, so the core has closed itself.
+#[tokio::test]
+async fn a_batch_that_fails_half_way_ends_the_transport() {
+    for wire in WIRES {
+        let (host, client) = connect(wire, None, |listen| listen).await;
+        let sent = with_shared!(client, |shared| {
+            let seal = |core: &mut _, _| {
+                SessionCore::mark_closed(core);
+                Err(CoreError::NotReady("as the test asks"))
+            };
+            shared.write(|| Ok(()), seal).await
+        });
+        assert!(sent.is_err(), "{wire:?}");
+        let got = show_to_end(&host).await;
+        assert_eq!(got.len(), 1, "{wire:?}: {got:?}");
+        assert_eq!(show_to_end(&client).await, ["end"], "{wire:?}");
+    }
+}
+
 /// A close that has to cut a blocked write leaves the events that wait for the application.
 #[tokio::test]
 async fn an_aborted_write_keeps_queued_events() {
@@ -290,10 +656,10 @@ async fn an_aborted_write_keeps_queued_events() {
             .push_events(vec![app_data("queued")]));
         assert!(client.session.send_close(4000, "own").await.is_err());
         assert!(held.await.unwrap().is_err(), "{wire:?}");
-        let got = read_to_end(&client).await;
-        assert!(
-            matches!(&got[..], [Ok(Some(event)), Ok(None)] if *event == app_data("queued")),
-            "{wire:?}: {got:?}"
+        assert_eq!(
+            show_to_end(&client).await,
+            ["queued", "closed 1011 write failed", "end"],
+            "{wire:?}"
         );
     }
 }
@@ -335,7 +701,7 @@ async fn a_farewell_fails_beside_another_close() {
         let first = close(false);
         gate.held().await;
         let (second, farewell) = (close(false), close(true));
-        sleep(Duration::from_millis(100)).await;
+        let_tasks_run().await;
         gate.set(Writes::Pass);
 
         assert!(first.await.unwrap().is_ok(), "{wire:?}");

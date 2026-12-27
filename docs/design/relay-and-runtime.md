@@ -63,7 +63,7 @@ The limit is per write, not counted from the last byte the path accepted: `PathW
 
 That sets a floor on the link rate. At the default `30 s` a transfer needs about `0.7 Mbit/s`: in measurements on Linux, a `250 kbit/s` link was cut after `30.0 s` while data was still flowing, and at `500 kbit/s` the longest write took `15.6 s`. A slower link needs a higher limit.
 
-A write that fails, times out, or is dropped part way leaves a broken frame on the stream and a spent nonce, so the write side ends: later sends fail with `closed` and no further record is sealed. The read side drains what the peer had already sent, for at most `1 s`, and then `next_event` reports the peer's own `CLOSE`, or else `Closed` with code `1011` and reason `write failed`. Nothing is sealed after `shutdown()` either, except the `CLOSE` a group pool sends for a link it drops. `shutdown()` also ends a blocked write at once; `send_close` waits at most `1 s` for one. A send to a peer that stopped reading without closing can therefore block for the whole session limit.
+A write that fails, times out, or is dropped part way leaves a broken frame on the stream and a spent nonce, so the write side ends: later sends fail with `closed` and no further record is sealed. `next_event` still returns what the peer had sent: it reads for `1 s` after the loss, then reports the peer's own `CLOSE`, or else `Closed` with code `1011` and reason `write failed`, and then the end. An application that polls later than that loses nothing that has arrived: a split session then takes what the path already holds, at most `512 KiB` more, and waits `50 ms` at most for the next bytes. This holds on every built-in path, as closing the writer keeps the received bytes. The report is the same when a `CLOSE` of ours was waiting for the writer: its caller gets `Closed`, and the lost write ends the session. Nothing is sealed after `shutdown()` either, except the `CLOSE` a group pool sends for a link it drops. `shutdown()` also ends a blocked write at once; `send_close` waits at most `1 s` for one, then aborts it. A send to a peer that stopped reading without closing can therefore block for the whole session limit.
 
 A split session (`into_concurrent()`) reads while its writes wait. Every frame is sealed under the writer lock and written before that lock is released, so frames leave in nonce order. `next_event` only reads, and hands every other step to a short task, so a caller can drop a poll at any time:
 
@@ -72,9 +72,14 @@ A split session (`into_concurrent()`) reads while its writes wait. Every frame i
 | PONG | Answers one queued `PING` cookie per writer lock. The newest 8 cookies are kept | nothing |
 | Offer | Answers a WebRTC offer | the offer, before the answer is sent |
 | Disk | Stores a revocation list, then route sets | the event of a list only after the list is stored. When a v2 session's own store fails, the error, and the session ends |
-| Close | Sends at most one `CLOSE` and closes the transport, in about `2 s` at most. The first close picks the code | the end, after a `CLOSE` of ours is on the wire or given up |
+| Close | Sends at most one `CLOSE` and closes the transport, in about `3 s` at most: `1 s` each for the writer, the `CLOSE` and the transport. The first close picks the code, unless the session records a close of its own (such as `1002`) before the `CLOSE` is sealed | the end, after a `CLOSE` of ours is on the wire or given up |
 
-A session that has not been split writes its answers inside the poll, so a dropped poll can end it. To poll with a limit, split it.
+A close that has started ends the transport on every path: when the `CLOSE` is refused, times out or panics, and when a write is lost before it. There are two exceptions:
+
+- A `CLOSE` that cannot be sealed, such as one with an oversized reason, leaves a healthy session open, and `send_close` returns the error.
+- A blocked send whose future nobody polls or drops keeps the writer. After `2 s` the session counts as closed and `send_close` and `tick` return, but the transport stays open until that future is polled or dropped. Nothing is sealed in the meantime.
+
+A session that has not been split writes its answers inside the poll, so a dropped poll can end it. It also reads nothing while its own write waits, which `spec/wire-v1.md` Section 5 asks of an endpoint. To poll with a limit or to meet that rule, split it.
 
 A tick checks the peer and the grant first, so a revoked peer or an expired grant ends the session even while a write is blocked, and the blocked write is aborted after `1 s`, also when the caller drops the tick first. A tick of a split session waits for no write: a due rekey goes out in a task with the session limit, a busy writer leaves it to the next frame, and each later tick checks the peer and the grant again and aborts the rekey when they fail. A write that a tick started reports its failure through `next_event`.
 

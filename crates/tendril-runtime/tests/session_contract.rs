@@ -123,49 +123,6 @@ fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| (*item).to_owned()).collect()
 }
 
-/// Two senders wait for the writer while a PING asks for a PONG.
-#[tokio::test]
-async fn a_pong_between_two_senders_keeps_the_frame_order() {
-    for wire in WIRES {
-        let (gate, host, client, held) = blocked_client(wire).await;
-        let host = Arc::new(host);
-        let queued = send(&client, b"queued");
-        let reads = tokio::spawn({
-            let host = Arc::clone(&host);
-            async move {
-                let mut got = Vec::new();
-                while got.len() < 3 {
-                    let polled = host.session.next(&host.roster).await;
-                    let ended = !matches!(polled, Ok(Some(_)));
-                    got.push(show(&polled));
-                    if ended {
-                        break;
-                    }
-                }
-                got
-            }
-        });
-        host.session.ping(7).await.unwrap();
-        host.session.send(b"mark").await.unwrap();
-        // The poll takes in the PING while both senders still wait. Whether it returns before
-        // they do is another test's question.
-        let client = Arc::new(client);
-        let poll = tokio::spawn({
-            let client = Arc::clone(&client);
-            async move { client.session.next(&client.roster).await }
-        });
-        sleep(Duration::from_millis(200)).await;
-        gate.set(Writes::Pass);
-
-        let mut got = done(reads).await;
-        got.sort();
-        assert_eq!(got, ["held", "pong 7", "queued"], "{wire:?}");
-        assert!(done(held).await.is_ok(), "{wire:?}");
-        assert!(done(queued).await.is_ok(), "{wire:?}");
-        assert_eq!(show(&done(poll).await), "mark", "{wire:?}");
-    }
-}
-
 #[tokio::test]
 async fn dropped_polls_read_past_a_blocked_write() {
     for wire in WIRES {
@@ -224,17 +181,12 @@ async fn a_blocked_write_does_not_delay_the_peers_last_frames() {
         host.session.send(b"last").await.unwrap();
         host.session.send_close(4001, "bye").await.unwrap();
 
-        let started = Instant::now();
         assert_eq!(
             read_to_end(&client).await,
             ["last", "closed 4001 bye", "end"],
             "{wire:?}"
         );
-        assert!(
-            started.elapsed() < Duration::from_millis(900),
-            "{wire:?}: {:?}",
-            started.elapsed()
-        );
+        assert!(!held.is_finished(), "{wire:?}: the read waits for the send");
         assert!(done(held).await.is_err(), "{wire:?}");
     }
 }
@@ -344,6 +296,131 @@ async fn a_busy_peer_does_not_delay_the_end_after_a_lost_write() {
     }
 }
 
+/// Past the time a session goes on reading after a lost write.
+const LATE: Duration = Duration::from_millis(1_500);
+
+/// The application polls long after its send failed.
+#[tokio::test]
+async fn a_late_poll_gets_what_the_peer_had_sent() {
+    for wire in WIRES {
+        let gate = Gate::default();
+        let (host, client) = connect(wire, Some(&gate), |listen| listen).await;
+        host.session.send(b"one").await.unwrap();
+        host.session.send(b"two").await.unwrap();
+        host.session.send_close(4001, "bye").await.unwrap();
+        gate.set(Writes::Fail);
+        assert!(client.session.send(b"lost").await.is_err(), "{wire:?}");
+
+        sleep(LATE).await;
+        assert_eq!(
+            read_to_end(&client).await,
+            ["one", "two", "closed 4001 bye", "end"],
+            "{wire:?}"
+        );
+    }
+}
+
+/// The write that fails is the answer to a PING, and the application is slow with one event.
+#[tokio::test]
+async fn a_slow_application_gets_the_frames_after_a_lost_pong() {
+    for wire in WIRES {
+        let gate = Gate::default();
+        let (host, client) = connect(wire, Some(&gate), |listen| listen).await;
+        host.session.ping(7).await.unwrap();
+        for data in ["one", "two", "three"] {
+            host.session.send(data.as_bytes()).await.unwrap();
+        }
+        host.session.send_close(4001, "bye").await.unwrap();
+        gate.set(Writes::Fail);
+        assert_eq!(read_until(&client, "one").await, ["one"], "{wire:?}");
+
+        sleep(LATE).await;
+        assert_eq!(
+            read_to_end(&client).await,
+            ["two", "three", "closed 4001 bye", "end"],
+            "{wire:?}"
+        );
+    }
+}
+
+/// One task holds a blocked send that it does not poll while it closes the session.
+#[tokio::test]
+async fn a_close_is_not_held_up_by_a_send_that_nobody_polls() {
+    for wire in WIRES {
+        for dropped in [true, false] {
+            let gate = Gate::default();
+            let (host, client) = connect(wire, Some(&gate), |listen| listen).await;
+            gate.set(Writes::Hold);
+            let mut held = Box::pin(client.session.send(b"held"));
+            assert!(timeout(Duration::from_millis(50), &mut held).await.is_err());
+            gate.held().await;
+
+            let close = client.session.send_close(4000, "own");
+            let closed = timeout(Duration::from_secs(5), close).await;
+            assert!(
+                matches!(closed, Ok(Err(RuntimeError::Closed))),
+                "{wire:?}: {closed:?}"
+            );
+            assert_eq!(read_to_end(&client).await, ["end"], "{wire:?}");
+            if dropped {
+                drop(held);
+            } else {
+                assert!(held.await.is_err(), "{wire:?}");
+            }
+            // The transport ends with the send, though the session is still there.
+            let got = read_to_end(&host).await;
+            assert_eq!(got.len(), 1, "{wire:?}: {got:?}");
+            drop(client);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failing_tick_is_not_held_up_by_a_send_that_nobody_polls() {
+    for wire in WIRES {
+        let gate = Gate::default();
+        let (host, client) = connect_gated_host(wire, &gate, None).await;
+        gate.set(Writes::Hold);
+        let mut held = Box::pin(host.session.send(b"held"));
+        assert!(timeout(Duration::from_millis(50), &mut held).await.is_err());
+        gate.held().await;
+        revoke_in(&host.roster);
+
+        let tick = host.session.tick(common::links::now(), &host.roster);
+        let ticked = timeout(Duration::from_secs(5), tick).await;
+        assert!(
+            matches!(
+                ticked,
+                Ok(Err(RuntimeError::Core(CoreError::PeerRevoked(_))))
+            ),
+            "{wire:?}: {ticked:?}"
+        );
+        drop(held);
+        let got = read_to_end(&client).await;
+        assert_eq!(got.len(), 1, "{wire:?}: {got:?}");
+        drop(host);
+    }
+}
+
+/// The CLOSE itself panics in the writer. The session stays in scope: only the close job can
+/// end the transport.
+#[tokio::test]
+async fn a_panic_in_the_close_write_ends_the_transport() {
+    for wire in WIRES {
+        let gate = Gate::default();
+        let (host, client) = connect(wire, Some(&gate), |listen| listen).await;
+        gate.set(Writes::Panic);
+        let closed = client.session.send_close(4000, "own").await;
+        assert!(
+            matches!(closed, Err(RuntimeError::Closed)),
+            "{wire:?}: {closed:?}"
+        );
+        let got = read_to_end(&host).await;
+        assert_eq!(got.len(), 1, "{wire:?}: {got:?}");
+        assert_eq!(read_to_end(&client).await, ["end"], "{wire:?}");
+    }
+}
+
 /// Holds the roster file lock of a store until it is dropped.
 struct LockedStore {
     release: Option<mpsc::Sender<()>>,
@@ -419,6 +496,41 @@ async fn a_list_is_reported_once_and_only_after_it_is_stored() {
     }
 }
 
+/// A tick finds the peer revoked while the poll waits for the disk.
+#[tokio::test]
+async fn a_revoke_while_a_list_is_stored_ends_the_session() {
+    for wire in WIRES {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        let (host, client) = connect_storing(wire, &store).await;
+        let locked = LockedStore::new(&store);
+        host.session
+            .revoke(&revocation(1, &["other"]))
+            .await
+            .unwrap();
+        for _ in 0..10 {
+            drop_20_polls(&client).await;
+        }
+        let host_id = identities().0.host_id().to_owned();
+        client.roster.lock().unwrap().revoke_peer(&host_id).unwrap();
+        let tick = client.session.tick(common::links::now(), &client.roster);
+        let ticked = timeout(Duration::from_secs(5), tick).await;
+        assert!(
+            matches!(
+                ticked,
+                Ok(Err(RuntimeError::Core(CoreError::PeerRevoked(_))))
+            ),
+            "{wire:?}: {ticked:?}"
+        );
+        assert_eq!(read_to_end(&host).await.len(), 1, "{wire:?}");
+        drop_20_polls(&client).await;
+
+        drop(locked);
+        assert_eq!(read_to_end(&client).await, ["list 1", "end"], "{wire:?}");
+        assert_eq!(stored_list(&store), Some(1), "{wire:?}");
+    }
+}
+
 /// Wire v1 warns and goes on, as its route ingest keeps the list for the next run.
 #[tokio::test]
 async fn a_failed_store_is_reported_once() {
@@ -466,85 +578,6 @@ async fn a_list_that_revokes_the_reader_is_stored_and_then_ends_the_session() {
         assert!(got[0].starts_with("error"), "{wire:?}: {got:?}");
         assert_eq!(got[1], "end", "{wire:?}");
         assert_eq!(stored_list(&store), Some(1), "{wire:?}");
-    }
-}
-
-/// A client with an idle limit whose write is held at the gate when the limit is over.
-async fn idle_client(wire: Wire) -> (Gate, Peer, Peer, JoinHandle<Result<(), RuntimeError>>) {
-    let gate = Gate::default();
-    let (host, client, roster) = connect_sequential(wire, &gate).await;
-    let client = client.with_idle_timeout(Duration::from_millis(100));
-    let client = Peer::new(client.into_session(), roster);
-    gate.set(Writes::Hold);
-    let held = send(&client, b"held");
-    gate.held().await;
-    (gate, host, client, held)
-}
-
-#[tokio::test]
-async fn an_idle_close_survives_dropped_polls() {
-    for wire in WIRES {
-        let (gate, host, client, held) = idle_client(wire).await;
-        let idle = Instant::now() + Duration::from_millis(400);
-        while Instant::now() < idle {
-            drop_20_polls(&client).await;
-        }
-        gate.set(Writes::Pass);
-
-        let got = drop_polls_until(&client, |got| !got.is_empty()).await;
-        assert_eq!(got, ["end"], "{wire:?}");
-        done(held).await.unwrap();
-        assert_eq!(
-            read_to_end(&host).await,
-            ["held", "closed 1000 idle_timeout", "end"],
-            "{wire:?}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn an_idle_close_cuts_a_write_that_stays_blocked() {
-    for wire in WIRES {
-        let (_gate, host, client, held) = idle_client(wire).await;
-        let started = Instant::now();
-        let got = drop_polls_until(&client, |got| !got.is_empty()).await;
-        assert_eq!(got, ["end"], "{wire:?}");
-        assert!(
-            started.elapsed() < Duration::from_secs(4),
-            "{wire:?}: {:?}",
-            started.elapsed()
-        );
-        assert!(done(held).await.is_err(), "{wire:?}");
-        assert_eq!(read_to_end(&host).await.len(), 1, "{wire:?}");
-    }
-}
-
-#[tokio::test]
-async fn a_close_during_an_idle_close_waits_for_the_same_frame() {
-    for wire in WIRES {
-        let (gate, host, client, held) = idle_client(wire).await;
-        let client = Arc::new(client);
-        let poll = tokio::spawn({
-            let client = Arc::clone(&client);
-            async move { client.session.next(&client.roster).await }
-        });
-        sleep(Duration::from_millis(400)).await;
-        let close = tokio::spawn({
-            let client = Arc::clone(&client);
-            async move { client.session.send_close(4000, "own").await }
-        });
-        sleep(Duration::from_millis(100)).await;
-        assert!(!poll.is_finished() && !close.is_finished(), "{wire:?}");
-        gate.set(Writes::Pass);
-
-        assert!(done(close).await.is_ok(), "{wire:?}");
-        assert_eq!(show(&done(poll).await), "end", "{wire:?}");
-        done(held).await.unwrap();
-        assert_eq!(
-            read_to_end(&host).await,
-            ["held", "closed 1000 idle_timeout", "end"],
-            "{wire:?}"
-        );
     }
 }
 

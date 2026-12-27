@@ -3309,6 +3309,9 @@ impl ConcurrentSession {
     }
 
     /// Sends encrypted `0x07 CLOSE` and shuts down the transport writer.
+    ///
+    /// Returns within about 3 s. A blocked send is aborted; when nobody polls or drops its
+    /// future, the transport stays open until somebody does.
     pub async fn send_close(&self, code: u16, reason: &str) -> Result<(), RuntimeError> {
         self.shared.send_close(code, reason, false).await
     }
