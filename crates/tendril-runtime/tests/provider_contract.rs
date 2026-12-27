@@ -693,6 +693,80 @@ async fn webtransport_rejects_wrong_certhash() {
     );
 }
 
+/// A session closes its writer as soon as a write is lost, and still reads what has arrived.
+async fn closing_the_writer_keeps_received_bytes(mut pair: ProviderPair) {
+    let (mut peer, stream) = open_pair(&mut pair).await;
+    let sent: Vec<u8> = (0..3_000_u32).map(|n| n.to_le_bytes()[0]).collect();
+    for part in sent.chunks(1_000) {
+        peer.send_chunk(part).await.expect("send part");
+    }
+    let (mut reader, mut writer) = stream.into_split();
+    let mut got = vec![0_u8; 1];
+    let first = timeout(Duration::from_secs(10), reader.recv_chunk(&mut got)).await;
+    assert_eq!(first.expect("first byte in time").expect("first byte"), 1);
+    // No condition tells that the path holds the rest: only a read would.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _ = writer.close().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut buf = [0_u8; 700];
+    while got.len() < sent.len() {
+        match timeout(Duration::from_secs(10), reader.recv_chunk(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => got.extend_from_slice(&buf[..n]),
+            other => panic!("the path ends after {} bytes: {other:?}", got.len()),
+        }
+    }
+    assert_eq!(got, sent);
+}
+
+#[tokio::test]
+async fn closing_the_writer_keeps_received_bytes_local() {
+    closing_the_writer_keeps_received_bytes(setup_provider(ProviderId::Local).await).await;
+}
+
+#[tokio::test]
+async fn closing_the_writer_keeps_received_bytes_direct() {
+    closing_the_writer_keeps_received_bytes(setup_provider(ProviderId::Direct).await).await;
+}
+
+#[tokio::test]
+async fn closing_the_writer_keeps_received_bytes_overlay() {
+    closing_the_writer_keeps_received_bytes(setup_provider(ProviderId::Overlay).await).await;
+}
+
+#[tokio::test]
+async fn closing_the_writer_keeps_received_bytes_relay() {
+    closing_the_writer_keeps_received_bytes(setup_provider(ProviderId::Relay).await).await;
+}
+
+#[tokio::test]
+async fn closing_the_writer_keeps_received_bytes_broker() {
+    closing_the_writer_keeps_received_bytes(setup_provider(ProviderId::Broker).await).await;
+}
+
+#[cfg(feature = "p2p-iroh")]
+#[tokio::test]
+async fn closing_the_writer_keeps_received_bytes_p2p() {
+    closing_the_writer_keeps_received_bytes(setup_provider(ProviderId::P2p).await).await;
+}
+
+#[cfg(feature = "webtransport")]
+#[tokio::test]
+async fn closing_the_writer_keeps_received_bytes_webtransport() {
+    let listener = WtListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("bind webtransport");
+    let endpoint = listener.local_endpoint();
+    closing_the_writer_keeps_received_bytes(ProviderPair {
+        listener: Box::new(listener),
+        dialer: Box::new(WtDialer::new()),
+        endpoint,
+        _tmp: None,
+        _relay: None,
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn pre_auth_rate_limiter_enforces_half_open_cap_32_and_ip_burst() {
     let limiter = PreAuthRateLimiter::new(PreAuthConfig {
