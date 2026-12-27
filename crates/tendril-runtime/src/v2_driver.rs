@@ -27,7 +27,7 @@ use tendril_core::pairing::{
     VerifiedRouteStatement,
 };
 use tendril_core::policy::{CandidateEndpoint, PathPlanner, PathPolicyConfig, ProviderId};
-use tendril_core::roster::{PeerState, Roster, V2PeerSecrets};
+use tendril_core::roster::{PeerState, Roster, RosterEntry, V2PeerSecrets};
 use tendril_core::routes::RouteSet;
 use tendril_core::session::{
     MAX_QUEUED_ROUTE_SETS, PongQueue, RekeyDirection, RouteExpectation, SessionCloseCode,
@@ -2136,22 +2136,51 @@ pub async fn drive_v2_session_responder(
     .await
 }
 
+/// The v2 secrets of the peer `entry` names, its own first. A two-way pair under a custom host
+/// id has one entry per direction, and a direction paired on Wire v1 has no secrets of its own.
+/// Only `Active` entries with the static key of `entry` count, and none does when an entry with
+/// that key is revoked.
+pub(crate) fn peer_v2_secrets<'r>(
+    roster: &'r Roster,
+    entry: &'r RosterEntry,
+) -> impl Iterator<Item = &'r V2PeerSecrets> {
+    let admitted = roster.lookup_active_by_static(&entry.static_pub).is_ok();
+    let siblings = roster
+        .entries()
+        .map(|(_, e)| e)
+        .filter(|e| e.static_pub == entry.static_pub && !std::ptr::eq(*e, entry));
+    std::iter::once(entry)
+        .chain(siblings)
+        .filter(move |e| admitted && e.state == PeerState::Active)
+        .filter_map(|e| e.v2_secrets.as_ref())
+}
+
+/// The first of [`peer_v2_secrets`], or why a session with `peer_id` has none.
+pub(crate) fn require_v2_secrets<'r>(
+    roster: &'r Roster,
+    peer_id: &str,
+) -> Result<&'r V2PeerSecrets, CoreError> {
+    let entry = roster
+        .get(peer_id)
+        .ok_or_else(|| roster.missing_peer_error(peer_id))?;
+    match entry.state {
+        PeerState::Pending => return Err(CoreError::PeerPending(peer_id.to_owned())),
+        PeerState::Revoked => return Err(CoreError::PeerRevoked(peer_id.to_owned())),
+        PeerState::Active => {}
+    }
+    if let Err(CoreError::PeerRevoked(_)) = roster.lookup_active_by_static(&entry.static_pub) {
+        return Err(CoreError::PeerRevoked(peer_id.to_owned()));
+    }
+    peer_v2_secrets(roster, entry)
+        .next()
+        .ok_or_else(|| CoreError::IncompletePin(peer_id.to_owned()))
+}
+
 fn extract_v2_reconnect_secret(
     roster: &Roster,
     target_host_id: &str,
 ) -> Result<Zeroizing<[u8; 32]>, RuntimeError> {
-    let entry = roster
-        .get(target_host_id)
-        .ok_or_else(|| roster.missing_peer_error(target_host_id))?;
-    match entry.state {
-        PeerState::Pending => return Err(CoreError::PeerPending(target_host_id.to_owned()).into()),
-        PeerState::Revoked => return Err(CoreError::PeerRevoked(target_host_id.to_owned()).into()),
-        PeerState::Active => {}
-    }
-    let secrets = entry
-        .v2_secrets
-        .as_ref()
-        .ok_or_else(|| CoreError::IncompletePin(target_host_id.to_owned()))?;
+    let secrets = require_v2_secrets(roster, target_host_id)?;
     Ok(Zeroizing::new(*secrets.reconnect_secret()))
 }
 
@@ -2159,18 +2188,11 @@ fn persist_v2_session_secrets_post_establish(
     roster: &mut Roster,
     peer_id: &str,
 ) -> Result<(), RuntimeError> {
-    let has_secrets = roster
-        .get(peer_id)
-        .and_then(|e| e.v2_secrets.as_ref())
-        .is_some();
-    if has_secrets {
-        // Retain pairing-derived (reconnect_secret, mailbox_secret) across reconnects and
-        // concurrent sessions so dropped/corrupted msg3 cannot desynchronize the peer pair.
-        roster.set_peer_min_wire_version(peer_id, WIRE_VERSION_V2)?;
-        Ok(())
-    } else {
-        Err(CoreError::IncompletePin(peer_id.to_owned()).into())
-    }
+    // Retain pairing-derived (reconnect_secret, mailbox_secret) across reconnects and
+    // concurrent sessions so dropped/corrupted msg3 cannot desynchronize the peer pair.
+    require_v2_secrets(roster, peer_id)?;
+    roster.set_peer_min_wire_version(peer_id, WIRE_VERSION_V2)?;
+    Ok(())
 }
 
 /// Wire v2 initiator `groups-v2` `SessionHello` configuration.

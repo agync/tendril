@@ -63,7 +63,9 @@ use crate::providers::{
 };
 use crate::rate_limit::{HalfOpenGuard, PreAuthConfig, PreAuthRateLimiter, RefusalState};
 use crate::store::{RosterStamp, StateStore, store_change_notifier, store_change_seq};
-use crate::v2_driver::{ConcurrentV2Session, StagedCommit, V2ResponderState, V2SessionDriver};
+use crate::v2_driver::{
+    ConcurrentV2Session, StagedCommit, V2ResponderState, V2SessionDriver, peer_v2_secrets,
+};
 use crate::wake::{DEFAULT_WAKE_TIMEOUT, WakeProvider, WakeSecret, WakeTarget};
 
 /// Maximum concurrent sibling dials started by one pool.
@@ -545,21 +547,18 @@ fn crl_revokes(crl: Option<&RevocationList>, device_id: &str) -> bool {
 }
 
 /// Returns the persisted roster entry that admits `accepted` as an ordinary session: an
-/// `Active`, CRL-clean entry with the authenticated static key, a wire floor the session meets,
-/// and, on Wire v2, the entry's own reconnect secret as the admitting rendezvous secret.
+/// `Active` entry with the authenticated static key, no revoked entry with that key, a wire
+/// floor the session meets, and, on Wire v2, a reconnect secret of that peer as the admitting
+/// rendezvous secret ([`peer_v2_secrets`]).
 fn ordinary_entry<'r>(roster: &'r Roster, accepted: &Accepted) -> Option<&'r RosterEntry> {
     roster.get(&accepted.peer_id).filter(|e| {
         e.state == PeerState::Active
             && e.static_pub == accepted.peer_static
             && e.min_wire_version <= accepted.wire()
-            && !roster.crl_revokes_entry(e)
-            && match &accepted.matched {
-                None => true,
-                Some(m) => e
-                    .v2_secrets
-                    .as_ref()
-                    .is_some_and(|s| bool::from(s.reconnect_secret().ct_eq(&**m))),
-            }
+            && roster.lookup_active_by_static(&e.static_pub).is_ok()
+            && accepted.matched.as_ref().is_none_or(|m| {
+                peer_v2_secrets(roster, e).any(|s| bool::from(s.reconnect_secret().ct_eq(&**m)))
+            })
     })
 }
 

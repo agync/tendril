@@ -261,3 +261,69 @@ fn one_revoked_entry_revokes_the_key_whichever_entry_names_the_peer() {
         }
     }
 }
+
+/// The peer rotates and this device learns it on the entry it dials, which has no v2 secrets.
+#[test]
+fn a_rotation_takes_the_secrets_of_the_other_entry_along() {
+    for label in LABELS {
+        for case in [
+            "both active",
+            "own secrets",
+            "revoked",
+            "listed",
+            "third revoked",
+        ] {
+            let name = format!("{label}: {case}");
+            let mut world = World::new(label);
+            let id = world.peer.device_id();
+            let keeps_own = case == "own secrets";
+            world.hosts = edited(&world.hosts, |json| {
+                let entries = json["entries"].as_object_mut().unwrap();
+                if !keeps_own {
+                    entries[label].as_object_mut().unwrap().remove("v2_secrets");
+                }
+                if case == "revoked" {
+                    entries[&id]["state"] = "revoked".into();
+                }
+                if case == "third revoked" {
+                    let mut third = entries[label].clone();
+                    third["state"] = "revoked".into();
+                    entries.insert("third".into(), third);
+                }
+            });
+            if case == "listed" {
+                store_crl(&mut world, label);
+            }
+            let secret = |world: &World, id: &str| {
+                let entry = world.hosts.get(id).unwrap();
+                entry.v2_secrets.as_ref().map(|s| *s.reconnect_secret())
+            };
+            assert_eq!(secret(&world, label), keeps_own.then_some(DIALED), "{name}");
+            let sibling = serde_json::to_value(world.hosts.get(&id).unwrap()).unwrap();
+
+            let mut rotated = world.peer.clone();
+            let new_static = StaticKeypair::from_scalar([0x24; 32]);
+            let new_signing = SigningKeypair::from_seed([0x64; 32]);
+            let record = rotated.rotate(new_static, new_signing, NOW).unwrap();
+            let applied = world.hosts.apply_verified_rotation(
+                label,
+                &[record],
+                rotated.static_key().public_bytes(),
+                rotated.signing_key().public_key(),
+            );
+            let expected = match case {
+                "both active" => Some(SERVED),
+                "own secrets" => Some(DIALED),
+                _ => None,
+            };
+            assert_eq!(secret(&world, label), expected, "{name}: {applied:?}");
+            if expected.is_some() {
+                assert_eq!(applied, Ok(1), "{name}");
+                let entry = world.hosts.get(label).unwrap();
+                assert_eq!(&entry.static_pub, rotated.static_key().public_bytes());
+            }
+            let after = serde_json::to_value(world.hosts.get(&id).unwrap()).unwrap();
+            assert_eq!(after, sibling, "{name}: the other entry changed");
+        }
+    }
+}

@@ -66,6 +66,7 @@ use crate::session_jobs::{
     Batch, Fed, PollContext, ReadHalf, RosterView, SessionCore, Shared, SplitFrom, Stop,
 };
 use crate::store::StateStore;
+use crate::v2_driver::{peer_v2_secrets, require_v2_secrets};
 use zeroize::Zeroizing;
 
 pub(crate) fn current_unix_secs() -> u64 {
@@ -4731,8 +4732,8 @@ pub(crate) async fn plan_connect(
         }
         PeerState::Active => {}
     }
-    if wire == DialWire::V2 && entry.v2_secrets.is_none() {
-        return Err(CoreError::IncompletePin(target.to_owned()).into());
+    if wire == DialWire::V2 {
+        require_v2_secrets(&roster, target)?;
     }
     if wire == DialWire::V1 {
         check_peer_allows_wire_v1(&roster, target)?;
@@ -4921,7 +4922,9 @@ pub(crate) fn finalize_connect(
             return Ok(Err(err.into()));
         }
         if w.wire >= tendril_core::wire::WIRE_VERSION_V2
-            && roster.get(target).is_some_and(|e| e.v2_secrets.is_some())
+            && roster
+                .get(target)
+                .is_some_and(|e| peer_v2_secrets(roster, e).next().is_some())
         {
             roster.set_peer_min_wire_version(target, tendril_core::wire::WIRE_VERSION_V2)?;
         }

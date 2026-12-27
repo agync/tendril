@@ -2172,6 +2172,10 @@ impl Roster {
 
     /// Verifies `HostHello.rotation` against `peer_id`'s pinned keys and advances pins on success.
     ///
+    /// Only this entry gets the new keys. Without v2 secrets of its own it takes over those of
+    /// another `Active` entry with the old static key, unless that key is revoked: a two-way pair
+    /// under a custom host id can have them on its other entry, which no longer matches.
+    ///
     /// A confirmed trust-root rotation fork immediately transitions the entry to `Revoked` and
     /// clears its grants before returning [`CoreError::RotationForkDetected`].
     pub fn apply_verified_rotation(
@@ -2213,10 +2217,24 @@ impl Roster {
                     ) {
                         return Err(CoreError::PeerRevoked(peer_id.to_string()));
                     }
+                    let shared = self
+                        .lookup_active_by_static(&pinned_static)
+                        .ok()
+                        .and_then(|_| {
+                            self.entries
+                                .values()
+                                .filter(|e| {
+                                    e.state == PeerState::Active && e.static_pub == pinned_static
+                                })
+                                .find_map(|e| e.v2_secrets.clone())
+                        });
                     let entry = self
                         .entries
                         .get_mut(peer_id)
                         .ok_or_else(|| CoreError::PeerNotFound(peer_id.to_string()))?;
+                    if entry.v2_secrets.is_none() {
+                        entry.v2_secrets = shared;
+                    }
                     entry.static_pub = *presented_static;
                     entry.signing_pub = Some(presented_signing.clone());
                     entry.rotation_seq = new_seq;

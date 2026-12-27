@@ -1,0 +1,456 @@
+//! Two devices that each serve and dial the other under a host id of their own, paired on Wire
+//! v1 in one direction and on Wire v2 in the other. Each roster then has two entries for the
+//! peer's static key, and only one of them holds the reconnect secret both directions use.
+
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use tempfile::TempDir;
+use tendril_core::crypto::{SigningKeypair, StaticKeypair};
+use tendril_core::error::CoreError;
+use tendril_core::grants::sign_crl;
+use tendril_core::identity::EndpointIdentity;
+use tendril_core::policy::ProviderId;
+use tendril_core::roster::{OperatorEndpoint, Roster, V2PeerSecrets};
+use tendril_runtime::providers::hints::{HintDialerConfig, HintDialers};
+use tendril_runtime::{
+    ConnectOpts, DEFAULT_PRE_AUTH_TIMEOUT, DirectDialer, DirectListener, GroupHub, GroupPoolConfig,
+    InboundSession, PathDialer, PathListener, PathReader, PathStream, PathWriter,
+    PrefixedPathStream, RosterAccess, RuntimeError, SessionEvent, StateStore, V2ResponderState,
+    V2SessionDriver, peek_exact,
+};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::time::timeout;
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs()
+}
+
+struct Node {
+    _dir: TempDir,
+    store: StateStore,
+    identity: Arc<EndpointIdentity>,
+}
+
+impl Node {
+    fn new(tag: u8, host_id: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open_or_create(dir.path()).unwrap();
+        let identity = EndpointIdentity::from_keys(
+            StaticKeypair::from_scalar([tag; 32]),
+            SigningKeypair::from_seed([tag.wrapping_add(1); 32]),
+        )
+        .with_host_id(host_id);
+        Self {
+            _dir: dir,
+            store,
+            identity: Arc::new(identity),
+        }
+    }
+
+    fn update(&self, edit: impl FnOnce(&mut Roster) -> Result<(), CoreError>) {
+        self.store.update_roster(|r| Ok(edit(r)?)).unwrap();
+    }
+
+    /// Rewrites the stored roster, for states no public call produces.
+    fn edit_json(&self, edit: impl FnOnce(&mut serde_json::Value)) {
+        edit_stored(&self.store, edit);
+    }
+}
+
+fn edit_stored(store: &StateStore, edit: impl FnOnce(&mut serde_json::Value)) {
+    let mut json = serde_json::to_value(store.load_roster().unwrap()).unwrap();
+    edit(&mut json);
+    store
+        .save_roster(&serde_json::from_value(json).unwrap())
+        .unwrap();
+}
+
+/// `client` pairs with `host`; `secrets` for a Wire v2 pairing.
+fn pair(host: &Node, client: &Node, secrets: Option<&V2PeerSecrets>) {
+    let (host_id, client_id) = (host.identity.host_id(), client.identity.device_id());
+    host.update(|r| {
+        r.record_pending_pair(
+            *client.identity.static_key().public_bytes(),
+            Some(client.identity.signing_key().public_key().clone()),
+            "Client".into(),
+            "cli".into(),
+            "1234".into(),
+        )?;
+        r.confirm_peer(&client_id, Some("1234"))?;
+        secrets.map_or(Ok(()), |s| r.upgrade_peer_to_v2(&client_id, s.clone()))
+    });
+    client.update(|r| {
+        r.insert_pinned_host(
+            host_id.to_owned(),
+            "Host".into(),
+            *host.identity.static_key().public_bytes(),
+            Some(host.identity.signing_key().public_key().clone()),
+            host.identity.rotation_seq(),
+            vec![],
+        )?;
+        secrets.map_or(Ok(()), |s| r.upgrade_peer_to_v2(host_id, s.clone()))
+    });
+}
+
+/// `(tower, laptop)`: `laptop` paired with `tower` on Wire v2 when `v2_first`, else on Wire v1,
+/// and `tower` with `laptop` the other way round.
+fn world(v2_first: bool) -> (Node, Node) {
+    let (tower, laptop) = (Node::new(0x21, "tower"), Node::new(0x41, "laptop"));
+    let secrets = V2PeerSecrets::new([0x5A; 32], [0x5B; 32]);
+    pair(&tower, &laptop, v2_first.then_some(&secrets));
+    pair(&laptop, &tower, (!v2_first).then_some(&secrets));
+    (tower, laptop)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Serve {
+    Disk,
+    Group,
+}
+
+/// Runs `hook` once, after the first write.
+struct AfterFirstSend<F> {
+    inner: Box<dyn PathStream>,
+    hook: Option<F>,
+}
+
+#[async_trait]
+impl<F: FnOnce() + Send + Sync + 'static> PathStream for AfterFirstSend<F> {
+    fn provider_id(&self) -> ProviderId {
+        self.inner.provider_id()
+    }
+
+    fn peer_ip(&self) -> Option<IpAddr> {
+        self.inner.peer_ip()
+    }
+
+    async fn send_chunk(&mut self, bytes: &[u8]) -> Result<(), RuntimeError> {
+        self.inner.send_chunk(bytes).await?;
+        if let Some(hook) = self.hook.take() {
+            hook();
+        }
+        Ok(())
+    }
+
+    async fn recv_chunk(&mut self, buf: &mut [u8]) -> Result<usize, RuntimeError> {
+        self.inner.recv_chunk(buf).await
+    }
+
+    async fn close(&mut self) -> Result<(), RuntimeError> {
+        self.inner.close().await
+    }
+
+    fn into_split(self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>) {
+        self.inner.into_split()
+    }
+}
+
+/// Accepts one session on `host`. `after_msg2` runs once the host has answered `msg1`.
+async fn accept(
+    serve: Serve,
+    host: &Node,
+    mut listener: DirectListener,
+    after_msg2: impl FnOnce() + Send + Sync + 'static,
+) -> Result<V2SessionDriver, RuntimeError> {
+    // A local daemon may probe a new loopback port; only a Tendril preamble counts.
+    let stream = loop {
+        let mut stream = listener.accept().await.unwrap();
+        let peeked = timeout(Duration::from_secs(2), peek_exact(stream.as_mut(), 3)).await;
+        if let Ok(Ok(prefix)) = peeked
+            && prefix.starts_with(b"TND")
+        {
+            break PrefixedPathStream::new(stream, prefix);
+        }
+    };
+    let stream = Box::new(AfterFirstSend {
+        inner: Box::new(stream),
+        hook: Some(after_msg2),
+    });
+    let state = V2ResponderState::new();
+    match serve {
+        Serve::Disk => {
+            V2SessionDriver::accept_with_store(
+                stream,
+                &host.identity,
+                &host.store,
+                &AsyncMutex::new(()),
+                now(),
+                &state,
+                None,
+                None,
+                DEFAULT_PRE_AUTH_TIMEOUT,
+            )
+            .await
+        }
+        Serve::Group => {
+            let hub = GroupHub::new(
+                host.store.clone(),
+                Arc::clone(&host.identity),
+                GroupPoolConfig::new(vec![]),
+                None,
+            );
+            match hub.accept(stream, &state, None, None).await? {
+                InboundSession::OrdinaryV2 { session } => Ok(session),
+                _ => panic!("not an ordinary Wire v2 session"),
+            }
+        }
+    }
+}
+
+async fn listener() -> (DirectListener, String) {
+    let listener = DirectListener::bind("127.0.0.1:0".parse().unwrap(), None)
+        .await
+        .unwrap();
+    let addr = listener.local_addr().to_string();
+    (listener, addr)
+}
+
+fn store_route(client: &Node, host: &Node, addr: &str) {
+    let route = OperatorEndpoint {
+        hint: format!("direct:{addr}"),
+        relay_key: None,
+    };
+    client.update(|r| r.set_routes(host.identity.host_id(), vec![route]).map(drop));
+}
+
+/// `client` connects to `host` as an endpoint with a store, to `addr` or over the stored route.
+async fn connect(
+    client: &Node,
+    host: &Node,
+    addr: &str,
+    by_route: bool,
+) -> Result<V2SessionDriver, RuntimeError> {
+    let host_id = host.identity.host_id();
+    if by_route {
+        let access = RosterAccess::from_store(Arc::new(client.store.clone()))?;
+        let dialers = Arc::new(HintDialers::new(HintDialerConfig::default()));
+        return V2SessionDriver::connect_with_policy_and_store(
+            Arc::clone(&client.identity),
+            host_id,
+            &access,
+            ConnectOpts::new(dialers),
+        )
+        .await
+        .map(|won| won.session)
+        .map_err(Into::into);
+    }
+    V2SessionDriver::connect_with_store(
+        DirectDialer::new().dial(addr).await?,
+        &client.identity,
+        host_id,
+        None,
+        &client.store,
+        &AsyncMutex::new(()),
+        now(),
+    )
+    .await
+}
+
+/// `client` connects to `host` and sends one message.
+async fn talk(client: &Node, host: &Node, serve: Serve, by_route: bool) -> Result<(), String> {
+    let (listener, addr) = listener().await;
+    store_route(client, host, &addr);
+    let served = async {
+        let mut session = accept(serve, host, listener, || {})
+            .await
+            .map_err(|err| format!("accept: {err}"))?;
+        if session.peer_device_id() != client.identity.device_id() {
+            return Err(format!("named {}", session.peer_device_id()));
+        }
+        let mut roster = host.store.load_roster().unwrap();
+        match session.next_event_now(&mut roster).await {
+            Ok(Some(SessionEvent::AppData(data))) if data == b"hello" => Ok(()),
+            other => Err(format!("host read {other:?}")),
+        }
+    };
+    let dialed = async {
+        let mut session = connect(client, host, &addr, by_route)
+            .await
+            .map_err(|err| format!("connect: {err}"))?;
+        session.send_data(b"hello").await.map_err(|e| e.to_string())
+    };
+    // The side that fails first ends the attempt: the other one would only time out.
+    tokio::pin!(served, dialed);
+    let limited = async {
+        tokio::select! {
+            served = &mut served => { served?; dialed.await }
+            dialed = &mut dialed => { dialed?; served.await }
+        }
+    };
+    timeout(Duration::from_secs(20), limited)
+        .await
+        .unwrap_or_else(|_| Err("timed out".into()))
+}
+
+#[tokio::test]
+async fn a_mixed_two_way_pair_connects_on_wire_v2_in_both_directions() {
+    let mut failed = Vec::new();
+    for v2_first in [true, false] {
+        for tower_dials in [true, false] {
+            for serve in [Serve::Disk, Serve::Group] {
+                for by_route in [true, false] {
+                    let (tower, laptop) = world(v2_first);
+                    let (client, host) = if tower_dials {
+                        (&tower, &laptop)
+                    } else {
+                        (&laptop, &tower)
+                    };
+                    let before = secrets_of(&host.store);
+                    let case = format!(
+                        "v2_first {v2_first} tower_dials {tower_dials} {serve:?} by_route {by_route}"
+                    );
+                    if let Err(err) = talk(client, host, serve, by_route).await {
+                        failed.push(format!("{case}: {err}"));
+                    }
+                    assert_eq!(secrets_of(&host.store), before, "{case}: secrets moved");
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// `tower` rotates. `laptop` dials it under the entry without secrets, which alone learns the new
+/// keys.
+#[tokio::test]
+async fn a_two_way_pair_reconnects_after_the_host_rotated() {
+    let mut failed = Vec::new();
+    for serve in [Serve::Disk, Serve::Group] {
+        for by_route in [true, false] {
+            let (mut tower, laptop) = world(false);
+            Arc::make_mut(&mut tower.identity)
+                .rotate(
+                    StaticKeypair::from_scalar([0x31; 32]),
+                    SigningKeypair::from_seed([0x32; 32]),
+                    now(),
+                )
+                .unwrap();
+            for connect in ["rotating", "next"] {
+                if let Err(err) = talk(&laptop, &tower, serve, by_route).await {
+                    failed.push(format!("{serve:?} by_route {by_route} {connect}: {err}"));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// Which entries hold v2 secrets.
+fn secrets_of(store: &StateStore) -> Vec<(String, bool)> {
+    let roster = store.load_roster().unwrap();
+    let mut held: Vec<_> = roster
+        .entries()
+        .map(|(key, e)| (key.clone(), e.v2_secrets.is_some()))
+        .collect();
+    held.sort();
+    held
+}
+
+/// Revokes only the entry `id`, which keeps its secrets, or lists it on the host's own CRL.
+fn revoke_only(store: &StateStore, own: &EndpointIdentity, id: &str, by_list: bool) {
+    if !by_list {
+        edit_stored(store, |json| {
+            json["entries"][id]["state"] = "revoked".into();
+        });
+        return;
+    }
+    let mut list = store
+        .load_roster()
+        .unwrap()
+        .revoke_nonce(own, "unrelated", now())
+        .unwrap()
+        .unsigned();
+    list.revoked_devices.push(id.to_owned());
+    let list = sign_crl(list, own.signing_key()).unwrap();
+    let issuer = own.host_id().to_owned();
+    edit_stored(store, |json| {
+        json["crls"][issuer] = serde_json::to_value(&list).unwrap();
+    });
+}
+
+/// `tower` serves `laptop`, which it knows as `dev_..` and as `laptop`. Only one of the entries
+/// holds the secrets; the test revokes `laptop`, with them or beside the entry that has them.
+#[tokio::test]
+async fn a_revoked_entry_refuses_the_peer_under_its_other_entry() {
+    let cases = [false, true].into_iter().flat_map(|v2_first| {
+        [false, true].into_iter().flat_map(move |by_list| {
+            [Serve::Disk, Serve::Group]
+                .into_iter()
+                .flat_map(move |serve| {
+                    [false, true].map(move |late| (v2_first, by_list, serve, late))
+                })
+        })
+    });
+    let mut admitted = Vec::new();
+    for (v2_first, by_list, serve, late) in cases {
+        let case = format!("v2_first {v2_first} by_list {by_list} {serve:?} late {late}");
+        let (tower, laptop) = world(v2_first);
+        let (store, own) = (tower.store.clone(), Arc::clone(&tower.identity));
+        let revoke = move || revoke_only(&store, &own, "laptop", by_list);
+        let (listener, addr) = listener().await;
+        let hook: Box<dyn FnOnce() + Send + Sync> = if late {
+            Box::new(revoke)
+        } else {
+            revoke();
+            Box::new(|| {})
+        };
+        let dial = async {
+            // The link stays up, so that only the host can end the attempt.
+            let _session = connect(&laptop, &tower, &addr, false).await;
+            std::future::pending::<()>().await;
+        };
+        let accepted = tokio::select! {
+            accepted = accept(serve, &tower, listener, hook) => accepted,
+            () = dial => unreachable!(),
+            () = tokio::time::sleep(Duration::from_secs(20)) => panic!("{case}: no answer"),
+        };
+        if accepted.is_ok() {
+            admitted.push(case);
+        }
+    }
+    assert!(admitted.is_empty(), "admitted: {admitted:#?}");
+}
+
+/// `laptop` dials `tower`, whose secrets are on the entry it dials with `v2_first`, else on the
+/// entry of the device `tower` is. That second entry is revoked.
+#[tokio::test]
+async fn a_dialer_uses_no_secrets_beside_a_revoked_entry() {
+    let cases = [false, true].into_iter().flat_map(|v2_first| {
+        [false, true].into_iter().flat_map(move |by_list| {
+            [false, true].map(move |by_route| (v2_first, by_list, by_route))
+        })
+    });
+    for (v2_first, by_list, by_route) in cases {
+        let (tower, laptop) = world(v2_first);
+        let sibling = tower.identity.device_id();
+        let (_listener, addr) = listener().await;
+        store_route(&laptop, &tower, &addr);
+        if by_list {
+            revoke_only(&laptop.store, &laptop.identity, &sibling, true);
+        } else {
+            laptop.edit_json(|json| {
+                json["entries"][sibling.as_str()]["state"] = "revoked".into();
+            });
+        }
+        let res = timeout(
+            Duration::from_secs(20),
+            connect(&laptop, &tower, &addr, by_route),
+        )
+        .await
+        .expect("refused before a handshake");
+        assert!(
+            matches!(
+                res.as_ref().err(),
+                Some(RuntimeError::Core(CoreError::PeerRevoked(id))) if id == "tower"
+            ),
+            "v2_first {v2_first} by_list {by_list} by_route {by_route}: {:?}",
+            res.err()
+        );
+    }
+}
