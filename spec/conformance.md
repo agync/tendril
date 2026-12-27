@@ -94,7 +94,7 @@ IDs `REF-12` to `REF-14`, `REF-17` and `REF-18` are reserved for implementation 
 
 ## 5. Grant Delivery
 
-Grant delivery is specified in `spec/wire-v1.md` Section 5.6 and `spec/grants-v1.md` Section 6. It adds no frame, field or vector. An implementation that delivers or keeps grants MUST pass each case below on Wire v1 and v2.
+Grant delivery is specified in `spec/wire-v1.md` Section 5.6 and `spec/grants-v1.md` Section 6. It adds no frame, field or vector. An implementation that delivers or keeps grants MUST pass each case below on Wire v1 and v2. The reference runtime runs them over real connections, with the client's grant read back from disk, in `crates/tendril-runtime/tests/grant_delivery.rs`.
 
 | ID | Case | Expected |
 |---|---|---|

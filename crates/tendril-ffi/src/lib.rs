@@ -1111,7 +1111,7 @@ pub struct TendrilEndpoint {
     rt: Arc<Runtime>,
     store: Option<Arc<StateStore>>,
     store_lock: Arc<AsyncMutex<()>>,
-    identity: EndpointIdentity,
+    identity: Arc<EndpointIdentity>,
     roster: Arc<StdMutex<Roster>>,
     pair_mgr: Arc<StdMutex<PairingManager>>,
     router: InboundRouter,
@@ -1669,7 +1669,7 @@ impl TendrilEndpoint {
         }
         let hub = Arc::new(GroupHub::new(
             store.as_ref().clone(),
-            Arc::new(self.identity.clone()),
+            Arc::clone(&self.identity),
             group_cfg,
             None,
         ));
@@ -1858,7 +1858,7 @@ fn build_endpoint_handle(
         rt,
         store,
         store_lock: Arc::new(AsyncMutex::new(())),
-        identity,
+        identity: Arc::new(identity),
         roster,
         pair_mgr: Arc::new(StdMutex::new(PairingManager::new(PairingConfig::default()))),
         router: InboundRouter::new(),
@@ -1979,6 +1979,19 @@ impl SessionBackend {
         }
     }
 
+    async fn grant(
+        &self,
+        access: &RosterAccess,
+        identity: &EndpointIdentity,
+        caps: Vec<String>,
+        ttl_secs: u64,
+    ) -> Result<Grant, RuntimeError> {
+        match self {
+            Self::V1(s) => s.grant(access, identity, caps, ttl_secs).await,
+            Self::V2(s) => s.grant(access, identity, caps, ttl_secs).await,
+        }
+    }
+
     async fn next_event_locked_now(
         &self,
         roster: &StdMutex<Roster>,
@@ -2051,6 +2064,8 @@ pub struct TendrilSession {
     roster: Arc<StdMutex<Roster>>,
     /// The endpoint's roster handle over `store` and `roster`.
     route_access: RosterAccess,
+    /// Signs the grants of an accepted session.
+    identity: Arc<EndpointIdentity>,
     local_device_id: String,
     local_static_pub: [u8; 32],
     /// `true` for a session this endpoint dialed: only an initiator maps a refusal close.
@@ -4484,6 +4499,7 @@ struct ConnectRequest<'a> {
     wire: u8,
     target: &'a str,
     grant: Option<Grant>,
+    skip_held_grant: bool,
     /// Explicit operator endpoint; `None` connects over the stored routes.
     endpoint: Option<&'a str>,
     relay_host: Option<&'a str>,
@@ -4520,7 +4536,8 @@ fn connect_session(ep: &TendrilEndpoint, req: ConnectRequest<'_>) -> *mut Tendri
     let connect_once = || {
         let mut opts = ConnectOpts::new(Arc::clone(&dialers))
             .with_power_profile(eff_profile)
-            .with_idle_timeout(req.idle_timeout);
+            .with_idle_timeout(req.idle_timeout)
+            .with_skip_held_grant(req.skip_held_grant);
         opts.grant.clone_from(&req.grant);
         opts.recovery_uri.clone_from(&req.recovery_uri);
         opts.replace_routes = req.replace_routes;
@@ -4558,6 +4575,7 @@ fn connect_session(ep: &TendrilEndpoint, req: ConnectRequest<'_>) -> *mut Tendri
                 store_lock: Arc::clone(&ep.store_lock),
                 roster: Arc::clone(&ep.roster),
                 route_access: ep.route_access.clone(),
+                identity: Arc::clone(&ep.identity),
                 local_device_id: ep.identity.device_id(),
                 local_static_pub: *ep.identity.static_key().public_bytes(),
                 initiator: true,
@@ -4588,7 +4606,7 @@ async fn policy_connect(
     target: &str,
     opts: ConnectOpts,
 ) -> Result<(SessionBackend, String), AttemptError> {
-    let identity = Arc::new(ep.identity.clone());
+    let identity = Arc::clone(&ep.identity);
     if wire == 2 {
         V2SessionDriver::connect_with_policy_and_store(identity, target, &ep.route_access, opts)
             .await
@@ -4656,6 +4674,7 @@ pub unsafe extern "C" fn tendril_session_connect(
                 wire: 1,
                 target: target_s,
                 grant,
+                skip_held_grant: false,
                 endpoint: ep_s,
                 relay_host: relay_host_s,
                 recovery_uri: None,
@@ -4786,6 +4805,7 @@ pub unsafe extern "C" fn tendril_session_accept(
                     store_lock: Arc::clone(&ep.store_lock),
                     roster: Arc::clone(&ep.roster),
                     route_access: ep.route_access.clone(),
+                    identity: Arc::clone(&ep.identity),
                     local_device_id: ep.identity.device_id(),
                     local_static_pub: *ep.identity.static_key().public_bytes(),
                     initiator: false,
@@ -5058,6 +5078,77 @@ pub unsafe extern "C" fn tendril_session_poll_event(
             Err(_) => TENDRIL_WOULD_BLOCK,
         }
     })
+}
+
+/// Mints a grant of `caps_json` (a JSON array of strings) for the peer of an accepted session,
+/// makes it the session's grant and delivers it; [`tendril_session_authorize`] allows it when
+/// this returns. `out_grant_json` receives the signed grant. `tendril.h` has the failure codes.
+///
+/// It can wait for the session write limit (30 s by default). Another thread may close or shut
+/// the session down meanwhile, which ends the wait. After a failure that ends the session the
+/// grant can be minted and saved without being delivered.
+///
+/// # Safety
+/// `sess`, `caps_json` and `out_grant_json` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tendril_session_grant(
+    sess: *mut TendrilSession,
+    caps_json: *const c_char,
+    ttl_secs: u64,
+    out_grant_json: *mut *mut c_char,
+) -> i32 {
+    ffi_i32(|| {
+        if !out_grant_json.is_null() {
+            unsafe { *out_grant_json = ptr::null_mut() };
+        }
+        if sess.is_null() || out_grant_json.is_null() {
+            set_last_error("null session or out_grant_json");
+            return TENDRIL_ERR_INVALID_ARG;
+        }
+        let Ok(caps_s) = (unsafe { cstr_to_str(caps_json, "caps_json") }) else {
+            return TENDRIL_ERR_INVALID_ARG;
+        };
+        let caps: Vec<String> = match serde_json::from_str(caps_s) {
+            Ok(caps) => caps,
+            Err(e) => {
+                set_last_error(json_error("caps_json", &e));
+                return TENDRIL_ERR_INVALID_ARG;
+            }
+        };
+        let sess = unsafe { &*sess };
+        let granted = sess.rt.block_on(sess.session.grant(
+            &sess.route_access,
+            &sess.identity,
+            caps,
+            ttl_secs,
+        ));
+        match granted {
+            Ok(grant) => {
+                let json = Zeroizing::new(serde_json::to_string(&grant).expect("serialize grant"));
+                unsafe { write_out_cstring(out_grant_json, &json) }
+            }
+            Err(e) => fail_grant(&e),
+        }
+    })
+}
+
+fn fail_grant(err: &RuntimeError) -> i32 {
+    let (rc, code) = match err {
+        RuntimeError::Core(CoreError::NotReady(_)) => {
+            set_last_error("only an accepted session grants");
+            return TENDRIL_ERR_INVALID_ARG;
+        }
+        RuntimeError::Core(
+            CoreError::InvalidCapability(_)
+            | CoreError::InvalidTimestamp(_)
+            | CoreError::FrameTooLarge { .. },
+        ) => (TENDRIL_ERR_INVALID_ARG, err.code()),
+        RuntimeError::Core(CoreError::PeerNotFound(_)) => (TENDRIL_ERR_NOT_FOUND, err.code()),
+        RuntimeError::Storage(_) => (TENDRIL_ERR_INTERNAL, err.code()),
+        _ => return fail_session_err(err),
+    };
+    set_last_typed_error(err.to_string(), code);
+    rc
 }
 
 /// Evaluates default-deny capability authorization (`out_allowed = 1` when permitted). The
@@ -5904,7 +5995,7 @@ pub unsafe extern "C" fn tendril_endpoint_meeting_open(
             return TENDRIL_ERR_INTERNAL;
         }
         let host = Arc::new(MeetingHost::new(
-            Arc::new(ep.identity.clone()),
+            Arc::clone(&ep.identity),
             ep.route_access.clone(),
             opts,
         ));
@@ -6308,6 +6399,7 @@ pub unsafe extern "C" fn tendril_session_connect_v2(
                 wire: 2,
                 target: target_s,
                 grant,
+                skip_held_grant: false,
                 endpoint: ep_opt,
                 relay_host: relay_host_s,
                 recovery_uri: None,
@@ -6450,6 +6542,7 @@ pub unsafe extern "C" fn tendril_session_accept_v2(
                     store_lock: Arc::clone(&ep.store_lock),
                     roster: Arc::clone(&ep.roster),
                     route_access: ep.route_access.clone(),
+                    identity: Arc::clone(&ep.identity),
                     local_device_id: ep.identity.device_id(),
                     local_static_pub: *ep.identity.static_key().public_bytes(),
                     initiator: false,
@@ -6849,7 +6942,7 @@ unsafe fn pair_uri_impl(
         ..PersistOpts::default()
     };
     popts.relay_auth_origins.clone_from(&cfg.relay_auth_origins);
-    let identity = Arc::new(ep.identity.clone());
+    let identity = Arc::clone(&ep.identity);
 
     let res = if wire == 2 {
         ep.rt
@@ -7029,6 +7122,7 @@ pub unsafe extern "C" fn tendril_endpoint_pair_v2_uri(
 struct ConnectOptionsInput {
     wire: Option<u8>,
     grant: Option<Grant>,
+    skip_held_grant: Option<bool>,
     endpoint: Option<String>,
     relay_host: Option<String>,
     recovery_uri: Option<String>,
@@ -7039,9 +7133,10 @@ struct ConnectOptionsInput {
 
 /// Opens a session toward `target_host_id` with options.
 ///
-/// `options_json` is `NULL` or `{"wire": 1|2, "grant": obj, "endpoint": str, "relay_host": str,
-/// "recovery_uri": str, "replace_routes": bool, "route_policy": str, "idle_timeout_ms": u64}`. Without `endpoint` the
-/// stored routes are dialed. `relay_host` is the expected relay host of an explicit `endpoint`
+/// `options_json` is `NULL` or `{"wire": 1|2, "grant": obj, "skip_held_grant": bool, "endpoint":
+/// str, "relay_host": str, "recovery_uri": str, "replace_routes": bool, "route_policy": str,
+/// "idle_timeout_ms": u64}`. Without `grant` the grant kept from the host is presented, unless
+/// `skip_held_grant` is `true`. Without `endpoint` the stored routes are dialed. `relay_host` is the expected relay host of an explicit `endpoint`
 /// (the Iroh relay mode for `iroh://`), as in [`tendril_session_connect`]. `recovery_uri` is a fresh pairing URI of the peer, honoured with and without
 /// `endpoint`: its keys are checked before session `msg3` on every candidate, a signed one adds
 /// its hints, and its routes replace the `signed` routes when its `rq` is newer (or with
@@ -7090,6 +7185,7 @@ pub unsafe extern "C" fn tendril_session_connect_with_options(
                 wire,
                 target: target_s,
                 grant: opts.grant,
+                skip_held_grant: opts.skip_held_grant.unwrap_or(false),
                 endpoint: opts.endpoint.as_deref(),
                 relay_host: opts.relay_host.as_deref(),
                 recovery_uri: opts.recovery_uri.filter(|u| !u.is_empty()),
@@ -7802,7 +7898,7 @@ pub unsafe extern "C" fn tendril_group_open(
             _ => {
                 return match GroupPool::open(
                     store.clone(),
-                    Arc::new(ep.identity.clone()),
+                    Arc::clone(&ep.identity),
                     group_id,
                     GroupPoolConfig::new(Vec::new()).with_power_profile(eff_profile),
                     None,

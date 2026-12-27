@@ -45,10 +45,17 @@ A `%` in a path is now checked strictly, in grants and in checks alike. The rule
 
 ## Grant delivery
 
-A host can now deliver a grant on an open session and the client can keep it. The rules are in `spec/grants-v1.md`.
+A host can now [grant on an open session](ffi-and-bindings.md#granting-on-an-open-session) with `tendril_session_grant` in C, or `grant` on a Rust session, and the client keeps the grant. The rules are in `spec/grants-v1.md`.
 
+- **A connect that names no grant can present one.** `ConnectOpts.grant = None`, a `NULL` grant in the C ABI and `tendril dial` without `--grant` now present the grant kept from that host, if it is still usable. Nothing changes until a host delivers one. Low-level connects with an `initial_grant` present only what they are given.
+- **A host can drop a session over the kept grant,** as a 0.5 host does when it revoked the nonce. The connect then succeeds and the session ends before any event. Connect with [`skip_held_grant`](ffi-and-bindings.md#granting-on-an-open-session) to leave the grant out. `ConnectOpts` has this as a new public field.
+- **A client stores the grants it receives.** A client that connects through `connect_with_policy_and_store` or the C ABI writes a delivered grant to its roster.
+- **A 0.5 client gets no lasting grant.** It uses a delivered grant for the session and keeps nothing, so the host grants again on each session.
+- **A session ends when its grant expires,** as before. This now also reaches a session that was opened without naming a grant, once the host has delivered one or the client has presented the one it kept. Grant again before the expiry to keep it open.
 - **A client no longer ends the session on a delivered grant that does not verify.** It keeps the grant it had. A 0.5 client still ends the session, for example when its clock is more than 30 s behind the host's.
-- **Replacing a grant does not revoke the earlier one.** To narrow what a peer may do before the earlier grant expires, revoke its nonce.
+- **Replacing a grant does not revoke the earlier one.** To narrow what a peer may do before the earlier grant expires, revoke its nonce. A grant sent with `send_grant` still does not change what the sending host authorizes: use `grant` or `deliver_grant`.
+- **A peer known only as a host under a custom host id takes no grant.** `grant`, `deliver_grant` and `tendril_session_grant` refuse it with `peer_not_found` and mint nothing. Pair it as a device first. A host id that is the device id, the default, keeps working.
+- **A delivered grant has at most 32 KiB of JSON.** A larger one is refused with `frame_too_large`.
 - `Roster::mint_grant` keeps the 8 newest copies of a peer's grants that have not expired by the new `not_before`, and drops the others. A dropped grant stays valid at the peer. Keep your own record if you need the history of what you issued.
 
 ## Pairing accept calls

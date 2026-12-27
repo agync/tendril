@@ -384,8 +384,12 @@ TendrilSession *tendril_session_connect(
     const char *grant_json
 );
 TendrilSession *tendril_session_accept(TendrilEndpoint *ep, uint64_t timeout_ms);
-/* options_json: NULL or {"wire": 1|2, "grant": obj, "endpoint": str, "relay_host": str,
- * "recovery_uri": str, "replace_routes": bool, "route_policy": str, "idle_timeout_ms": u64}.
+/* options_json: NULL or {"wire": 1|2, "grant": obj, "skip_held_grant": bool, "endpoint": str,
+ * "relay_host": str, "recovery_uri": str, "replace_routes": bool, "route_policy": str,
+ * "idle_timeout_ms": u64}.
+ * Without "grant" the grant kept from the host (tendril_session_grant) is presented. With
+ * "skip_held_grant": true it is left out and stays stored: use it when a host drops every session
+ * right after the connect. A "grant" given beside it is presented.
  * "relay_host" is the expected relay host of an explicit "endpoint" (the Iroh relay mode for
  * iroh://), as in tendril_session_connect. */
 TendrilSession *tendril_session_connect_with_options(
@@ -405,6 +409,41 @@ int32_t tendril_session_poll_event(
     TendrilSession *sess,
     uint64_t timeout_ms,
     char **out_event_json
+);
+/* Host side only: mints a grant of caps_json (a JSON array of strings, as
+ * tendril_endpoint_mint_grant) for the peer of an accepted session, makes it the session's grant
+ * and sends it. tendril_session_authorize allows it when this returns. The client gets a
+ * grant_updated event, keeps the grant and presents it on later connects.
+ *
+ * The grant replaces the session's earlier one as a whole. Replacing is not revoking: a client can
+ * present the earlier grant again until it expires, its nonce is revoked (tendril revoke-token) or
+ * the peer is revoked. Before you revoke a nonce, stop granting those capabilities to that peer:
+ * a host that grants on connect hands them out again.
+ *
+ * It can block for the session write limit (30 s by default, "session_write_timeout_ms").
+ * Another thread may call tendril_session_close or tendril_session_shutdown meanwhile, which ends
+ * the wait. Free out_grant_json with tendril_string_free; it is NULL after a failure.
+ *
+ * A client that ends its session with tendril_session_close stores a grant that still waits for
+ * its turn. tendril_endpoint_free and then tendril_session_free without a close can lose it.
+ *
+ * Failures, with the code of tendril_last_error_code:
+ *   TENDRIL_ERR_INVALID_ARG  ""                    a dialed session (nothing is minted), bad JSON
+ *   TENDRIL_ERR_INVALID_ARG  invalid_capability, invalid_timestamp (a lifetime of 0)
+ *   TENDRIL_ERR_INVALID_ARG  frame_too_large       more than 32 KiB of grant JSON
+ *   TENDRIL_ERR_NOT_FOUND    peer_not_found        not on the roster, or known only as a host
+ *                                                  under a custom host id: pair it as a device
+ *   TENDRIL_ERR_PROTOCOL     peer_pending, peer_revoked
+ *   TENDRIL_ERR_PROTOCOL     closed or session_closed: the session has ended or is closing
+ *   TENDRIL_ERR_INTERNAL     storage: the grant was not saved and not sent
+ *   TENDRIL_ERR_PROTOCOL     timeout, io           the write failed: saved, not delivered
+ * Nothing is minted for the INVALID_ARG, NOT_FOUND, peer_pending and peer_revoked rows. A write
+ * that fails ends the session. closed can also mean saved and not delivered. */
+int32_t tendril_session_grant(
+    TendrilSession *sess,
+    const char *caps_json,
+    uint64_t ttl_secs,
+    char **out_grant_json
 );
 /* Default-deny check of capability text such as "shell.exec". The text is matched as it is, with
  * no path rules: check a path with tendril_session_authorize_path. */

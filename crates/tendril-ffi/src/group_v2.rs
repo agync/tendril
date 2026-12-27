@@ -1271,7 +1271,7 @@ pub unsafe extern "C" fn tendril_group_v2_open(
             _ => {
                 return match GroupPoolV2::open(
                     store.clone(),
-                    Arc::new(ep.identity.clone()),
+                    Arc::clone(&ep.identity),
                     group_id,
                     GroupPoolConfig::new(Vec::new()).with_power_profile(eff_profile),
                     None,
