@@ -13,7 +13,7 @@ use crate::crypto::{
 };
 use crate::error::{CoreError, RefusalReason};
 use crate::grants::{
-    Capability, Grant, GrantUnsigned, RevocationList, RevocationListUnsigned, check_path_escapes,
+    Capability, Grant, GrantUnsigned, RevocationList, RevocationListUnsigned, check_minted_path,
     sign_crl, sign_grant, verify_crl_signature,
 };
 use crate::identity::{
@@ -1721,7 +1721,7 @@ impl Roster {
             ));
         }
         for cap in &caps {
-            check_path_escapes(&Capability::parse(cap)?)?;
+            check_minted_path(&Capability::parse(cap)?)?;
         }
 
         let grant = sign_grant(
@@ -3636,7 +3636,37 @@ mod tests {
             let err = mint(cap).unwrap_err().to_string();
             assert!(err.contains("percent escape "), "{cap}: {err}");
         }
-        for cap in ["fs.read:/photos/%C3%A9/*", "http.get:https://h/%2f"] {
+        for cap in [
+            "fs.read:/photos/a?b",
+            "fs.read:/photos/..#x",
+            "fs.read:/photos/a?*",
+            "fs.read:/photos/#/*",
+        ] {
+            let err = mint(cap).unwrap_err().to_string();
+            assert!(err.contains("write percent escape "), "{cap}: {err}");
+        }
+        for cap in [
+            "fs.read:/.",
+            "fs.read:/photos/...",
+            "fs.read:/photos/..%20",
+            "fs.read:/photos/%20/x",
+            "fs.read:/photos/../*",
+        ] {
+            let err = mint(cap).unwrap_err().to_string();
+            assert!(err.contains("only dots and spaces"), "{cap}: {err}");
+            assert_eq!(crate::redact::redact_text(&err), err);
+        }
+        for cap in [
+            "fs.read:/",
+            "fs.read:/*",
+            "fs.read:/photos/",
+            "fs.read:/photos/.*",
+            "fs.read:/photos/..a",
+            "fs.read:/photos/a%20/*",
+            "fs.read:/photos/%C3%A9/*",
+            "fs.read:/photos/a%3Fb%23c",
+            "http.get:https://h/%2f?q#f",
+        ] {
             mint(cap).unwrap();
         }
     }

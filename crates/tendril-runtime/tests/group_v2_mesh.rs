@@ -1996,3 +1996,177 @@ async fn per_peer_uncommitted_bootstrap_commit_cap() {
     assert!(matches!(third, Err(RuntimeError::RateLimited(_))));
     drop(held);
 }
+
+// A valid manifest or grant may list first a capability that no request may name.
+fn odd_first_cap(gid: &str, path: &str) -> Vec<String> {
+    vec![
+        format!("app.sync:{gid}/{path}"),
+        format!("group.recv:{gid}"),
+        format!("group.send:{gid}"),
+    ]
+}
+
+#[tokio::test]
+async fn a_member_link_outlives_a_held_cap_no_request_may_name() {
+    let now = now_secs();
+    let mut a = Node::new(101).await;
+    let b = Node::new(102).await;
+    let rv = [0xC1; 32];
+    let (gh, gid, m1) = build_genesis(
+        &[(&a, 1)],
+        1,
+        &[(&a, GroupMemberMode::Root), (&b, GroupMemberMode::Mesh)],
+        [0xC2; 16],
+        rv,
+        2,
+        now,
+    );
+    let members = vec![
+        a.member(GroupMemberMode::Root, &gid, odd_first_cap(&gid, "a?b")),
+        b.member(GroupMemberMode::Mesh, &gid, odd_first_cap(&gid, "a?b")),
+    ];
+    let m2 = build_same_epoch_update(
+        &m1,
+        &[&a],
+        2,
+        1,
+        rv,
+        &gh,
+        members.clone(),
+        Vec::new(),
+        now + 1,
+    );
+    for n in [&a, &b] {
+        install_m_and_rv(n, &m1, rv, now);
+        install_m_and_rv(n, &m2, rv, now + 1);
+    }
+
+    let open = |n: &Node| {
+        GroupPoolV2::open(
+            n.store.clone(),
+            Arc::clone(&n.identity),
+            &gid,
+            n.cfg(),
+            None,
+        )
+        .unwrap()
+    };
+    let (pool_a, pool_b) = (open(&a), open(&b));
+    pool_a.serve(Box::new(a.listener.take().unwrap())).unwrap();
+    pool_b.send_to(&a.id(), None, b"up").await.unwrap();
+    assert_eq!(
+        wait_app_data(&pool_a, Duration::from_secs(5)).await.1,
+        b"up"
+    );
+
+    let m3 = build_same_epoch_update(&m2, &[&a], 3, 1, rv, &gh, members, Vec::new(), now + 2);
+    pool_a.ingest_manifest_v2(&m3).await.unwrap();
+    pool_a.sync().await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while b
+        .store
+        .load_group_book()
+        .unwrap()
+        .manifest_v2(&gid)
+        .unwrap()
+        .seq
+        != 3
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "B never got the new manifest"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(pool_a.connected_peers(), vec![b.id()]);
+    pool_a.close();
+    pool_b.close();
+}
+
+#[tokio::test]
+async fn a_grant_link_survives_rekey_with_a_held_cap_no_request_may_name() {
+    let now = now_secs();
+    let mut root = Node::new(103).await;
+    let edge = Node::new(104).await;
+    let sec = V2PeerSecrets::new([0xC5; 32], [0xC6; 32]);
+    pair_ordinary(&root, &edge, Some(sec.clone()));
+    let (_, gid, m1) = build_genesis(
+        &[(&root, 1)],
+        1,
+        &[(&root, GroupMemberMode::Root)],
+        [0xC7; 16],
+        [0; 32],
+        1,
+        now,
+    );
+    install_m_and_rv(&root, &m1, [0; 32], now);
+    let body = tendril_core::group_v2::QuorumGrantUnsigned {
+        v: 2,
+        group_id: gid.clone(),
+        genesis_hash: m1.genesis_hash.clone(),
+        root_epoch: 1,
+        subject: edge.id(),
+        mode: GroupMemberMode::Spoke,
+        subject_static_pub: b64url_encode(&edge.static_pub()),
+        caps: odd_first_cap(&gid, "..."),
+        not_before: rfc3339(now),
+        not_after: rfc3339(now + 3600),
+        nonce: b64url_encode(&[78; 16]),
+    };
+    let share = tendril_core::group_v2::sign_quorum_grant_deterministic(
+        &body,
+        &root.id(),
+        root.identity.signing_key(),
+    )
+    .unwrap();
+    let grant = tendril_core::group_v2::assemble_quorum_grant(body, vec![share]).unwrap();
+    let pool = GroupPoolV2::open(
+        root.store.clone(),
+        Arc::clone(&root.identity),
+        &gid,
+        root.cfg(),
+        None,
+    )
+    .unwrap();
+    pool.serve(Box::new(root.listener.take().unwrap())).unwrap();
+    let roster = Mutex::new(edge.store.load_roster().unwrap());
+    let stream = DirectDialer::new()
+        .dial(&root.addr.to_string())
+        .await
+        .unwrap();
+    let mut drv = V2SessionDriver::connect_with_group_v2(
+        stream,
+        &edge.identity,
+        &root.id(),
+        *sec.reconnect_secret(),
+        PaddingPolicy::v2_default(),
+        &roster,
+        V2GroupV2Init::group(
+            GroupSeqV2 {
+                group_id: gid.clone(),
+                seq: 1,
+                root_epoch: 1,
+                crl_epoch: None,
+                crl_seq: None,
+            },
+            Some(grant),
+        ),
+        now,
+    )
+    .await
+    .unwrap();
+    drv.send_commit_cover().await.unwrap();
+    drv.send_data(b"before").await.unwrap();
+    assert_eq!(
+        wait_app_data(&pool, Duration::from_secs(5)).await.1,
+        b"before"
+    );
+    drv.send_rekey().await.unwrap();
+    drv.send_data(b"after").await.unwrap();
+    assert_eq!(
+        wait_app_data(&pool, Duration::from_secs(5)).await.1,
+        b"after"
+    );
+    assert_eq!(pool.connected_peers(), vec![edge.id()]);
+    pool.close();
+}

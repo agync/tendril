@@ -13,7 +13,7 @@ use crate::error::CoreError;
 use crate::grants::Capability;
 use crate::group::{
     ADMIN_NAMESPACE, ADMIN_VERB, GroupBook, MAX_GROUPS_PER_SIGNER, MAX_LOCAL_GROUPS,
-    MAX_STORED_GROUPS, V2GroupSecrets, check_group_scope, deserialize_some,
+    MAX_STORED_GROUPS, V2GroupSecrets, check_group_request, check_group_scope, deserialize_some,
     is_valid_device_id_format, is_valid_group_id, peer_handles, resolve_group_peer,
 };
 use crate::identity::parse_rfc3339_utc;
@@ -3281,6 +3281,57 @@ impl GroupBook {
         requested_cap: &str,
         now_unix: u64,
     ) -> Result<(), CoreError> {
+        self.check_group_v2(
+            group_id,
+            local_device_id,
+            local_static_pub,
+            target_device_id,
+            session_grant_opt,
+            requested_cap,
+            now_unix,
+            check_group_request,
+        )
+    }
+
+    /// [`Self::authorize_group_v2`] for a capability that `target_device_id` itself holds, to
+    /// check a live link again. No application reads it as a request, so only the scope rules
+    /// that made its manifest or grant valid apply to it.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn reauthorize_held_cap_v2(
+        &self,
+        group_id: &str,
+        local_device_id: &str,
+        local_static_pub: &[u8; 32],
+        target_device_id: &str,
+        session_grant_opt: Option<&VerifiedQuorumGrant>,
+        held_cap: &str,
+        now_unix: u64,
+    ) -> Result<(), CoreError> {
+        self.check_group_v2(
+            group_id,
+            local_device_id,
+            local_static_pub,
+            target_device_id,
+            session_grant_opt,
+            held_cap,
+            now_unix,
+            check_group_scope,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_group_v2(
+        &self,
+        group_id: &str,
+        local_device_id: &str,
+        local_static_pub: &[u8; 32],
+        target_device_id: &str,
+        session_grant_opt: Option<&VerifiedQuorumGrant>,
+        cap: &str,
+        now_unix: u64,
+        check_cap: fn(&Capability, &str) -> Result<(), CoreError>,
+    ) -> Result<(), CoreError> {
         let rec = self
             .groups_v2
             .get(group_id)
@@ -3303,8 +3354,8 @@ impl GroupBook {
             reverify_quorum_grant_live(g, manifest, active_crl, now_unix)?;
         }
 
-        let cap = Capability::parse(requested_cap)?;
-        check_group_scope(&cap, group_id)?;
+        let cap = Capability::parse(cap)?;
+        check_cap(&cap, group_id)?;
 
         let (local_mode, local_caps, local_is_inline) = if let Some(m_self) = manifest
             .members

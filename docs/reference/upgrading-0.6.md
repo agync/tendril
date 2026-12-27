@@ -39,6 +39,8 @@ A `%` in a path is now checked strictly, in grants and in checks alike. The rule
 
 - A grant already issued with lowercase escapes (`%c3%a9`), `%2F`, `%2A` or a bare `%` in a path stops matching after the upgrade and must be minted again. Its other capabilities and the session keep working.
 - `mint_grant` refuses such a capability and names the escape.
+- A raw `?` or `#` in a path is refused too: a grant that holds one must be minted again with `%3F` or `%23`.
+- A segment of only dots and spaces (`...`, `..%20`, `%20`) is refused in a path, so a grant for such a name no longer covers it, and `mint_grant` refuses it. A group request with one, or with a raw `?` or `#`, is now denied.
 - What URL path encoders usually write still passes (`%20`, `%C3%A9`, `%25`). Make the grant and the check with the same encoder.
 
 ## Pairing accept calls

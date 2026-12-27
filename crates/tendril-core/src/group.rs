@@ -19,7 +19,8 @@ use crate::crypto::{
 use crate::error::CoreError;
 use crate::grants::{
     Capability, Grant, GrantUnsigned, MAX_CLOCK_SKEW_SECS, RevocationList, canonical_json,
-    sign_grant, sign_grant_deterministic, verify_crl_signature, verify_grant_with_chain,
+    is_dot_segment, sign_grant, sign_grant_deterministic, verify_crl_signature,
+    verify_grant_with_chain,
 };
 use crate::group_v2::{EpochCatchupState, GroupRecordV2, PinnedGenesisReservation, SigningGuardV2};
 use crate::identity::{format_rfc3339_utc, parse_rfc3339_utc};
@@ -464,6 +465,26 @@ pub(crate) fn check_group_scope(cap: &Capability, group_id: &str) -> Result<(), 
         .split('/')
         .any(|seg| seg.is_empty() || seg == "." || seg == "..")
     {
+        return Err(CoreError::InvalidGroupCapabilityScope(format!(
+            "capability {cap} has an unsafe path segment"
+        )));
+    }
+    Ok(())
+}
+
+/// [`check_group_scope`] for a requested capability, which an application may turn into a file
+/// path: a raw `?` or `#` and a segment of only dots and spaces are refused too. Held
+/// capabilities are not checked this way, so that peers of different versions agree on which
+/// manifests are valid; one with `?` or `#` matches no request.
+pub(crate) fn check_group_request(cap: &Capability, group_id: &str) -> Result<(), CoreError> {
+    check_group_scope(cap, group_id)?;
+    let resource = cap.resource.as_deref().unwrap_or_default();
+    if resource.contains(['?', '#']) {
+        return Err(CoreError::InvalidGroupCapabilityScope(format!(
+            "capability {cap} has a URL delimiter"
+        )));
+    }
+    if resource.split('/').any(is_dot_segment) {
         return Err(CoreError::InvalidGroupCapabilityScope(format!(
             "capability {cap} has an unsafe path segment"
         )));
@@ -1470,7 +1491,7 @@ impl GroupBook {
             .groups
             .get(group_id)
             .ok_or_else(|| CoreError::GroupNotFound(group_id.to_string()))?;
-        check_group_scope(cap, group_id)?;
+        check_group_request(cap, group_id)?;
         let manifest = &record.manifest;
         ensure_unexpired(manifest, now_unix)?;
         if manifest

@@ -1004,6 +1004,56 @@ fn quorum_grant_roles_prior_epoch_quorum_break_and_replacement() {
 }
 
 #[test]
+fn a_v2_group_request_refuses_url_delimiters_and_dot_segments() {
+    let devs = sorted_devs(vec![Dev::new(1), Dev::new(2), Dev::new(3)]);
+    let (a, b, c) = (&devs[0], &devs[1], &devs[2]);
+    let (mut u, gh) = genesis_unsigned_v2(
+        &[(a, 1), (b, 1), (c, 1)],
+        &[],
+        2,
+        1,
+        None,
+        2,
+        1,
+        NOW,
+        NOW + 30 * DAY,
+    );
+    let gid = u.group_id.clone();
+    // A manifest may hold such a capability: peers must agree on which manifests are valid.
+    let me = u
+        .members
+        .iter_mut()
+        .find(|m| m.device_id == a.id())
+        .unwrap();
+    me.caps = ["a?b", "photos/*"]
+        .map(|p| format!("sync.push:{gid}/{p}"))
+        .to_vec();
+    let book = book_with_manifest(&sign_manifest(u, &[a, b]), a, gh);
+    let book: GroupBook = serde_json::from_str(&serde_json::to_string(&book).unwrap()).unwrap();
+
+    let ask = |path: &str| {
+        book.authorize_group_v2(
+            &gid,
+            &a.id(),
+            a.pub_bytes(),
+            &a.id(),
+            None,
+            &format!("sync.push:{gid}/{path}"),
+            NOW,
+        )
+    };
+    ask("photos/x").unwrap();
+    ask("photos/a.").unwrap();
+    for path in ["photos/..?x", "photos/..#x", "photos/...", "a?b"] {
+        assert!(
+            matches!(ask(path), Err(CoreError::InvalidGroupCapabilityScope(_))),
+            "{path}: {:?}",
+            ask(path)
+        );
+    }
+}
+
+#[test]
 fn verified_signers_blocks_forged_ex_root_across_repromotion_and_reload() {
     let devs = sorted_devs(vec![Dev::new(10), Dev::new(11), Dev::new(12), Dev::new(13)]);
     let (a, b, c, d) = (&devs[0], &devs[1], &devs[2], &devs[3]);

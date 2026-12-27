@@ -408,14 +408,16 @@ int32_t tendril_session_authorize(
     uint8_t *out_allowed
 );
 /* Path-scoped check: action such as "fs.read", path such as "/photos/a.jpg". A path that is not
- * absolute, or holds ".", "..", "//", "*", a backslash, a space or a non-ASCII character, is
- * refused. Percent-encode such names ("/photos/Summer%202026.jpg"). Every "%" starts two
+ * absolute, or holds a segment of only dots and spaces (".", "..", "..%20"), "//", "*", "?",
+ * "#", a backslash, a space or a non-ASCII character, is refused. Percent-encode such names ("/photos/Summer%202026.jpg", "?" as "%3F",
+ * "#" as "%23"). Every "%" starts two
  * uppercase hex digits that do not name A-Z a-z 0-9 - . _ ~ / \ * or a control byte; a literal
  * percent sign is "%25", and a name with "*" or a backslash has no accepted form. The text is
  * compared as is and never decoded, so "(" and "%28" do not match: make the grant and the check
  * with the same encoder. Java and Kotlin URLEncoder writes a space as "+", which is a literal
- * plus sign here. Decode exactly once, after the check, and use the decoded name only as the
- * sequence of path components that was checked. */
+ * plus sign here. Decode exactly once, after the check, with a percent decoder on the checked
+ * text, never a URL parser, and use the decoded name only as the sequence of path components
+ * that was checked. */
 int32_t tendril_session_authorize_path(
     const TendrilSession *sess,
     const char *action,

@@ -58,7 +58,7 @@ The list is a JSON array, oldest first, of `{"host_id", "device_id", "name", "st
 | `tendril_session_path(sess, out_path)` | `local`, `direct`, `overlay`, `p2p`, `relay` or `broker`; more values may be added. It names the path provider, not the network: `p2p` may still pass through a relay. A path upgrade opens a new session. |
 | `tendril_session_authorize_path(sess, action, path, out_allowed)` | Default-deny check of `action` (`fs.read`, with no `:`) on `path` (`/photos/a.jpg`) against the grant of the session, with `out_allowed = 1` when it covers the path. A grant `fs.read:/photos/*` covers what is below `/photos`, and `fs.read:/photos/a.jpg` that path alone. |
 
-**Path text.** A path must be absolute and hold no `.` or `..` segment, `//`, trailing slash, `*`, backslash or control character. Names with spaces or accents are refused unless percent-encoded, in the grant and in the check alike:
+**Path text.** A path must be absolute and hold no segment of only dots and spaces (`.`, `..`, `..%20`), no `//`, trailing slash, `*`, `?`, `#`, backslash or control character: write `?` as `%3F` and `#` as `%23`. Names with spaces or accents are refused unless percent-encoded, in the grant and in the check alike:
 
 | Grant | Path checked | Allowed |
 |---|---|---|
@@ -69,7 +69,7 @@ The list is a JSON array, oldest first, of `{"host_id", "device_id", "name", "st
 
 `spec/grants-v1.md` and the comment on `tendril_session_authorize_path` in `tendril.h` give the whole rule for `%` escapes. Make the grant and the check with the same encoder: a character such as `(` may be written raw or as `%28`, and the two do not match. Grants issued before 0.6 may need to be minted again ([upgrading](upgrading-0.6.md#percent-escapes-in-path-capabilities)).
 
-**Decoding.** The library compares the encoded text and never decodes it. An app that opens a file decodes the path exactly once, after the check, and uses the decoded name only as the sequence of path components that was checked. Check paths with `tendril_session_authorize_path`: `tendril_session_authorize` compares capability text and does no path check.
+**Decoding.** The library compares the encoded text and never decodes it. An app that opens a file decodes the path exactly once, after the check, and uses the decoded name only as the sequence of path components that was checked. It uses a percent decoder on that text and never parses it as a URL. It does not Unicode-normalize or case-fold the decoded names before it opens them. Check paths with `tendril_session_authorize_path`: `tendril_session_authorize` compares capability text and does no path check.
 
 ### Pairing calls and failure codes
 

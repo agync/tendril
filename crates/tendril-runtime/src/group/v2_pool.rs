@@ -5489,7 +5489,7 @@ fn reverify_link_authorized(
         mesh_routes_edges,
     )?;
     if let Some(cap) = probe_cap {
-        book.authorize_group_v2(
+        book.reauthorize_held_cap_v2(
             group_id,
             local_id,
             local_static,

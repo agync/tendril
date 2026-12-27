@@ -2123,6 +2123,48 @@ fn a7_member_cap_resources_reject_escape_characters() {
 }
 
 #[test]
+fn a_group_request_refuses_url_delimiters_and_dot_segments() {
+    let fx = fixture();
+    let gid = &fx.gid;
+    // A manifest may hold such a capability: peers must agree on which manifests are valid.
+    let mut u = unsigned_of(&fx.manifest);
+    u.members[0].caps = ["a?b", "a#b/*", "photos/*"]
+        .map(|p| format!("sync.push:{gid}/{p}"))
+        .to_vec();
+    let manifest = resign_root(&fx, u);
+    verify_group_manifest(&manifest, NOW, None).unwrap();
+    let mut book = GroupBook::new();
+    ingest(&mut book, &manifest).unwrap();
+    let book: GroupBook = serde_json::from_str(&serde_json::to_string(&book).unwrap()).unwrap();
+
+    let ask = |path: &str| {
+        // Built by hand: `Capability::parse` takes no raw space.
+        let cap = Capability {
+            namespace: "sync".to_owned(),
+            verb: "push".to_owned(),
+            resource: Some(format!("{gid}/{path}")),
+        };
+        book.authorize_group(gid, &fx.root.id(), &cap, NOW, None)
+    };
+    ask("photos/x").unwrap();
+    ask("photos/a.").unwrap();
+    for path in [
+        "photos/..?x",
+        "photos/..#x",
+        "photos/...",
+        "photos/.. ",
+        "a?b",
+        "a#b/c",
+    ] {
+        assert!(
+            matches!(ask(path), Err(CoreError::InvalidGroupCapabilityScope(_))),
+            "{path}: {:?}",
+            ask(path)
+        );
+    }
+}
+
+#[test]
 fn a8_rendezvous_key_never_appears_in_debug_output() {
     let key = [0xAB; 32];
     let frame = encode_group_rendezvous_frame("grp_0123456789abcdef", 5, &key).unwrap();

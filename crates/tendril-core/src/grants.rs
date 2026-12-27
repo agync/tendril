@@ -148,7 +148,9 @@ impl Capability {
 ///
 /// A `%` must start an escape of two uppercase hex digits that names neither an unreserved
 /// character (`A-Z a-z 0-9 - . _ ~`) nor `/`, `\`, `*` or a control byte, so no dot segment or
-/// separator appears when the path is decoded once. The whole rule is in `spec/grants-v1.md`.
+/// separator appears when the path is decoded once. A raw `?` or `#` is refused, as a URL parser
+/// ends a path there; `%3F` and `%23` are allowed. A segment of only dots and spaces once decoded
+/// (`...`, `..%20`) is refused as a precaution. The whole rule is in `spec/grants-v1.md`.
 pub fn canonicalize_capability_path(raw: &str) -> Result<String, CoreError> {
     if !raw.starts_with('/')
         || raw.is_empty()
@@ -169,7 +171,8 @@ pub fn canonicalize_capability_path(raw: &str) -> Result<String, CoreError> {
         )));
     }
     for seg in raw[1..].split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
+        // `%20` is the only allowed escape that decodes to a dot or a space.
+        if is_dot_segment(&seg.replace("%20", " ")) {
             return Err(CoreError::InvalidCapability(format!(
                 "invalid path segment in '{raw}'"
             )));
@@ -178,10 +181,25 @@ pub fn canonicalize_capability_path(raw: &str) -> Result<String, CoreError> {
     Ok(raw.to_string())
 }
 
-/// The escape rule of [`canonicalize_capability_path`]. The error names at most two characters,
-/// as printable ASCII: the path may come from a peer's grant. It holds no quote or `%`, which
-/// log redaction would mask.
+/// `true` for an empty segment and one of only dots and spaces. Windows drops trailing dots and
+/// spaces from a name, so beyond `.` and `..` such a segment may open the directory or its
+/// parent. A precaution, not tried on Windows.
+pub(crate) fn is_dot_segment(segment: &str) -> bool {
+    segment.bytes().all(|b| matches!(b, b'.' | b' '))
+}
+
+/// The escape rule of [`canonicalize_capability_path`], raw `?` and `#` included. The error
+/// names at most two characters of the path, as printable ASCII: the path may come from a peer's
+/// grant. It holds no quote or `%`, which log redaction would mask.
 fn check_escapes(path: &str) -> Result<(), CoreError> {
+    // A URL parser would cut `..?x` to a dot segment.
+    for (raw, code) in [('?', "3F"), ('#', "23")] {
+        if path.contains(raw) {
+            return Err(CoreError::InvalidCapability(format!(
+                "raw {raw} is not allowed in a path, write percent escape {code}"
+            )));
+        }
+    }
     for rest in path.split('%').skip(1) {
         let digits: Vec<char> = rest.chars().take(2).collect();
         let byte = match digits[..] {
@@ -214,6 +232,23 @@ pub(crate) fn check_path_escapes(cap: &Capability) -> Result<(), CoreError> {
         Some(resource) if resource.starts_with('/') => check_escapes(resource),
         _ => Ok(()),
     }
+}
+
+/// What minting refuses in a path resource: a refused escape, and a whole segment of only dots
+/// and spaces. A segment that ends in `*` is not one.
+pub(crate) fn check_minted_path(cap: &Capability) -> Result<(), CoreError> {
+    check_path_escapes(cap)?;
+    let path = cap.resource.as_deref().filter(|r| r.starts_with('/'));
+    let dots = path.is_some_and(|path| {
+        path.split('/')
+            .any(|seg| !seg.is_empty() && is_dot_segment(&seg.replace("%20", " ")))
+    });
+    if dots {
+        return Err(CoreError::InvalidCapability(
+            "a path segment of only dots and spaces is not allowed".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn parse_path_prefix(prefix: &str) -> Result<(String, bool), CoreError> {
@@ -1689,6 +1724,115 @@ mod tests {
             assert!(cap.covers_path(&cap), "{path}");
             assert!(photos.covers_path(&cap), "{path}");
         }
+    }
+
+    #[test]
+    fn a_raw_url_delimiter_is_never_a_path_or_covered() {
+        let photos = Capability::parse("fs.read:/photos/*").unwrap();
+        let all = Capability::parse("fs.read:*").unwrap();
+        let below = Capability::parse("fs.read:/photos/a").unwrap();
+        for (path, code) in [
+            ("/photos/..?x", "3F"),
+            ("/photos/..#x", "23"),
+            ("/photos/a?b", "3F"),
+            ("/photos/a#b", "23"),
+        ] {
+            let err = canonicalize_capability_path(path).unwrap_err().to_string();
+            let want = format!("write percent escape {code}");
+            assert!(err.ends_with(&want), "{path}: {err}");
+            assert_eq!(crate::redact::redact_text(&err), err);
+
+            let cap = Capability::parse(&format!("fs.read:{path}")).unwrap();
+            assert!(!photos.covers_path(&cap), "{path}");
+            assert!(!all.covers_path(&cap), "{path}");
+            assert!(!cap.covers_path(&cap), "{path}");
+            // As a granted prefix.
+            for held in [format!("fs.read:{path}/*"), format!("fs.read:{path}*")] {
+                let held = Capability::parse(&held).unwrap();
+                assert!(!held.covers_path(&cap), "{path}");
+                assert!(!held.covers_path(&below), "{path}");
+            }
+        }
+        for path in ["/photos/a%3Fb", "/photos/..%23x"] {
+            assert_eq!(canonicalize_capability_path(path), Ok(path.to_owned()));
+            let cap = Capability::parse(&format!("fs.read:{path}")).unwrap();
+            assert!(cap.covers_path(&cap), "{path}");
+            assert!(photos.covers_path(&cap), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_segment_of_only_dots_and_spaces_is_never_a_path() {
+        let photos = Capability::parse("fs.read:/photos/*").unwrap();
+        // Built by hand: `Capability::parse` takes no raw space.
+        let cap = |path: &str| Capability {
+            resource: Some(path.to_owned()),
+            ..photos.clone()
+        };
+        for path in [
+            "/photos/..%20/x",
+            "/photos/..%20%20",
+            "/photos/%20",
+            "/photos/.%20.",
+            "/photos/...",
+            "/photos/. ./x",
+            "/photos/ /x",
+        ] {
+            assert!(canonicalize_capability_path(path).is_err(), "{path}");
+            assert!(!photos.covers_path(&cap(path)), "{path}");
+            assert!(!cap(&format!("{path}/*")).covers_path(&cap(path)), "{path}");
+        }
+        // A prefix that ends such a segment in `*` covers nothing either.
+        for held in ["/photos/.*", "/photos/..*"] {
+            assert!(!cap(held).covers_path(&cap("/photos/.hidden")), "{held}");
+        }
+        // A name may still end in a dot or a space, or start with one.
+        for path in [
+            "/photos/a%20",
+            "/photos/a.",
+            "/photos/%20a",
+            "/photos/.hidden",
+            "/photos/..a",
+        ] {
+            assert_eq!(canonicalize_capability_path(path), Ok(path.to_owned()));
+            assert!(photos.covers_path(&cap(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_grant_holding_a_raw_delimiter_loses_that_capability_alone() {
+        let (sk, pk) = mk_signer(0x01);
+        let grant = mk_grant(
+            &sk,
+            "dev_root",
+            "dev_a",
+            vec!["fs.read:/photos/a#b/*", "fs.read:/docs/*"],
+            "nc_1",
+            vec![],
+        );
+        let now = parse_rfc3339_utc("2026-11-25T00:00:00Z").unwrap();
+        let lookup = |_: &str| Some(pk.clone());
+        verify_grant_with_chain(&grant, "dev_a", "dev_root", now, None, lookup).unwrap();
+        let check = |path: &str| {
+            authorize_path_capability(
+                Some(&grant),
+                "dev_a",
+                "dev_root",
+                "fs.read",
+                path,
+                now,
+                None,
+                lookup,
+            )
+        };
+        assert_eq!(check("/docs/a").0, Ok(()));
+        let (res, audit) = check("/photos/a%23b/x");
+        assert!(res.is_err());
+        assert!(
+            audit.reason.ends_with("write percent escape 23"),
+            "{}",
+            audit.reason
+        );
     }
 
     #[test]
