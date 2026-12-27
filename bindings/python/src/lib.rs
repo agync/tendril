@@ -4,6 +4,7 @@ mod group_v2;
 mod meeting;
 mod route_set;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
@@ -31,7 +32,7 @@ use tendril_core::identity::{
 use tendril_core::pairing::{
     EnrollmentPolicy, IssueOptions, PairAction, PairOutcome, PairingCodeKind, PairingConfig,
     PairingManager, PairingUri, PersistOpts, PinnedHost, RoutePolicy,
-    mint_enrollment_token as core_mint_enrollment_token,
+    mint_enrollment_token as core_mint_enrollment_token, pair_reject_code,
 };
 use tendril_core::policy::ProviderId;
 use tendril_core::relay_auth::{RelayAuthRole, RelayAuthSecret, RelayTicket, origin_allowed};
@@ -54,25 +55,25 @@ use tendril_runtime::providers::hints::{
 use tendril_runtime::redact::{redact_error, redact_hint, redact_json_error, redact_text};
 use tendril_runtime::v2_driver::drive_v2_pair_initiator_with_policy;
 use tendril_runtime::{
-    ApnsPushMode, BroadcastReport, BrokerDialer, ConcurrentSession, ConcurrentV2Session,
+    ApnsPushMode, BroadcastReport, BrokerDialer, BurnExit, ConcurrentSession, ConcurrentV2Session,
     DEFAULT_PRE_AUTH_TIMEOUT, DEFAULT_WRITE_TIMEOUT, DirectDialer, DirectListener, GroupEvent,
     GroupFrameKind, GroupFrameOutcome, GroupPool, GroupPoolConfig, GroupPoolV2, InboundRouter,
     LocalDialer, LocalReachability, M2mEnrollOptions, MAX_OUTER_FRAME_LEN, OverlayDialer,
-    P2pDialer, P2pListener, P2pOptions, P2pRelayAuth, P2pRelayMode, P2pV2RosterSync, PathDialer,
-    PathListener, PathStream, PowerProfile, RelayClientAuth, RelayDialer, RelayListener,
-    RelayListenerConfig, RelayV2Dialer, RelayV2Listener, RelayV2ListenerConfig, RuntimeError,
-    SessionDriver, SessionEvent, StateStore, V2ResponderState, V2SessionDriver, WakeAdapterKind,
-    WakeConfigSpec, WakeTag, WakeTransportSettings, active_v2_mailbox_secrets, build_wake_provider,
-    connect_with_wake_policy, default_p2p_dialer_port_mapping, default_p2p_listener_port_mapping,
-    dial_endpoint_with_auth, drive_m2m_enroll_initiator_with_floor,
-    drive_m2m_enroll_initiator_with_routes, drive_pair_initiator_with_store,
-    drive_pair_responder_with_policy_and_store, drive_pair_responder_with_store,
-    drive_v2_pake_pair_initiator_with_store, drive_v2_pake_pair_initiator_with_timeout,
-    drive_v2_pake_pair_responder_with_options, drive_v2_pake_pair_responder_with_store,
-    group_add_member as rt_group_add_member, group_create as rt_group_create,
-    group_ingest_manifest as rt_group_ingest_manifest,
+    P2pDialer, P2pListener, P2pOptions, P2pRelayAuth, P2pRelayMode, P2pV2RosterSync, PairAccepted,
+    PairAttempt, PathDialer, PathListener, PathStream, PowerProfile, RelayClientAuth, RelayDialer,
+    RelayListener, RelayListenerConfig, RelayV2Dialer, RelayV2Listener, RelayV2ListenerConfig,
+    RuntimeError, SessionDriver, SessionEvent, StateStore, V2ResponderState, V2SessionDriver,
+    WakeAdapterKind, WakeConfigSpec, WakeTag, WakeTransportSettings, accept_pair_until,
+    active_v2_mailbox_secrets, build_wake_provider, connect_with_wake_policy,
+    default_p2p_dialer_port_mapping, default_p2p_listener_port_mapping, dial_endpoint_with_auth,
+    drive_m2m_enroll_initiator_with_floor, drive_m2m_enroll_initiator_with_routes,
+    drive_pair_initiator_with_store, drive_pair_responder_with_policy_and_store,
+    drive_pair_responder_with_store, drive_v2_pake_pair_initiator_with_store,
+    drive_v2_pake_pair_initiator_with_timeout, drive_v2_pake_pair_responder_with_options,
+    drive_v2_pake_pair_responder_with_store, group_add_member as rt_group_add_member,
+    group_create as rt_group_create, group_ingest_manifest as rt_group_ingest_manifest,
     group_remove_member as rt_group_remove_member, handle_session_group_frame,
-    lookup_v2_mailbox_secret_for_pair, lookup_v2_mailbox_secret_for_target,
+    lookup_v2_mailbox_secret_for_pair, lookup_v2_mailbox_secret_for_target, pair_inbound,
     pairing_path_kind_for_stream, parse_p2p_relay_mode, parse_p2p_relay_modes,
     pinned_pairing_floor, probe_p2p_v2_endpoint, usable_v2_mailbox_map,
     verify_epoch_wake_tag_window,
@@ -122,6 +123,55 @@ fn refused_err(reason: RefusalReason, msg: &str) -> PyErr {
         let _ = value.setattr("code", reason.code());
     });
     err
+}
+
+pyo3::create_exception!(
+    tendril,
+    PairingError,
+    PyRuntimeError,
+    "A pairing or confirm call failed.\n\n`code` is the stable machine code, such as \
+     `pairing_code_invalid`, `pairing_auth_failed`, `pairing_code_burned`, \
+     `pairing_sas_mismatch`, `pairing_sas_required`, `peer_revoked` or `storage`."
+);
+
+/// A [`PairingError`] carrying the stable `code`.
+fn pairing_err(code: &str, msg: &str) -> PyErr {
+    let err = PairingError::new_err(redact_text(msg));
+    Python::attach(|py| {
+        // A fresh exception instance has a dict, so the attribute cannot fail to set.
+        let _ = err.value(py).setattr("code", code);
+    });
+    err
+}
+
+fn pairing_core_err(err: &CoreError) -> PyErr {
+    pairing_err(err.code(), &err.to_string())
+}
+
+/// The error of a failed pairing or confirm; an authenticated refusal stays a [`RefusedError`].
+fn pairing_rt_err(err: &RuntimeError) -> PyErr {
+    match err.refusal() {
+        Some(reason) => refused_err(reason, &err.to_string()),
+        None => pairing_err(err.code(), &err.to_string()),
+    }
+}
+
+/// The error of a claim the host refused. The code comes from the known wire reasons only.
+fn pairing_rejected_err(error: &str) -> PyErr {
+    pairing_err(pair_reject_code(error), error)
+}
+
+/// The drive of a finished accept call. A timeout and a closed listener carry no code.
+fn pair_accept_result<T>(
+    res: Result<PairAccepted<T>, RuntimeError>,
+    timed_out: &'static str,
+) -> PyResult<T> {
+    match res {
+        Ok(PairAccepted::Done(drive)) => Ok(drive),
+        Ok(PairAccepted::ListenerClosed) => Err(PyRuntimeError::new_err("listener closed")),
+        Ok(PairAccepted::TimedOut) => Err(PyRuntimeError::new_err(timed_out)),
+        Err(err) => Err(pairing_rt_err(&err)),
+    }
 }
 
 /// The error of a failed session call: a [`RefusedError`] for an authenticated refusal.
@@ -182,14 +232,24 @@ fn update_roster_blocking<T>(
     p2p_v2_sync: &P2pV2RosterSync,
     f: impl FnOnce(&mut Roster) -> Result<T, RuntimeError>,
 ) -> PyResult<T> {
+    commit_roster_blocking(store, store_lock, roster, identity, p2p_v2_sync, f).map_err(py_err)
+}
+
+/// [`update_roster_blocking`] keeping the typed error.
+fn commit_roster_blocking<T>(
+    store: Option<&Arc<StateStore>>,
+    store_lock: &AsyncMutex<()>,
+    roster: &Arc<StdMutex<Roster>>,
+    identity: &EndpointIdentity,
+    p2p_v2_sync: &P2pV2RosterSync,
+    f: impl FnOnce(&mut Roster) -> Result<T, RuntimeError>,
+) -> Result<T, RuntimeError> {
     let res = if let Some(store) = store {
         let _guard = store_lock.blocking_lock();
-        session_access(Some(store), roster, identity)
-            .update(f)
-            .map_err(py_err)
+        session_access(Some(store), roster, identity).update(f)
     } else {
         let mut guard = lock_roster(roster);
-        f(&mut guard).map_err(py_err)
+        f(&mut guard)
     };
     p2p_v2_sync.stop_unusable_with(|| usable_v2_mailbox_map(&lock_roster(roster)));
     res
@@ -207,12 +267,22 @@ fn sync_roster_blocking(
     identity: &EndpointIdentity,
     p2p_v2_sync: &P2pV2RosterSync,
 ) -> PyResult<()> {
+    commit_held_blocking(store, store_lock, roster, identity, p2p_v2_sync).map_err(py_err)
+}
+
+/// [`sync_roster_blocking`] keeping the typed error.
+fn commit_held_blocking(
+    store: Option<&Arc<StateStore>>,
+    store_lock: &AsyncMutex<()>,
+    roster: &Arc<StdMutex<Roster>>,
+    identity: &EndpointIdentity,
+    p2p_v2_sync: &P2pV2RosterSync,
+) -> Result<(), RuntimeError> {
     let res = if let Some(store) = store {
         let _guard = store_lock.blocking_lock();
         session_access(Some(store), roster, identity)
             .commit_held_revocations()
             .map(|_| ())
-            .map_err(py_err)
     } else {
         Ok(())
     };
@@ -1045,17 +1115,6 @@ const fn code_kind_name(kind: PairingCodeKind) -> &'static str {
     }
 }
 
-const fn provider_name(provider: ProviderId) -> &'static str {
-    match provider {
-        ProviderId::Local => "local",
-        ProviderId::Direct => "direct",
-        ProviderId::Overlay => "overlay",
-        ProviderId::P2p => "p2p",
-        ProviderId::Relay => "relay",
-        ProviderId::Broker => "broker",
-    }
-}
-
 fn routes_json_array(routes: &[StoredRoute]) -> serde_json::Value {
     routes
         .iter()
@@ -1125,7 +1184,7 @@ fn attempt_message(err: &AttemptError) -> String {
                 format!(
                     "{} [{}]: {}",
                     redact_hint(&f.hint),
-                    provider_name(f.provider),
+                    f.provider.as_str(),
                     redact_error(&f.error)
                 )
             })
@@ -1198,7 +1257,7 @@ struct PairReport {
 impl PairReport {
     fn from_result<D>(res: &PairPolicyResult<D>) -> Self {
         Self {
-            provider: provider_name(res.route.provider),
+            provider: res.route.provider.as_str(),
             endpoint: res.route.addr.clone(),
             committed: res.committed,
             route_check: res.route_check.as_str(),
@@ -1697,10 +1756,13 @@ impl Endpoint {
                 &identity,
                 &sync_ctx.sync,
             );
-            let (outcome, report) = res.map_err(|e| py_err(attempt_message(&e)))?;
+            let (outcome, report) = res.map_err(|e| match e.error.refusal() {
+                Some(reason) => refused_err(reason, &attempt_message(&e)),
+                None => pairing_err(e.error.code(), &attempt_message(&e)),
+            })?;
             synced?;
             sync_ctx.sync_listeners();
-            let mut json = outcome.map_err(py_err)?;
+            let mut json = outcome.map_err(|e| pairing_rejected_err(&e))?;
             if v2 {
                 json["wire_version"] = serde_json::json!(2);
             }
@@ -2595,6 +2657,8 @@ impl Endpoint {
         name: &str,
         kind: &str,
     ) -> PyResult<String> {
+        // A mistyped code must not reach a host, where it would count as a guess.
+        PairingCodeKind::from_typed(code).map_err(|e| pairing_core_err(&e))?;
         let identity_sync = Arc::clone(&self.identity);
         let rt = Arc::clone(&self.rt);
         let identity = Arc::clone(&self.identity);
@@ -2621,7 +2685,7 @@ impl Endpoint {
             let v2_secret = if is_v2_relay_endpoint(&ep_s) {
                 Some(
                     *lookup_v2_mailbox_secret_for_pair(&roster_snapshot, None, &ep_s, now_unix())
-                        .map_err(py_err)?,
+                        .map_err(|e| pairing_rt_err(&e))?,
                 )
             } else {
                 None
@@ -2631,7 +2695,7 @@ impl Endpoint {
                 let mut stream =
                     dial_endpoint_v2_with_options(&ep_s, rh_s.as_deref(), &cfg, v2_secret)
                         .await
-                        .map_err(py_err)?;
+                        .map_err(|e| pairing_rt_err(&e))?;
                 let pair_res = if let Some(ref s) = store_for_pair {
                     drive_pair_initiator_with_store(
                         stream.as_mut(),
@@ -2656,55 +2720,34 @@ impl Endpoint {
                     )
                     .await
                 }
-                .map_err(py_err);
+                .map_err(|e| pairing_rt_err(&e));
                 let _ = stream.close().await;
                 pair_res
             })?;
 
-            match outcome {
+            match &outcome {
                 PairOutcome::InitiatorPending {
                     device_id,
                     host_id,
-                    host_static_pub,
-                    host_signing_pub,
-                    host_rotation_seq,
                     pairing_sas,
                     host_pin_verified,
+                    ..
                 } => {
-                    update_roster_blocking(
+                    let host_pin_verified = *host_pin_verified;
+                    commit_roster_blocking(
                         store.as_ref(),
                         &store_lock,
                         &roster_arc,
                         &identity_sync,
                         &sync_ctx.sync,
                         |roster| {
-                            if host_pin_verified {
-                                roster
-                                    .insert_pinned_host(
-                                        host_id.clone(),
-                                        host_id.clone(),
-                                        host_static_pub,
-                                        Some(host_signing_pub),
-                                        host_rotation_seq,
-                                        Vec::new(),
-                                    )
-                                    .map(|_| ())
-                            } else {
-                                roster
-                                    .record_pending_host(
-                                        host_id.clone(),
-                                        host_id.clone(),
-                                        host_static_pub,
-                                        host_signing_pub,
-                                        host_rotation_seq,
-                                        pairing_sas.clone(),
-                                        Vec::new(),
-                                    )
-                                    .map(|_| ())
-                            }
-                            .map_err(RuntimeError::from)
+                            roster
+                                .apply_pair_initiator_outcome(&outcome, host_id.clone(), Vec::new())
+                                .map(|_| ())
+                                .map_err(RuntimeError::from)
                         },
-                    )?;
+                    )
+                    .map_err(|e| pairing_rt_err(&e))?;
                     if host_pin_verified {
                         sync_ctx.sync_listeners();
                     }
@@ -2717,7 +2760,7 @@ impl Endpoint {
                     })
                     .to_string())
                 }
-                PairOutcome::Rejected { error } => Err(py_err(error)),
+                PairOutcome::Rejected { error } => Err(pairing_rejected_err(error)),
                 PairOutcome::ResponderPending { .. } | PairOutcome::ResponderEnrolled { .. } => {
                     Err(PyRuntimeError::new_err("unexpected responder outcome"))
                 }
@@ -2751,76 +2794,93 @@ impl Endpoint {
                 &sync_ctx.sync,
             )?;
             refresh_m2m_flags(&self_m2m, &m2m, &lock_roster(&roster_arc));
-            let policy = if m2m.load(Ordering::Acquire) {
-                EnrollmentPolicy::enabled_default()
-            } else {
-                EnrollmentPolicy::default()
+            let accepted = Cell::new(false);
+            let res = {
+                let accepted = &accepted;
+                let router = &router;
+                let identity = &identity;
+                let pair_mgr = &pair_mgr;
+                let roster = &roster_arc;
+                let store = store.as_ref();
+                let store_lock = &store_lock;
+                let (self_m2m, m2m) = (&self_m2m, &m2m);
+                let p2p_v2_sync = &sync_ctx.sync;
+                rt.block_on(accept_pair_until(
+                    wait,
+                    pair_mgr,
+                    BurnExit::UnlessEnrolling(&|| m2m.load(Ordering::Acquire)),
+                    |left| async move {
+                        let (mut stream, guard) = match pair_inbound(router.recv_pair(left).await) {
+                            Ok(inbound) => inbound,
+                            Err(end) => return end,
+                        };
+                        accepted.set(true);
+                        let path_kind = pairing_path_kind_for_stream(&stream);
+                        // The store-backed driver reads the stored roster: commit held
+                        // revocations first.
+                        if let Err(err) =
+                            sync_roster_async(store, store_lock, roster, identity, p2p_v2_sync)
+                                .await
+                        {
+                            return PairAttempt::Local(RuntimeError::Storage(err.to_string()));
+                        }
+                        // Read when the stream arrives: anchors can change while the call waits.
+                        refresh_m2m_flags(self_m2m, m2m, &lock_roster(roster));
+                        let policy = if m2m.load(Ordering::Acquire) {
+                            EnrollmentPolicy::enabled_default()
+                        } else {
+                            EnrollmentPolicy::default()
+                        };
+                        let driven = if let Some(s) = store {
+                            drive_pair_responder_with_store(
+                                &mut stream,
+                                identity,
+                                pair_mgr,
+                                s,
+                                store_lock,
+                                path_kind,
+                                now_unix(),
+                                policy,
+                                Some(router.rate_limiter()),
+                                Some(guard),
+                                DEFAULT_PRE_AUTH_TIMEOUT,
+                            )
+                            .await
+                        } else {
+                            drive_pair_responder_with_policy_and_store(
+                                &mut stream,
+                                identity,
+                                pair_mgr,
+                                roster,
+                                None,
+                                path_kind,
+                                now_unix(),
+                                policy,
+                                Some(router.rate_limiter()),
+                                Some(guard),
+                                DEFAULT_PRE_AUTH_TIMEOUT,
+                            )
+                            .await
+                        };
+                        stream.classify(driven)
+                    },
+                ))
             };
-            let roster_in = Arc::clone(&roster_arc);
-            let p2p_v2_sync_in = Arc::clone(&sync_ctx.sync);
-            let res = rt.block_on(async move {
-                let (mut stream, guard) = match router.recv_pair(wait).await {
-                    Ok(Some(pair)) => pair,
-                    Ok(None) => return Err(PyRuntimeError::new_err("listener closed")),
-                    Err(()) => return Err(PyRuntimeError::new_err("timed out accepting pair")),
-                };
-
-                let path_kind = pairing_path_kind_for_stream(stream.as_ref());
-                // The store-backed driver reads the stored roster: commit held revocations first.
-                sync_roster_async(
+            let synced = if accepted.get() {
+                commit_held_blocking(
                     store.as_ref(),
                     &store_lock,
-                    &roster_in,
+                    &roster_arc,
                     &identity,
-                    &p2p_v2_sync_in,
+                    &sync_ctx.sync,
                 )
-                .await
-                .map_err(py_err)?;
-                let driven = if let Some(ref s) = store {
-                    drive_pair_responder_with_store(
-                        stream.as_mut(),
-                        &identity,
-                        &pair_mgr,
-                        s,
-                        &store_lock,
-                        path_kind,
-                        now_unix(),
-                        policy,
-                        Some(router.rate_limiter()),
-                        Some(guard),
-                        DEFAULT_PRE_AUTH_TIMEOUT,
-                    )
-                    .await
-                } else {
-                    drive_pair_responder_with_policy_and_store(
-                        stream.as_mut(),
-                        &identity,
-                        &pair_mgr,
-                        &roster_in,
-                        None,
-                        path_kind,
-                        now_unix(),
-                        policy,
-                        Some(router.rate_limiter()),
-                        Some(guard),
-                        DEFAULT_PRE_AUTH_TIMEOUT,
-                    )
-                    .await
-                };
-                let synced = sync_roster_async(
-                    store.as_ref(),
-                    &store_lock,
-                    &roster_in,
-                    &identity,
-                    &p2p_v2_sync_in,
-                )
-                .await;
-                let driven = driven.map_err(py_err)?;
-                synced.map_err(py_err)?;
-                Ok(driven)
-            })?;
+            } else {
+                Ok(())
+            };
+            let driven = pair_accept_result(res, "timed out accepting pair")?;
+            synced.map_err(|e| pairing_err("storage", &e.to_string()))?;
 
-            match res.outcome {
+            match driven.outcome {
                 PairOutcome::ResponderPending {
                     device_id,
                     pairing_sas,
@@ -2851,7 +2911,7 @@ impl Endpoint {
                     })
                     .to_string())
                 }
-                PairOutcome::Rejected { error } => Err(py_err(error)),
+                PairOutcome::Rejected { error } => Err(pairing_rejected_err(&error)),
                 PairOutcome::InitiatorPending { .. } | PairOutcome::InitiatorEnrolled { .. } => {
                     Err(PyRuntimeError::new_err("unexpected initiator outcome"))
                 }
@@ -2869,7 +2929,7 @@ impl Endpoint {
         let sas_owned = sas.map(ToOwned::to_owned);
         let sync_ctx = self.v2_sync_ctx();
         py.detach(move || {
-            update_roster_blocking(
+            commit_roster_blocking(
                 store.as_ref(),
                 &store_lock,
                 &roster_arc,
@@ -2881,10 +2941,17 @@ impl Endpoint {
                         .map(|_| ())
                         .map_err(RuntimeError::from)
                 },
-            )?;
+            )
+            .map_err(|e| pairing_rt_err(&e))?;
             sync_ctx.sync_listeners();
             Ok(())
         })
+    }
+
+    /// The roster as a JSON array ordered by `peer_id`.
+    fn peers(&self, py: Python<'_>) -> PyResult<String> {
+        let access = self.access.clone();
+        py.detach(move || Ok(access.load().map_err(rt_err)?.peers_json().to_string()))
     }
 
     #[pyo3(signature = (peer_id, caps, ttl_secs=3600))]
@@ -3246,7 +3313,7 @@ impl Endpoint {
             let (res, routes_persisted, route_warnings) = rt.block_on(async move {
                 let mut stream = dial_endpoint_v2_with_options(&ep_s, rh_s.as_deref(), &cfg, None)
                     .await
-                    .map_err(py_err)?;
+                    .map_err(|e| pairing_rt_err(&e))?;
                 let pair_res = if let Some(ref s) = store_for_enroll {
                     // With a state directory the runtime pins the host and stores its routes in
                     // one roster transaction, under this endpoint's route policy.
@@ -3287,7 +3354,7 @@ impl Endpoint {
                     .await
                     .map(|drive| (drive, Vec::new(), Vec::new()))
                 }
-                .map_err(py_err);
+                .map_err(|e| pairing_rt_err(&e));
                 let _ = stream.close().await;
                 pair_res
             })?;
@@ -3310,7 +3377,7 @@ impl Endpoint {
                             &sync_ctx.sync,
                         )?;
                     } else {
-                        update_roster_blocking(
+                        commit_roster_blocking(
                             store.as_ref(),
                             &store_lock,
                             &roster_arc,
@@ -3329,7 +3396,8 @@ impl Endpoint {
                                     .map(|_| ())
                                     .map_err(RuntimeError::from)
                             },
-                        )?;
+                        )
+                        .map_err(|e| pairing_rt_err(&e))?;
                     }
                     sync_ctx.sync_listeners();
                     Ok(serde_json::json!({
@@ -3344,7 +3412,7 @@ impl Endpoint {
                     })
                     .to_string())
                 }
-                PairOutcome::Rejected { error } => Err(py_err(error)),
+                PairOutcome::Rejected { error } => Err(pairing_rejected_err(&error)),
                 PairOutcome::InitiatorPending { .. } => {
                     Err(PyRuntimeError::new_err("unexpected human pending outcome"))
                 }
@@ -3367,6 +3435,8 @@ impl Endpoint {
         kind: Option<&str>,
         pinned_host_json: Option<&str>,
     ) -> PyResult<String> {
+        // A mistyped code must not reach a host, where it would count as a guess.
+        PairingCodeKind::from_typed(code).map_err(|e| pairing_core_err(&e))?;
         let identity_sync = Arc::clone(&self.identity);
         let rt = Arc::clone(&self.rt);
         let identity = Arc::clone(&self.identity);
@@ -3425,7 +3495,7 @@ impl Endpoint {
                         &ep_s,
                         now_unix(),
                     )
-                    .map_err(py_err)?,
+                    .map_err(|e| pairing_rt_err(&e))?,
                 )
             } else {
                 None
@@ -3436,7 +3506,7 @@ impl Endpoint {
                 let mut stream =
                     dial_endpoint_v2_with_options(&ep_s, rh_s.as_deref(), &cfg, v2_secret)
                         .await
-                        .map_err(py_err)?;
+                        .map_err(|e| pairing_rt_err(&e))?;
                 let res = if let Some(ref s) = store_for_pair {
                     drive_v2_pake_pair_initiator_with_store(
                         stream.as_mut(),
@@ -3463,7 +3533,7 @@ impl Endpoint {
                     )
                     .await
                 }
-                .map_err(py_err);
+                .map_err(|e| pairing_rt_err(&e));
                 let _ = stream.close().await;
                 res
             })?;
@@ -3497,7 +3567,7 @@ impl Endpoint {
                                 h_id.clone(),
                                 Vec::new(),
                             )
-                            .map_err(py_err)?;
+                            .map_err(|e| pairing_core_err(&e))?;
                     }
                     if host_pin_verified {
                         sync_ctx.sync_listeners();
@@ -3512,7 +3582,7 @@ impl Endpoint {
                     })
                     .to_string())
                 }
-                V2PairOutcome::Rejected { error } => Err(py_err(error)),
+                V2PairOutcome::Rejected { error } => Err(pairing_rejected_err(&error)),
                 V2PairOutcome::ResponderPending { .. } => {
                     Err(PyRuntimeError::new_err("unexpected responder outcome"))
                 }
@@ -3534,69 +3604,86 @@ impl Endpoint {
         let wait = Duration::from_millis(timeout_ms);
 
         py.detach(move || {
-            let roster_in = Arc::clone(&roster_arc);
-            let store_in = store.clone();
-            let res = rt.block_on(async move {
-                let (mut stream, guard) = match router.recv_v2_pair(wait).await {
-                    Ok(Some(pair)) => pair,
-                    Ok(None) => return Err(PyRuntimeError::new_err("listener closed")),
-                    Err(()) => return Err(PyRuntimeError::new_err("timed out accepting v2 pair")),
-                };
-                let path_kind = pairing_path_kind_for_stream(stream.as_ref());
-                // The store-backed driver reads the stored roster: commit held revocations first.
-                sync_roster_async(
-                    store_in.as_ref(),
+            let accepted = Cell::new(false);
+            let res = {
+                let accepted = &accepted;
+                let router = &router;
+                let identity = &identity;
+                let pair_mgr = &pair_mgr;
+                let roster = &roster_arc;
+                let store = store.as_ref();
+                let store_lock = &store_lock;
+                let v2_state = &v2_state;
+                let p2p_v2_sync = &p2p_v2_sync;
+                rt.block_on(accept_pair_until(
+                    wait,
+                    pair_mgr,
+                    BurnExit::Never,
+                    |left| async move {
+                        let (mut stream, guard) =
+                            match pair_inbound(router.recv_v2_pair(left).await) {
+                                Ok(inbound) => inbound,
+                                Err(end) => return end,
+                            };
+                        accepted.set(true);
+                        let path_kind = pairing_path_kind_for_stream(&stream);
+                        // The store-backed driver reads the stored roster: commit held
+                        // revocations first.
+                        if let Err(err) =
+                            sync_roster_async(store, store_lock, roster, identity, p2p_v2_sync)
+                                .await
+                        {
+                            return PairAttempt::Local(RuntimeError::Storage(err.to_string()));
+                        }
+                        let driven = if let Some(s) = store {
+                            drive_v2_pake_pair_responder_with_store(
+                                &mut stream,
+                                identity,
+                                pair_mgr,
+                                s,
+                                store_lock,
+                                path_kind,
+                                now_unix(),
+                                v2_state,
+                                Some(router.v2_pair_rate_limiter()),
+                                Some(guard),
+                                DEFAULT_PRE_AUTH_TIMEOUT,
+                            )
+                            .await
+                        } else {
+                            drive_v2_pake_pair_responder_with_options(
+                                &mut stream,
+                                identity,
+                                pair_mgr,
+                                roster,
+                                path_kind,
+                                now_unix(),
+                                v2_state,
+                                Some(router.v2_pair_rate_limiter()),
+                                Some(guard),
+                                DEFAULT_PRE_AUTH_TIMEOUT,
+                            )
+                            .await
+                        };
+                        stream.classify(driven)
+                    },
+                ))
+            };
+            let synced = if accepted.get() {
+                commit_held_blocking(
+                    store.as_ref(),
                     &store_lock,
-                    &roster_in,
+                    &roster_arc,
                     &identity,
                     &p2p_v2_sync,
                 )
-                .await
-                .map_err(py_err)?;
-                let driven = if let Some(ref s) = store_in {
-                    drive_v2_pake_pair_responder_with_store(
-                        stream.as_mut(),
-                        &identity,
-                        &pair_mgr,
-                        s,
-                        &store_lock,
-                        path_kind,
-                        now_unix(),
-                        &v2_state,
-                        Some(router.v2_pair_rate_limiter()),
-                        Some(guard),
-                        DEFAULT_PRE_AUTH_TIMEOUT,
-                    )
-                    .await
-                } else {
-                    drive_v2_pake_pair_responder_with_options(
-                        stream.as_mut(),
-                        &identity,
-                        &pair_mgr,
-                        &roster_in,
-                        path_kind,
-                        now_unix(),
-                        &v2_state,
-                        Some(router.v2_pair_rate_limiter()),
-                        Some(guard),
-                        DEFAULT_PRE_AUTH_TIMEOUT,
-                    )
-                    .await
-                };
-                let synced = sync_roster_async(
-                    store_in.as_ref(),
-                    &store_lock,
-                    &roster_in,
-                    &identity,
-                    &p2p_v2_sync,
-                )
-                .await;
-                let driven = driven.map_err(py_err)?;
-                synced.map_err(py_err)?;
-                Ok(driven)
-            })?;
+            } else {
+                Ok(())
+            };
+            let driven = pair_accept_result(res, "timed out accepting v2 pair")?;
+            synced.map_err(|e| pairing_err("storage", &e.to_string()))?;
 
-            match res.outcome {
+            match driven.outcome {
                 V2PairOutcome::ResponderPending {
                     device_id,
                     pairing_sas,
@@ -3611,7 +3698,7 @@ impl Endpoint {
                     "wire_version": 2,
                 })
                 .to_string()),
-                V2PairOutcome::Rejected { error } => Err(py_err(error)),
+                V2PairOutcome::Rejected { error } => Err(pairing_rejected_err(&error)),
                 V2PairOutcome::InitiatorPending { .. } => {
                     Err(PyRuntimeError::new_err("unexpected initiator outcome"))
                 }
@@ -4270,6 +4357,26 @@ impl SessionBackend {
         }
     }
 
+    fn authorize_path_locked(
+        &self,
+        action: &str,
+        path: &str,
+        now_unix: u64,
+        roster: &StdMutex<Roster>,
+    ) -> (Result<(), CoreError>, AuditEvent) {
+        match self {
+            Self::V1(s) => s.authorize_path_locked(action, path, now_unix, roster),
+            Self::V2(s) => s.authorize_path_locked(action, path, now_unix, roster),
+        }
+    }
+
+    fn provider_id(&self) -> ProviderId {
+        match self {
+            Self::V1(s) => s.provider_id(),
+            Self::V2(s) => s.provider_id(),
+        }
+    }
+
     async fn send_rekey(&self) -> Result<(), RuntimeError> {
         match self {
             Self::V1(s) => s.send_rekey().await,
@@ -4306,6 +4413,25 @@ impl Session {
         py.detach(move || {
             sess.peer_device_id()
                 .ok_or_else(|| PyRuntimeError::new_err("session peer is not authenticated"))
+        })
+    }
+
+    /// The path provider: `local`, `direct`, `overlay`, `p2p`, `relay` or `broker`.
+    #[getter]
+    fn path(&self) -> &'static str {
+        self.session.provider_id().as_str()
+    }
+
+    /// Whether the grant of this session covers `action` on `path`.
+    fn authorize_path(&self, py: Python<'_>, action: &str, path: &str) -> bool {
+        let sess = Arc::clone(&self.session);
+        let roster = Arc::clone(&self.roster);
+        let action = action.to_owned();
+        let path = path.to_owned();
+        py.detach(move || {
+            sess.authorize_path_locked(&action, &path, now_unix(), &roster)
+                .0
+                .is_ok()
         })
     }
 
@@ -4724,6 +4850,7 @@ fn _tendril(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<group_v2::GroupV2>()?;
     m.add("RefusedError", m.py().get_type::<RefusedError>())?;
     m.add("MeetingError", m.py().get_type::<MeetingError>())?;
+    m.add("PairingError", m.py().get_type::<PairingError>())?;
     m.add("GroupV2Error", m.py().get_type::<group_v2::GroupV2Error>())?;
     Ok(())
 }

@@ -56,6 +56,20 @@ class MeetingError(RuntimeError):
 
     code: str
 
+class PairingError(RuntimeError):
+    """A pairing or confirm call failed.
+
+    `code` is the stable machine code, such as `pairing_code_invalid`, `pairing_auth_failed`,
+    `pairing_code_burned`, `rate_limited`, `pairing_path_disallowed`, `pairing_sas_mismatch`,
+    `pairing_sas_required`, `peer_not_found`, `peer_revoked`, `enrollment_token_expired`,
+    `pairing_rejected` or `storage`. A code that does not have the right shape is
+    `pairing_code_invalid` before anything is dialed. A refusal reported over an authenticated
+    channel stays a `RefusedError`. An accept call that times out, or whose listener closed,
+    raises a plain `RuntimeError`.
+    """
+
+    code: str
+
 class OpenedMeeting(TypedDict):
     meeting_id: str
     code: str
@@ -88,6 +102,13 @@ class GroupV2Error(RuntimeError):
 class Session:
     @property
     def peer_id(self) -> str: ...
+    @property
+    def path(self) -> str:
+        """The path provider: `local`, `direct`, `overlay`, `p2p`, `relay` or `broker`.
+
+        More values may be added. It names the provider, not the network: `p2p` may still pass
+        through a relay. A path upgrade opens a new session.
+        """
     def send_data(self, payload: bytes) -> None:
         """Sends one message of at most 65,499 bytes."""
     def poll_event(self, timeout_ms: int = 5000) -> str:
@@ -95,8 +116,24 @@ class Session:
     def authorize(self, requested_cap: str) -> bool:
         """Whether the grant of this session allows `requested_cap`.
 
-        Only the host's answer is a gate. On a client it says what this client may ask for and
-        must never decide what the host may do.
+        The capability is matched as opaque text and no path is checked: use `authorize_path`
+        for paths. Only the host's answer is a gate. On a client it says what this client may
+        ask for and must never decide what the host may do.
+        """
+    def authorize_path(self, action: str, path: str) -> bool:
+        """Whether the grant of this session covers `action` (`fs.read`) on `path`.
+
+        `path` is absolute. A space, an accent or a `%` must be percent-encoded with uppercase
+        hex digits, in the grant and in the check alike, so `fs.read:/photos/*` allows
+        `/photos/Summer%202026.jpg` and refuses `/photos/Summer 2026.jpg`. The whole rule is in
+        `spec/grants-v1.md`: https://github.com/agync/tendril/blob/main/spec/grants-v1.md
+
+        Make the grant and the check with the same encoder, because `(` and `%28` do not match.
+        `urllib.parse.quote(segment, safe="!'()*")` writes what JavaScript's
+        `encodeURIComponent` writes. A name that holds `*` or a backslash has no accepted form.
+        The library never decodes. To open the file, call
+        `urllib.parse.unquote(path, errors="strict")` on the checked text, once, after this
+        check. Never parse the path as a URL.
         """
     def rekey(self) -> None: ...
     def close(self, code: int = 1000, reason: str = "normal") -> None: ...
@@ -271,7 +308,13 @@ class Endpoint:
         kind: str = "python",
     ) -> str: ...
     def pair_accept(self, timeout_ms: int = 5000) -> str:
-        """JSON with the `device_id` and `sas` of the next device that pairs."""
+        """JSON with the `device_id` and `sas` of the next device that pairs.
+
+        One long call: it keeps waiting through a wrong code, a hang-up or a rate limit until a
+        pairing succeeds or `timeout_ms` passes. With several calls at once, any of them may take
+        the result. After a `PairingError` with code `storage` the pairing may exist, so read
+        `peers`; a code whose claim could not be stored is spent.
+        """
     def pair_v2_initiate(
         self,
         endpoint: str,
@@ -281,7 +324,8 @@ class Endpoint:
         kind: str | None = None,
         pinned_host_json: str | None = None,
     ) -> str: ...
-    def pair_v2_accept(self, timeout_ms: int = 5000) -> str: ...
+    def pair_v2_accept(self, timeout_ms: int = 5000) -> str:
+        """`pair_accept` for Wire v2."""
     def confirm_peer(self, peer_id: str, sas: str | None = None) -> None: ...
     def mint_grant(self, peer_id: str, caps: list[str], ttl_secs: int = 3600) -> str:
         """A signed grant. It stays on this host until the application delivers it."""
@@ -290,6 +334,13 @@ class Endpoint:
         self, pending: bool | None = None, revoked_notice_ttl_secs: int | None = None
     ) -> None: ...
     def clear_refusal_notice(self, peer_id: str) -> None: ...
+    def peers(self) -> str:
+        """JSON array of the roster, ordered by `peer_id`.
+
+        Each row holds `peer_id`, `device_id`, `name`, `kind`, `state` (`pending`, `active` or
+        `revoked`), `fingerprint`, `min_wire_version` and `has_routes`. `name` and `kind` are
+        chosen by the peer: treat them as untrusted display text.
+        """
     def pending_hosts(self) -> str: ...
     def remove_pending_host(self, host_id: str) -> None: ...
     def revoke_pending_host(self, device_id: str) -> None: ...
