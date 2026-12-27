@@ -3314,7 +3314,7 @@ impl ConcurrentSession {
     }
 
     /// [`Self::send_close`] for a group pool, which shuts a link down to stop its readers and
-    /// then still tells the peer.
+    /// then still tells the peer. Fails when another CLOSE ended the session.
     pub(crate) async fn send_farewell(&self, code: u16, reason: &str) -> Result<(), RuntimeError> {
         self.shared.send_close(code, reason, true).await
     }

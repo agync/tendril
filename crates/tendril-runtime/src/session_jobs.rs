@@ -158,11 +158,15 @@ enum CloseFrame {
 
 /// The outcome of a close job. Any number of callers can wait, and a dropped wait loses nothing.
 #[derive(Clone)]
-struct CloseWait(watch::Receiver<Option<Result<(), RuntimeError>>>);
+struct CloseWait {
+    done: watch::Receiver<Option<Result<(), RuntimeError>>>,
+    /// Whether an earlier caller started the job.
+    joined: bool,
+}
 
 impl CloseWait {
     async fn wait(&mut self) -> Result<(), RuntimeError> {
-        match self.0.wait_for(Option::is_some).await.as_deref() {
+        match self.done.wait_for(Option::is_some).await.as_deref() {
             Ok(Some(Ok(()))) => Ok(()),
             Ok(Some(Err(err))) => Err(clone_runtime_error(err)),
             Ok(None) | Err(_) => Err(RuntimeError::Closed),
@@ -350,11 +354,19 @@ impl<C: SessionCore> Shared<C> {
     fn start_close(self: &Arc<Self>, frame: CloseFrame) -> Option<CloseWait> {
         let bare = matches!(frame, CloseFrame::Bare);
         let (done, wait) = watch::channel(None);
-        let wait = CloseWait(wait);
+        let wait = CloseWait {
+            done: wait,
+            joined: false,
+        };
         {
             let mut state = lock(&self.close);
             match &*state {
-                CloseState::Sending(running) => return (!bare).then(|| running.clone()),
+                CloseState::Sending(running) => {
+                    return (!bare).then(|| CloseWait {
+                        joined: true,
+                        ..running.clone()
+                    });
+                }
                 CloseState::Bare(_) | CloseState::Done => return None,
                 CloseState::Open if bare => *state = CloseState::Bare(wait.clone()),
                 CloseState::Open => *state = CloseState::Sending(wait.clone()),
@@ -390,6 +402,8 @@ impl<C: SessionCore> Shared<C> {
     }
 
     /// Sends a CLOSE and ends the transport. After `shutdown` only a `farewell` is still sent.
+    /// When another CLOSE is already on its way this waits for that one; a `farewell` then
+    /// fails, as its reason is not the one the peer sees.
     pub(crate) async fn send_close(
         self: &Arc<Self>,
         code: u16,
@@ -406,7 +420,12 @@ impl<C: SessionCore> Shared<C> {
             }
         };
         if let Some(mut wait) = self.start_close(frame) {
-            return wait.wait().await;
+            wait.wait().await?;
+            return if farewell && wait.joined {
+                Err(RuntimeError::Closed)
+            } else {
+                Ok(())
+            };
         }
         self.transport_closed().await;
         self.event_notify.notify_waiters();

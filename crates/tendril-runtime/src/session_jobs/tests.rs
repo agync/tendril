@@ -314,3 +314,36 @@ async fn closing_a_closed_session_wakes_a_parked_poll() {
         assert!(matches!(polled, Ok(None)), "{wire:?}: {polled:?}");
     }
 }
+
+/// A group stream reports a clean end only when its own CLOSE ended the link.
+#[tokio::test]
+async fn a_farewell_fails_beside_another_close() {
+    for wire in WIRES {
+        let gate = Gate::default();
+        let (host, _client) = connect_gated_host(wire, &gate, None).await;
+        gate.set(Writes::Hold);
+        let close = |farewell: bool| {
+            let session = Arc::clone(&host.session);
+            tokio::spawn(async move {
+                match &*session {
+                    Session::V1(s) if farewell => s.send_farewell(1000, "mine").await,
+                    Session::V2(s) if farewell => s.send_farewell(1000, "mine").await,
+                    session => session.send_close(1000, "first").await,
+                }
+            })
+        };
+        let first = close(false);
+        gate.held().await;
+        let (second, farewell) = (close(false), close(true));
+        sleep(Duration::from_millis(100)).await;
+        gate.set(Writes::Pass);
+
+        assert!(first.await.unwrap().is_ok(), "{wire:?}");
+        assert!(second.await.unwrap().is_ok(), "{wire:?}");
+        let farewell = farewell.await.unwrap();
+        assert!(
+            matches!(farewell, Err(RuntimeError::Closed)),
+            "{wire:?}: {farewell:?}"
+        );
+    }
+}
