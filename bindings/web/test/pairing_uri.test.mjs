@@ -1848,3 +1848,35 @@ test("live: peers, session path and path checks", async () => {
     host.close();
   }
 });
+
+test("live: a typed code pairs in any case and without hyphens", async () => {
+  await ensureWasm();
+  const host = await liveHost("typed-host");
+  const { relay, peer, fields, seedB64 } = host;
+  const clients = [];
+  const create = async (hostId) => {
+    const client = await TendrilWebClient.create({ hostId });
+    clients.push(client);
+    return client;
+  };
+  try {
+    const typed = [(code) => code.toLowerCase(), (code) => code.replaceAll("-", "")];
+    for (const [i, form] of typed.entries()) {
+      for (const wire of [1, 2]) {
+        const client = await create(`typed-client-${wire}-${i}`);
+        const code = (await peer.call({ op: "issue_code", kind: "remote" })).code;
+        const accept = peer.call({ op: wire === 1 ? "pair" : "pair_v2_accept" });
+        const pairingUri = buildUri({ ...fields, code, ep: [relay.wsUrl], rq: 3, seedB64 });
+        const options = { pairingUri, code: form(code), timeoutMs: 8000 };
+        const paired = await (wire === 1 ? client.pair(options) : client.pairV2(options));
+        await accept;
+        // The signed route statement names the code as issued, not as typed.
+        const sources = client.peerRoutes(paired.host_id).routes.map((r) => r.source);
+        assert.deepEqual(sources, ["signed"], `wire ${wire} ${options.code}`);
+      }
+    }
+  } finally {
+    for (const client of clients) client.free();
+    host.close();
+  }
+});

@@ -2823,7 +2823,7 @@ export class TendrilWebClient {
         }
         if (step.outcome) {
           if (step.outcome.status === "rejected") {
-            throw codedError("pairing_rejected", `meeting pairing rejected: ${step.outcome.error}`);
+            throw codedError(step.outcome.code, `meeting pairing rejected: ${step.outcome.error}`);
           }
           return {
             host_id: step.outcome.host_id,

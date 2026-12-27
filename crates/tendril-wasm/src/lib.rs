@@ -834,7 +834,8 @@ fn parse_pairing_uri_value(uri: &str) -> Result<serde_json::Value, WasmError> {
     }))
 }
 
-/// Classifies a pairing code by its group count: `lan2_group` or `remote3_group`.
+/// Classifies a pairing code as a person typed it (any case, hyphens optional): `lan2_group` or
+/// `remote3_group`.
 ///
 /// A malformed code is an error, so callers reject it before any dial.
 #[wasm_bindgen]
@@ -845,7 +846,7 @@ pub fn classify_pairing_code(code: &str) -> Result<String, JsValue> {
 }
 
 fn classify_pairing_code_inner(code: &str) -> Result<&'static str, WasmError> {
-    match PairingCodeKind::from_code(code).map_err(WasmError::from)? {
+    match PairingCodeKind::from_typed(code).map_err(WasmError::from)? {
         PairingCodeKind::Lan2Group => Ok("lan2_group"),
         PairingCodeKind::Remote3Group => Ok("remote3_group"),
     }
@@ -2367,7 +2368,9 @@ struct PairRouteContext {
 impl PairRouteContext {
     fn new(code: &str) -> Self {
         Self {
-            code: Zeroizing::new(code.to_owned()),
+            // A route statement names the code as issued, so a typed one is brought to that form.
+            code: PairingCodeKind::issued_form(code)
+                .unwrap_or_else(|_| Zeroizing::new(code.to_owned())),
             uri: None,
             opts: PersistOpts::default(),
             operator_relay_key: None,
@@ -4154,7 +4157,7 @@ impl WasmMeetingPairInitiator {
                     outcome_json = Some(obj);
                 }
                 MeetingPairAction::Rejected { error } => {
-                    let obj = json!({ "status": "rejected", "error": error });
+                    let obj = rejected_outcome(&error);
                     self.pending_events.push(json!({
                         "event": "completed",
                         "outcome": obj,
@@ -4216,7 +4219,7 @@ impl WasmMeetingPairInitiator {
 
     /// Feeds bytes from the host. Returns JSON `{"write_b64", "sas", "outcome"}`: `outcome` is
     /// `null` until the pairing completes, then `{"status": "pending" | "active" | "rejected",
-    /// "device_id", "host_id", "host_device_id", "sas"}` (or `{"status": "rejected", "error"}`).
+    /// "device_id", "host_id", "host_device_id", "sas"}` (or `{"status": "rejected", "error", "code"}`).
     /// A completed outcome is already recorded in `roster`.
     #[wasm_bindgen]
     pub fn feed_bytes(&mut self, bytes: &[u8], roster: &mut WasmRoster) -> Result<String, JsValue> {
@@ -6397,13 +6400,14 @@ mod route_tests {
             classify_pairing_code_inner("TND-ABCD-EFGH-JKLM").unwrap(),
             "remote3_group"
         );
-        for bad in [
-            "",
-            "tnd-abcd-efgh",
-            "TND-ABCD",
-            "TND-ABCD-EFGH-JKLM-NOPQ",
-            " TND-ABCD-EFGH",
-        ] {
+        for typed in ["tnd-abcd-efgh", "TNDABCDEFGH"] {
+            assert_eq!(classify_pairing_code_inner(typed).unwrap(), "lan2_group");
+        }
+        assert_eq!(
+            classify_pairing_code_inner("tndabcdefghjk23").unwrap(),
+            "remote3_group"
+        );
+        for bad in ["", "TND-ABCD", "TND-ABCD-EFGH-JKLM-NOPQ", " TND-ABCD-EFGH"] {
             assert!(classify_pairing_code_inner(bad).is_err(), "{bad:?}");
         }
         let origins = r#"["wss://relay.example.test"]"#;
@@ -9136,14 +9140,18 @@ mod meeting_tests {
         }
     }
 
-    #[test]
-    fn a_meeting_pairing_records_a_claim_that_needs_the_sas() {
+    /// Runs a meeting pairing, after `prepare` set up the host roster for the client's static
+    /// key, and returns the client's outcome.
+    fn run_meeting_pairing(
+        prepare: impl FnOnce(&mut Roster, [u8; 32]),
+        cli_roster: &mut WasmRoster,
+    ) -> serde_json::Value {
         let host = identity(0x41).with_host_id("wasm-meeting-host");
         let cli = WasmIdentity {
             inner: identity(0x51),
         };
-        let mut cli_roster = WasmRoster::new();
         let mut host_roster = Roster::new();
+        prepare(&mut host_roster, *cli.inner.static_key().public_bytes());
         let now = 1_795_564_800u64;
         let issuer = host.signing_key().ed25519_signing_key();
         let mut book = MeetingBook::new(MeetingHostConfig::default());
@@ -9165,7 +9173,6 @@ mod meeting_tests {
         let params = PakeArgon2Params::default();
         let mut resp = book.responder(&id, &host, params).unwrap();
         let mut to_host = init.start_inner().unwrap();
-        let mut outcome = serde_json::Value::Null;
         for _ in 0..6 {
             let acts = resp
                 .feed_bytes(&mut book, &to_host, now, &mut host_roster)
@@ -9180,14 +9187,37 @@ mod meeting_tests {
                 .collect();
             let step: serde_json::Value = {
                 let actions = init.machine().unwrap().feed_bytes(&back).unwrap();
-                serde_json::from_str(&init.step_actions(actions, &mut cli_roster).unwrap()).unwrap()
+                serde_json::from_str(&init.step_actions(actions, cli_roster).unwrap()).unwrap()
             };
             to_host = b64url_decode(step["write_b64"].as_str().unwrap()).unwrap();
             if !step["outcome"].is_null() {
-                outcome = step["outcome"].clone();
-                break;
+                return step["outcome"].clone();
             }
         }
+        panic!("no outcome");
+    }
+
+    #[test]
+    fn a_refused_meeting_pairing_carries_the_stable_code() {
+        let mut roster = WasmRoster::new();
+        let outcome = run_meeting_pairing(
+            |host_roster, client| {
+                let entry = host_roster
+                    .record_pending_pair(client, None, "cli".into(), "web".into(), "000000".into())
+                    .unwrap();
+                let peer_id = entry.device_id.clone();
+                host_roster.revoke_peer(&peer_id).unwrap();
+            },
+            &mut roster,
+        );
+        assert_eq!(outcome["status"], "rejected", "{outcome}");
+        assert_eq!(outcome["code"], "peer_revoked", "{outcome}");
+    }
+
+    #[test]
+    fn a_meeting_pairing_records_a_claim_that_needs_the_sas() {
+        let mut cli_roster = WasmRoster::new();
+        let outcome = run_meeting_pairing(|_, _| {}, &mut cli_roster);
         assert_eq!(outcome["status"], "pending", "{outcome}");
         assert_eq!(outcome["host_id"], "wasm-meeting-host");
         assert!(

@@ -310,7 +310,7 @@ export function filterWebCompatibleEndpoints(
   endpoints: string[],
   options?: { p2p?: boolean; allowInsecureWs?: boolean; webtransport?: boolean }
 ): { candidates: WebCandidate[]; skipped: SkippedHint[] };
-/** `lan2_group` or `remote3_group`; throws `pairing code invalid` for a malformed code. */
+/** `lan2_group` or `remote3_group` for a code as typed (any case, hyphens optional); throws `pairing code invalid` for a malformed one. */
 export function classifyPairingCode(code: string): "lan2_group" | "remote3_group";
 /** The core rule: admission material goes only to a byte-equal configured origin. */
 export function relayAuthOriginAllowed(url: string, origins: string[]): boolean;
