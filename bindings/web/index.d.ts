@@ -1206,11 +1206,12 @@ export class TendrilWebSession {
    * `/photos/Summer%202026.jpg` and refuses `/photos/Summer 2026.jpg`. The whole rule is in
    * [spec/grants-v1.md](https://github.com/agync/tendril/blob/main/spec/grants-v1.md).
    *
-   * Make the grant and the check with the same encoder, because `(` and `%28` do not match.
-   * `encodeURIComponent(segment)` writes what Python's `quote(segment, safe="!'()*")` writes. A
-   * name that holds `*` or a backslash has no accepted form. The library never decodes. To open
-   * the file, call `decodeURIComponent(path)` on the checked text, once, after this check. Never
-   * parse the path as a URL.
+   * `(` and `%28` do not match, so write path text one way, in the grant and in the check:
+   * `encodeURIComponent` on each segment, joined with `/`. Every Tendril binding names this form
+   * (Python: `quote(segment, safe="!'()")`). A `*` or a backslash has no accepted form in a path,
+   * raw or escaped: `encodeURIComponent` leaves `*` raw and the check refuses it. The library
+   * never decodes. To open the file, call `decodeURIComponent(path)` on the checked text, once,
+   * after this check. Never parse the path as a URL.
    */
   authorizePath(action: string, path: string): boolean;
   negotiatedUpgradeCaps(): string[];

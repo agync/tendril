@@ -128,9 +128,10 @@ class Session:
         `/photos/Summer%202026.jpg` and refuses `/photos/Summer 2026.jpg`. The whole rule is in
         `spec/grants-v1.md`: https://github.com/agync/tendril/blob/main/spec/grants-v1.md
 
-        Make the grant and the check with the same encoder, because `(` and `%28` do not match.
-        `urllib.parse.quote(segment, safe="!'()*")` writes what JavaScript's
-        `encodeURIComponent` writes. A name that holds `*` or a backslash has no accepted form.
+        `(` and `%28` do not match, so write path text one way, in the grant and in the check:
+        `urllib.parse.quote(segment, safe="!'()")` on each segment, joined with `/`. Every
+        Tendril binding names this form, what JavaScript's `encodeURIComponent` writes. A `*`
+        or a backslash has no accepted form in a path, raw or escaped.
         The library never decodes. To open the file, call
         `urllib.parse.unquote(path, errors="strict")` on the checked text, once, after this
         check. Never parse the path as a URL.

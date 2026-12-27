@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+from urllib.parse import quote, unquote
 
 import tendril
 
@@ -165,6 +166,17 @@ class SessionTest(PeersTestCase):
                     ("fs.read", "/photos/../secret"),
                 ]:
                     self.assertFalse(allows(action, path), f"{action} {path}")
+
+                # The same strings are tested in every binding: the one form of path text.
+                for name, encoded in [
+                    ("a&b (1)+\u00e9?#%'!~", "a%26b%20(1)%2B%C3%A9%3F%23%25'!~"),
+                    ("e\u0301", "e%CC%81"),
+                ]:
+                    self.assertEqual(quote(name, safe="!'()"), encoded)
+                    self.assertTrue(allows("fs.read", f"/photos/{encoded}"), encoded)
+                    self.assertEqual(unquote(encoded, errors="strict"), name)
+                self.assertFalse(allows("fs.read", "/photos/*"))
+                self.assertFalse(allows("fs.read", "/photos/%2A"))
                 cli_sess.close()
 
 

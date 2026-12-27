@@ -162,7 +162,7 @@ session.path; // "direct", "p2p", "relay", ...
 session.authorizePath("fs.read", "/photos/Summer%202026.jpg");
 ```
 
-`Session.authorize` and `authorizePath` return a plain boolean. `authorize` matches a capability as opaque text: check paths with `authorizePath`. A space, an accent or a `%` in a path must be percent-encoded with uppercase hex digits, in the grant and in the check alike ([the rule](https://github.com/agync/tendril/blob/main/spec/grants-v1.md)). Use one encoder for both: `encodeURIComponent(segment)` writes what Python's `quote(segment, safe="!'()*")` writes. To open a file, call `decodeURIComponent(path)` on the checked text, once, after the check. Never parse the path as a URL.
+`Session.authorize` and `authorizePath` return a plain boolean. `authorize` matches a capability as opaque text: check paths with `authorizePath`. A space, an accent or a `%` in a path must be percent-encoded with uppercase hex digits, in the grant and in the check alike ([the rule](https://github.com/agync/tendril/blob/main/spec/grants-v1.md)). Write each segment with `encodeURIComponent` and join them with `/`: every Tendril binding names this one form (Python: `quote(segment, safe="!'()")`). A `*` has no accepted form in a path, raw or escaped, so the check refuses the `*` that `encodeURIComponent` leaves raw. To open a file, call `decodeURIComponent(path)` on the checked text, once, after the check. Never parse the path as a URL.
 
 `pairAccept` and `pairV2Accept` are one long call: a wrong code or a hang-up does not end them. A failed pairing or confirm carries a stable `err.code`, and a code of the wrong shape is refused before anything is dialed. After a `storage` error from an accept call, read `peers()`: the pairing may exist.
 

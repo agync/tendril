@@ -92,5 +92,5 @@ The pair, enroll and confirm calls now raise a typed error when the failure has 
 | A failed pairing or confirm raises `tendril.PairingError`, a `RuntimeError` (Python), or carries `err.code` (Node, web) | Match on the code, not on the message. Node `err.code` was `GenericFailure` for these calls, `pairUri` included |
 | A code of the wrong shape fails with `pairing_code_invalid` before anything is dialed | Treat it as bad input, not as a refused pairing |
 | The web client records the check string of a Wire v1 pairing whose host key a pairing URI pinned | `confirmPeer` with that SAS now succeeds; before, it failed with `pairing_sas_mismatch` |
-| `session.authorize` matches a capability as text and checks no path | Use `authorize_path` (Python) or `authorizePath` (Node, web) for paths |
+| `session.authorize` matches a capability as text and checks no path | Use `authorize_path` (Python) or `authorizePath` (Node, web) for paths, and write each segment as `encodeURIComponent` does (Python: `quote(segment, safe="!'()")`). A `*` has no accepted form in a path |
 | Python and Node sessions wait up to 30 s for one write (see Write limits above) | Set `session_write_timeout_ms` in `configure_transports_json`, from 1000 to 120000. The web transports set no write limit |

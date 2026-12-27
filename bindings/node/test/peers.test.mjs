@@ -150,6 +150,18 @@ for (const wire of [1, 2]) {
     ]) {
       assert.equal(hostSess.authorizePath(action, p), false, `${action} ${p}`);
     }
+
+    // The same strings are tested in every binding: the one form of path text.
+    for (const [name, encoded] of [
+      ["a&b (1)+\u00e9?#%'!~", "a%26b%20(1)%2B%C3%A9%3F%23%25'!~"],
+      ["e\u0301", "e%CC%81"],
+    ]) {
+      assert.equal(encodeURIComponent(name), encoded);
+      assert.equal(hostSess.authorizePath("fs.read", `/photos/${encoded}`), true, encoded);
+      assert.equal(decodeURIComponent(encoded), name);
+    }
+    assert.equal(hostSess.authorizePath("fs.read", `/photos/${encodeURIComponent("*")}`), false);
+    assert.equal(hostSess.authorizePath("fs.read", "/photos/%2A"), false);
   });
 }
 
