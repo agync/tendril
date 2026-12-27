@@ -4515,7 +4515,16 @@ impl V2SessionResponder {
                                 .is_none_or(|r| !r.replay.contains(&r_nonce, now_unix))
                             && replay_cache.record(r_nonce, ts_unix, now_unix) =>
                     {
-                        Msg1Route::Genuine(c.peer, c.secret)
+                        let mut peer = c.peer;
+                        // Each entry of a two-way pair has its own secret, and `msg3` compares
+                        // ids: name the peer as its static key resolves.
+                        if peer.group_v2_index.is_none()
+                            && let Some(pk) = peer.static_pub
+                            && let StaticResolution::Active(entry) = roster.resolve_static(&pk)
+                        {
+                            peer.device_id.clone_from(&entry.device_id);
+                        }
+                        Msg1Route::Genuine(peer, c.secret)
                     }
                     Some((Msg1Class::Refusal(reason), c))
                         if ts_fresh

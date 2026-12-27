@@ -61,6 +61,7 @@ A `%` in a path is now checked strictly, in grants and in checks alike. The rule
 | Confirming an already `active` peer without a SAS succeeds | Do not rely on that call failing |
 | Minting a grant and changing routes refuse a peer revoked as a sibling, a trust anchor or by a revocation list, with `peer_revoked` | Expect the refusal; pair the device again if it should work |
 | `CoreError::pair_error_code()`, the reason a refused client is told, is `unauthorized` for an expired or burned code | Do not tell these apart from a wrong code |
+| A peer paired in both directions, one of them under a custom host id, is reported to the host by its device id (`dev_...`), in session events and as the grant subject | Mint grants and keep allowlists under the device id |
 
 ## Write limits
 

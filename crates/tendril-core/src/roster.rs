@@ -2281,8 +2281,9 @@ impl Roster {
     ///
     /// Revoked wins: any matching `Revoked` entry, or a matching `Active` entry that a stored
     /// CRL revokes or that shares its signing identity with a `Revoked` entry, makes the key
-    /// revoked. Otherwise an `Active` entry wins over a `Pending` one. The result never depends
-    /// on roster key order. Unconfirmed host claims are not entries and never match; they count
+    /// revoked. Otherwise an `Active` entry wins over a `Pending` one. Among several `Active`
+    /// entries the one keyed by the key's device id names the peer (a two-way pair under a custom
+    /// host id has both), else the first by roster key. Unconfirmed host claims are not entries and never match; they count
     /// only toward the wire floor ([`Self::pairing_floor`]).
     #[must_use]
     pub fn resolve_static(&self, static_pub: &[u8; 32]) -> StaticResolution<'_> {
@@ -2290,10 +2291,11 @@ impl Roster {
         let mut revoked_active: Option<&RosterEntry> = None;
         let mut active: Option<&RosterEntry> = None;
         let mut pending: Option<&RosterEntry> = None;
-        for entry in self
+        let own_id = device_id(static_pub);
+        for (key, entry) in self
             .entries
-            .values()
-            .filter(|e| e.static_pub == *static_pub)
+            .iter()
+            .filter(|(_, e)| e.static_pub == *static_pub)
         {
             match entry.state {
                 PeerState::Revoked => {
@@ -2304,7 +2306,11 @@ impl Roster {
                     if self.active_entry_revoked(entry) {
                         revoked_active.get_or_insert(entry);
                     }
-                    active = Some(entry);
+                    if *key == own_id {
+                        active = Some(entry);
+                    } else {
+                        active.get_or_insert(entry);
+                    }
                 }
             }
         }
