@@ -1132,7 +1132,9 @@ public final class TendrilJniConformanceTest {
             {"fs.read", "/photos/../etc/passwd"},
             {"fs.read", "/photos/%2e%2e/x"},
             {"fs.read", "/photos/%c3%a9"},
-            {"fs.read", "/photos/%"}
+            {"fs.read", "/photos/%"},
+            {"fs.read", "/photos/..?x"},
+            {"fs.read", "/photos/..#x"}
           }) {
         check(
             !TendrilNative.sessionAuthorizePath(hostSess, denied[0], denied[1]),

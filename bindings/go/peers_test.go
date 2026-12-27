@@ -201,6 +201,8 @@ func TestSessionPathAndAuthorizePath(t *testing.T) {
 		{"fs.read", "/photos/%2e%2e/x", false},
 		{"fs.read", "/photos/%c3%a9", false},
 		{"fs.read", "/photos/%", false},
+		{"fs.read", "/photos/..?x", false},
+		{"fs.read", "/photos/..#x", false},
 	} {
 		got, err := hs.AuthorizePath(c.action, c.path)
 		if err != nil {

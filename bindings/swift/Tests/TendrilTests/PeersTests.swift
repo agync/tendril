@@ -225,6 +225,8 @@ struct PeersTests {
       ("fs.read", "/photos/%2e%2e/x"),
       ("fs.read", "/photos/%c3%a9"),
       ("fs.read", "/photos/%"),
+      ("fs.read", "/photos/..?x"),
+      ("fs.read", "/photos/..#x"),
     ] {
       let allowed = try session.authorizePath(action, path: path)
       #expect(!allowed, "\(action) \(path)")
