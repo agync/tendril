@@ -13,6 +13,7 @@ pub mod providers;
 pub mod rate_limit;
 pub mod redact;
 pub mod router;
+mod session_jobs;
 pub mod store;
 pub mod v2_driver;
 pub mod wake;
