@@ -4,7 +4,7 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -16,7 +16,7 @@ use iroh::{
 use tendril_core::crypto::random_bytes;
 use tendril_core::policy::ProviderId;
 use tokio::sync::{Semaphore, mpsc};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
@@ -443,9 +443,34 @@ impl P2pOptions {
     }
 }
 
+/// Connection attempts a loop takes before it lets another task run.
+const ATTEMPTS_PER_YIELD: u32 = 32;
+
+/// Counts one attempt and yields every so often. The library's accept takes no part in tokio's
+/// cooperative budget, so a loop fed by a flood could otherwise never see that it was aborted.
+async fn yield_between_attempts(taken: &mut u32) {
+    *taken = taken.wrapping_add(1);
+    if taken.is_multiple_of(ATTEMPTS_PER_YIELD) {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Takes every connection attempt on an endpoint that accepts no more and drops it without an
+/// answer. Left alone they wait in the library's queue, and use memory, until the endpoint closes.
+/// Returns once it has.
+async fn ignore_incoming(endpoint: Endpoint) {
+    let mut taken = 0;
+    while let Some(incoming) = endpoint.accept().await {
+        incoming.ignore();
+        yield_between_attempts(&mut taken).await;
+    }
+}
+
 pub(crate) struct EndpointGuard {
     endpoint: Endpoint,
     closed: AtomicBool,
+    /// The [`ignore_incoming`] task, once nothing else accepts.
+    ignoring: OnceLock<AbortHandle>,
 }
 
 impl EndpointGuard {
@@ -453,7 +478,21 @@ impl EndpointGuard {
         Arc::new(Self {
             endpoint,
             closed: AtomicBool::new(false),
+            ignoring: OnceLock::new(),
         })
+    }
+
+    /// Starts [`ignore_incoming`], after `accepting` has stopped. The task holds the endpoint and
+    /// never this guard, so it does not keep the endpoint in use.
+    fn ignore_incoming(&self, accepting: Option<JoinHandle<()>>) {
+        let endpoint = self.endpoint.clone();
+        let task = tokio::spawn(async move {
+            if let Some(accepting) = accepting {
+                let _ = accepting.await;
+            }
+            ignore_incoming(endpoint).await;
+        });
+        let _ = self.ignoring.set(task.abort_handle());
     }
 
     pub(crate) async fn close_now(&self) {
@@ -465,6 +504,10 @@ impl EndpointGuard {
 
 impl Drop for EndpointGuard {
     fn drop(&mut self) {
+        // Outside a runtime the endpoint is not closed below; the task must not keep it.
+        if let Some(task) = self.ignoring.get() {
+            task.abort();
+        }
         if !self.closed.swap(true, Ordering::AcqRel) {
             let ep = self.endpoint.clone();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -1669,7 +1712,7 @@ pub struct P2pListener {
     local_ep: String,
     advertise_direct_addrs: bool,
     accepted_rx: mpsc::Receiver<P2pStream>,
-    accept_task: JoinHandle<()>,
+    accept_task: Option<JoinHandle<()>>,
     write_timeout: Duration,
 }
 
@@ -1726,7 +1769,14 @@ impl P2pListener {
         let guard_clone = Arc::clone(&guard);
 
         let accept_task = tokio::spawn(async move {
-            while let Some(incoming) = guard_clone.endpoint.accept().await {
+            let mut taken = 0;
+            loop {
+                // Before the next attempt is taken: every attempt counts, and none is held
+                // across the yield, where an abort would drop and so answer it.
+                yield_between_attempts(&mut taken).await;
+                let Some(incoming) = guard_clone.endpoint.accept().await else {
+                    break;
+                };
                 let source_key = normalize_incoming_source(&incoming.remote_addr());
                 let Some(pre_guard) = PeerAcceptGuard::try_acquire(
                     Arc::clone(&pre_accepts),
@@ -1787,7 +1837,7 @@ impl P2pListener {
             local_ep,
             advertise_direct_addrs,
             accepted_rx,
-            accept_task,
+            accept_task: Some(accept_task),
             write_timeout,
         })
     }
@@ -1809,10 +1859,16 @@ impl P2pListener {
         self.accepted_rx.recv().await.ok_or(RuntimeError::Closed)
     }
 
+    async fn stop_accepting(&mut self) {
+        if let Some(task) = self.accept_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
     /// Closes this listener's underlying `iroh::Endpoint` immediately, including any live sessions.
     pub(crate) async fn close_now(mut self) {
-        self.accept_task.abort();
-        let _ = (&mut self.accept_task).await;
+        self.stop_accepting().await;
         self.accepted_rx.close();
         while let Ok(mut stream) = self.accepted_rx.try_recv() {
             let _ = stream.close().await;
@@ -1826,8 +1882,7 @@ impl P2pListener {
     /// finish naturally. Closes the underlying `iroh::Endpoint` immediately if no live streams
     /// remain; otherwise returns a `Weak` handle so the caller can force-close on revocation.
     pub(crate) async fn drain(mut self) -> std::sync::Weak<EndpointGuard> {
-        self.accept_task.abort();
-        let _ = (&mut self.accept_task).await;
+        self.stop_accepting().await;
         self.accepted_rx.close();
         while let Ok(mut stream) = self.accepted_rx.try_recv() {
             let _ = stream.close().await;
@@ -1837,8 +1892,9 @@ impl P2pListener {
             .take()
             .expect("P2pListener guard present until consumed");
         let weak = Arc::downgrade(&guard);
-        if let Ok(g) = Arc::try_unwrap(guard) {
-            g.close_now().await;
+        match Arc::try_unwrap(guard) {
+            Ok(g) => g.close_now().await,
+            Err(shared) => shared.ignore_incoming(None),
         }
         weak
     }
@@ -1852,7 +1908,16 @@ impl P2pListener {
 
 impl Drop for P2pListener {
     fn drop(&mut self) {
-        self.accept_task.abort();
+        let Some(accepting) = self.accept_task.take() else {
+            return;
+        };
+        accepting.abort();
+        // Accepted streams may keep the endpoint open.
+        if let Some(guard) = &self.guard
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            guard.ignore_incoming(Some(accepting));
+        }
     }
 }
 
@@ -2327,8 +2392,11 @@ impl P2pDialer {
         };
         let (endpoint, pins) =
             build_iroh_endpoint(&options, P2pRole::Dialer, Vec::new(), None).await?;
+        let guard = EndpointGuard::new(endpoint);
+        // A dialer accepts nothing, ever.
+        guard.ignore_incoming(None);
         Ok(Self {
-            guard: EndpointGuard::new(endpoint),
+            guard,
             write_timeout: DEFAULT_WRITE_TIMEOUT,
             allow_private_addrs,
             trusted_relays,
@@ -4212,5 +4280,321 @@ pub(crate) mod tests {
                 "https keeps today's rule"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod incoming_tests {
+    use super::*;
+    use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+    use std::sync::atomic::AtomicBool;
+
+    const WAIT: Duration = Duration::from_secs(10);
+    const SETTLE: Duration = Duration::from_millis(300);
+
+    fn loopback() -> P2pBindAddrs {
+        P2pBindAddrs::Only {
+            v4: Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+            v6: None,
+        }
+    }
+
+    fn offline(options: P2pOptions) -> P2pOptions {
+        options
+            .with_port_mapping(false)
+            .with_allow_private_addrs(true)
+            .with_bind_addrs(loopback())
+    }
+
+    async fn listener() -> P2pListener {
+        let options = offline(P2pOptions::for_listener(P2pRelayMode::Disabled));
+        P2pListener::bind_with_options(options, None)
+            .await
+            .expect("bind listener")
+    }
+
+    async fn dialer() -> P2pDialer {
+        let options = offline(P2pOptions::for_dialer(P2pRelayMode::Disabled));
+        P2pDialer::bind_with_options(options)
+            .await
+            .expect("bind dialer")
+    }
+
+    /// The first datagrams of `n` connection attempts, caught on a plain socket. Sent to any
+    /// endpoint, each starts a connection attempt there.
+    async fn first_datagrams(n: u8) -> Vec<Vec<u8>> {
+        let sink = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind sink");
+        let to = sink.local_addr().expect("sink address");
+        let source = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .expect("bind address")
+            .bind()
+            .await
+            .expect("bind source");
+        let mut caught: Vec<Vec<u8>> = Vec::new();
+        let mut buf = vec![0u8; 2048];
+        for seed in 1..=n {
+            let id = SecretKey::from_bytes(&[seed; 32]).public();
+            let addr = EndpointAddr::from_parts(id, [TransportAddr::Ip(to)]);
+            let from = source.clone();
+            let attempt = tokio::spawn(async move {
+                let _ = from.connect(addr, TENDRIL_P2P_ALPN).await;
+            });
+            loop {
+                let (len, _) = timeout(WAIT, sink.recv_from(&mut buf))
+                    .await
+                    .expect("a first datagram")
+                    .expect("receive");
+                // A long header of type Initial, not yet seen.
+                let datagram = buf[..len].to_vec();
+                if len >= 1200
+                    && datagram[0] & 0xf0 == 0xc0
+                    && caught.iter().all(|c| c[..32] != datagram[..32])
+                {
+                    caught.push(datagram);
+                    break;
+                }
+            }
+            attempt.abort();
+        }
+        source.close().await;
+        caught
+    }
+
+    /// Time the drain task gets to work off what a stopped flood left behind.
+    const BACKLOG: Duration = Duration::from_secs(2);
+
+    /// Replays connection attempts to `to` from its own thread until stopped or dropped.
+    struct Flood {
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<UdpSocket>>,
+    }
+
+    impl Flood {
+        fn start(to: SocketAddr, datagrams: Vec<Vec<u8>>) -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopped = Arc::clone(&stop);
+            let socket = UdpSocket::bind("127.0.0.1:0").expect("bind flood socket");
+            let thread = std::thread::spawn(move || {
+                while !stopped.load(Ordering::Acquire) {
+                    for datagram in &datagrams {
+                        let _ = socket.send_to(datagram, to);
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                socket
+            });
+            Self {
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Flood {
+        /// Stops sending and returns the socket, with whatever was sent back to it.
+        fn stop(mut self) -> UdpSocket {
+            self.stop.store(true, Ordering::Release);
+            let thread = self.thread.take().expect("running");
+            thread.join().expect("flood thread")
+        }
+    }
+
+    impl Drop for Flood {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// No attempt of `flood` still waits at `endpoint`, and none was answered. One look at the
+    /// queue, after the task had time to empty it.
+    async fn assert_dropped_unanswered(flood: Flood, endpoint: &Endpoint) {
+        let socket = flood.stop();
+        tokio::time::sleep(BACKLOG).await;
+        assert!(
+            timeout(SETTLE, endpoint.accept()).await.is_err(),
+            "a connection attempt waited in the endpoint's queue"
+        );
+        socket.set_nonblocking(true).expect("nonblocking");
+        assert!(
+            socket.recv_from(&mut [0u8; 64]).is_err(),
+            "a connection attempt was answered"
+        );
+    }
+
+    async fn pass(from: &mut dyn PathStream, to: &mut dyn PathStream, byte: u8) {
+        from.send_chunk(&[byte; 512]).await.expect("send");
+        let mut buf = [0u8; 512];
+        let mut got = 0;
+        while got < buf.len() {
+            let n = timeout(WAIT, to.recv_chunk(&mut buf[got..]))
+                .await
+                .expect("receive in time")
+                .expect("receive");
+            assert!(n > 0, "the stream ended");
+            got += n;
+        }
+        assert_eq!(buf, [byte; 512]);
+    }
+
+    async fn pass_both_ways(a: &mut dyn PathStream, b: &mut dyn PathStream) {
+        for byte in 0..20 {
+            pass(a, b, byte).await;
+            pass(b, a, byte).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn pair() -> (P2pListener, P2pDialer, Box<dyn PathStream>, P2pStream) {
+        let mut listener = listener().await;
+        let dialer = dialer().await;
+        let endpoint = listener.local_endpoint();
+        let (dialed, accepted) = tokio::join!(dialer.dial(&endpoint), listener.accept_p2p_stream());
+        (
+            listener,
+            dialer,
+            dialed.expect("dial"),
+            accepted.expect("accept"),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dialer_keeps_no_connection_attempt_and_its_session_works() {
+        let attempts = first_datagrams(8).await;
+        let (_listener, dialer, mut client, mut host) = pair().await;
+        let endpoint = dialer.guard.endpoint.clone();
+        let flood = Flood::start(endpoint.bound_sockets()[0], attempts);
+        pass_both_ways(client.as_mut(), &mut host).await;
+        assert_dropped_unanswered(flood, &endpoint).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drained_listener_keeps_no_connection_attempt_and_its_session_works() {
+        let attempts = first_datagrams(8).await;
+        let (listener, _dialer, mut client, mut host) = pair().await;
+        let endpoint = listener.guard().endpoint.clone();
+        let remaining = listener.drain().await;
+        assert!(
+            remaining.upgrade().is_some(),
+            "the stream keeps the endpoint"
+        );
+        let flood = Flood::start(endpoint.bound_sockets()[0], attempts);
+        pass_both_ways(client.as_mut(), &mut host).await;
+        assert_dropped_unanswered(flood, &endpoint).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_listener_keeps_no_connection_attempt_and_its_session_works() {
+        let attempts = first_datagrams(8).await;
+        let (listener, _dialer, mut client, mut host) = pair().await;
+        let endpoint = listener.guard().endpoint.clone();
+        drop(listener);
+        // The accept loop stops first.
+        tokio::time::sleep(SETTLE).await;
+        let flood = Flood::start(endpoint.bound_sockets()[0], attempts);
+        pass_both_ways(client.as_mut(), &mut host).await;
+        assert_dropped_unanswered(flood, &endpoint).await;
+    }
+
+    async fn finishes(task: &AbortHandle, endpoint: Option<&Endpoint>) {
+        timeout(WAIT, async {
+            while !task.is_finished() || endpoint.is_some_and(|e| !e.is_closed()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the task ends");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_task_ends_after_the_last_user_of_its_endpoint() {
+        let (listener, dialer, client, host) = pair().await;
+        let dialing = dialer.guard.endpoint.clone();
+        let dialer_task = dialer.guard.ignoring.get().expect("dialer task").clone();
+        let listening = listener.guard().endpoint.clone();
+        let remaining = listener.drain().await;
+        let listener_task = remaining
+            .upgrade()
+            .and_then(|guard| guard.ignoring.get().cloned())
+            .expect("drained listener task");
+        assert!(!dialer_task.is_finished() && !listener_task.is_finished());
+        drop((client, host, dialer));
+        finishes(&dialer_task, Some(&dialing)).await;
+        finishes(&listener_task, Some(&listening)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_task_ends_when_its_guard_is_dropped_outside_a_runtime() {
+        let dialer = dialer().await;
+        let task = dialer.guard.ignoring.get().expect("dialer task").clone();
+        let endpoint = dialer.guard.endpoint.clone();
+        std::thread::spawn(move || drop(dialer))
+            .join()
+            .expect("drop outside the runtime");
+        finishes(&task, None).await;
+        endpoint.close().await;
+    }
+
+    /// Two endpoints that meet over a relay move to a direct path, which then carries the
+    /// session without the relay. The path is opened on the existing connection, so the
+    /// dialer never has to accept anything.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dialer_still_gets_a_direct_path() {
+        let mut config = iroh_relay::server::ServerConfig::default();
+        config.relay = Some(iroh_relay::server::RelayConfig::new(SocketAddr::from((
+            Ipv4Addr::LOCALHOST,
+            0,
+        ))));
+        let relay = iroh_relay::server::Server::spawn(config)
+            .await
+            .expect("spawn relay");
+        let url = format!("http://{}", relay.http_addr().expect("relay address"));
+        let mode = parse_p2p_relay_modes(std::slice::from_ref(&url)).expect("relay mode");
+        let mut listener = P2pListener::bind_with_options(
+            offline(P2pOptions::for_v2_listener(mode.clone())),
+            None,
+        )
+        .await
+        .expect("bind listener");
+        let dialer = P2pDialer::bind_with_options(offline(P2pOptions::for_dialer(mode)))
+            .await
+            .expect("bind dialer");
+        let endpoint = listener.local_endpoint();
+        assert!(!endpoint.contains("addr="), "relay only: {endpoint}");
+        let (dialed, accepted) = tokio::join!(dialer.dial(&endpoint), listener.accept_p2p_stream());
+        let mut client = dialed.expect("dial");
+        let mut host = accepted.expect("accept");
+        let conn = host
+            .conn_drop
+            .conn
+            .lock()
+            .expect("conn")
+            .clone()
+            .expect("open connection");
+        timeout(WAIT, async {
+            loop {
+                pass(client.as_mut(), &mut host, 1).await;
+                let direct = conn
+                    .paths()
+                    .iter()
+                    .any(|path| path.is_selected() && path.is_ip());
+                if direct {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("a direct path");
+        relay.shutdown().await.expect("stop relay");
+        pass_both_ways(client.as_mut(), &mut host).await;
     }
 }
