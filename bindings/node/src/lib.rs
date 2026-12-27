@@ -3301,8 +3301,6 @@ impl Endpoint {
         kind: Option<String>,
         pinned_host_json: Option<String>,
     ) -> Result<String> {
-        // A mistyped code must not reach a host, where it would count as a guess.
-        PairingCodeKind::from_typed(&code).map_err(|e| meeting::core_err(&e))?;
         let cfg = self.snapshot_transport_cfg();
         self.sync_roster_from_store().await?;
         let roster_snapshot = lock_roster(&self.roster).clone();
@@ -3329,6 +3327,9 @@ impl Endpoint {
             }
             None => None,
         };
+
+        // A mistyped code must not reach a host, where it would count as a guess.
+        PairingCodeKind::from_typed(&code).map_err(|e| meeting::core_err(&e))?;
 
         let v2_secret = if is_v2_relay_endpoint(&endpoint) {
             Some(

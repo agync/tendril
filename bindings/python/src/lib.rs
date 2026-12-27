@@ -3451,8 +3451,6 @@ impl Endpoint {
         kind: Option<&str>,
         pinned_host_json: Option<&str>,
     ) -> PyResult<String> {
-        // A mistyped code must not reach a host, where it would count as a guess.
-        PairingCodeKind::from_typed(code).map_err(|e| pairing_core_err(&e))?;
         let identity_sync = Arc::clone(&self.identity);
         let rt = Arc::clone(&self.rt);
         let identity = Arc::clone(&self.identity);
@@ -3502,6 +3500,9 @@ impl Endpoint {
                 }
                 None => None,
             };
+
+            // A mistyped code must not reach a host, where it would count as a guess.
+            PairingCodeKind::from_typed(&code_s).map_err(|e| pairing_core_err(&e))?;
 
             let v2_secret = if is_v2_relay_endpoint(&ep_s) {
                 Some(
