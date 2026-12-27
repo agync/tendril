@@ -231,3 +231,19 @@ fn lock(manager: &Mutex<PairingManager>) -> std::sync::MutexGuard<'_, PairingMan
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+    use crate::provider::tests::Recording;
+
+    #[test]
+    fn a_pair_stream_forwards_peer_authenticated() {
+        let told = Arc::new(AtomicBool::new(false));
+        PairStream::new(Box::new(Recording(Arc::clone(&told)))).peer_authenticated();
+        assert!(told.load(Ordering::SeqCst));
+    }
+}

@@ -484,7 +484,10 @@ pub async fn recv_tendril_frame(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
@@ -567,6 +570,48 @@ mod tests {
             .expect("EOF through the wrapper")
             .unwrap();
         assert!(got.is_empty());
+    }
+
+    /// Records whether `peer_authenticated` reached it.
+    pub(crate) struct Recording(pub(crate) Arc<AtomicBool>);
+
+    #[async_trait]
+    impl PathStream for Recording {
+        fn provider_id(&self) -> ProviderId {
+            ProviderId::Direct
+        }
+
+        fn peer_ip(&self) -> Option<IpAddr> {
+            None
+        }
+
+        async fn send_chunk(&mut self, _bytes: &[u8]) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+
+        async fn recv_chunk(&mut self, _buf: &mut [u8]) -> Result<usize, RuntimeError> {
+            Ok(0)
+        }
+
+        async fn close(&mut self) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+
+        fn peer_authenticated(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+
+        fn into_split(self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>) {
+            split_path_stream_fallback(self)
+        }
+    }
+
+    #[test]
+    fn a_prefixed_stream_forwards_peer_authenticated() {
+        let told = Arc::new(AtomicBool::new(false));
+        let inner = Box::new(Recording(Arc::clone(&told)));
+        PrefixedPathStream::new(inner, vec![1]).peer_authenticated();
+        assert!(told.load(Ordering::SeqCst));
     }
 
     struct Bare;
