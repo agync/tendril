@@ -696,6 +696,64 @@ async fn no_pong_is_sent_after_shutdown() {
     }
 }
 
+/// The application drops its handle on a thread without a runtime, as the C binding does.
+#[test]
+fn a_session_dropped_outside_the_runtime_releases_its_link() {
+    for wire in WIRES {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (_gate, host, client) = rt.block_on(async {
+            let gate = Gate::default();
+            let (host, client) = connect(wire, Some(&gate), |listen| listen).await;
+            gate.set(Writes::Hold);
+            host.session.ping(7).await.unwrap();
+            host.session.send(b"mark").await.unwrap();
+            assert_eq!(read_until(&client, "mark").await, ["mark"], "{wire:?}");
+            gate.held().await;
+            (gate, host, client)
+        });
+        drop(client);
+        let started = Instant::now();
+        let got = rt.block_on(read_to_end(&host));
+        assert_eq!(got.len(), 1, "{wire:?}: {got:?}");
+        assert!(started.elapsed() < Duration::from_secs(3), "{wire:?}");
+    }
+}
+
+#[test]
+fn a_session_dropped_while_it_stores_a_list_still_stores_it() {
+    for wire in WIRES {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        let (host, client, locked) = rt.block_on(async {
+            let (host, client) = connect_storing(wire, &store).await;
+            let locked = LockedStore::new(&store);
+            host.session
+                .revoke(&revocation(1, &["other"]))
+                .await
+                .unwrap();
+            for _ in 0..10 {
+                drop_20_polls(&client).await;
+            }
+            (host, client, locked)
+        });
+        drop(client);
+        let got = rt.block_on(read_to_end(&host));
+        assert_eq!(got.len(), 1, "{wire:?}: {got:?}");
+        drop(locked);
+        rt.block_on(async {
+            let stored = async {
+                while stored_list(&store).is_none() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            };
+            timeout(WAIT, stored)
+                .await
+                .unwrap_or_else(|_| panic!("{wire:?}: the list is lost"));
+        });
+    }
+}
+
 /// An application that only polls, with a 1 ms limit, beside a PING each ms and slow writes.
 #[tokio::test]
 async fn short_polls_beside_pings_lose_nothing() {

@@ -76,7 +76,7 @@ A `%` in a path is now checked strictly, in grants and in checks alike. The rule
 
 - **A blocked write holds up no read and no tick.** On a session from `into_concurrent`, `next_event` returns what the peer sent while a send still waits, and `tick` starts a due rekey without waiting for it. A rekey that cannot be written is no longer the error of `tick`: `next_event` reports `Closed` with code `1011`.
 - **Polls with a short time limit are safe.** Dropping a `next_event` call of a session from `into_concurrent` no longer loses an event, a `PONG` or a revocation list, and no longer ends the session. The C, Go, Python and Node bindings poll this way.
-- **A dropped `send_close` call still sends its `CLOSE`.**
+- **Dropping a session ends its blocked write.** The link is released at once, or after a `send_close` that is already running. A dropped `send_close` call still sends its `CLOSE`.
 - **Two events moved.** A WebRTC offer event arrives before the answer is sent, and a `PONG` can leave after data that is sent right after its `PING` was read.
 
 ## Typed pairing errors in Go, Swift and Kotlin

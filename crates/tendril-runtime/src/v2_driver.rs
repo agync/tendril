@@ -4341,7 +4341,7 @@ enum V2AcceptBackend<'a> {
 /// Reading and writing are independent: `next_event_*` waits for no write, and a caller can drop
 /// it at any time without losing an event. Tasks of the session answer PINGs and WebRTC offers,
 /// store revocation lists and close the transport. Dropping a `send_*` call that has started to
-/// write ends the session.
+/// write ends the session, and dropping the session ends a blocked write.
 ///
 /// Locks follow a strict total order: `reader` -> `writer` -> `core` -> `roster` ->
 /// `pending_events`. Neither `core`, `roster`, nor `pending_events` is held across `.await`.
@@ -4843,6 +4843,13 @@ impl ConcurrentV2Session {
             self.peer_device_id.clone(),
             policy,
         ));
+    }
+}
+
+/// Ends the session's tasks. The transport closes once a running close job is done.
+impl Drop for ConcurrentV2Session {
+    fn drop(&mut self) {
+        self.shared.stop(Stop::Shutdown);
     }
 }
 
