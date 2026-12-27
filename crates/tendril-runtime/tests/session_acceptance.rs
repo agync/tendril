@@ -7,7 +7,7 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::links::{Gate, Peer, Wire, Writes, connect, connect_sequential, establish, identities};
+use common::links::{Gate, Peer, Wire, Writes, connect, establish, identities};
 use tendril_runtime::{
     EmbeddedRelay, PathDialer, RelayDialer, RelayListener, RuntimeError, SessionEvent,
 };
@@ -291,10 +291,8 @@ async fn a_reader_that_rests_for_five_seconds() {
     const LIMIT: Duration = Duration::from_secs(15);
     let mut runs = Vec::new();
     for wire in WIRES {
-        let gate = Gate::default();
-        let (host, mut client, roster) = connect_sequential(wire, &gate).await;
-        client.set_write_timeout(LIMIT);
-        let client = Peer::new(client.into_session(), roster);
+        let (host, client) = connect(wire, None, |listen| listen).await;
+        client.session.set_write_timeout(LIMIT);
         runs.push((
             format!("{wire:?} direct"),
             resting_reader(host, client).await,

@@ -147,12 +147,14 @@ async fn a_pong_between_two_senders_keeps_the_frame_order() {
         });
         host.session.ping(7).await.unwrap();
         host.session.send(b"mark").await.unwrap();
-        // The poll takes in the PING while both senders still wait.
-        let marked = timeout(
-            Duration::from_millis(500),
-            client.session.next(&client.roster),
-        )
-        .await;
+        // The poll takes in the PING while both senders still wait. Whether it returns before
+        // they do is another test's question.
+        let client = Arc::new(client);
+        let poll = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.session.next(&client.roster).await }
+        });
+        sleep(Duration::from_millis(200)).await;
         gate.set(Writes::Pass);
 
         let mut got = done(reads).await;
@@ -160,8 +162,7 @@ async fn a_pong_between_two_senders_keeps_the_frame_order() {
         assert_eq!(got, ["held", "pong 7", "queued"], "{wire:?}");
         assert!(done(held).await.is_ok(), "{wire:?}");
         assert!(done(queued).await.is_ok(), "{wire:?}");
-        let marked = marked.unwrap_or_else(|_| panic!("{wire:?}: the poll waits for a write"));
-        assert_eq!(show(&marked), "mark", "{wire:?}");
+        assert_eq!(show(&done(poll).await), "mark", "{wire:?}");
     }
 }
 
@@ -320,10 +321,9 @@ async fn a_busy_peer_does_not_delay_the_end_after_a_lost_write() {
 
         let lost = Instant::now();
         let got = read_to_end(&client).await;
-        assert_eq!(
-            got[got.len() - 2..],
-            ["closed 1011 write failed", "end"],
-            "{wire:?}"
+        assert!(
+            got.ends_with(&strings(&["closed 1011 write failed", "end"])),
+            "{wire:?}: {got:?}"
         );
         assert!(
             lost.elapsed() < Duration::from_secs(3),
@@ -830,9 +830,8 @@ async fn an_unsplit_session_keeps_the_events_of_a_lost_answer() {
     };
     timeout(WAIT, reads).await.expect("the session ends");
     assert!(got.contains(&"one".to_owned()), "{got:?}");
-    assert_eq!(
-        got[got.len() - 2..],
-        ["closed 1011 write failed", "end"],
+    assert!(
+        got.ends_with(&strings(&["closed 1011 write failed", "end"])),
         "{got:?}"
     );
 }

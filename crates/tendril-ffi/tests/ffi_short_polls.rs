@@ -151,8 +151,7 @@ fn short_polls(wire: u8, run: Duration) -> Result<String, String> {
     let host_id = EndpointIdentity::from_keys(
         StaticKeypair::from_scalar([0x61; 32]),
         SigningKeypair::from_seed([0x62; 32]),
-    )
-    .with_host_id("host-short-polls");
+    );
     let tmp = TempDir::new().unwrap();
     let store = StateStore::open_or_create(tmp.path()).unwrap();
     let client_id = store.load_or_generate_identity(None).unwrap();
