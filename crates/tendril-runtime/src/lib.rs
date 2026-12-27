@@ -1,5 +1,9 @@
 //! Async Tokio runtime, pluggable untrusted path providers, rate limiters, and persistence.
 
+/// The integration tests' link helpers, which unit tests share, name this crate from outside.
+#[cfg(test)]
+extern crate self as tendril_runtime;
+
 pub mod advertise;
 pub mod announce;
 pub mod driver;

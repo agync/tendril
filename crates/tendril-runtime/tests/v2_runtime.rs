@@ -1297,6 +1297,9 @@ async fn concurrent_v2_session_and_relay_v2_epoch_window_work_end_to_end() {
             let conc = Arc::new(drv.into_concurrent());
             let ev = conc.next_event_locked_now(&rst_c).await.unwrap();
             assert_eq!(ev, Some(SessionEvent::AppData(expected_msg.to_vec())));
+            // A task answers the PING, so only the client can tell when the PONG is out.
+            let ev = conc.next_event_locked_now(&rst_c).await.unwrap();
+            assert_eq!(ev, Some(SessionEvent::AppData(b"got-pong".to_vec())));
             conc.send_data(b"concurrent-pong").await.unwrap();
             conc.send_close(1000, "done").await.unwrap();
         }
@@ -1329,6 +1332,7 @@ async fn concurrent_v2_session_and_relay_v2_epoch_window_work_end_to_end() {
             conc.next_event_locked_now(&cli_roster_lock).await.unwrap(),
             Some(SessionEvent::PongReceived(42))
         );
+        conc.send_data(b"got-pong").await.unwrap();
         assert_eq!(
             conc.next_event_locked_now(&cli_roster_lock).await.unwrap(),
             Some(SessionEvent::AppData(b"concurrent-pong".to_vec()))

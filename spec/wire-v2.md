@@ -270,6 +270,8 @@ A pairing URI can list several endpoint hints (`spec/pairing-v1.md` Section 6). 
 
 Inside Noise transport mode, each outer AEAD frame decrypts to a plaintext payload of `1..=65503` bytes (`MAX_TRANSPORT_PLAINTEXT = 65503`).
 
+An endpoint that sends from more than one task MUST write frames in the order in which it sealed them.
+
 ### 5.1 Inner Frame Types
 
 | `frame_type` | Name | Availability | Payload Layout | Semantics |

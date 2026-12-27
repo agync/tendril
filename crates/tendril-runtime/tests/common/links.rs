@@ -7,16 +7,21 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use tendril_core::crypto::{SigningKeypair, StaticKeypair, b64url_encode};
-use tendril_core::grants::{Grant, GrantUnsigned, sign_grant};
+use tendril_core::grants::{
+    Grant, GrantUnsigned, RevocationList, RevocationListUnsigned, sign_crl, sign_grant,
+};
 use tendril_core::identity::EndpointIdentity;
+use tendril_core::pairing::RoutePolicy;
 use tendril_core::policy::ProviderId;
 use tendril_core::roster::{Roster, V2PeerSecrets};
+#[cfg(feature = "webrtc")]
+use tendril_core::{UPGRADE_CAP_WEBRTC_V1, wire::PathUpgradeMsg};
 use tendril_runtime::{
     ConcurrentSession, ConcurrentV2Session, DirectDialer, DirectListener, PathDialer, PathListener,
-    PathReader, PathStream, PathWriter, RouteSetSink, RuntimeError, SessionDriver, SessionEvent,
-    V2ResponderState, V2SessionDriver,
+    PathReader, PathStream, PathWriter, RosterAccess, RouteSetSink, RuntimeError, SessionDriver,
+    SessionEvent, StateStore, V2ResponderState, V2SessionDriver,
 };
-use tokio::sync::watch;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::time::timeout;
 
 pub fn now() -> u64 {
@@ -120,6 +125,33 @@ impl Session {
         }
     }
 
+    pub async fn ping(&self, cookie: u64) -> Result<(), RuntimeError> {
+        match self {
+            Self::V1(s) => s.send_ping(cookie).await,
+            Self::V2(s) => s.send_ping(cookie).await,
+        }
+    }
+
+    pub async fn revoke(&self, crl: &RevocationList) -> Result<(), RuntimeError> {
+        match self {
+            Self::V1(s) => s.send_revocation(crl).await,
+            Self::V2(s) => s.send_revocation(crl).await,
+        }
+    }
+
+    #[cfg(feature = "webrtc")]
+    pub async fn offer(&self, upgrade_id: u64, sdp: &str) -> Result<(), RuntimeError> {
+        let msg = PathUpgradeMsg::Offer {
+            upgrade_id,
+            protocol: UPGRADE_CAP_WEBRTC_V1.to_owned(),
+            sdp: sdp.to_owned(),
+        };
+        match self {
+            Self::V1(s) => s.send_path_upgrade(&msg).await,
+            Self::V2(s) => s.send_path_upgrade(&msg).await,
+        }
+    }
+
     pub async fn tick_group_v2(&self) -> Result<(), RuntimeError> {
         match self {
             Self::V1(s) => s.tick_group_v2().await,
@@ -160,7 +192,7 @@ pub struct Peer {
 }
 
 impl Peer {
-    fn new(session: Session, roster: Roster) -> Self {
+    pub fn new(session: Session, roster: Roster) -> Self {
         Self {
             session: Arc::new(session),
             roster: Mutex::new(roster),
@@ -180,6 +212,9 @@ pub enum Writes {
     HangHalf,
     /// Wait until the gate changes.
     Hold,
+    /// Take 5 ms each.
+    Slow,
+    Panic,
 }
 
 /// Controls how the client's writes behave.
@@ -251,6 +286,11 @@ macro_rules! gated_send {
                 $self.inner.send_chunk(&$bytes[..$bytes.len() / 2]).await?;
                 std::future::pending().await
             }
+            Writes::Slow => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                $self.inner.send_chunk($bytes).await
+            }
+            Writes::Panic => panic!("the writer panics as the test asks"),
             Writes::Pass | Writes::Hold => $self.inner.send_chunk($bytes).await,
         }
     };
@@ -380,6 +420,118 @@ async fn establish_with(
     (host, Peer::new(driver.into_session(), roster))
 }
 
+/// A list from the host that revokes `devices`.
+pub fn revocation(seq: u64, devices: &[&str]) -> RevocationList {
+    let (host, _) = identities();
+    sign_crl(
+        RevocationListUnsigned {
+            v: 1,
+            issuer: host.host_id().to_owned(),
+            seq,
+            revoked_devices: devices.iter().map(|id| (*id).to_owned()).collect(),
+            revoked_nonces: vec![],
+            ts: "2026-11-20T00:00:00Z".to_owned(),
+        },
+        host.signing_key(),
+    )
+    .unwrap()
+}
+
+/// [`connect`] with a client that stores the lists it receives in `store`: a Wire v1 client
+/// through its route ingest, a Wire v2 client through its own store.
+pub async fn connect_storing(wire: Wire, store: &Arc<StateStore>) -> (Peer, Peer) {
+    let secrets = V2PeerSecrets::new([0x81; 32], [0x82; 32]);
+    let (host_id, cli_id) = identities();
+    let (host_roster, cli_roster) =
+        rosters(&host_id, &cli_id, (wire == Wire::V2).then_some(&secrets));
+    store
+        .update_roster(|roster| {
+            *roster = cli_roster.clone();
+            Ok(())
+        })
+        .unwrap();
+    let (listener, stream) = direct_pair().await;
+    let host = accept(wire, listener, host_roster, HostSide::default());
+    let driver = match wire {
+        Wire::V1 => dial(wire, stream, None, &mut cli_roster.clone()).await,
+        Wire::V2 => Driver::V2(Box::new(
+            V2SessionDriver::connect_with_store(
+                stream,
+                &cli_id,
+                host_id.host_id(),
+                None,
+                store,
+                &AsyncMutex::new(()),
+                now(),
+            )
+            .await
+            .unwrap(),
+        )),
+    };
+    let session = driver.into_session();
+    if let Session::V1(session) = &session {
+        let access = RosterAccess::from_store(Arc::clone(store)).unwrap();
+        session.set_route_ingest(access, RoutePolicy::AllSigned);
+    }
+    (host.await.unwrap(), Peer::new(session, cli_roster))
+}
+
+/// A link that negotiated in-band WebRTC upgrades, with `gate` on the host's writes. The host
+/// answers offers through `handle`.
+#[cfg(feature = "webrtc")]
+pub async fn connect_upgradable(
+    wire: Wire,
+    gate: &Gate,
+    handle: tendril_runtime::WebRtcUpgradeHandle,
+) -> (Peer, Peer) {
+    let secrets = V2PeerSecrets::new([0x81; 32], [0x82; 32]);
+    let (host_id, cli_id) = identities();
+    let (host_roster, mut cli_roster) =
+        rosters(&host_id, &cli_id, (wire == Wire::V2).then_some(&secrets));
+    let caps = vec![UPGRADE_CAP_WEBRTC_V1.to_owned()];
+    let (listener, stream) = direct_pair().await;
+    let host = accept(
+        wire,
+        listener,
+        host_roster,
+        HostSide {
+            gate: Some(gate.clone()),
+            webrtc: Some(handle),
+        },
+    );
+    let session = match wire {
+        Wire::V1 => Session::V1(Arc::new(
+            SessionDriver::connect_with_upgrade_caps(
+                stream,
+                &cli_id,
+                host_id.host_id(),
+                None,
+                &mut cli_roster,
+                now(),
+                caps,
+            )
+            .await
+            .unwrap()
+            .into_concurrent(),
+        )),
+        Wire::V2 => Session::V2(Arc::new(
+            V2SessionDriver::connect_with_upgrade_caps(
+                stream,
+                &cli_id,
+                host_id.host_id(),
+                None,
+                &mut cli_roster,
+                now(),
+                caps,
+            )
+            .await
+            .unwrap()
+            .into_concurrent(),
+        )),
+    };
+    (host.await.unwrap(), Peer::new(session, cli_roster))
+}
+
 /// A client session that has not been split.
 pub enum Driver {
     V1(Box<SessionDriver>),
@@ -391,6 +543,14 @@ impl Driver {
         match self {
             Self::V1(d) => Session::V1(Arc::new(d.into_concurrent())),
             Self::V2(d) => Session::V2(Arc::new(d.into_concurrent())),
+        }
+    }
+
+    #[must_use]
+    pub fn with_idle_timeout(self, limit: Duration) -> Self {
+        match self {
+            Self::V1(d) => Self::V1(Box::new(d.with_idle_timeout(Some(limit)))),
+            Self::V2(d) => Self::V2(Box::new(d.with_idle_timeout(Some(limit)))),
         }
     }
 
@@ -443,9 +603,20 @@ pub async fn connect_sequential(wire: Wire, gate: &Gate) -> (Peer, Driver, Roste
     handshake(wire, listener, stream, None, None).await
 }
 
+async fn direct_pair() -> (DirectListener, Box<dyn PathStream>) {
+    let listener = DirectListener::bind("127.0.0.1:0".parse().unwrap(), None)
+        .await
+        .unwrap();
+    let stream = DirectDialer::new()
+        .dial(&listener.local_endpoint())
+        .await
+        .unwrap();
+    (listener, stream)
+}
+
 async fn handshake(
     wire: Wire,
-    mut listener: impl PathListener + 'static,
+    listener: impl PathListener + 'static,
     stream: Box<dyn PathStream>,
     host_gate: Option<Gate>,
     grant: Option<&Grant>,
@@ -454,13 +625,56 @@ async fn handshake(
     let secrets = V2PeerSecrets::new([0x81; 32], [0x82; 32]);
     let (host_roster, mut cli_roster) =
         rosters(&host_id, &cli_id, (wire == Wire::V2).then_some(&secrets));
+    let host = accept(
+        wire,
+        listener,
+        host_roster,
+        HostSide {
+            gate: host_gate,
+            ..HostSide::default()
+        },
+    );
+    let driver = dial(wire, stream, grant, &mut cli_roster).await;
+    (host.await.unwrap(), driver, cli_roster)
+}
 
-    let host = tokio::spawn(async move {
-        let state = V2ResponderState::new();
+#[derive(Clone, Default)]
+struct HostSide {
+    gate: Option<Gate>,
+    #[cfg(feature = "webrtc")]
+    webrtc: Option<tendril_runtime::WebRtcUpgradeHandle>,
+}
+
+impl HostSide {
+    #[cfg(feature = "webrtc")]
+    fn upgrades(&self) -> (Vec<String>, V2ResponderState) {
+        let config = tendril_runtime::V2ResponderConfig {
+            webrtc_upgrade_handle: self.webrtc.clone(),
+            ..Default::default()
+        };
+        let caps = self.webrtc.iter().map(|_| UPGRADE_CAP_WEBRTC_V1.to_owned());
+        (caps.collect(), V2ResponderState::with_config(config))
+    }
+
+    #[cfg(not(feature = "webrtc"))]
+    fn upgrades(&self) -> (Vec<String>, V2ResponderState) {
+        (Vec::new(), V2ResponderState::new())
+    }
+}
+
+fn accept(
+    wire: Wire,
+    mut listener: impl PathListener + 'static,
+    host_roster: Roster,
+    side: HostSide,
+) -> tokio::task::JoinHandle<Peer> {
+    let host_id = identities().0;
+    tokio::spawn(async move {
+        let (caps, state) = side.upgrades();
         // A foreign loopback connection fails the handshake; wait for the client's.
         loop {
             let mut stream = listener.accept().await.unwrap();
-            if let Some(gate) = &host_gate {
+            if let Some(gate) = &side.gate {
                 stream = Box::new(GatedStream {
                     inner: stream,
                     gate: gate.clone(),
@@ -468,9 +682,18 @@ async fn handshake(
             }
             let mut roster = host_roster.clone();
             let session = match wire {
-                Wire::V1 => SessionDriver::accept(stream, &host_id, &mut roster, now(), None)
-                    .await
-                    .map(|d| Session::V1(Arc::new(d.into_concurrent()))),
+                Wire::V1 => SessionDriver::accept_with_upgrade_caps(
+                    stream,
+                    &host_id,
+                    &mut roster,
+                    now(),
+                    None,
+                    None,
+                    tendril_runtime::DEFAULT_PRE_AUTH_TIMEOUT,
+                    caps.clone(),
+                )
+                .await
+                .map(|d| Session::V1(Arc::new(d.into_concurrent()))),
                 Wire::V2 => {
                     V2SessionDriver::accept(stream, &host_id, &mut roster, now(), &state, None)
                         .await
@@ -478,37 +701,35 @@ async fn handshake(
                 }
             };
             if let Ok(session) = session {
+                #[cfg(feature = "webrtc")]
+                if let Session::V1(session) = &session {
+                    session.set_webrtc_upgrade_handle(side.webrtc.clone());
+                }
                 return Peer::new(session, roster);
             }
         }
-    });
+    })
+}
 
-    let host_id = identities().0.host_id().to_owned();
-    let driver = match wire {
+async fn dial(
+    wire: Wire,
+    stream: Box<dyn PathStream>,
+    grant: Option<&Grant>,
+    roster: &mut Roster,
+) -> Driver {
+    let (host_id, cli_id) = identities();
+    let host_id = host_id.host_id();
+    let grant = grant.cloned();
+    match wire {
         Wire::V1 => Driver::V1(Box::new(
-            SessionDriver::connect(
-                stream,
-                &cli_id,
-                &host_id,
-                grant.cloned(),
-                &mut cli_roster,
-                now(),
-            )
-            .await
-            .unwrap(),
+            SessionDriver::connect(stream, &cli_id, host_id, grant, roster, now())
+                .await
+                .unwrap(),
         )),
         Wire::V2 => Driver::V2(Box::new(
-            V2SessionDriver::connect(
-                stream,
-                &cli_id,
-                &host_id,
-                grant.cloned(),
-                &mut cli_roster,
-                now(),
-            )
-            .await
-            .unwrap(),
+            V2SessionDriver::connect(stream, &cli_id, host_id, grant, roster, now())
+                .await
+                .unwrap(),
         )),
-    };
-    (host.await.unwrap(), driver, cli_roster)
+    }
 }

@@ -30,7 +30,7 @@ use tendril_core::policy::{CandidateEndpoint, PathPlanner, PathPolicyConfig, Pro
 use tendril_core::roster::{PeerState, Roster, V2PeerSecrets};
 use tendril_core::routes::RouteSet;
 use tendril_core::session::{
-    MAX_QUEUED_ROUTE_SETS, RekeyDirection, RouteExpectation, SessionCloseCode,
+    MAX_QUEUED_ROUTE_SETS, PongQueue, RekeyDirection, RouteExpectation, SessionCloseCode,
 };
 use tendril_core::v2::{
     MeetingPairAction, MeetingPairOutcome, PaddingPolicy, PakeArgon2Params, RekeyStatus,
@@ -52,26 +52,25 @@ use crate::announce::{RosterAccess, RouteSetSink};
 use crate::driver::{
     AttemptError, CandidateError, CandidateFailure, ConnectOpts, ConnectPlan, ConnectResult,
     DEFAULT_PRE_AUTH_TIMEOUT, IngestSlot, PairPolicyOptions, PairPolicyResult, PairingPlan,
-    RaceEnd, RouteIngest, SessionEvent, SharedEvidence, ShutdownOnDrop, StreamSource, WinnerFacts,
-    close_briefly, close_writer, collect_failures, committable_route_check, committed_error,
-    connect_exhausted, current_unix_secs, day2_candidate_error, dial_source_with_init,
-    dial_with_policy_candidates, finalize_connect, has_complete_outer_frame, is_application_event,
-    limit_ms, lock_writer_to_close, pairing_persist_plan, plan_connect, plan_pairing,
-    race_candidates, record_evidence, reply_by, sleep_until_some, write_failed_event,
-    write_protocol_bytes, write_record,
+    RaceEnd, RouteIngest, SessionEvent, SharedEvidence, StreamSource, WinnerFacts, close_briefly,
+    collect_failures, committable_route_check, committed_error, connect_exhausted,
+    current_unix_secs, day2_candidate_error, dial_source_with_init, dial_with_policy_candidates,
+    finalize_connect, has_complete_outer_frame, is_application_event, pairing_persist_plan,
+    plan_connect, plan_pairing, race_candidates, record_evidence, reply_by, sleep_until_some,
+    write_failed_event, write_protocol_bytes,
 };
 use crate::error::RuntimeError;
 use crate::power::IdleActivity;
 use crate::provider::{
     DEFAULT_SESSION_WRITE_TIMEOUT, DEFAULT_WRITE_TIMEOUT, MAX_OUTER_FRAME_LEN, PathDialer,
-    PathReader, PathStream, PathWriter, clamp_session_write_timeout, recv_tendril_frame,
+    PathReader, PathStream, clamp_session_write_timeout, recv_tendril_frame,
 };
 use crate::providers::egress::SkippedHint;
 use crate::providers::hints::DialWire;
 #[cfg(feature = "webrtc")]
 use crate::providers::webrtc::WebRtcUpgradeHandle;
 use crate::rate_limit::{HalfOpenGuard, PreAuthRateLimiter, RefusalState};
-use crate::session_jobs::Shared;
+use crate::session_jobs::{Batch, RosterView, SessionCore, Shared, SplitFrom, lock};
 use crate::store::StateStore;
 use crate::wake::{DEFAULT_WAKE_TIMEOUT, WakeOutcome, WakeProvider, WakeSecret, WakeTarget};
 
@@ -1235,7 +1234,7 @@ enum SessionRole {
     },
 }
 
-struct V2TransportCore {
+pub(crate) struct V2TransportCore {
     sealed: SealedSession,
     role: SessionRole,
     active_grant: Option<Grant>,
@@ -1251,6 +1250,8 @@ struct V2TransportCore {
     peer_route_seq: Option<u64>,
     /// Decoded, not yet verified route sets (at most [`MAX_QUEUED_ROUTE_SETS`]).
     route_sets: Vec<RouteSet>,
+    /// Cookies of received PINGs whose PONG is not sealed yet.
+    pongs: PongQueue,
     negotiated_upgrade_caps: Vec<String>,
     peer_upgrade_caps: Vec<String>,
     upgrade_state: PathUpgradeState,
@@ -1694,7 +1695,6 @@ impl V2TransportCore {
         if self.closed {
             return Ok(WireHandleOutcome {
                 events: Vec::new(),
-                writes: Vec::new(),
                 should_close: true,
                 ingested_crl: None,
                 post_verify_err: None,
@@ -1712,7 +1712,6 @@ impl V2TransportCore {
         roster: &mut Roster,
     ) -> Result<WireHandleOutcome, CoreError> {
         let mut events = Vec::new();
-        let mut writes = Vec::new();
         let mut should_close = false;
         match decoded {
             V2InnerFrame::DummyCover { .. } => {}
@@ -1768,7 +1767,6 @@ impl V2TransportCore {
                     }
                     return Ok(WireHandleOutcome {
                         events,
-                        writes,
                         should_close,
                         ingested_crl: Some((crl, root_id, root_pub)),
                         post_verify_err,
@@ -1784,17 +1782,11 @@ impl V2TransportCore {
                     });
                 }
                 InnerFrameType::Ping => {
-                    if payload.len() != 8 {
-                        return Err(CoreError::InvalidInnerFramePayload("PING must be 8 bytes"));
-                    }
-                    let (mut pong_writes, rekeyed) =
-                        self.seal_frame(InnerFrameType::Pong, &payload, now_ms)?;
-                    writes.append(&mut pong_writes);
-                    if rekeyed {
-                        events.push(SessionEvent::Rekeyed {
-                            direction: RekeyDirection::Outgoing,
-                        });
-                    }
+                    let cookie: [u8; 8] = payload
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| CoreError::InvalidInnerFramePayload("PING must be 8 bytes"))?;
+                    self.pongs.push(u64::from_be_bytes(cookie));
                 }
                 InnerFrameType::Pong => {
                     let cookie: [u8; 8] = payload
@@ -1864,7 +1856,6 @@ impl V2TransportCore {
         }
         Ok(WireHandleOutcome {
             events,
-            writes,
             should_close,
             ingested_crl: None,
             post_verify_err: None,
@@ -1874,10 +1865,74 @@ impl V2TransportCore {
 
 struct WireHandleOutcome {
     events: Vec<SessionEvent>,
-    writes: Vec<Vec<u8>>,
     should_close: bool,
     ingested_crl: Option<(RevocationList, String, HybridSigningPublicKey)>,
     post_verify_err: Option<CoreError>,
+}
+
+/// Seals as [`V2TransportCore::seal_frame`] does, for a write of a split session.
+fn into_batch((records, rekeyed): (Vec<Vec<u8>>, bool)) -> Batch {
+    Batch {
+        records,
+        events: rekeyed
+            .then_some(SessionEvent::Rekeyed {
+                direction: RekeyDirection::Outgoing,
+            })
+            .into_iter()
+            .collect(),
+    }
+}
+
+impl SessionCore for V2TransportCore {
+    fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    fn mark_closed(&mut self) {
+        self.closed = true;
+    }
+
+    fn owes_pong(&self) -> bool {
+        !self.pongs.is_empty()
+    }
+
+    fn seal_pong(&mut self, now_ms: u64) -> Result<Batch, CoreError> {
+        match self.pongs.pop() {
+            Some(cookie) => self
+                .seal_frame(InnerFrameType::Pong, &cookie.to_be_bytes(), now_ms)
+                .map(into_batch),
+            None => Ok(Batch::default()),
+        }
+    }
+
+    fn seal_close(&mut self, code: u16, reason: &str, now_ms: u64) -> Result<Batch, CoreError> {
+        let record = Self::seal_close(self, code, reason, now_ms)?;
+        Ok(into_batch((vec![record], false)))
+    }
+
+    fn check_authority(
+        &mut self,
+        now_unix: u64,
+        _now_ms: u64,
+        roster: &Roster,
+    ) -> Result<(), CoreError> {
+        Self::check_authority(self, now_unix, roster)
+    }
+
+    fn seal_due_rekey(
+        &mut self,
+        now_unix: u64,
+        now_ms: u64,
+        roster: &Roster,
+    ) -> Result<Batch, CoreError> {
+        let record = self.tick(now_unix, now_ms, roster)?;
+        let rekeyed = record.is_some();
+        Ok(into_batch((record.into_iter().collect(), rekeyed)))
+    }
+
+    fn runtime_error(&self, err: CoreError) -> RuntimeError {
+        self.rt_err(err)
+    }
 }
 
 /// Feeds `wire` to a responder with the endpoint's refusal caches when its listener may refuse
@@ -1913,6 +1968,7 @@ fn feed_responder(
 /// mid-write. The frame stream or the nonce sequence is broken, so nothing more may be written.
 struct LostWrite<'a> {
     failed: &'a mut bool,
+    drain_until: &'a mut Option<TokioInstant>,
     armed: bool,
 }
 
@@ -1920,28 +1976,8 @@ impl Drop for LostWrite<'_> {
     fn drop(&mut self) {
         if self.armed {
             *self.failed = true;
+            *self.drain_until = Some(TokioInstant::now() + DEFAULT_WRITE_TIMEOUT);
         }
-    }
-}
-
-/// [`LostWrite`] for a [`ConcurrentV2Session`]; also wakes parked event readers.
-struct LostConcurrentWrite<'a> {
-    session: &'a ConcurrentV2Session,
-    armed: bool,
-}
-
-impl Drop for LostConcurrentWrite<'_> {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        self.session
-            .shared
-            .core
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .write_failed = true;
-        self.session.shared.event_notify.notify_waiters();
     }
 }
 
@@ -2720,6 +2756,7 @@ impl V2SessionDriver {
                 route_seq_sent: route.route_seq.is_some(),
                 peer_route_seq: None,
                 route_sets: Vec::new(),
+                pongs: PongQueue::default(),
                 negotiated_upgrade_caps,
                 peer_upgrade_caps,
                 upgrade_state,
@@ -3295,6 +3332,7 @@ impl V2SessionDriver {
                 route_seq_sent: false,
                 peer_route_seq,
                 route_sets: Vec::new(),
+                pongs: PongQueue::default(),
                 negotiated_upgrade_caps,
                 peer_upgrade_caps,
                 upgrade_state,
@@ -3360,6 +3398,7 @@ impl V2SessionDriver {
         }
         let mut lost = LostWrite {
             failed: &mut self.core.write_failed,
+            drain_until: &mut self.drain_until,
             armed: true,
         };
         let mut res = Ok(());
@@ -3535,6 +3574,20 @@ impl V2SessionDriver {
             self.pending_events.push_back(SessionEvent::Rekeyed {
                 direction: RekeyDirection::Outgoing,
             });
+        }
+        Ok(())
+    }
+
+    /// Answers the PINGs of the last feed, unless a lost write has ended the write side.
+    async fn send_owed_pongs(&mut self) -> Result<(), RuntimeError> {
+        while !self.core.write_failed && !self.core.closed && self.core.owes_pong() {
+            let now_ms = self.elapsed_ms();
+            let batch = self
+                .core
+                .seal_pong(now_ms)
+                .map_err(|err| self.core.rt_err(err))?;
+            self.pending_events.extend(batch.events);
+            self.write_wire_frames(&batch.records).await?;
         }
         Ok(())
     }
@@ -4007,9 +4060,6 @@ impl V2SessionDriver {
             if self.core.closed {
                 return Ok(None);
             }
-            if self.core.write_failed && self.drain_until.is_none() {
-                self.drain_until = Some(TokioInstant::now() + DEFAULT_WRITE_TIMEOUT);
-            }
             let staged = self.core.staged.take();
             let body = if staged.is_some() {
                 Vec::new()
@@ -4067,7 +4117,6 @@ impl V2SessionDriver {
             match res {
                 Ok(WireHandleOutcome {
                     events,
-                    writes,
                     should_close,
                     ingested_crl,
                     post_verify_err,
@@ -4087,9 +4136,7 @@ impl V2SessionDriver {
                         self.route_ingest.run(Vec::new()).await;
                         return Err(err);
                     }
-                    if !self.core.write_failed
-                        && let Err(err) = self.write_wire_frames(&writes).await
-                    {
+                    if let Err(err) = self.send_owed_pongs().await {
                         self.route_ingest.run(Vec::new()).await;
                         return Err(err);
                     }
@@ -4121,26 +4168,24 @@ impl V2SessionDriver {
     #[must_use]
     pub fn into_concurrent(self) -> ConcurrentV2Session {
         let provider_id = self.stream.provider_id();
-        let is_closed = self.core.closed;
         let peer_device_id = self.core.peer_device_id().to_owned();
         let negotiated_upgrade_caps = self.core.negotiated_upgrade_caps.clone();
         let peer_upgrade_caps = self.core.peer_upgrade_caps.clone();
         let (reader, writer) = self.stream.into_split();
         let write_limit = self.write_timeout.unwrap_or(DEFAULT_SESSION_WRITE_TIMEOUT);
         ConcurrentV2Session {
-            shared: Arc::new(Shared::new(
-                self.core,
+            shared: Arc::new(Shared::new(SplitFrom {
+                core: self.core,
                 writer,
-                self.pending_events,
-                is_closed,
+                pending_events: self.pending_events,
                 write_limit,
-                self.started_at,
-            )),
+                drain_until: self.drain_until,
+                started_at: self.started_at,
+            })),
             reader: Arc::new(AsyncMutex::new(V2SessionReadHalf {
                 reader,
                 frame_reader: self.frame_reader,
                 recv_buf: vec![0u8; MAX_OUTER_FRAME_LEN],
-                drain_until: self.drain_until,
             })),
             provider_id,
             peer_device_id,
@@ -4211,8 +4256,6 @@ struct V2SessionReadHalf {
     reader: Box<dyn PathReader>,
     frame_reader: ResumableFrameReader,
     recv_buf: Vec<u8>,
-    /// Until when a poll still reads after a lost write.
-    drain_until: Option<TokioInstant>,
 }
 
 /// Full-duplex concurrent driver for one established Wire v2 (`0x02`) [`SealedSession`].
@@ -4222,7 +4265,7 @@ struct V2SessionReadHalf {
 /// The client route ingest is never taken while `core` or `roster` is held (see
 /// `driver::IngestSlot`).
 pub struct ConcurrentV2Session {
-    shared: Arc<Shared<V2TransportCore>>,
+    pub(crate) shared: Arc<Shared<V2TransportCore>>,
     reader: Arc<AsyncMutex<V2SessionReadHalf>>,
     provider_id: ProviderId,
     peer_device_id: String,
@@ -4249,21 +4292,18 @@ impl ConcurrentV2Session {
 
     #[cfg(test)]
     pub(crate) fn write_limit(&self) -> Duration {
-        Duration::from_millis(self.shared.write_limit_ms.load(Ordering::Acquire))
+        self.shared.write_limit()
     }
 
     /// [`Self::set_write_timeout`] without the bounds, for a group pool's own limit.
     pub(crate) fn set_write_timeout_exact(&self, limit: Duration) {
-        self.shared
-            .write_limit_ms
-            .store(limit_ms(limit), Ordering::Release);
+        self.shared.set_write_limit(limit);
     }
 
     /// Signals any parked `next_event_*` callers to exit immediately with `Ok(None)` and aborts
     /// a blocked write, which closes the session.
     pub fn shutdown(&self) {
-        self.shared.shutdown_tx.send_replace(true);
-        self.shared.event_notify.notify_waiters();
+        self.shared.shutdown();
     }
 
     /// Evaluates default-deny capability authorization without waiting on session I/O.
@@ -4511,7 +4551,7 @@ impl ConcurrentV2Session {
     /// Checks for expired incomplete `0x0E GROUP_BUNDLE` reassembly state.
     pub async fn tick_group_v2(&self) -> Result<(), RuntimeError> {
         let res = {
-            let now_ms = self.elapsed_ms();
+            let now_ms = self.shared.elapsed_ms();
             let mut core = self
                 .shared
                 .core
@@ -4520,7 +4560,7 @@ impl ConcurrentV2Session {
             core.tick_group_v2(now_ms)
         };
         if let Err(err) = res {
-            self.end_transport().await;
+            self.shared.end_transport().await;
             return Err(err.into());
         }
         Ok(())
@@ -4668,196 +4708,24 @@ impl ConcurrentV2Session {
 
     /// Sends encrypted `0x07 CLOSE` and shuts down the transport writer.
     pub async fn send_close(&self, code: u16, reason: &str) -> Result<(), RuntimeError> {
-        self.close_with(code, reason, true).await
+        self.shared.send_close(code, reason, false).await
     }
 
     /// [`Self::send_close`] for a group pool, which shuts a link down to stop its readers and
     /// then still tells the peer.
     pub(crate) async fn send_farewell(&self, code: u16, reason: &str) -> Result<(), RuntimeError> {
-        self.close_with(code, reason, false).await
+        self.shared.send_close(code, reason, true).await
     }
 
-    async fn close_with(
-        &self,
-        code: u16,
-        reason: &str,
-        refuse_after_shutdown: bool,
-    ) -> Result<(), RuntimeError> {
-        let mut writer = lock_writer_to_close(&self.shared.writer, || self.shutdown()).await;
-        let shut = refuse_after_shutdown && *self.shared.shutdown_tx.borrow();
-        if shut || self.write_failed() {
-            close_writer(writer.as_mut()).await;
-            self.shared.event_notify.notify_waiters();
-            return Err(RuntimeError::Closed);
-        }
-        let wire = {
-            let now_ms = self.elapsed_ms();
-            let mut core = self
-                .shared
-                .core
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            core.seal_close(code, reason, now_ms)
-                .map_err(|err| core.rt_err(err))?
-        };
-        let res = self
-            .write_records(&mut writer, std::slice::from_ref(&wire), true)
-            .await;
-        if res.is_ok() {
-            close_writer(writer.as_mut()).await;
-        }
-        self.shared.event_notify.notify_waiters();
-        res
-    }
-
-    /// Writes sealed records under the writer lock. A failure or a dropped future closes the
-    /// session and the transport. A CLOSE keeps the short limit and is what `shutdown` follows,
-    /// so nothing aborts it.
-    async fn write_records(
-        &self,
-        writer: &mut Box<dyn PathWriter>,
-        records: &[Vec<u8>],
-        closing: bool,
-    ) -> Result<(), RuntimeError> {
-        if records.is_empty() {
-            return Ok(());
-        }
-        let (limit, abort) = if closing {
-            (DEFAULT_WRITE_TIMEOUT, None)
-        } else {
-            let limit = Duration::from_millis(self.shared.write_limit_ms.load(Ordering::Acquire));
-            (limit, Some(&self.shared.shutdown_tx))
-        };
-        let mut lost = LostConcurrentWrite {
-            session: self,
-            armed: true,
-        };
-        let mut res = Ok(());
-        for record in records {
-            res = write_record(writer.as_mut(), record, limit, abort).await;
-            if res.is_err() {
-                break;
-            }
-        }
-        lost.armed = res.is_err();
-        drop(lost);
-        if res.is_err() {
-            close_writer(writer.as_mut()).await;
-        }
-        res
-    }
-
-    /// Advances timer and grant checks against a shared roster lock while preserving
-    /// `writer -> core -> roster` lock order. A revoked peer or an expired grant closes the
+    /// Checks the peer and the grant against a shared roster, locked only for the check, and
+    /// starts a due rekey. Never waits for a write. A revoked peer or an expired grant closes the
     /// session even while a write is blocked.
     pub async fn tick_locked(
         &self,
         now_unix: u64,
         roster: &Mutex<Roster>,
     ) -> Result<(), RuntimeError> {
-        let checked = {
-            let mut core = self
-                .shared
-                .core
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let roster_guard = roster
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            core.check_authority(now_unix, &roster_guard)
-        };
-        if let Err(err) = checked {
-            let _ = self.shared.unauthorized.set(err.clone());
-            self.end_transport().await;
-            return Err(err.into());
-        }
-        // Only a rekey needs the writer. A writer that stays busy skips it until the next tick.
-        let Ok(mut writer) =
-            tokio::time::timeout(DEFAULT_WRITE_TIMEOUT, self.shared.writer.lock()).await
-        else {
-            return self.abort_if_closed();
-        };
-        if self.check_writable().is_err() {
-            return Ok(());
-        }
-        let tick_res = {
-            let now_ms = self.elapsed_ms();
-            let mut core = self
-                .shared
-                .core
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let roster_guard = roster
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            core.tick(now_unix, now_ms, &roster_guard)
-        };
-        match tick_res {
-            Ok(Some(wire)) => {
-                self.write_records(&mut writer, std::slice::from_ref(&wire), false)
-                    .await?;
-                self.push_pending_events(vec![SessionEvent::Rekeyed {
-                    direction: RekeyDirection::Outgoing,
-                }]);
-                Ok(())
-            }
-            Ok(None) => Ok(()),
-            Err(err) => {
-                close_writer(writer.as_mut()).await;
-                self.shared.event_notify.notify_waiters();
-                Err(err.into())
-            }
-        }
-    }
-
-    /// Ends the transport of a session that failed a check. A write that keeps the writer past
-    /// one short limit is aborted, also when the caller drops this future.
-    async fn end_transport(&self) {
-        let mut abort = ShutdownOnDrop {
-            shutdown: &self.shared.shutdown_tx,
-            notify: &self.shared.event_notify,
-            armed: true,
-        };
-        self.shared.event_notify.notify_waiters();
-        let mut writer = lock_writer_to_close(&self.shared.writer, || self.shutdown()).await;
-        close_writer(writer.as_mut()).await;
-        abort.armed = false;
-        self.shared.event_notify.notify_waiters();
-    }
-
-    /// Aborts the write that keeps a closed session's writer busy.
-    fn abort_if_closed(&self) -> Result<(), RuntimeError> {
-        let closed = self
-            .shared
-            .core
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .closed;
-        if !closed {
-            return Ok(());
-        }
-        self.shutdown();
-        Err(self
-            .shared
-            .unauthorized
-            .get()
-            .map_or(RuntimeError::Closed, |err| err.clone().into()))
-    }
-
-    fn write_failed(&self) -> bool {
-        self.shared
-            .core
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .write_failed
-    }
-
-    /// Nothing may be sealed after a lost write or `shutdown`. Call it under the writer lock.
-    fn check_writable(&self) -> Result<(), RuntimeError> {
-        if self.write_failed() || *self.shared.shutdown_tx.borrow() {
-            return Err(RuntimeError::Closed);
-        }
-        Ok(())
+        self.shared.tick(now_unix, RosterView::Locked(roster)).await
     }
 
     /// Waits for the next semantic event using wall-clock time on frame arrival.
@@ -4884,7 +4752,8 @@ impl ConcurrentV2Session {
             if *shutdown_rx.borrow() {
                 return Ok(None);
             }
-            if let Some(ev) = self.pop_pending_event() {
+            let event = lock(&self.shared.pending_events).pop_front();
+            if let Some(ev) = event {
                 if is_application_event(&ev) {
                     self.activity.touch();
                 }
@@ -4899,9 +4768,6 @@ impl ConcurrentV2Session {
                         .await;
                 }
                 return Ok(Some(ev));
-            }
-            if read_half.drain_until.is_none() && self.write_failed() {
-                read_half.drain_until = Some(TokioInstant::now() + DEFAULT_WRITE_TIMEOUT);
             }
             let staged = {
                 let mut core = self
@@ -4921,14 +4787,14 @@ impl ConcurrentV2Session {
                 b
             } else {
                 let read_half_ref = &mut *read_half;
-                let drain = read_half_ref.drain_until;
+                let drain = self.shared.drain_until.get().copied();
                 let idle_dl = self.activity.deadline();
                 let n = tokio::select! {
                     biased;
                     _ = shutdown_rx.changed() => return Ok(None),
                     _ = &mut notified => continue,
                     () = sleep_until_some(drain) => {
-                        self.finish_lost_write();
+                        self.shared.finish_lost_write();
                         continue;
                     }
                     () = async {
@@ -4944,8 +4810,8 @@ impl ConcurrentV2Session {
                         continue;
                     }
                     res = read_half_ref.reader.recv_chunk(&mut read_half_ref.recv_buf) => match res {
-                        Ok(0) | Err(_) if self.write_failed() => {
-                            self.finish_lost_write();
+                        Ok(0) | Err(_) if self.shared.is_lost() => {
+                            self.shared.finish_lost_write();
                             continue;
                         }
                         res => res?,
@@ -4961,8 +4827,8 @@ impl ConcurrentV2Session {
             };
 
             let now_unix = now_fn();
-            let now_ms = self.elapsed_ms();
-            let (feed_res, route_sets) = {
+            let now_ms = self.shared.elapsed_ms();
+            let (feed_res, route_sets, owes_pong) = {
                 let mut core = self
                     .shared
                     .core
@@ -4975,12 +4841,14 @@ impl ConcurrentV2Session {
                     Some(frame) => core.handle_decoded(frame, now_unix, now_ms, &mut roster_guard),
                     None => core.handle_wire_body(&body, now_unix, now_ms, &mut roster_guard),
                 };
-                (res, std::mem::take(&mut core.route_sets))
+                {
+                    let sets = std::mem::take(&mut core.route_sets);
+                    (res, sets, core.owes_pong())
+                }
             };
             match feed_res {
                 Ok(WireHandleOutcome {
                     mut events,
-                    writes,
                     should_close,
                     ingested_crl,
                     post_verify_err,
@@ -4989,65 +4857,23 @@ impl ConcurrentV2Session {
                         self.route_ingest
                             .note_crls(vec![(issuer.clone(), crl.clone())]);
                     }
+                    if owes_pong {
+                        self.shared.start_pongs();
+                    }
                     if let Err(err) =
                         persist_ingested_crl_if_stored(self.store.as_ref(), ingested_crl).await
                     {
-                        self.shared
-                            .core
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .closed = true;
-                        let mut writer =
-                            lock_writer_to_close(&self.shared.writer, || self.shutdown()).await;
-                        close_writer(writer.as_mut()).await;
-                        drop(writer);
-                        self.shared.event_notify.notify_waiters();
+                        lock(&self.shared.core).closed = true;
+                        self.shared.close_transport().await;
                         self.route_ingest.run(Vec::new()).await;
                         return Err(err);
                     }
-                    let ending = should_close || post_verify_err.is_some();
                     // A poll dropped while it waits for the writer must not lose the last frames.
                     if should_close && post_verify_err.is_none() {
-                        self.push_pending_events(std::mem::take(&mut events));
+                        self.shared.push_events(std::mem::take(&mut events));
                     }
-                    if !writes.is_empty() || ending {
-                        // Sealed already: a poll cancelled while it waits for the lock loses
-                        // these records.
-                        let mut lost = LostConcurrentWrite {
-                            session: self,
-                            armed: !writes.is_empty(),
-                        };
-                        let mut writer = if ending {
-                            lock_writer_to_close(&self.shared.writer, || self.shutdown()).await
-                        } else {
-                            self.shared.writer.lock().await
-                        };
-                        lost.armed = false;
-                        let broken = self
-                            .shared
-                            .core
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .write_failed;
-                        if !broken
-                            && let Err(err) = self.write_records(&mut writer, &writes, ending).await
-                        {
-                            drop(writer);
-                            self.route_ingest.run(Vec::new()).await;
-                            if *shutdown_rx.borrow() && !ending {
-                                return Ok(None);
-                            }
-                            return Err(err);
-                        }
-                        if ending {
-                            self.shared
-                                .core
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .closed = true;
-                            close_writer(writer.as_mut()).await;
-                            self.shared.event_notify.notify_waiters();
-                        }
+                    if should_close || post_verify_err.is_some() {
+                        self.shared.close_transport().await;
                     }
                     if let Some(err) = post_verify_err {
                         // A CRL that revoked the peer or this device is persisted before the
@@ -5055,20 +4881,12 @@ impl ConcurrentV2Session {
                         self.route_ingest.run(Vec::new()).await;
                         return Err(err.into());
                     }
-                    self.push_pending_events(events);
+                    self.shared.push_events(events);
                     self.route_ingest.run(route_sets).await;
                 }
                 Err(err) => {
-                    self.shared
-                        .core
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .closed = true;
-                    let mut writer =
-                        lock_writer_to_close(&self.shared.writer, || self.shutdown()).await;
-                    close_writer(writer.as_mut()).await;
-                    drop(writer);
-                    self.shared.event_notify.notify_waiters();
+                    lock(&self.shared.core).closed = true;
+                    self.shared.close_transport().await;
                     self.route_ingest.run(Vec::new()).await;
                     return Err(err.into());
                 }
@@ -5088,65 +4906,9 @@ impl ConcurrentV2Session {
         A: FnOnce() -> Result<(), RuntimeError>,
         F: FnOnce(&mut V2TransportCore, u64) -> Result<(Vec<Vec<u8>>, bool), CoreError>,
     {
-        let mut writer = self.shared.writer.lock().await;
-        self.check_writable()?;
-        authority()?;
-        let (writes, rekeyed) = {
-            let now_ms = self.elapsed_ms();
-            let mut core = self
-                .shared
-                .core
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            op(&mut core, now_ms).map_err(|err| core.rt_err(err))?
-        };
-        self.write_records(&mut writer, &writes, false).await?;
-        if rekeyed {
-            self.push_pending_events(vec![SessionEvent::Rekeyed {
-                direction: RekeyDirection::Outgoing,
-            }]);
-        }
-        Ok(())
-    }
-
-    fn finish_lost_write(&self) {
-        {
-            let mut core = self
-                .shared
-                .core
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut events = self
-                .shared
-                .pending_events
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            core.finish_lost_write(&mut events);
-        }
-        self.shared.event_notify.notify_waiters();
-    }
-
-    fn push_pending_events(&self, events: Vec<SessionEvent>) {
-        if events.is_empty() {
-            return;
-        }
-        {
-            let mut q = self
-                .shared
-                .pending_events
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            q.extend(events);
-        }
-        self.shared.event_notify.notify_waiters();
-    }
-
-    fn pop_pending_event(&self) -> Option<SessionEvent> {
         self.shared
-            .pending_events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop_front()
+            .write(authority, |core, now_ms| op(core, now_ms).map(into_batch))
+            .await
     }
 
     /// The `route_seq` the client sent in `SessionHello` (responder sessions).
@@ -5167,10 +4929,6 @@ impl ConcurrentV2Session {
             self.peer_device_id.clone(),
             policy,
         ));
-    }
-
-    fn elapsed_ms(&self) -> u64 {
-        u64::try_from(self.shared.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 }
 

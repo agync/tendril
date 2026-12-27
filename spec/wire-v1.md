@@ -196,6 +196,8 @@ inner_frame = frame_type (1 byte) || payload (0..=65502 bytes)
 
 Receivers MUST close the session immediately on a 0-byte transport plaintext or any unrecognized `frame_type`. A `0x0A` payload above `32768` bytes or a `0x0B` payload that is not exactly `60` bytes MUST be rejected (`GroupManifestTooLarge`, `InvalidInnerFramePayload`). The `0x0C` receive rule is Section 5.2.3 alone: it decides direction, negotiation, drop and close for that tag, and no rule of this section adds a rejection to it.
 
+An endpoint that sends from more than one task MUST write frames in the order in which it sealed them. A receiver MUST go on reading while its own writes wait.
+
 `SessionHello` is sent by the initiator only. Peers built before the optional `groups` field reject it as an unknown field (`deny_unknown_fields`); initiators therefore omit `groups` when they hold no groups, and this incompatibility is accepted before 1.0. The optional `route_seq` field follows the same rule (Section 5.2).
 
 | `frame_type` | Name | Payload Layout | Semantics |
