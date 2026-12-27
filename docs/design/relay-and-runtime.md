@@ -85,6 +85,29 @@ A tick checks the peer and the grant first, so a revoked peer or an expired gran
 
 The route announcer writes to each due session on its own, one write per session at a time, and sends only the newest set after a slow one, so a stalled peer delays no other. It checks that the peer is still `Active` under the session's writer lock, right before it seals. Its events arrive in the order the writes end, not the order the sessions registered.
 
+## Byte stream sessions
+
+A session that negotiated `stream/v1` (`spec/wire-v1.md` Section 5.5) carries one byte stream and no application messages. `is_stream()` tells the two kinds apart, and `send_data` on a stream session fails with `stream_session` before anything is sealed. The runtime negotiates, checks, limits and closes such a session; it has no call yet that opens the stream for reading and writing.
+
+| Side | How it asks | Without agreement |
+|---|---|---|
+| Host | `V2ResponderState::set_accept_streams(true)`, for both wires. Off by default | a message session |
+| Client | `stream/v1` in the `connect*_with_upgrade_caps` calls | `CLOSE` 1000, and the connect fails with `stream_unsupported` at once |
+
+It works the same on every path, P2P included; only `webrtc/v1` is left out there. On Wire v1 the switch counts for `SessionDriver::accept_locked_with_state` and for `GroupHub::accept`, on Wire v2 for every accept. A `stream/v1` in a host's list of upgrade capabilities is ignored, as such a session would escape the limits below. A listener that never refuses a peer (a group pool, a group listener, a group mailbox) never offers a stream.
+
+**Limits.** An endpoint holds at most 64 accepted stream sessions, and 8 of one peer (`V2ResponderState::set_stream_limits`). The slot is taken when the handshake completes, both limits at once, so a refused attempt takes nothing from another peer. One over a limit gets `RESET` 4 and `CLOSE` 1000 and reads as `stream_busy`; the accept fails with `capacity_exceeded`. The slot is free again when the session ends, even while the application keeps its handle, provided that it still polls the session, closes it or has a write fail. Streams that this side dials do not count.
+
+**Revocation.** The peer is looked up in the in-memory roster before each stream frame is sealed, for each one received, and at the start of a poll of a split session. The grant is not checked. After a revoke is visible no stream frame is sealed, and one `CLOSE` ends the session:
+
+| Who revoked | Code | The peer reads |
+|---|---|---|
+| The host, and its refusal notice is live | 4001 | `refused_revoked` |
+| The host, silently or with a notice time of 0 | 1000 | `stream_reset` |
+| The client, its host | 1008 | `stream_denied` |
+
+A change is seen at the next frame or poll, and one made by another process once this process has loaded it. Bytes that the operating system already took cannot be recalled.
+
 ## Meeting host and client (`tendril_runtime::meeting`)
 
 A meeting pairs a client that holds only a typed `Remote3Group` code and a relay origin (`spec/pairing-v1.md` Section 8, ADR 0006). The runtime drives the sans-I/O `MeetingBook` of [the core](sans-io-core.md) and never touches `InboundRouter`, the group supervisor or the hint planner.

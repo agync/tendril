@@ -24,7 +24,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
 
 mod common;
-use common::accept_tendril;
+use common::links::accept_tendril;
 
 fn now() -> u64 {
     SystemTime::now()

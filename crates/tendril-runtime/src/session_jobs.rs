@@ -19,8 +19,11 @@ use tendril_core::crypto::{HybridSigningPublicKey, random_bytes};
 use tendril_core::error::CoreError;
 use tendril_core::grants::{Grant, RevocationList, check_delivered_size};
 use tendril_core::identity::EndpointIdentity;
+use tendril_core::refusal::RefusalMode;
 use tendril_core::roster::Roster;
 use tendril_core::routes::RouteSet;
+use tendril_core::session::{SessionCloseCode, SessionPeer, StreamClose};
+use tendril_core::stream::{ByteStream, ResetCode, StreamError, StreamFrame};
 #[cfg(feature = "webrtc")]
 use tendril_core::wire::PathUpgradeMsg;
 use tokio::runtime::Handle;
@@ -40,6 +43,7 @@ use crate::provider::{DEFAULT_WRITE_TIMEOUT, PathReader, PathWriter};
 #[cfg(feature = "webrtc")]
 use crate::providers::webrtc::WebRtcUpgradeHandle;
 use crate::store::StateStore;
+use crate::stream_slots::StreamPermit;
 
 type Writer = Box<dyn PathWriter>;
 
@@ -150,6 +154,53 @@ pub(crate) trait SessionCore: Send + 'static {
     ) -> Result<Batch, CoreError>;
     /// Wraps a core error the way this session's role reports it.
     fn runtime_error(&self, err: CoreError) -> RuntimeError;
+
+    /// Whether every DATA payload is a stream frame.
+    fn is_stream(&self) -> bool;
+    fn peer(&self) -> Result<SessionPeer<'_>, CoreError>;
+    /// The mode the session was accepted under.
+    fn refusal_mode(&self) -> RefusalMode;
+    /// Connects the application's stream, once, and gives it a held OPEN. The error tells why a
+    /// stream was over before.
+    #[cfg_attr(not(test), allow(dead_code, reason = "the stream pump is its caller"))]
+    fn attach_stream(&mut self, stream: &mut ByteStream) -> Result<(), StreamError>;
+    /// Records a local end of the stream. The first cause stays.
+    fn fail_stream(&mut self, err: StreamError);
+    /// Records that the transport ended without a CLOSE.
+    fn disconnect_stream(&mut self);
+    /// Records the CLOSE that ends the session. The first one stays.
+    fn request_close(&mut self, close: StreamClose);
+    /// Seals one stream frame when `roster` still admits the peer, after a due REKEY. When it
+    /// does not, this seals nothing and records the close.
+    fn seal_stream_frame(
+        &mut self,
+        frame: &[u8],
+        now_unix: u64,
+        now_ms: u64,
+        roster: &Roster,
+    ) -> Result<Batch, CoreError>;
+
+    /// Checks the peer of a stream session, never its grant. When `roster` no longer admits it,
+    /// this ends the stream and records the close, as [`Self::seal_stream_frame`] does.
+    ///
+    /// Call it before a feed and before [`Self::check_authority`]: a core that finds out there
+    /// ends without a CLOSE.
+    fn check_stream_peer(&mut self, now_unix: u64, roster: &Roster) -> Result<(), CoreError> {
+        if !self.is_stream() || self.is_closed() || self.close_is_pending() {
+            return Ok(());
+        }
+        let peer = self.peer()?;
+        let Err(err) = peer.check_active(roster) else {
+            return Ok(());
+        };
+        let close = StreamClose {
+            code: peer.inactive_close_code(roster, now_unix, self.refusal_mode()),
+            reason: "",
+        };
+        self.fail_stream(StreamError::PeerRevoked);
+        self.request_close(close);
+        Err(err)
+    }
 }
 
 /// What the session is told to stop. It only ever rises.
@@ -160,6 +211,29 @@ pub(crate) enum Stop {
     AbortWrite,
     /// Polls end at once and nothing more is sealed, except by a close job.
     Shutdown,
+}
+
+/// The records that end an accepted stream session which got no slot: RESET `busy`, then CLOSE
+/// 1000. A peer that `roster` no longer admits gets only its CLOSE.
+pub(crate) fn seal_stream_refusal(
+    core: &mut impl SessionCore,
+    now_unix: u64,
+    now_ms: u64,
+    roster: &Roster,
+) -> Vec<Vec<u8>> {
+    let mut frame = Vec::new();
+    StreamFrame::Reset(ResetCode::Busy).encode_into(&mut frame);
+    let reset = core.seal_stream_frame(&frame, now_unix, now_ms, roster);
+    core.request_close(StreamClose {
+        code: SessionCloseCode::NORMAL,
+        reason: "",
+    });
+    let close = core.seal_pending_close();
+    reset
+        .into_iter()
+        .chain(close)
+        .flat_map(|batch| batch.records)
+        .collect()
 }
 
 async fn stopped(stop: &mut watch::Receiver<Stop>, level: Stop) {
@@ -246,6 +320,9 @@ pub(crate) struct Shared<C: SessionCore> {
     pub(crate) held: HeldGrants,
     /// The failed peer or grant check of a tick.
     unauthorized: OnceLock<CoreError>,
+    is_stream: bool,
+    /// The slot of an accepted stream session, freed when the session ends.
+    stream_permit: Mutex<Option<StreamPermit>>,
     started_at: Instant,
     #[cfg(test)]
     clock_ahead_ms: AtomicU64,
@@ -261,16 +338,16 @@ pub(crate) struct SplitFrom<C> {
     pub(crate) drain_until: Option<TokioInstant>,
     pub(crate) started_at: Instant,
     pub(crate) held: HeldGrants,
+    pub(crate) stream_permit: Option<StreamPermit>,
 }
 
 impl<C: SessionCore> Shared<C> {
     pub(crate) fn new(from: SplitFrom<C>) -> Self {
-        let stop = if from.core.is_closed() {
-            Stop::Shutdown
-        } else {
-            Stop::Run
-        };
+        let closed = from.core.is_closed();
+        let stop = if closed { Stop::Shutdown } else { Stop::Run };
         Self {
+            is_stream: from.core.is_stream(),
+            stream_permit: Mutex::new(from.stream_permit.filter(|_| !closed)),
             core: Mutex::new(from.core),
             writer: Arc::new(AsyncMutex::new(from.writer)),
             pending_events: Mutex::new(from.pending_events),
@@ -315,7 +392,24 @@ impl<C: SessionCore> Shared<C> {
         self.event_notify.notify_waiters();
         if level == Stop::Shutdown {
             self.held.end();
+            self.free_stream_slot();
         }
+    }
+
+    pub(crate) const fn is_stream(&self) -> bool {
+        self.is_stream
+    }
+
+    fn free_stream_slot(&self) {
+        lock(&self.stream_permit).take();
+    }
+
+    /// Application messages do not exist on a stream session.
+    pub(crate) fn check_messages(&self) -> Result<(), RuntimeError> {
+        if self.is_stream {
+            return Err(StreamError::StreamSession.into());
+        }
+        Ok(())
     }
 
     fn is_shut_down(&self) -> bool {
@@ -379,6 +473,8 @@ impl<C: SessionCore> Shared<C> {
             Err((err, closed)) => {
                 if closed {
                     self.start_close(CloseFrame::Bare);
+                } else if lock(&self.core).close_is_pending() {
+                    self.start_pending_close();
                 }
                 return Err(err);
             }
@@ -400,6 +496,40 @@ impl<C: SessionCore> Shared<C> {
         lost.armed = false;
         lock(&self.undo).take();
         self.push_events(batch.events);
+        Ok(())
+    }
+
+    /// Writes one stream frame, [`Self::write`] with a check of the peer right before the seal.
+    /// A peer that `roster` no longer admits gets no frame, only the CLOSE.
+    #[cfg_attr(not(test), allow(dead_code, reason = "the stream pump is its caller"))]
+    pub(crate) async fn write_stream_frame(
+        self: &Arc<Self>,
+        frame: &[u8],
+        roster: &Mutex<Roster>,
+    ) -> Result<(), RuntimeError> {
+        self.write(
+            || Ok(()),
+            |core, now_ms| {
+                core.seal_stream_frame(frame, current_unix_secs(), now_ms, &lock(roster))
+            },
+        )
+        .await
+    }
+
+    /// Checks the peer of a stream session without a frame to send. Waits for no write. On failure the returned job sends the CLOSE; so does one for a CLOSE that
+    /// was recorded before.
+    fn check_stream_peer(
+        self: &Arc<Self>,
+        now_unix: u64,
+        roster: &Mutex<Roster>,
+    ) -> Result<(), Option<CloseWait>> {
+        let ends = {
+            let mut core = lock(&self.core);
+            core.check_stream_peer(now_unix, &lock(roster)).is_err() || core.close_is_pending()
+        };
+        if ends {
+            return Err(self.start_pending_close());
+        }
         Ok(())
     }
 
@@ -522,6 +652,15 @@ impl<C: SessionCore> Shared<C> {
         };
         tokio::spawn(job.run(frame));
         (!bare).then_some(wait)
+    }
+
+    /// Starts the close that the core recorded.
+    fn start_pending_close(self: &Arc<Self>) -> Option<CloseWait> {
+        let close = self.start_close(CloseFrame::Pending);
+        if close.is_none() && !self.is_lost() {
+            lock(&self.core).mark_closed();
+        }
+        close
     }
 
     fn running_close(&self, with_bare: bool) -> Option<CloseWait> {
@@ -652,9 +791,16 @@ impl<C: SessionCore> Shared<C> {
     fn finish_lost_write(&self) {
         let mut core = lock(&self.core);
         if !core.is_closed() {
+            core.disconnect_stream();
             core.mark_closed();
             lock(&self.pending_events).push_back(write_failed_event());
         }
+    }
+
+    /// The path ended without a CLOSE.
+    fn input_ended(&self) {
+        lock(&self.core).disconnect_stream();
+        self.free_stream_slot();
     }
 
     /// Checks the peer and the grant, and writes a due REKEY in a task of its own. Never waits
@@ -673,9 +819,12 @@ impl<C: SessionCore> Shared<C> {
             let mut core = lock(&self.core);
             let now_ms = self.elapsed_ms();
             roster.with(|roster| {
+                core.check_stream_peer(now_unix, roster)?;
+                if core.close_is_pending() {
+                    return Ok(None);
+                }
                 core.check_authority(now_unix, now_ms, roster)?;
                 writer
-                    .filter(|_| !core.close_is_pending())
                     .map(|writer| {
                         core.seal_due_rekey(now_unix, now_ms, roster)
                             .map(|batch| (writer, batch))
@@ -700,7 +849,17 @@ impl<C: SessionCore> Shared<C> {
             },
             Err(err) => {
                 let _ = self.unauthorized.set(err.clone());
-                self.end_transport().await;
+                let close = if lock(&self.core).close_is_pending() {
+                    self.start_pending_close()
+                } else {
+                    None
+                };
+                match close {
+                    Some(mut close) => {
+                        let _ = close.wait().await;
+                    }
+                    None => self.end_transport().await,
+                }
                 Err(err.into())
             }
         }
@@ -763,6 +922,7 @@ impl<C: SessionCore> Shared<C> {
         mut now_fn: impl FnMut() -> u64,
     ) -> Result<Option<SessionEvent>, RuntimeError> {
         let mut stop = self.stop.subscribe();
+        let mut check_peer = self.is_stream;
         if self.is_lost() {
             self.start_close(CloseFrame::Bare);
         }
@@ -806,6 +966,13 @@ impl<C: SessionCore> Shared<C> {
                 continue;
             }
 
+            if std::mem::take(&mut check_peer)
+                && let Err(close) = self.check_stream_peer(now_fn(), roster)
+            {
+                read.after = After::next(close, Some(None));
+                continue;
+            }
+
             let mut next = self.next_input(read, None);
             if let Ok(None) = next {
                 // A session that lost a write ends with its drain, not with its idle limit.
@@ -842,10 +1009,12 @@ impl<C: SessionCore> Shared<C> {
                         // Our own close can end both directions of the path.
                         Ok(0) | Err(_) if lock(&self.core).is_closed() => continue,
                         Ok(0) => {
+                            self.input_ended();
                             read.after = After::Ended(None);
                             continue;
                         }
                         Err(err) => {
+                            self.input_ended();
                             read.after = After::Ended(Some(err));
                             continue;
                         }
@@ -925,7 +1094,10 @@ impl<C: SessionCore> Shared<C> {
                 return;
             }
             let mut roster = lock(roster);
-            let fed = core.feed(input, &read.recv_buf, now_unix, now_ms, &mut roster);
+            let fed = match core.check_stream_peer(now_unix, &roster) {
+                Ok(()) => core.feed(input, &read.recv_buf, now_unix, now_ms, &mut roster),
+                Err(_) => Fed::default(),
+            };
             // No CLOSE of ours may come between this error and the end.
             if fed.error.is_some() && !core.close_is_pending() {
                 core.mark_closed();
@@ -953,11 +1125,7 @@ impl<C: SessionCore> Shared<C> {
             self.start_pongs();
         }
         let close = if pending {
-            let close = self.start_close(CloseFrame::Pending);
-            if close.is_none() && !self.is_lost() {
-                lock(&self.core).mark_closed();
-            }
-            close
+            self.start_pending_close()
         } else {
             if closed || fed.error.is_some() {
                 // First, or a CLOSE that cannot be sealed could open the session again.
@@ -1349,6 +1517,7 @@ impl<C: SessionCore> CloseJob<C> {
             }
             *state = CloseState::Done;
         }
+        self.shared.free_stream_slot();
         self.tell(result);
     }
 

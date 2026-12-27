@@ -20,6 +20,7 @@ pub mod redact;
 pub mod router;
 mod session_jobs;
 pub mod store;
+mod stream_slots;
 pub mod v2_driver;
 pub mod wake;
 pub mod wake_retry;

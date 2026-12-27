@@ -24,7 +24,7 @@ use tendril_runtime::{
 use tokio::time::{sleep, timeout};
 
 mod common;
-use common::accept_tendril;
+use common::links::accept_tendril;
 use common::links::{Driver, Gate, Session, Wire, Writes, connect_gated_host, now};
 
 const WIRES: [Wire; 2] = [Wire::V1, Wire::V2];

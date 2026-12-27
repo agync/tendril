@@ -35,8 +35,9 @@ use tendril_core::roster::{
 use tendril_core::routes::RouteSet;
 use tendril_core::session::{
     GrantRestore, RekeyDirection, RouteExpectation, SessionAction, SessionCloseCode,
-    SessionMachine, SessionPeer, check_peer_allows_wire_v1,
+    SessionMachine, SessionPeer, StreamClose, check_peer_allows_wire_v1,
 };
+use tendril_core::stream::{ByteStream, StreamError};
 use tendril_core::wire::{Intent, PathUpgradeMsg, Preamble};
 use tendril_core::{MAX_FRAME_LEN, PREAMBLE_LEN};
 use tendril_core::{RefusalMode, RefusalReason};
@@ -65,9 +66,11 @@ use crate::providers::webrtc::WebRtcUpgradeHandle;
 use crate::rate_limit::{HalfOpenGuard, PreAuthRateLimiter, RefusalState};
 use crate::session_jobs::{
     Batch, Fed, PollContext, ReadHalf, RosterView, SessionCore, Shared, SplitFrom, Stop,
+    seal_stream_refusal,
 };
 use crate::store::StateStore;
-use crate::v2_driver::{peer_v2_secrets, require_v2_secrets};
+use crate::stream_slots::{StreamPermit, StreamSlots, asks_for_stream, offered_caps, path_caps};
+use crate::v2_driver::{V2ResponderState, peer_v2_secrets, require_v2_secrets};
 use zeroize::Zeroizing;
 
 pub(crate) fn current_unix_secs() -> u64 {
@@ -106,6 +109,7 @@ pub(crate) fn write_failed_event() -> SessionEvent {
 /// had sent: queues the `write failed` close unless the peer's own CLOSE already closed it.
 fn finish_lost_write(machine: &mut SessionMachine, events: &mut VecDeque<SessionEvent>) {
     if machine.is_established() {
+        machine.disconnect_stream();
         machine.mark_closed();
         events.push_back(write_failed_event());
     }
@@ -120,6 +124,8 @@ pub(crate) fn limit_ms(limit: Duration) -> u64 {
 struct LostWrite<'a> {
     failed: &'a mut bool,
     drain_until: &'a mut Option<TokioInstant>,
+    /// Freed at once, as the application may never use this driver again.
+    stream_permit: &'a mut Option<StreamPermit>,
     armed: bool,
 }
 
@@ -128,6 +134,7 @@ impl Drop for LostWrite<'_> {
         if self.armed {
             *self.failed = true;
             *self.drain_until = Some(TokioInstant::now() + DEFAULT_WRITE_TIMEOUT);
+            *self.stream_permit = None;
         }
     }
 }
@@ -283,6 +290,45 @@ impl SessionCore for SessionMachine {
             Ok(SessionPeer::Host(_)) => RuntimeError::from_initiator_core(err),
             _ => RuntimeError::Core(err),
         }
+    }
+
+    fn is_stream(&self) -> bool {
+        self.stream_mode()
+    }
+
+    fn peer(&self) -> Result<SessionPeer<'_>, CoreError> {
+        self.session_peer()
+    }
+
+    fn refusal_mode(&self) -> RefusalMode {
+        Self::refusal_mode(self)
+    }
+
+    fn attach_stream(&mut self, stream: &mut ByteStream) -> Result<(), StreamError> {
+        Self::attach_stream(self, stream)
+    }
+
+    fn fail_stream(&mut self, err: StreamError) {
+        Self::fail_stream(self, err);
+    }
+
+    fn disconnect_stream(&mut self) {
+        Self::disconnect_stream(self);
+    }
+
+    fn request_close(&mut self, close: StreamClose) {
+        Self::request_close(self, close);
+    }
+
+    fn seal_stream_frame(
+        &mut self,
+        frame: &[u8],
+        now_unix: u64,
+        now_ms: u64,
+        roster: &Roster,
+    ) -> Result<Batch, CoreError> {
+        self.send_stream_frame(frame, now_unix, now_ms, roster)
+            .map(into_batch)
     }
 }
 
@@ -1618,6 +1664,7 @@ pub struct SessionDriver {
     write_failed: bool,
     /// Until when a poll still reads after a lost write.
     drain_until: Option<TokioInstant>,
+    stream_permit: Option<StreamPermit>,
     #[cfg(feature = "webrtc")]
     webrtc_upgrade_handle: Option<WebRtcUpgradeHandle>,
 }
@@ -1650,6 +1697,15 @@ enum RosterRef<'a> {
     Locked(&'a Mutex<Roster>),
 }
 
+impl RosterRef<'_> {
+    fn read<R>(&self, f: impl FnOnce(&Roster) -> R) -> R {
+        match self {
+            Self::Direct(roster) => f(roster),
+            Self::Locked(roster) => f(&roster.lock().expect("roster mutex poisoned")),
+        }
+    }
+}
+
 impl SessionDriver {
     /// Initiates and completes a Noise XX session handshake over `stream`.
     pub async fn connect(
@@ -1673,6 +1729,10 @@ impl SessionDriver {
     }
 
     /// Initiates a Noise XX session handshake advertising `upgrade_caps` in `SessionHello.upgrade`.
+    ///
+    /// With `stream/v1` in `upgrade_caps` this asks for a byte stream and nothing else, and fails
+    /// with [`StreamError::Unsupported`] when the host does not offer one. A session that is not
+    /// split does not notice a revoke while it is idle ([`Self::into_concurrent`] does).
     pub async fn connect_with_upgrade_caps(
         stream: Box<dyn PathStream>,
         local_identity: &EndpointIdentity,
@@ -1921,12 +1981,9 @@ impl SessionDriver {
         } else {
             machine.set_local_groups(groups)?;
         }
-        let upgrade_caps = if source.provider_id() == ProviderId::P2p {
-            Vec::new()
-        } else {
-            upgrade_caps
-        };
-        let mut machine = machine.with_upgrade_caps(upgrade_caps)?;
+        let wants_stream = asks_for_stream(&upgrade_caps);
+        let mut machine =
+            machine.with_upgrade_caps(path_caps(upgrade_caps, source.provider_id()))?;
         let start_actions = machine.start()?;
         let init_bytes = match start_actions.as_slice() {
             [SessionAction::WriteBytes(bytes)] if !bytes.is_empty() => Some(bytes.as_slice()),
@@ -1949,6 +2006,7 @@ impl SessionDriver {
             write_timeout: None,
             write_failed: false,
             drain_until: None,
+            stream_permit: None,
             #[cfg(feature = "webrtc")]
             webrtc_upgrade_handle: None,
         };
@@ -1958,6 +2016,7 @@ impl SessionDriver {
         driver
             .drive_until_established(now_unix, &mut roster, None, Some(DEFAULT_PRE_AUTH_TIMEOUT))
             .await?;
+        driver.check_stream_offered(wants_stream).await?;
         Ok(driver)
     }
 
@@ -2027,6 +2086,7 @@ impl SessionDriver {
             handshake_timeout,
             upgrade_caps,
             rate_limiter.map(|rl| rl.refusal_state().clone()),
+            None,
         )
         .await
     }
@@ -2078,6 +2138,7 @@ impl SessionDriver {
             handshake_timeout,
             upgrade_caps,
             rate_limiter.map(|rl| rl.refusal_state().clone()),
+            None,
         )
         .await
     }
@@ -2116,6 +2177,43 @@ impl SessionDriver {
             handshake_timeout,
             upgrade_caps,
             refusal.cloned(),
+            None,
+        )
+        .await
+    }
+
+    /// Accepts an inbound Noise XX session handshake as [`Self::accept_locked_with_refusal`]
+    /// does, for the endpoint that `state` belongs to.
+    ///
+    /// Only this accept offers `stream/v1`: when [`V2ResponderState::set_accept_streams`] is on
+    /// and `refusal` is given. A `stream/v1` in `upgrade_caps` is ignored, here and in every
+    /// other `accept*`. A stream over the limits of [`V2ResponderState::set_stream_limits`] is
+    /// ended and this call fails with [`RuntimeError::CapacityExceeded`]. A session that is not
+    /// split does not notice a revoke while it is idle ([`Self::into_concurrent`] does).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn accept_locked_with_state(
+        stream: Box<dyn PathStream>,
+        local_identity: &EndpointIdentity,
+        roster: &Mutex<Roster>,
+        now_unix: u64,
+        state: &V2ResponderState,
+        rate_limiter: Option<&PreAuthRateLimiter>,
+        existing_guard: Option<HalfOpenGuard>,
+        handshake_timeout: Duration,
+        upgrade_caps: Vec<String>,
+        refusal: Option<&RefusalState>,
+    ) -> Result<Self, RuntimeError> {
+        Self::accept_with_roster(
+            stream,
+            local_identity,
+            RosterRef::Locked(roster),
+            now_unix,
+            rate_limiter,
+            existing_guard,
+            handshake_timeout,
+            upgrade_caps,
+            refusal.cloned(),
+            refusal.map(|_| state.stream_slots()),
         )
         .await
     }
@@ -2131,6 +2229,7 @@ impl SessionDriver {
         handshake_timeout: Duration,
         upgrade_caps: Vec<String>,
         refusal: Option<RefusalState>,
+        slots: Option<&StreamSlots>,
     ) -> Result<Self, RuntimeError> {
         crate::store::ensure_valid_local_host_id(local_identity)?;
         let half_open = match existing_guard {
@@ -2145,11 +2244,7 @@ impl SessionDriver {
                 })
                 .transpose()?,
         };
-        let upgrade_caps = if stream.provider_id() == ProviderId::P2p {
-            Vec::new()
-        } else {
-            upgrade_caps
-        };
+        let upgrade_caps = offered_caps(upgrade_caps, stream.provider_id(), slots);
         let mode = if refusal.is_some() {
             RefusalMode::Enabled
         } else {
@@ -2173,6 +2268,7 @@ impl SessionDriver {
             write_timeout: None,
             write_failed: false,
             drain_until: None,
+            stream_permit: None,
             #[cfg(feature = "webrtc")]
             webrtc_upgrade_handle: None,
         };
@@ -2180,7 +2276,8 @@ impl SessionDriver {
             .drive_until_established(now_unix, &mut roster, rate_limiter, Some(handshake_timeout))
             .await;
         match established {
-            Ok(()) => Ok(driver),
+            Ok(()) if driver.take_stream_slot(slots) => Ok(driver),
+            Ok(()) => Err(driver.refuse_stream(now_unix, &roster).await),
             Err(err) => match driver.refused.take() {
                 Some((peer, code)) => Err(driver.finish_refusal(peer, code)),
                 None => Err(err),
@@ -2212,8 +2309,72 @@ impl SessionDriver {
         RuntimeError::Core(err)
     }
 
+    /// Ends a session that should carry a stream when the host did not agree to one.
+    async fn check_stream_offered(&mut self, wants_stream: bool) -> Result<(), RuntimeError> {
+        if !wants_stream || self.machine.stream_mode() {
+            return Ok(());
+        }
+        let _ = self.send_close(SessionCloseCode::NORMAL, "").await;
+        Err(StreamError::Unsupported.into())
+    }
+
+    /// Takes the slot of an accepted stream session; `false` when it is over a limit.
+    fn take_stream_slot(&mut self, slots: Option<&StreamSlots>) -> bool {
+        if !self.machine.stream_mode() {
+            return true;
+        }
+        self.stream_permit = slots
+            .zip(self.machine.peer_device_id())
+            .and_then(|(slots, peer)| slots.take(peer.to_owned()));
+        self.stream_permit.is_some()
+    }
+
+    /// Ends an accepted stream session that got no slot. The stream drains in the background, so
+    /// the peer reads the frames.
+    async fn refuse_stream(mut self, now_unix: u64, roster: &RosterRef<'_>) -> RuntimeError {
+        let now_ms = self.elapsed_ms();
+        let records = roster.read(|r| seal_stream_refusal(&mut self.machine, now_unix, now_ms, r));
+        if self.write_records(&records).await.is_ok()
+            && let Some(refusal) = &self.refusal
+        {
+            refusal.linger(self.stream);
+        }
+        RuntimeError::CapacityExceeded("stream session limit reached")
+    }
+
+    /// The session is over, whatever the application does with this driver.
+    fn session_ended(&mut self) {
+        self.machine.disconnect_stream();
+        self.stream_permit = None;
+    }
+
+    /// Sends the CLOSE that the machine recorded, if any.
+    async fn write_pending_close(&mut self) -> Result<(), RuntimeError> {
+        if self.write_failed || self.machine.pending_close().is_none() {
+            return Ok(());
+        }
+        let sealed = self.machine.send_pending_close().map(into_batch);
+        self.session_ended();
+        let sent = match sealed {
+            Ok(batch) => self.write_records(&batch.records).await,
+            Err(err) => Err(self.core_error(err)),
+        };
+        let _ = timeout(DEFAULT_WRITE_TIMEOUT, self.stream.close()).await;
+        sent
+    }
+
+    /// Whether every DATA payload of this session is a frame of a byte stream (`stream/v1`).
+    /// Application messages are then refused with [`StreamError::StreamSession`].
+    #[must_use]
+    pub fn is_stream(&self) -> bool {
+        self.machine.stream_mode()
+    }
+
     /// Sends encrypted `0x01 DATA`.
     pub async fn send_data(&mut self, payload: &[u8]) -> Result<(), RuntimeError> {
+        if self.is_stream() {
+            return Err(StreamError::StreamSession.into());
+        }
         self.check_write_side()?;
         let now_ms = self.elapsed_ms();
         let actions = self
@@ -2398,6 +2559,7 @@ impl SessionDriver {
             .machine
             .send_close(code, reason)
             .map_err(|err| self.core_error(err))?;
+        self.session_ended();
         if self.write_timeout.is_some() {
             self.set_write_timeout_exact(DEFAULT_WRITE_TIMEOUT);
         }
@@ -2411,6 +2573,10 @@ impl SessionDriver {
 
     /// Advances rekey/grant expiration checks against `roster`.
     pub async fn tick(&mut self, now_unix: u64, roster: &Roster) -> Result<(), RuntimeError> {
+        if let Err(err) = self.machine.check_stream_peer(now_unix, roster) {
+            let _ = self.write_pending_close().await;
+            return Err(err.into());
+        }
         // No rekey is due at time 0, so after a lost write the tick only checks and seals
         // nothing.
         let now_ms = if self.write_failed {
@@ -2421,6 +2587,7 @@ impl SessionDriver {
         match self.machine.tick(now_unix, now_ms, roster) {
             Ok(actions) => self.apply_actions(actions).await,
             Err(err) => {
+                self.session_ended();
                 let _ = timeout(DEFAULT_WRITE_TIMEOUT, self.stream.close()).await;
                 Err(err.into())
             }
@@ -2560,6 +2727,7 @@ impl SessionDriver {
                 drain_until: self.drain_until,
                 started_at: self.started_at,
                 held: self.held,
+                stream_permit: self.stream_permit,
             })),
             reader: Arc::new(AsyncMutex::new(ReadHalf::new(reader, (), self.recv_buf))),
             provider_id,
@@ -2676,6 +2844,10 @@ impl SessionDriver {
                 self.refresh_then_tick(&mut refresh, &mut roster, false)
                     .await?;
             }
+            self.write_pending_close().await?;
+            if self.machine.is_closed() {
+                self.session_ended();
+            }
             self.held.settle(self.machine.is_closed()).await;
             if let Some(ev) = self.pending_events.pop_front() {
                 if is_application_event(&ev) {
@@ -2730,10 +2902,12 @@ impl SessionDriver {
                         continue;
                     }
                     Ok(0) => {
+                        self.session_ended();
                         self.held.flush().await;
                         return Ok(None);
                     }
                     Err(err) => {
+                        self.session_ended();
                         self.held.flush().await;
                         return Err(err);
                     }
@@ -2748,6 +2922,10 @@ impl SessionDriver {
             self.refresh_then_tick(&mut refresh, &mut roster, false)
                 .await?;
             let now_unix = now_fn();
+            let admitted = roster.read(|r| self.machine.check_stream_peer(now_unix, r));
+            if admitted.is_err() {
+                continue;
+            }
             let now_ms = self.elapsed_ms();
             let chunk = self.recv_buf[..n].to_vec();
             let actions = self
@@ -2859,6 +3037,7 @@ impl SessionDriver {
         warn_if_ignored(&mut self.machine);
         self.route_ingest.note_crls(crls);
         if res.is_err() {
+            self.session_ended();
             self.route_ingest.run(Vec::new()).await;
         }
         res.map_err(|err| self.core_error(err))
@@ -2912,6 +3091,7 @@ impl SessionDriver {
         let mut lost = LostWrite {
             failed: &mut self.write_failed,
             drain_until: &mut self.drain_until,
+            stream_permit: &mut self.stream_permit,
             armed: true,
         };
         let res = timeout(limit, write_protocol_bytes(self.stream.as_mut(), bytes))
@@ -3059,6 +3239,13 @@ pub struct ConcurrentSession {
 }
 
 impl ConcurrentSession {
+    /// Whether every DATA payload of this session is a frame of a byte stream (`stream/v1`).
+    /// Application messages are then refused with [`StreamError::StreamSession`].
+    #[must_use]
+    pub fn is_stream(&self) -> bool {
+        self.shared.is_stream()
+    }
+
     /// Sets the limit of one write from now on, clamped to 1..=120 s (default 30 s).
     pub fn set_write_timeout(&self, limit: Duration) {
         self.set_write_timeout_exact(clamp_session_write_timeout(limit));
@@ -3149,6 +3336,7 @@ impl ConcurrentSession {
 
     /// Sends encrypted `0x01 DATA` concurrently with inbound polling.
     pub async fn send_data(&self, payload: &[u8]) -> Result<(), RuntimeError> {
+        self.shared.check_messages()?;
         self.run_write_op(|machine, now_ms| machine.send_data(payload, now_ms))
             .await?;
         self.activity.touch();
@@ -3268,6 +3456,7 @@ impl ConcurrentSession {
         payload: &[u8],
         authority: impl FnOnce() -> Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
+        self.shared.check_messages()?;
         self.run_authorized_write_op(authority, |machine, now_ms| {
             machine.send_data(payload, now_ms)
         })
@@ -5282,6 +5471,7 @@ impl SessionDriver {
             write_timeout: None,
             write_failed: false,
             drain_until: None,
+            stream_permit: None,
             #[cfg(feature = "webrtc")]
             webrtc_upgrade_handle: None,
         };

@@ -18,8 +18,9 @@ use tendril_core::roster::{Roster, V2PeerSecrets};
 use tendril_core::{UPGRADE_CAP_WEBRTC_V1, wire::PathUpgradeMsg};
 use tendril_runtime::{
     ConcurrentSession, ConcurrentV2Session, DirectDialer, DirectListener, PathDialer, PathListener,
-    PathReader, PathStream, PathWriter, RosterAccess, RouteSetSink, RuntimeError, SessionDriver,
-    SessionEvent, StateStore, V2ResponderState, V2SessionDriver,
+    PathReader, PathStream, PathWriter, PrefixedPathStream, RosterAccess, RouteSetSink,
+    RuntimeError, SessionDriver, SessionEvent, StateStore, V2ResponderState, V2SessionDriver,
+    peek_exact,
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::time::timeout;
@@ -97,6 +98,13 @@ pub enum Session {
 }
 
 impl Session {
+    pub fn is_stream(&self) -> bool {
+        match self {
+            Self::V1(s) => s.is_stream(),
+            Self::V2(s) => s.is_stream(),
+        }
+    }
+
     pub fn route_sink(&self) -> Arc<dyn RouteSetSink> {
         match self {
             Self::V1(s) => Arc::clone(s) as Arc<dyn RouteSetSink>,
@@ -136,6 +144,13 @@ impl Session {
         match self {
             Self::V1(s) => s.send_ping(cookie).await,
             Self::V2(s) => s.send_ping(cookie).await,
+        }
+    }
+
+    pub async fn rekey(&self) -> Result<(), RuntimeError> {
+        match self {
+            Self::V1(s) => s.send_rekey().await,
+            Self::V2(s) => s.send_rekey().await,
         }
     }
 
@@ -587,6 +602,13 @@ pub enum Driver {
 }
 
 impl Driver {
+    pub fn is_stream(&self) -> bool {
+        match self {
+            Self::V1(d) => d.is_stream(),
+            Self::V2(d) => d.is_stream(),
+        }
+    }
+
     pub fn into_session(self) -> Session {
         match self {
             Self::V1(d) => Session::V1(Arc::new(d.into_concurrent())),
@@ -613,6 +635,20 @@ impl Driver {
         match self {
             Self::V1(d) => d.send_close(code, reason).await,
             Self::V2(d) => d.send_close(code, reason).await,
+        }
+    }
+
+    pub async fn ping(&mut self, cookie: u64) -> Result<(), RuntimeError> {
+        match self {
+            Self::V1(d) => d.send_ping(cookie).await,
+            Self::V2(d) => d.send_ping(cookie).await,
+        }
+    }
+
+    pub async fn tick(&mut self, now_unix: u64, roster: &Roster) -> Result<(), RuntimeError> {
+        match self {
+            Self::V1(d) => d.tick(now_unix, roster).await,
+            Self::V2(d) => d.tick(now_unix, roster).await,
         }
     }
 
@@ -651,7 +687,7 @@ pub async fn connect_sequential(wire: Wire, gate: &Gate) -> (Peer, Driver, Roste
     handshake(wire, listener, stream, None, None).await
 }
 
-async fn direct_pair() -> (DirectListener, Box<dyn PathStream>) {
+pub async fn direct_pair() -> (DirectListener, Box<dyn PathStream>) {
     let listener = DirectListener::bind("127.0.0.1:0".parse().unwrap(), None)
         .await
         .unwrap();
@@ -779,5 +815,147 @@ async fn dial(
                 .await
                 .unwrap(),
         )),
+    }
+}
+
+/// A host that accepts through `state`, which holds its stream switch and limits.
+pub struct StateHost {
+    pub access: RosterAccess,
+    pub state: V2ResponderState,
+    /// The upgrade capabilities it is told to offer.
+    pub caps: Vec<String>,
+    /// Controls the writes of the sessions it accepts from now on.
+    pub gate: Option<Gate>,
+}
+
+impl StateHost {
+    /// A host that accepts streams, and the roster of the client it is paired with.
+    pub fn new(wire: Wire) -> (Self, RosterAccess) {
+        Self::with_config(wire, tendril_runtime::V2ResponderConfig::default())
+    }
+
+    pub fn with_config(
+        wire: Wire,
+        config: tendril_runtime::V2ResponderConfig,
+    ) -> (Self, RosterAccess) {
+        let secrets = V2PeerSecrets::new([0x81; 32], [0x82; 32]);
+        let (host_id, cli_id) = identities();
+        let (host, client) = rosters(&host_id, &cli_id, (wire == Wire::V2).then_some(&secrets));
+        let caps = config.upgrade_caps.clone();
+        let state = V2ResponderState::with_config(config);
+        state.set_accept_streams(true);
+        let host = Self {
+            access: RosterAccess::memory(host),
+            state,
+            caps,
+            gate: None,
+        };
+        (host, RosterAccess::memory(client))
+    }
+
+    pub async fn accept(
+        &self,
+        wire: Wire,
+        stream: Box<dyn PathStream>,
+    ) -> Result<Driver, RuntimeError> {
+        let host_id = identities().0;
+        let limit = tendril_runtime::DEFAULT_PRE_AUTH_TIMEOUT;
+        let (roster, state) = (self.access.roster(), &self.state);
+        let stream = match &self.gate {
+            Some(gate) => Box::new(GatedStream {
+                inner: stream,
+                gate: gate.clone(),
+            }),
+            None => stream,
+        };
+        match wire {
+            Wire::V1 => SessionDriver::accept_locked_with_state(
+                stream,
+                &host_id,
+                roster,
+                now(),
+                state,
+                None,
+                None,
+                limit,
+                self.caps.clone(),
+                Some(state.refusal_state()),
+            )
+            .await
+            .map(|d| Driver::V1(Box::new(d))),
+            Wire::V2 => V2SessionDriver::accept_locked(
+                stream,
+                &host_id,
+                roster,
+                now(),
+                state,
+                None,
+                None,
+                limit,
+            )
+            .await
+            .map(|d| Driver::V2(Box::new(d))),
+        }
+    }
+
+    /// Both ends of one connection whose client asks for `ask`.
+    pub async fn meet(
+        &self,
+        wire: Wire,
+        client: &RosterAccess,
+        ask: &[&str],
+    ) -> (Result<Driver, RuntimeError>, Result<Driver, RuntimeError>) {
+        let (mut listener, stream) = direct_pair().await;
+        let accept = async { self.accept(wire, accept_tendril(&mut listener).await).await };
+        tokio::join!(accept, dial_asking(wire, stream, client, ask))
+    }
+}
+
+/// The next connection that speaks Tendril. A local daemon may probe a new loopback port.
+pub async fn accept_tendril(listener: &mut impl PathListener) -> Box<dyn PathStream> {
+    loop {
+        let mut stream = listener.accept().await.unwrap();
+        let peeked = timeout(Duration::from_secs(2), peek_exact(stream.as_mut(), 3)).await;
+        if let Ok(Ok(prefix)) = peeked
+            && prefix.starts_with(b"TND")
+        {
+            return Box::new(PrefixedPathStream::new(stream, prefix));
+        }
+    }
+}
+
+/// Dials the host of [`identities`] and asks for the upgrades `ask`.
+pub async fn dial_asking(
+    wire: Wire,
+    stream: Box<dyn PathStream>,
+    client: &RosterAccess,
+    ask: &[&str],
+) -> Result<Driver, RuntimeError> {
+    let (host_id, cli_id) = identities();
+    let (host_id, roster) = (host_id.host_id(), client.roster());
+    let caps = ask.iter().map(|cap| (*cap).to_owned()).collect();
+    match wire {
+        Wire::V1 => SessionDriver::connect_locked_with_upgrade_caps(
+            stream,
+            &cli_id,
+            host_id,
+            None,
+            roster,
+            now(),
+            caps,
+        )
+        .await
+        .map(|d| Driver::V1(Box::new(d))),
+        Wire::V2 => V2SessionDriver::connect_locked_with_upgrade_caps(
+            stream,
+            &cli_id,
+            host_id,
+            None,
+            roster,
+            now(),
+            caps,
+        )
+        .await
+        .map(|d| Driver::V2(Box::new(d))),
     }
 }

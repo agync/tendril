@@ -877,3 +877,5 @@ async fn a_host_that_shares_a_revoked_signing_identity_is_cut_off() {
         assert_eq!(err.unwrap_err().code(), "peer_revoked", "{wire:?}");
     }
 }
+
+mod streams;

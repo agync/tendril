@@ -31,8 +31,9 @@ use tendril_core::roster::{PeerState, Roster, RosterEntry, V2PeerSecrets};
 use tendril_core::routes::RouteSet;
 use tendril_core::session::{
     MAX_QUEUED_ROUTE_SETS, PongQueue, RekeyDirection, RouteExpectation, SessionCloseCode,
-    SessionPeer,
+    SessionPeer, SessionRole as CoreRole, StreamClose,
 };
+use tendril_core::stream::{ByteStream, StreamError, StreamIntake};
 use tendril_core::v2::{
     MeetingPairAction, MeetingPairOutcome, PaddingPolicy, PakeArgon2Params, RekeyStatus,
     RekeyThresholds, RendezvousReplayCache, ScheduleJitterPolicy, SealedSession,
@@ -74,9 +75,10 @@ use crate::providers::webrtc::WebRtcUpgradeHandle;
 use crate::rate_limit::{HalfOpenGuard, PreAuthRateLimiter, RefusalState};
 use crate::session_jobs::{
     Batch, Fed, IngestedCrl, PollContext, ReadHalf, RosterView, SessionCore, Shared, SplitFrom,
-    Stop, persist_ingested_crl,
+    Stop, persist_ingested_crl, seal_stream_refusal,
 };
 use crate::store::StateStore;
+use crate::stream_slots::{StreamPermit, StreamSlots, asks_for_stream, offered_caps, path_caps};
 use crate::wake::{DEFAULT_WAKE_TIMEOUT, WakeOutcome, WakeProvider, WakeSecret, WakeTarget};
 
 /// Default maximum concurrent 19 MiB Argon2id derivations on a v2 PAKE responder (`4`).
@@ -93,6 +95,7 @@ pub struct V2ResponderConfig {
     pub pre_auth_timeout: Duration,
     pub padding: PaddingPolicy,
     pub jitter: ScheduleJitterPolicy,
+    /// `stream/v1` is ignored here; see [`V2ResponderState::set_accept_streams`].
     pub upgrade_caps: Vec<String>,
     #[cfg(feature = "webrtc")]
     pub webrtc_upgrade_handle: Option<WebRtcUpgradeHandle>,
@@ -127,6 +130,7 @@ pub struct V2ResponderState {
     /// accept's rate limiter wins, so one endpoint keeps one refusal limiter.
     refusal_explicit: bool,
     jitter: Arc<Mutex<ScheduleJitterPolicy>>,
+    streams: StreamSlots,
     config: V2ResponderConfig,
 }
 
@@ -154,8 +158,29 @@ impl V2ResponderState {
             refusal: RefusalState::new(),
             refusal_explicit: false,
             jitter,
+            streams: StreamSlots::default(),
             config,
         }
+    }
+
+    /// Lets the listeners of this endpoint accept byte streams (`stream/v1`) from now on, on both
+    /// wires. Off by default. A group pool, a group listener and a group mailbox never do. An
+    /// accepted session that is not split does not notice a revoke while it is idle
+    /// ([`V2SessionDriver::into_concurrent`] does).
+    pub fn set_accept_streams(&self, on: bool) {
+        self.streams.set_accept(on);
+    }
+
+    /// Sets how many accepted stream sessions this endpoint holds at once: `total` (default 64,
+    /// 1 to 4096), and `per_peer` of one peer (default 8, 1 to `total`). One over a limit is
+    /// ended with `busy` and its accept fails with [`RuntimeError::CapacityExceeded`]. Sessions
+    /// that are open already stay open, and the streams this side opens do not count.
+    pub fn set_stream_limits(&self, total: usize, per_peer: usize) {
+        self.streams.set_limits(total, per_peer);
+    }
+
+    pub(crate) const fn stream_slots(&self) -> &StreamSlots {
+        &self.streams
     }
 
     /// Updates the keepalive jitter policy applied to newly accepted sessions.
@@ -239,6 +264,7 @@ impl V2ResponderState {
             refusal: self.refusal.clone(),
             refusal_explicit: self.refusal_explicit,
             jitter: Arc::clone(&self.jitter),
+            streams: self.streams.clone(),
             config,
         }
     }
@@ -1248,10 +1274,22 @@ impl SessionRole {
             } => SessionPeer::Device(peer_static_pub),
         }
     }
+
+    const fn core(&self) -> CoreRole {
+        match self {
+            Self::Initiator { .. } => CoreRole::Initiator,
+            Self::Responder { .. } => CoreRole::Responder,
+        }
+    }
 }
+
+/// Close text for a `0x0D` frame on a stream session.
+const STREAM_PATH_UPGRADE: &str = "path upgrade on a stream session";
 
 pub(crate) struct V2TransportCore {
     sealed: SealedSession,
+    /// The receive side of a stream session; on a message session it does nothing.
+    intake: StreamIntake,
     role: SessionRole,
     active_grant: Option<Grant>,
     /// Counts the grants installed by a delivery or a received frame.
@@ -1329,6 +1367,7 @@ impl V2TransportCore {
     /// had sent: queues the `write failed` close unless the peer's own CLOSE already closed it.
     fn finish_lost_write(&mut self, events: &mut VecDeque<SessionEvent>) {
         if !self.closed {
+            self.intake.disconnect(StreamError::Reset);
             self.closed = true;
             events.push_back(write_failed_event());
         }
@@ -1676,13 +1715,25 @@ impl V2TransportCore {
         payload.extend_from_slice(&code.to_be_bytes());
         payload.extend_from_slice(reason.as_bytes());
         let outcome = self.sealed.seal(InnerFrameType::Close, &payload, now_ms)?;
-        self.closed = true;
+        self.end();
         encode_frame(&outcome.ciphertext)
     }
 
+    /// Seals a frame this side would refuse to send.
     #[cfg(test)]
-    pub(crate) fn request_close(&mut self, close: tendril_core::session::StreamClose) {
-        self.sealed.request_close(close);
+    pub(crate) fn seal_any_for_test(
+        &mut self,
+        kind: InnerFrameType,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> Result<Batch, CoreError> {
+        self.seal_frame(kind, payload, now_ms).map(into_batch)
+    }
+
+    /// Closes the core at a local decision; a stream without an earlier cause ends as closed.
+    fn end(&mut self) {
+        self.intake.fail(StreamError::Closed);
+        self.closed = true;
     }
 
     /// Closes the core when the peer or the grant no longer passes. Seals nothing, so it needs
@@ -1692,7 +1743,10 @@ impl V2TransportCore {
             return Ok(());
         }
         self.verify_peer_and_active_grant(now_unix, roster)
-            .inspect_err(|_| self.closed = true)
+            .inspect_err(|err| {
+                self.intake.session_failed(err);
+                self.closed = true;
+            })
     }
 
     fn tick(
@@ -1721,17 +1775,43 @@ impl V2TransportCore {
     ) -> Result<WireHandleOutcome, CoreError> {
         if self.closed {
             return Ok(WireHandleOutcome {
-                events: Vec::new(),
                 should_close: true,
-                ingested_crl: None,
-                post_verify_err: None,
+                ..WireHandleOutcome::default()
             });
         }
-        let decoded = self.sealed.unseal(body)?;
+        if self.sealed.pending_close().is_some() {
+            return Ok(WireHandleOutcome::default());
+        }
+        let decoded = self
+            .sealed
+            .unseal(body)
+            .inspect_err(|err| self.intake.session_failed(err))?;
         self.handle_decoded(decoded, now_unix, now_ms, roster)
     }
 
     fn handle_decoded(
+        &mut self,
+        decoded: V2InnerFrame,
+        now_unix: u64,
+        now_ms: u64,
+        roster: &mut Roster,
+    ) -> Result<WireHandleOutcome, CoreError> {
+        if self.sealed.pending_close().is_some() {
+            return Ok(WireHandleOutcome::default());
+        }
+        let res = self.handle_frame(decoded, now_unix, now_ms, roster);
+        if let Err(err)
+        | Ok(WireHandleOutcome {
+            post_verify_err: Some(err),
+            ..
+        }) = &res
+        {
+            self.intake.session_failed(err);
+        }
+        res
+    }
+
+    fn handle_frame(
         &mut self,
         decoded: V2InnerFrame,
         now_unix: u64,
@@ -1743,6 +1823,15 @@ impl V2TransportCore {
         match decoded {
             V2InnerFrame::DummyCover { .. } => {}
             V2InnerFrame::Frame { kind, mut payload } => match kind {
+                InnerFrameType::Data if self.intake.is_stream() => {
+                    self.sealed.receive_stream_data(
+                        &mut self.intake,
+                        std::mem::take(&mut *payload),
+                        self.role.peer(),
+                        roster,
+                        now_unix,
+                    );
+                }
                 InnerFrameType::Data => {
                     events.push(SessionEvent::AppData(std::mem::take(&mut *payload)));
                 }
@@ -1845,6 +1934,8 @@ impl V2TransportCore {
                     {
                         self.remote_refusal = Some(code);
                     }
+                    self.intake
+                        .disconnect(StreamError::from_close(code, self.role.core()));
                     events.push(SessionEvent::Closed { code, reason });
                 }
                 InnerFrameType::GroupManifest => {
@@ -1873,6 +1964,13 @@ impl V2TransportCore {
                         }
                     }
                 },
+                InnerFrameType::PathUpgrade if self.intake.is_stream() => {
+                    self.intake.fail(StreamError::Protocol(STREAM_PATH_UPGRADE));
+                    self.sealed.request_close(StreamClose {
+                        code: SessionCloseCode::PROTOCOL_ERROR,
+                        reason: STREAM_PATH_UPGRADE,
+                    });
+                }
                 InnerFrameType::PathUpgrade => {
                     let msg = self.upgrade_state.receive(&payload)?;
                     events.push(SessionEvent::PathUpgrade(msg));
@@ -1901,6 +1999,7 @@ impl V2TransportCore {
     }
 }
 
+#[derive(Default)]
 struct WireHandleOutcome {
     events: Vec<SessionEvent>,
     should_close: bool,
@@ -1997,7 +2096,7 @@ impl SessionCore for V2TransportCore {
     }
 
     fn mark_closed(&mut self) {
-        self.closed = true;
+        self.end();
     }
 
     fn owes_pong(&self) -> bool {
@@ -2019,7 +2118,7 @@ impl SessionCore for V2TransportCore {
 
     fn seal_pending_close(&mut self) -> Result<Batch, CoreError> {
         let sealed = self.sealed.seal_pending_close()?;
-        self.closed = true;
+        self.end();
         Ok(into_batch((vec![encode_frame(&sealed)?], false)))
     }
 
@@ -2106,6 +2205,62 @@ impl SessionCore for V2TransportCore {
     fn runtime_error(&self, err: CoreError) -> RuntimeError {
         self.rt_err(err)
     }
+
+    fn is_stream(&self) -> bool {
+        self.intake.is_stream()
+    }
+
+    fn peer(&self) -> Result<SessionPeer<'_>, CoreError> {
+        Ok(self.role.peer())
+    }
+
+    fn refusal_mode(&self) -> RefusalMode {
+        self.sealed.refusal_mode()
+    }
+
+    fn attach_stream(&mut self, stream: &mut ByteStream) -> Result<(), StreamError> {
+        self.sealed.attach_stream(&mut self.intake, stream)
+    }
+
+    fn fail_stream(&mut self, err: StreamError) {
+        self.intake.fail(err);
+    }
+
+    fn disconnect_stream(&mut self) {
+        self.intake.disconnect(StreamError::Reset);
+    }
+
+    fn request_close(&mut self, close: StreamClose) {
+        self.sealed.request_close(close);
+    }
+
+    fn seal_stream_frame(
+        &mut self,
+        frame: &[u8],
+        now_unix: u64,
+        now_ms: u64,
+        roster: &Roster,
+    ) -> Result<Batch, CoreError> {
+        if self.closed {
+            return Err(self.closed_error());
+        }
+        let closing = self.close_is_pending();
+        let peer = self.role.peer();
+        let sealed = self
+            .sealed
+            .seal_stream_frame(frame, peer, roster, now_unix, now_ms);
+        if !closing && self.close_is_pending() {
+            self.intake.fail(StreamError::PeerRevoked);
+        }
+        let (rekey, outcome) = sealed?;
+        let rekeyed = rekey.is_some();
+        let records = rekey
+            .iter()
+            .chain([&outcome.ciphertext])
+            .map(|record| encode_frame(record))
+            .collect::<Result<_, _>>()?;
+        Ok(into_batch((records, rekeyed)))
+    }
 }
 
 /// Feeds `wire` to a responder with the endpoint's refusal caches when its listener may refuse
@@ -2142,6 +2297,8 @@ fn feed_responder(
 struct LostWrite<'a> {
     failed: &'a mut bool,
     drain_until: &'a mut Option<TokioInstant>,
+    /// Freed at once, as the application may never use this driver again.
+    stream_permit: &'a mut Option<StreamPermit>,
     armed: bool,
 }
 
@@ -2150,6 +2307,7 @@ impl Drop for LostWrite<'_> {
         if self.armed {
             *self.failed = true;
             *self.drain_until = Some(TokioInstant::now() + DEFAULT_WRITE_TIMEOUT);
+            *self.stream_permit = None;
         }
     }
 }
@@ -2332,6 +2490,7 @@ pub struct V2SessionDriver {
     write_timeout: Option<Duration>,
     /// Until when a poll still reads after a lost write.
     drain_until: Option<TokioInstant>,
+    stream_permit: Option<StreamPermit>,
     #[cfg(feature = "webrtc")]
     webrtc_upgrade_handle: Option<WebRtcUpgradeHandle>,
 }
@@ -2800,14 +2959,10 @@ impl V2SessionDriver {
         if let Some(expectation) = route.expectation {
             machine = machine.with_route_expectation(expectation)?;
         }
-        let upgrade_caps = if source.provider_id() == ProviderId::P2p {
-            Vec::new()
-        } else {
-            upgrade_caps
-        };
+        let wants_stream = asks_for_stream(&upgrade_caps);
         let mut machine = machine
             .with_route_seq(route.route_seq)?
-            .with_upgrade_caps(upgrade_caps)?;
+            .with_upgrade_caps(path_caps(upgrade_caps, source.provider_id()))?;
         if let Some(init) = group_v2 {
             if let Some(seq) = init.group_seq {
                 machine = machine.with_groups_v2(seq, init.quorum_grant)?;
@@ -2925,15 +3080,16 @@ impl V2SessionDriver {
         let peer_group_v2 = machine.peer_group_v2();
         let peer_groups_v2 = machine.peer_groups_v2().map(<[GroupSeqV2]>::to_vec);
         let peer_quorum_grant = machine.peer_quorum_grant().cloned();
-        let sealed = machine.into_sealed_session()?;
+        let (sealed, intake) = machine.into_sealed_parts()?;
         let peer_static = peer_static_pub.ok_or(RuntimeError::Protocol(
             "missing peer static key after v2 establish".to_owned(),
         ))?;
 
-        Ok(Self {
+        let mut driver = Self {
             stream,
             core: V2TransportCore {
                 sealed,
+                intake,
                 role: SessionRole::Initiator {
                     local_device_id: local_identity.device_id(),
                     target_host_id: target_host_id.to_owned(),
@@ -2977,9 +3133,21 @@ impl V2SessionDriver {
             activity: IdleActivity::default(),
             write_timeout: None,
             drain_until: None,
+            stream_permit: None,
             #[cfg(feature = "webrtc")]
             webrtc_upgrade_handle: None,
-        })
+        };
+        driver.check_stream_offered(wants_stream).await?;
+        Ok(driver)
+    }
+
+    /// Ends a session that should carry a stream when the host did not agree to one.
+    async fn check_stream_offered(&mut self, wants_stream: bool) -> Result<(), RuntimeError> {
+        if !wants_stream || self.is_stream() {
+            return Ok(());
+        }
+        let _ = self.send_close(SessionCloseCode::NORMAL, "").await;
+        Err(StreamError::Unsupported.into())
     }
 
     /// Accepts and authenticates an inbound Wire v2 (`0x02`) session handshake over `stream`,
@@ -3187,12 +3355,13 @@ impl V2SessionDriver {
         };
 
         let started_at = Instant::now();
+        let slots = refusal.as_ref().map(|_| state.stream_slots());
         #[allow(unused_mut)]
-        let mut upgrade_caps = if stream.provider_id() == ProviderId::P2p {
-            Vec::new()
-        } else {
-            state.config.upgrade_caps.clone()
-        };
+        let mut upgrade_caps = offered_caps(
+            state.config.upgrade_caps.clone(),
+            stream.provider_id(),
+            slots,
+        );
         #[cfg(feature = "webrtc")]
         let webrtc_upgrade_handle = if stream.provider_id() == ProviderId::P2p {
             None
@@ -3505,12 +3674,13 @@ impl V2SessionDriver {
         let peer_group_v2 = machine.peer_group_v2();
         let peer_groups_v2 = machine.peer_groups_v2().map(<[GroupSeqV2]>::to_vec);
         let peer_quorum_grant = machine.peer_quorum_grant().cloned();
-        let sealed = machine.into_sealed_session()?;
+        let (sealed, intake) = machine.into_sealed_parts()?;
 
-        Ok(Self {
+        let mut driver = Self {
             stream,
             core: V2TransportCore {
                 sealed,
+                intake,
                 role: SessionRole::Responder {
                     local_host_id: local_identity.host_id().to_owned(),
                     local_signing_pub: local_identity.signing_key().public_key().clone(),
@@ -3556,9 +3726,99 @@ impl V2SessionDriver {
             activity: IdleActivity::default(),
             write_timeout: None,
             drain_until: None,
+            stream_permit: None,
             #[cfg(feature = "webrtc")]
             webrtc_upgrade_handle,
-        })
+        };
+        if driver.take_stream_slot(slots) {
+            return Ok(driver);
+        }
+        Err(driver.refuse_stream(now_unix, backend, refusal).await)
+    }
+
+    /// Takes the slot of an accepted stream session; `false` when it is over a limit.
+    fn take_stream_slot(&mut self, slots: Option<&StreamSlots>) -> bool {
+        if !self.is_stream() {
+            return true;
+        }
+        self.stream_permit =
+            slots.and_then(|slots| slots.take(self.core.peer_device_id().to_owned()));
+        self.stream_permit.is_some()
+    }
+
+    /// Ends an accepted stream session that got no slot. The stream drains in the background, so
+    /// the peer reads the frames.
+    async fn refuse_stream(
+        mut self,
+        now_unix: u64,
+        backend: V2AcceptBackend<'_>,
+        refusal: Option<RefusalState>,
+    ) -> RuntimeError {
+        let now_ms = self.elapsed_ms();
+        let mut seal = |r: &Roster| seal_stream_refusal(&mut self.core, now_unix, now_ms, r);
+        let records = match backend {
+            V2AcceptBackend::InMemory(V2RosterRef::Direct(r)) => seal(r),
+            V2AcceptBackend::InMemory(V2RosterRef::Locked(m)) => {
+                seal(&m.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+            }
+            V2AcceptBackend::DiskStore { store, .. } => {
+                let store = store.clone();
+                match tokio::task::spawn_blocking(move || store.load_roster()).await {
+                    Ok(Ok(roster)) => seal(&roster),
+                    _ => Vec::new(),
+                }
+            }
+        };
+        if records.is_empty() {
+            // The peer has nothing to read.
+            let _ = timeout(DEFAULT_WRITE_TIMEOUT, self.stream.close()).await;
+        } else if self.write_wire_frames(&records).await.is_ok()
+            && let Some(refusal) = refusal
+        {
+            refusal.linger(self.stream);
+        }
+        RuntimeError::CapacityExceeded("stream session limit reached")
+    }
+
+    /// [`Self::refuse_stream`] with the roster that `store` holds.
+    #[cfg(test)]
+    pub(crate) async fn refuse_from_store_for_test(
+        self,
+        store: &StateStore,
+        refusal: RefusalState,
+    ) -> RuntimeError {
+        let store_lock = &AsyncMutex::new(());
+        let backend = V2AcceptBackend::DiskStore { store, store_lock };
+        self.refuse_stream(current_unix_secs(), backend, Some(refusal))
+            .await
+    }
+
+    /// The session is over, whatever the application does with this driver.
+    fn session_ended(&mut self) {
+        self.core.intake.disconnect(StreamError::Reset);
+        self.stream_permit = None;
+    }
+
+    /// Sends the CLOSE that the core recorded, if any.
+    async fn write_pending_close(&mut self) -> Result<(), RuntimeError> {
+        if self.core.write_failed || !self.core.close_is_pending() {
+            return Ok(());
+        }
+        let sealed = self.core.seal_pending_close();
+        self.session_ended();
+        let sent = match sealed {
+            Ok(batch) => self.write_wire_frames(&batch.records).await,
+            Err(err) => Err(self.core.rt_err(err)),
+        };
+        let _ = timeout(DEFAULT_WRITE_TIMEOUT, self.stream.close()).await;
+        sent
+    }
+
+    /// Whether every DATA payload of this session is a frame of a byte stream (`stream/v1`).
+    /// Application messages are then refused with [`StreamError::StreamSession`].
+    #[must_use]
+    pub const fn is_stream(&self) -> bool {
+        self.core.intake.is_stream()
     }
 
     /// Sets the limit of one write from now on, clamped to 1..=120 s, and carries it into
@@ -3594,6 +3854,7 @@ impl V2SessionDriver {
         let mut lost = LostWrite {
             failed: &mut self.core.write_failed,
             drain_until: &mut self.drain_until,
+            stream_permit: &mut self.stream_permit,
             armed: true,
         };
         let mut res = Ok(());
@@ -3615,6 +3876,9 @@ impl V2SessionDriver {
 
     /// Sends encrypted, bucket-padded `0x01 DATA` (`0x09 PADDED` when padding is enabled).
     pub async fn send_data(&mut self, payload: &[u8]) -> Result<(), RuntimeError> {
+        if self.is_stream() {
+            return Err(StreamError::StreamSession.into());
+        }
         self.check_write_side()?;
         let now_ms = self.elapsed_ms();
         let (writes, rekeyed) = self
@@ -3805,6 +4069,7 @@ impl V2SessionDriver {
             .core
             .seal_close(code, reason, now_ms)
             .map_err(|err| self.core.rt_err(err))?;
+        self.session_ended();
         if self.write_timeout.is_some() {
             self.stream.set_write_timeout(DEFAULT_WRITE_TIMEOUT);
         }
@@ -3818,6 +4083,10 @@ impl V2SessionDriver {
 
     /// Advances rekey/grant expiration checks against `roster`.
     pub async fn tick(&mut self, now_unix: u64, roster: &Roster) -> Result<(), RuntimeError> {
+        if let Err(err) = self.core.check_stream_peer(now_unix, roster) {
+            let _ = self.write_pending_close().await;
+            return Err(err.into());
+        }
         let now_ms = self.elapsed_ms();
         // After a lost write the tick only checks, and seals no rekey.
         let ticked = if self.core.write_failed {
@@ -3835,6 +4104,7 @@ impl V2SessionDriver {
             }
             Ok(None) => Ok(()),
             Err(err) => {
+                self.session_ended();
                 let _ = timeout(DEFAULT_WRITE_TIMEOUT, self.stream.close()).await;
                 Err(err.into())
             }
@@ -4237,6 +4507,10 @@ impl V2SessionDriver {
     ) -> Result<Option<SessionEvent>, RuntimeError> {
         let mut recv_buf = vec![0u8; MAX_OUTER_FRAME_LEN];
         loop {
+            self.write_pending_close().await?;
+            if self.core.closed {
+                self.session_ended();
+            }
             self.held.settle(self.core.closed).await;
             if let Some(ev) = self.pending_events.pop_front() {
                 if is_application_event(&ev) {
@@ -4260,7 +4534,11 @@ impl V2SessionDriver {
             let staged = self.core.staged.take();
             let body = if staged.is_some() {
                 Vec::new()
-            } else if let Some(b) = self.frame_reader.next_frame()? {
+            } else if let Some(b) = self
+                .frame_reader
+                .next_frame()
+                .inspect_err(|_| self.session_ended())?
+            {
                 b
             } else {
                 let drain = self.drain_until;
@@ -4289,25 +4567,34 @@ impl V2SessionDriver {
                             continue;
                         }
                         Ok(0) => {
+                            self.session_ended();
                             self.held.flush().await;
                             return Ok(None);
                         }
                         Err(err) => {
+                            self.session_ended();
                             self.held.flush().await;
                             return Err(err);
                         }
                         Ok(received) => received,
                     },
                 };
-                self.frame_reader.push(&recv_buf[..n])?;
+                self.frame_reader
+                    .push(&recv_buf[..n])
+                    .inspect_err(|_| self.session_ended())?;
                 continue;
             };
             let now_unix = now_fn();
             let now_ms = self.elapsed_ms();
             let core = &mut self.core;
-            let handle = |r: &mut Roster| match staged {
-                Some(frame) => core.handle_decoded(frame, now_unix, now_ms, r),
-                None => core.handle_wire_body(&body, now_unix, now_ms, r),
+            let handle = |r: &mut Roster| {
+                if core.check_stream_peer(now_unix, r).is_err() {
+                    return Ok(WireHandleOutcome::default());
+                }
+                match staged {
+                    Some(frame) => core.handle_decoded(frame, now_unix, now_ms, r),
+                    None => core.handle_wire_body(&body, now_unix, now_ms, r),
+                }
             };
             let res = match &mut roster {
                 V2RosterRef::Direct(r) => handle(r),
@@ -4335,6 +4622,7 @@ impl V2SessionDriver {
                         persist_ingested_crl_if_stored(self.store.as_ref(), ingested_crl).await
                     {
                         self.core.closed = true;
+                        self.session_ended();
                         let _ = timeout(DEFAULT_WRITE_TIMEOUT, self.stream.close()).await;
                         self.route_ingest.run(Vec::new()).await;
                         return Err(err);
@@ -4345,6 +4633,7 @@ impl V2SessionDriver {
                     }
                     if let Some(err) = post_verify_err {
                         self.core.closed = true;
+                        self.session_ended();
                         let _ = timeout(DEFAULT_WRITE_TIMEOUT, self.stream.close()).await;
                         // A CRL that revoked the peer or this device is persisted before the
                         // session ends.
@@ -4359,6 +4648,7 @@ impl V2SessionDriver {
                 }
                 Err(err) => {
                     self.core.closed = true;
+                    self.session_ended();
                     let _ = timeout(DEFAULT_WRITE_TIMEOUT, self.stream.close()).await;
                     self.route_ingest.run(Vec::new()).await;
                     return Err(err.into());
@@ -4385,6 +4675,7 @@ impl V2SessionDriver {
                 drain_until: self.drain_until,
                 started_at: self.started_at,
                 held: self.held,
+                stream_permit: self.stream_permit,
             })),
             reader: Arc::new(AsyncMutex::new(ReadHalf::new(
                 reader,
@@ -4492,6 +4783,13 @@ pub struct ConcurrentV2Session {
 }
 
 impl ConcurrentV2Session {
+    /// Whether every DATA payload of this session is a frame of a byte stream (`stream/v1`).
+    /// Application messages are then refused with [`StreamError::StreamSession`].
+    #[must_use]
+    pub fn is_stream(&self) -> bool {
+        self.shared.is_stream()
+    }
+
     /// Sets the limit of one write from now on, clamped to 1..=120 s (default 30 s).
     pub fn set_write_timeout(&self, limit: Duration) {
         self.set_write_timeout_exact(clamp_session_write_timeout(limit));
@@ -4785,6 +5083,7 @@ impl ConcurrentV2Session {
 
     /// Sends encrypted, bucket-padded `0x01 DATA` concurrently with inbound polling.
     pub async fn send_data(&self, payload: &[u8]) -> Result<(), RuntimeError> {
+        self.shared.check_messages()?;
         self.run_write_op(|core, now_ms| core.seal_frame(InnerFrameType::Data, payload, now_ms))
             .await?;
         self.activity.touch();
@@ -4798,6 +5097,7 @@ impl ConcurrentV2Session {
         payload: &[u8],
         authority: impl FnOnce() -> Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
+        self.shared.check_messages()?;
         self.run_authorized_write_op(authority, |core, now_ms| {
             core.seal_frame(InnerFrameType::Data, payload, now_ms)
         })

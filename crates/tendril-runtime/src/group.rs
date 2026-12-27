@@ -2496,11 +2496,12 @@ async fn accept_handshake_with_group_v2(
         };
         #[cfg(not(feature = "webrtc"))]
         let upgrade_caps = Vec::new();
-        let driver = SessionDriver::accept_locked_with_refusal(
+        let driver = SessionDriver::accept_locked_with_state(
             stream,
             identity,
             &roster,
             now,
+            v2_state,
             rate_limiter,
             guard,
             DEFAULT_PRE_AUTH_TIMEOUT,
