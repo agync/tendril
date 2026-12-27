@@ -747,3 +747,48 @@ async fn a_farewell_fails_beside_another_close() {
         );
     }
 }
+
+/// A close is recorded while a grant waits for the writer.
+#[tokio::test]
+async fn a_grant_beside_a_pending_close_reports_a_closed_session() {
+    for wire in WIRES {
+        let gate = Gate::default();
+        let (host, _client) = connect_gated_host(wire, &gate, None).await;
+        gate.set(Writes::Hold);
+        let held = send(&host, b"held");
+        gate.held().await;
+        let access = RosterAccess::memory(lock(&host.roster).clone());
+        let granted = tokio::spawn({
+            let (session, access) = (Arc::clone(&host.session), access.clone());
+            let identity = identities().0;
+            async move { session.grant(&access, &identity, &["late.cap"], 3600).await }
+        });
+        let client = identities().1.device_id();
+        timeout(WAIT, async {
+            while lock(access.roster())
+                .get(&client)
+                .is_none_or(|entry| entry.grants.is_empty())
+            {
+                sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the grant is minted");
+        let_tasks_run().await;
+        let recorded = StreamClose {
+            code: 1002,
+            reason: "bad frame",
+        };
+        match &*host.session {
+            Session::V1(session) => lock(&session.shared.core).request_close(recorded),
+            Session::V2(session) => lock(&session.shared.core).request_close(recorded),
+        }
+        gate.set(Writes::Pass);
+        held.await.unwrap().unwrap();
+        let granted = granted.await.unwrap();
+        assert!(
+            matches!(granted, Err(RuntimeError::Closed)),
+            "{wire:?}: {granted:?}"
+        );
+    }
+}

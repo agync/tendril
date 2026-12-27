@@ -31,6 +31,7 @@ use tendril_core::roster::{PeerState, Roster, RosterEntry, V2PeerSecrets};
 use tendril_core::routes::RouteSet;
 use tendril_core::session::{
     MAX_QUEUED_ROUTE_SETS, PongQueue, RekeyDirection, RouteExpectation, SessionCloseCode,
+    SessionPeer,
 };
 use tendril_core::v2::{
     MeetingPairAction, MeetingPairOutcome, PaddingPolicy, PakeArgon2Params, RekeyStatus,
@@ -1241,6 +1242,8 @@ pub(crate) struct V2TransportCore {
     sealed: SealedSession,
     role: SessionRole,
     active_grant: Option<Grant>,
+    /// Counts the grants installed by a delivery or a received frame.
+    grants_installed: u64,
     closed: bool,
     /// A sealed record was not fully written; operations then fail with
     /// [`RuntimeError::Closed`].
@@ -1265,6 +1268,12 @@ pub(crate) struct V2TransportCore {
     peer_group_v2: Option<bool>,
     peer_groups_v2: Option<Vec<GroupSeqV2>>,
     peer_quorum_grant: Option<Box<QuorumGrant>>,
+}
+
+/// Undoes one grant delivery while it is still the last grant installed.
+pub(crate) struct UndoDelivery {
+    installed: u64,
+    previous: Option<Grant>,
 }
 
 /// Outcome of [`V2SessionDriver::stage_commit_frame`].
@@ -1474,6 +1483,14 @@ impl V2TransportCore {
                 crl,
                 |issuer| self.lookup_issuer_key(roster, issuer),
             ),
+        }
+    }
+
+    fn install_grant(&mut self, grant: Grant) -> UndoDelivery {
+        self.grants_installed += 1;
+        UndoDelivery {
+            installed: self.grants_installed,
+            previous: self.active_grant.replace(grant),
         }
     }
 
@@ -1751,7 +1768,7 @@ impl V2TransportCore {
                         roster.crl(root_id),
                         |issuer| self.lookup_issuer_key(roster, issuer),
                     )?;
-                    self.active_grant = Some(grant.clone());
+                    self.install_grant(grant.clone());
                     events.push(SessionEvent::GrantUpdated(grant));
                 }
                 InnerFrameType::Revocation => {
@@ -1902,6 +1919,7 @@ pub(crate) enum V2Input {
 impl SessionCore for V2TransportCore {
     type Framing = ResumableFrameReader;
     type Input = V2Input;
+    type Undo = UndoDelivery;
 
     fn next_input(
         &mut self,
@@ -2002,6 +2020,56 @@ impl SessionCore for V2TransportCore {
     fn seal_close(&mut self, code: u16, reason: &str, now_ms: u64) -> Result<Batch, CoreError> {
         let record = Self::seal_close(self, code, reason, now_ms)?;
         Ok(into_batch((vec![record], false)))
+    }
+
+    fn grant_subject(&self) -> Result<&str, CoreError> {
+        match &self.role {
+            SessionRole::Initiator { .. } => {
+                Err(CoreError::NotReady("only a host delivers a grant"))
+            }
+            SessionRole::Responder {
+                peer_device_id,
+                peer_static_pub,
+                ..
+            } => SessionPeer::Device(peer_static_pub).grant_subject(peer_device_id),
+        }
+    }
+
+    fn seal_delivery(
+        &mut self,
+        grant: &Grant,
+        now_unix: u64,
+        now_ms: u64,
+        roster: &Roster,
+    ) -> Result<(Batch, UndoDelivery), CoreError> {
+        let SessionRole::Responder {
+            local_host_id,
+            local_signing_pub,
+            peer_device_id,
+            peer_static_pub,
+        } = &self.role
+        else {
+            return Err(CoreError::NotReady("only a host delivers a grant"));
+        };
+        SessionPeer::Device(peer_static_pub).check_delivery(
+            grant,
+            peer_device_id,
+            local_host_id,
+            local_signing_pub,
+            now_unix,
+            roster,
+        )?;
+        let json = Zeroizing::new(
+            serde_json::to_vec(grant).map_err(|err| CoreError::Json(err.to_string()))?,
+        );
+        let sealed = self.seal_frame(InnerFrameType::Grant, &json, now_ms)?;
+        Ok((into_batch(sealed), self.install_grant(grant.clone())))
+    }
+
+    fn undo_delivery(&mut self, undo: UndoDelivery) {
+        if undo.installed == self.grants_installed {
+            self.active_grant = undo.previous;
+        }
     }
 
     fn check_authority(
@@ -2858,6 +2926,7 @@ impl V2SessionDriver {
                     target_host_id: target_host_id.to_owned(),
                 },
                 active_grant,
+                grants_installed: 0,
                 closed: false,
                 write_failed: false,
                 staged: None,
@@ -3434,6 +3503,7 @@ impl V2SessionDriver {
                     peer_static_pub: peer_static,
                 },
                 active_grant,
+                grants_installed: 0,
                 closed: false,
                 write_failed: false,
                 staged: None,
@@ -4739,7 +4809,49 @@ impl ConcurrentV2Session {
         Ok(())
     }
 
-    /// Sends encrypted, bucket-padded `0x02 GRANT`.
+    /// Mints a grant of `caps` for `ttl_secs` seconds for the peer of this accepted session and
+    /// delivers it: [`Self::authorize`] allows it when this returns, and the client gets
+    /// [`SessionEvent::GrantUpdated`] and may present it on later connects. The peer must be
+    /// admitted by the latest stored roster of `access`, and again when the grant is installed.
+    ///
+    /// The new grant replaces the session's grant as a whole. **Replacing is not revoking:** a
+    /// client can present the earlier one again until it expires or its nonce is revoked.
+    ///
+    /// It can wait for the write limit of the session (30 s by default). On an error after the
+    /// mint, and when this future is dropped, the grant may be minted and saved without being
+    /// delivered. A write that has started then ends the session. Until it has ended the session
+    /// has the grant it had before; then it allows nothing.
+    ///
+    /// Fails before anything is minted with [`CoreError::NotReady`] on a dialed session, with
+    /// [`RuntimeError::Closed`] on a closed one, with [`CoreError::PeerNotFound`] for a peer that
+    /// is known only as a host under a custom host id, and with [`CoreError::FrameTooLarge`] for
+    /// a grant past [`tendril_core::grants::MAX_DELIVERED_GRANT_LEN`].
+    pub async fn grant(
+        &self,
+        access: &RosterAccess,
+        identity: &EndpointIdentity,
+        caps: Vec<String>,
+        ttl_secs: u64,
+    ) -> Result<Grant, RuntimeError> {
+        let grant = self.shared.grant(access, identity, caps, ttl_secs).await?;
+        self.activity.touch();
+        Ok(grant)
+    }
+
+    /// Delivers a grant that is already minted, with the limits of [`Self::grant`]. It must verify
+    /// for this peer now, and `roster` must admit the peer.
+    pub async fn deliver_grant(
+        &self,
+        grant: &Grant,
+        roster: &Mutex<Roster>,
+    ) -> Result<(), RuntimeError> {
+        self.shared.deliver_grant(grant, roster).await?;
+        self.activity.touch();
+        Ok(())
+    }
+
+    /// Sends encrypted, bucket-padded `0x02 GRANT`. It does not become this session's own grant:
+    /// a host uses [`Self::grant`] or [`Self::deliver_grant`].
     pub async fn send_grant(&self, grant: &Grant) -> Result<(), RuntimeError> {
         let json = Zeroizing::new(
             serde_json::to_vec(grant).map_err(|err| CoreError::Json(err.to_string()))?,

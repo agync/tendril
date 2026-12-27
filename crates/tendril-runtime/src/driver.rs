@@ -34,8 +34,8 @@ use tendril_core::roster::{
 };
 use tendril_core::routes::RouteSet;
 use tendril_core::session::{
-    RekeyDirection, RouteExpectation, SessionAction, SessionCloseCode, SessionMachine, SessionPeer,
-    check_peer_allows_wire_v1,
+    GrantRestore, RekeyDirection, RouteExpectation, SessionAction, SessionCloseCode,
+    SessionMachine, SessionPeer, check_peer_allows_wire_v1,
 };
 use tendril_core::wire::{Intent, PathUpgradeMsg, Preamble};
 use tendril_core::{MAX_FRAME_LEN, PREAMBLE_LEN};
@@ -153,6 +153,7 @@ impl SessionCore for SessionMachine {
     type Framing = ();
     /// How many bytes were received.
     type Input = usize;
+    type Undo = GrantRestore;
 
     fn next_input(
         &mut self,
@@ -222,6 +223,28 @@ impl SessionCore for SessionMachine {
     #[cfg(feature = "webrtc")]
     fn seal_path_upgrade(&mut self, msg: &PathUpgradeMsg, now_ms: u64) -> Result<Batch, CoreError> {
         self.send_path_upgrade(msg, now_ms).map(into_batch)
+    }
+
+    fn grant_subject(&self) -> Result<&str, CoreError> {
+        let peer_id = self
+            .peer_device_id()
+            .ok_or(CoreError::NotReady("session not established"))?;
+        self.session_peer()?.grant_subject(peer_id)
+    }
+
+    fn seal_delivery(
+        &mut self,
+        grant: &Grant,
+        now_unix: u64,
+        now_ms: u64,
+        roster: &Roster,
+    ) -> Result<(Batch, GrantRestore), CoreError> {
+        self.deliver_grant(grant, now_unix, now_ms, roster)
+            .map(|(actions, undo)| (into_batch(actions), undo))
+    }
+
+    fn undo_delivery(&mut self, undo: GrantRestore) {
+        self.restore_grant(undo);
     }
 
     /// At time 0 no rekey is due, as the machine keeps the rekey age above zero.
@@ -3088,7 +3111,49 @@ impl ConcurrentSession {
         Ok(())
     }
 
-    /// Sends encrypted `0x02 GRANT` concurrently with inbound polling.
+    /// Mints a grant of `caps` for `ttl_secs` seconds for the peer of this accepted session and
+    /// delivers it: [`Self::authorize`] allows it when this returns, and the client gets
+    /// [`SessionEvent::GrantUpdated`] and may present it on later connects. The peer must be
+    /// admitted by the latest stored roster of `access`, and again when the grant is installed.
+    ///
+    /// The new grant replaces the session's grant as a whole. **Replacing is not revoking:** a
+    /// client can present the earlier one again until it expires or its nonce is revoked.
+    ///
+    /// It can wait for the write limit of the session (30 s by default). On an error after the
+    /// mint, and when this future is dropped, the grant may be minted and saved without being
+    /// delivered. A write that has started then ends the session. Until it has ended the session
+    /// has the grant it had before; then it allows nothing.
+    ///
+    /// Fails before anything is minted with [`CoreError::NotReady`] on a dialed session, with
+    /// [`RuntimeError::Closed`] on a closed one, with [`CoreError::PeerNotFound`] for a peer that
+    /// is known only as a host under a custom host id, and with [`CoreError::FrameTooLarge`] for
+    /// a grant past [`tendril_core::grants::MAX_DELIVERED_GRANT_LEN`].
+    pub async fn grant(
+        &self,
+        access: &RosterAccess,
+        identity: &EndpointIdentity,
+        caps: Vec<String>,
+        ttl_secs: u64,
+    ) -> Result<Grant, RuntimeError> {
+        let grant = self.shared.grant(access, identity, caps, ttl_secs).await?;
+        self.activity.touch();
+        Ok(grant)
+    }
+
+    /// Delivers a grant that is already minted, with the limits of [`Self::grant`]. It must verify
+    /// for this peer now, and `roster` must admit the peer.
+    pub async fn deliver_grant(
+        &self,
+        grant: &Grant,
+        roster: &Mutex<Roster>,
+    ) -> Result<(), RuntimeError> {
+        self.shared.deliver_grant(grant, roster).await?;
+        self.activity.touch();
+        Ok(())
+    }
+
+    /// Sends encrypted `0x02 GRANT` concurrently with inbound polling. It does not become this
+    /// session's own grant: a host uses [`Self::grant`] or [`Self::deliver_grant`].
     pub async fn send_grant(&self, grant: &Grant) -> Result<(), RuntimeError> {
         self.run_write_op(|machine, now_ms| machine.send_grant(grant, now_ms))
             .await?;

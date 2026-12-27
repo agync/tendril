@@ -15,9 +15,10 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
-use tendril_core::crypto::HybridSigningPublicKey;
+use tendril_core::crypto::{HybridSigningPublicKey, random_bytes};
 use tendril_core::error::CoreError;
-use tendril_core::grants::RevocationList;
+use tendril_core::grants::{Grant, RevocationList, check_delivered_size};
+use tendril_core::identity::EndpointIdentity;
 use tendril_core::roster::Roster;
 use tendril_core::routes::RouteSet;
 #[cfg(feature = "webrtc")]
@@ -27,9 +28,10 @@ use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, Notify, wa
 use tokio::task::JoinHandle;
 use tokio::time::{Instant as TokioInstant, timeout};
 
+use crate::announce::RosterAccess;
 use crate::driver::{
-    IngestSlot, SessionEvent, clone_runtime_error, is_application_event, limit_ms,
-    sleep_until_some, write_failed_event, write_protocol_chunks,
+    IngestSlot, SessionEvent, clone_runtime_error, current_unix_secs, is_application_event,
+    limit_ms, sleep_until_some, write_failed_event, write_protocol_chunks,
 };
 use crate::error::RuntimeError;
 use crate::power::IdleActivity;
@@ -86,6 +88,8 @@ pub(crate) trait SessionCore: Send + 'static {
     type Framing: Send;
     /// What one [`Self::feed`] takes.
     type Input: Send;
+    /// What takes back a grant whose frame was not written.
+    type Undo: Send;
 
     /// The next input, from the first `received` bytes of `buf` when bytes have just arrived,
     /// else from what is held already.
@@ -117,6 +121,18 @@ pub(crate) trait SessionCore: Send + 'static {
     fn seal_close(&mut self, code: u16, reason: &str, now_ms: u64) -> Result<Batch, CoreError>;
     #[cfg(feature = "webrtc")]
     fn seal_path_upgrade(&mut self, msg: &PathUpgradeMsg, now_ms: u64) -> Result<Batch, CoreError>;
+    /// The device a host session grants to, by
+    /// [`SessionPeer::grant_subject`](tendril_core::session::SessionPeer::grant_subject).
+    fn grant_subject(&self) -> Result<&str, CoreError>;
+    /// Makes `grant` the session's grant and seals its frame. A refusal changes nothing.
+    fn seal_delivery(
+        &mut self,
+        grant: &Grant,
+        now_unix: u64,
+        now_ms: u64,
+        roster: &Roster,
+    ) -> Result<(Batch, Self::Undo), CoreError>;
+    fn undo_delivery(&mut self, undo: Self::Undo);
     /// Checks the peer and the grant without sealing anything; a failure closes the core.
     fn check_authority(
         &mut self,
@@ -210,7 +226,7 @@ enum CloseStep {
 }
 
 /// Everything of a split session except its read half.
-pub(crate) struct Shared<C> {
+pub(crate) struct Shared<C: SessionCore> {
     pub(crate) core: Mutex<C>,
     writer: Arc<AsyncMutex<Writer>>,
     pending_events: Mutex<VecDeque<SessionEvent>>,
@@ -223,6 +239,8 @@ pub(crate) struct Shared<C> {
     /// Whether the one PONG task runs.
     pong_busy: Mutex<bool>,
     close: Mutex<CloseState>,
+    /// Set while the frame of a delivered grant is written.
+    undo: Mutex<Option<C::Undo>>,
     /// The failed peer or grant check of a tick.
     unauthorized: OnceLock<CoreError>,
     started_at: Instant,
@@ -258,6 +276,7 @@ impl<C: SessionCore> Shared<C> {
             drain_until: from.drain_until.map_or_else(OnceLock::new, OnceLock::from),
             pong_busy: Mutex::new(false),
             close: Mutex::new(CloseState::Open),
+            undo: Mutex::new(None),
             unauthorized: OnceLock::new(),
             started_at: from.started_at,
             #[cfg(test)]
@@ -371,8 +390,76 @@ impl<C: SessionCore> Shared<C> {
             write_record(writer, record, self.write_limit(), Some(&mut stop)).await?;
         }
         lost.armed = false;
+        lock(&self.undo).take();
         self.push_events(batch.events);
         Ok(())
+    }
+
+    /// Mints a grant of `caps` for the peer on the latest stored roster and delivers it.
+    pub(crate) async fn grant(
+        self: &Arc<Self>,
+        access: &RosterAccess,
+        identity: &EndpointIdentity,
+        caps: Vec<String>,
+        ttl_secs: u64,
+    ) -> Result<Grant, RuntimeError> {
+        let subject = lock(&self.core).grant_subject()?.to_owned();
+        self.check_open()?;
+        let nonce = random_bytes::<16>()?;
+        let (roster, issuer) = (access.clone(), identity.clone());
+        // On the blocking pool: dropping this future does not stop a mint half way.
+        let grant = tokio::task::spawn_blocking(move || {
+            let now = current_unix_secs();
+            let until = now.saturating_add(ttl_secs);
+            roster.update(|r| {
+                let grant = r.mint_grant(&issuer, &subject, caps, now, until, nonce)?;
+                check_delivered_size(&grant)?;
+                Ok(grant)
+            })
+        })
+        .await
+        .map_err(|err| RuntimeError::Storage(format!("grant task failed: {err}")))?
+        .map_err(|err| match err {
+            // An I/O error of the store is no error of the link.
+            RuntimeError::Io(err) => RuntimeError::Storage(err.to_string()),
+            err => err,
+        })?;
+        self.deliver_grant(&grant, access.roster()).await?;
+        Ok(grant)
+    }
+
+    /// Installs `grant` on this host session and sends it, in one step under the writer lock.
+    /// When the frame is not written whole, also because this future is dropped, the grant
+    /// before it is active again and the session is lost.
+    pub(crate) async fn deliver_grant(
+        self: &Arc<Self>,
+        grant: &Grant,
+        roster: &Mutex<Roster>,
+    ) -> Result<(), RuntimeError> {
+        lock(&self.core).grant_subject()?;
+        let sent = self
+            .write(
+                || self.check_open(),
+                |core, now_ms| {
+                    let (batch, undo) =
+                        core.seal_delivery(grant, current_unix_secs(), now_ms, &lock(roster))?;
+                    *lock(&self.undo) = Some(undo);
+                    Ok(batch)
+                },
+            )
+            .await;
+        match sent {
+            // This is a host session, so it is closed or a close is pending.
+            Err(RuntimeError::Core(CoreError::NotReady(_))) => Err(RuntimeError::Closed),
+            sent => sent,
+        }
+    }
+
+    fn check_open(&self) -> Result<(), RuntimeError> {
+        if lock(&self.core).is_closed() {
+            return Err(RuntimeError::Closed);
+        }
+        self.check_writable()
     }
 
     /// Starts the PONG task unless it runs. Call it after the core has queued the cookie and is
@@ -1264,6 +1351,10 @@ impl<C: SessionCore> Drop for LostWrite<C> {
     fn drop(&mut self) {
         if !self.armed {
             return;
+        }
+        let undo = lock(&self.shared.undo).take();
+        if let Some(undo) = undo {
+            lock(&self.shared.core).undo_delivery(undo);
         }
         let _ = self
             .shared

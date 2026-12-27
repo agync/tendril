@@ -146,6 +146,47 @@ impl Session {
         }
     }
 
+    pub async fn grant(
+        &self,
+        access: &RosterAccess,
+        identity: &EndpointIdentity,
+        caps: &[&str],
+        ttl_secs: u64,
+    ) -> Result<Grant, RuntimeError> {
+        let caps = caps.iter().map(|cap| (*cap).to_owned()).collect();
+        match self {
+            Self::V1(s) => s.grant(access, identity, caps, ttl_secs).await,
+            Self::V2(s) => s.grant(access, identity, caps, ttl_secs).await,
+        }
+    }
+
+    pub async fn deliver_grant(
+        &self,
+        grant: &Grant,
+        roster: &Mutex<Roster>,
+    ) -> Result<(), RuntimeError> {
+        match self {
+            Self::V1(s) => s.deliver_grant(grant, roster).await,
+            Self::V2(s) => s.deliver_grant(grant, roster).await,
+        }
+    }
+
+    /// Sends `grant` without making it this session's own.
+    pub async fn send_grant(&self, grant: &Grant) -> Result<(), RuntimeError> {
+        match self {
+            Self::V1(s) => s.send_grant(grant).await,
+            Self::V2(s) => s.send_grant(grant).await,
+        }
+    }
+
+    pub fn authorizes(&self, cap: &str, roster: &Mutex<Roster>) -> bool {
+        let (verdict, _) = match self {
+            Self::V1(s) => s.authorize_locked(cap, now(), roster),
+            Self::V2(s) => s.authorize_locked(cap, now(), roster),
+        };
+        verdict.is_ok()
+    }
+
     #[cfg(feature = "webrtc")]
     pub async fn offer(&self, upgrade_id: u64, sdp: &str) -> Result<(), RuntimeError> {
         let msg = PathUpgradeMsg::Offer {
