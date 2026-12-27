@@ -23,6 +23,7 @@ pub mod roster;
 pub mod routes;
 pub mod session;
 pub mod state_seal;
+pub mod stream;
 pub mod v2;
 pub mod wire;
 
@@ -53,6 +54,11 @@ pub use relay_auth::{
 pub use roster::{AnchorState, MAX_BURNED_ENROLLMENT_NONCES, TrustAnchor, V2PeerSecrets};
 pub use routes::{
     MAX_ROUTE_SEQ, MAX_ROUTE_SET_PAYLOAD, MIN_ROUTE_SET_PAYLOAD, ROUTE_SET_DOMAIN, RouteSet,
+};
+pub use stream::{
+    ByteStream, ByteStreamConfig, DEFAULT_STREAM_WINDOW, MAX_STREAM_CHUNK, MAX_STREAM_WINDOW,
+    MIN_STREAM_WINDOW, ReadOutcome, ResetCode, STREAM_SEND_BUFFER, StreamError, StreamFrame,
+    StreamIntake,
 };
 pub use wire::{
     AEAD_TAG_LEN, FLAG_PAKE_PAIR, MAX_APP_DATA_LEN, MAX_FRAME_LEN, MAX_PATH_UPGRADE_LEN,
