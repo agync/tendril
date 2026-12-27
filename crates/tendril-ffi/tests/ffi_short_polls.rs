@@ -3,7 +3,9 @@
 
 use std::ffi::{CStr, CString};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -14,7 +16,8 @@ use tendril_core::roster::{Roster, V2PeerSecrets};
 use tendril_ffi::{
     TENDRIL_OK, TENDRIL_WOULD_BLOCK, TendrilSession, tendril_endpoint_free, tendril_endpoint_new,
     tendril_last_error, tendril_session_close, tendril_session_connect, tendril_session_connect_v2,
-    tendril_session_free, tendril_session_poll_event, tendril_string_free,
+    tendril_session_free, tendril_session_poll_event, tendril_session_send_data,
+    tendril_string_free,
 };
 use tendril_runtime::{
     ConcurrentSession, ConcurrentV2Session, DirectListener, PathListener, RuntimeError,
@@ -61,14 +64,16 @@ impl Host {
     }
 }
 
-/// Accepts the C client and sends it numbered data for `run`, with a PING each ms. Returns the
-/// number of data frames and of PONGs, or why the session ended early.
+/// Accepts the C client and sends it numbered data for `run`, with a PING each ms. It reads
+/// from the start, or with `read_late` only after its last frame. Returns the number of data
+/// frames and of PONGs, or why the session ended early.
 async fn serve(
     mut listener: DirectListener,
     identity: EndpointIdentity,
     roster: Roster,
     wire: u8,
     run: Duration,
+    read_late: bool,
 ) -> Result<(u64, u64), String> {
     let state = V2ResponderState::new();
     let now = SystemTime::now()
@@ -92,9 +97,13 @@ async fn serve(
             break (Arc::new(host), Arc::new(Mutex::new(roster)));
         }
     };
+    let (start, started) = tokio::sync::oneshot::channel();
+    let start = read_late.then_some(start);
     let pongs = tokio::spawn({
         let (host, roster) = (Arc::clone(&host), Arc::clone(&roster));
         async move {
+            // Ends when the sender is used or dropped.
+            let _: Result<(), _> = started.await;
             let mut pongs = 0;
             while let Ok(Some(event)) = host.next(&roster).await {
                 pongs += u64::from(matches!(event, SessionEvent::PongReceived(_)));
@@ -116,6 +125,7 @@ async fn serve(
     host.send(b"end of data")
         .await
         .map_err(|err| format!("last send: {err}"))?;
+    drop(start);
     let pongs = tokio::time::timeout(Duration::from_secs(20), pongs).await;
     Ok((sent, pongs.map_err(|_| "the client stays open")?.unwrap()))
 }
@@ -147,7 +157,37 @@ fn poll_all(session: *mut TendrilSession) -> Result<Vec<String>, String> {
     Err(format!("no end after {} data", got.len()))
 }
 
-fn short_polls(wire: u8, run: Duration) -> Result<String, String> {
+/// A session that two threads use, as a C application may.
+#[derive(Clone, Copy)]
+struct Shared(*mut TendrilSession);
+
+unsafe impl Send for Shared {}
+unsafe impl Sync for Shared {}
+
+/// Polls while a second thread sends large frames, so that a poll often meets a held writer.
+fn poll_all_beside_a_sender(session: *mut TendrilSession) -> Result<Vec<String>, String> {
+    let shared = Shared(session);
+    let polled = AtomicBool::new(false);
+    let data = vec![0u8; 60_000];
+    thread::scope(|scope| {
+        let (shared, polled, data) = (&shared, &polled, &data);
+        let sender = scope.spawn(move || {
+            while !polled.load(Ordering::Relaxed) {
+                let rc = unsafe { tendril_session_send_data(shared.0, data.as_ptr(), data.len()) };
+                if rc != TENDRIL_OK {
+                    return Err(format!("send: {rc} {}", last_err()));
+                }
+            }
+            Ok(())
+        });
+        let got = poll_all(shared.0);
+        polled.store(true, Ordering::Relaxed);
+        let sent = sender.join().unwrap();
+        got.and_then(|got| sent.map(|()| got))
+    })
+}
+
+fn short_polls(wire: u8, run: Duration, busy_sender: bool) -> Result<String, String> {
     let host_id = EndpointIdentity::from_keys(
         StaticKeypair::from_scalar([0x61; 32]),
         SigningKeypair::from_seed([0x62; 32]),
@@ -197,7 +237,14 @@ fn short_polls(wire: u8, run: Duration) -> Result<String, String> {
         .unwrap();
     let endpoint = CString::new(listener.local_endpoint()).unwrap();
     let target = CString::new(host_id.host_id()).unwrap();
-    let host = rt.spawn(serve(listener, host_id, host_roster, wire, run));
+    let host = rt.spawn(serve(
+        listener,
+        host_id,
+        host_roster,
+        wire,
+        run,
+        busy_sender,
+    ));
 
     let dir = CString::new(tmp.path().to_str().unwrap()).unwrap();
     let client = unsafe { tendril_endpoint_new(dir.as_ptr(), ptr::null()) };
@@ -217,7 +264,11 @@ fn short_polls(wire: u8, run: Duration) -> Result<String, String> {
         )
     };
     assert!(!session.is_null(), "{}", last_err());
-    let got = poll_all(session);
+    let got = if busy_sender {
+        poll_all_beside_a_sender(session)
+    } else {
+        poll_all(session)
+    };
     let reason = CString::new("done").unwrap();
     unsafe {
         tendril_session_close(session, 1000, reason.as_ptr());
@@ -237,21 +288,27 @@ fn short_polls(wire: u8, run: Duration) -> Result<String, String> {
     Ok(format!("{sent} data, {pongs} PONGs"))
 }
 
-fn run_both_wires(run: Duration) {
-    let runs = [1, 2].map(|wire| (wire, short_polls(wire, run)));
+fn run_both_wires(run: Duration, busy_sender: bool) {
+    let runs = [1, 2].map(|wire| (wire, short_polls(wire, run, busy_sender)));
     for (wire, outcome) in &runs {
-        println!("C ABI, 1 ms polls, {run:?} | V{wire} | {outcome:?}");
+        println!("C ABI, 1 ms polls, busy sender {busy_sender}, {run:?} | V{wire} | {outcome:?}");
     }
     assert!(runs.iter().all(|(_, outcome)| outcome.is_ok()), "{runs:?}");
 }
 
 #[test]
 fn short_polls_beside_pings_lose_nothing() {
-    run_both_wires(Duration::from_secs(2));
+    run_both_wires(Duration::from_secs(2), false);
 }
 
 #[test]
-#[ignore = "manual: 10 s"]
+fn short_polls_beside_a_busy_sender_lose_nothing() {
+    run_both_wires(Duration::from_secs(2), true);
+}
+
+#[test]
+#[ignore = "manual: 30 s"]
 fn five_seconds_of_short_polls() {
-    run_both_wires(Duration::from_secs(5));
+    run_both_wires(Duration::from_secs(5), false);
+    run_both_wires(Duration::from_secs(5), true);
 }
