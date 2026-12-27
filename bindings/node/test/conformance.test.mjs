@@ -372,18 +372,17 @@ test("Node binding pairs and connects over local P2p (disabled relay mode)", asy
     const p2pAddr = await hostEp.serveP2p("disabled");
     assert.ok(p2pAddr.startsWith("iroh://"), `expected iroh:// endpoint, got ${p2pAddr}`);
 
+    // One accept call: it survives the refused LAN code and takes the next attempt.
+    const accepting = hostEp.pairAccept(15000);
     const lanCode = hostEp.issueCode("lan");
     await assert.rejects(
-      Promise.all([
-        cliEp.pairInitiate(p2pAddr, lanCode, "disabled", "node-p2p-lan", "node"),
-        hostEp.pairAccept(5000),
-      ])
+      cliEp.pairInitiate(p2pAddr, lanCode, "disabled", "node-p2p-lan", "node")
     );
 
     const code = hostEp.issueCode("remote");
     const [pairRaw, accRaw] = await Promise.all([
       cliEp.pairInitiate(p2pAddr, code, "disabled", "node-p2p-dev", "node"),
-      hostEp.pairAccept(8000),
+      accepting,
     ]);
     const pairCli = JSON.parse(pairRaw);
     const acc = JSON.parse(accRaw);

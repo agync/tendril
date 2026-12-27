@@ -90,11 +90,12 @@ const invalidArg = (err) => {
   assert.equal(err.code, "InvalidArg", err.message);
   return true;
 };
-const failure = (pattern) => (err) => {
-  assert.equal(err.code, "GenericFailure", err.message);
+const failure = (pattern, code = "GenericFailure") => (err) => {
+  assert.equal(err.code, code, err.message);
   if (pattern) assert.match(err.message, pattern);
   return true;
 };
+const uriFailure = (pattern) => failure(pattern, "invalid_pairing_uri");
 
 function signedHints(view) {
   return view.routes.filter((r) => r.source === "signed").map((r) => r.hint);
@@ -264,7 +265,7 @@ test("an unsigned URI saves the committed route only on request", async () => {
 
   await assert.rejects(
     cli.pairUri(second.uri, null, null, JSON.stringify({ route_policy: "none", save_route: true })),
-    failure()
+    uriFailure()
   );
 });
 
@@ -341,7 +342,7 @@ test("pairUri refusals happen before any dial", async () => {
   );
   await assert.rejects(
     cli.pairUri(uri, null, null, JSON.stringify({ endpoint: "direct:169.254.169.254:80" })),
-    failure(/169\.254\.169\.254/)
+    uriFailure(/169\.254\.169\.254/)
   );
   await assert.rejects(
     cli.pairV2Uri(uri, null, null, JSON.stringify({ endpoint: "ws://127.0.0.1:9/v2/relay" })),
@@ -752,7 +753,7 @@ test("errors never echo origins, hints or nested URLs", async () => {
   const hint = `wss://user:${secret}@169.254.169.254:9/v1/relay?ticket=${ticket}`;
   await assert.rejects(
     cli.pairUri(uri, null, null, JSON.stringify({ endpoint: hint })),
-    (err) => clean(err) && failure(/169\.254\.169\.254/)(err)
+    (err) => clean(err) && uriFailure(/169\.254\.169\.254/)(err)
   );
   await assert.rejects(
     cli.connectWithOptions("node-hard-host", JSON.stringify({ wire: 1, endpoint: hint })),

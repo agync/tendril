@@ -95,9 +95,13 @@ test("peers lists states after pairing, revoke and reopen", async (t) => {
 
   const { deviceId, sas } = await pair(host, cli, addr);
   assert.deepEqual(await peerStates(host), { [deviceId]: "pending" });
-  assert.deepEqual(await peerStates(cli), { "peers-host": "pending" });
+  // The unpinned host is only a claim until the SAS is confirmed.
+  assert.deepEqual(await peerStates(cli), {});
+  const [claim] = JSON.parse(await cli.pendingHosts());
+  assert.equal(claim.host_id, "peers-host");
   host.confirmPeer(deviceId, sas);
   cli.confirmPeer("peers-host", sas);
+  assert.deepEqual(await peerStates(cli), { "peers-host": "active" });
 
   const [row] = await peers(host);
   assert.deepEqual(Object.keys(row).sort(), PEER_FIELDS);

@@ -1716,8 +1716,9 @@ test("live: a wrong code carries a stable code on both wires", async () => {
       (err) => err.code === "pairing_auth_failed"
     );
     await accept;
-    accept = peer.call({ op: "pair_v2_accept" }).catch(() => null);
+    // The peer runs one command at a time: issue the code before the accept.
     const code = (await peer.call({ op: "issue_code", kind: "remote" })).code;
+    accept = peer.call({ op: "pair_v2_accept" }).catch(() => null);
     await assert.rejects(
       () =>
         client.pairV2({
@@ -1811,6 +1812,7 @@ test("live: peers, session path and path checks", async () => {
     const peerConnect = peer.call({ op: "connect" });
     const session = await client.connect({
       relayUrl: relay.wsUrl,
+      targetPub: fields.rp,
       targetHostId: fields.id,
       grantJson: JSON.stringify(grant),
     });

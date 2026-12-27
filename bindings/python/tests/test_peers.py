@@ -109,9 +109,13 @@ class PeersListTest(PeersTestCase):
 
         device_id, sas = self.pair(host, cli, addr)
         self.assertEqual(peer_states(host), {device_id: "pending"})
-        self.assertEqual(peer_states(cli), {"peers-host": "pending"})
+        # The unpinned host is only a claim until the SAS is confirmed.
+        self.assertEqual(peer_states(cli), {})
+        (claim,) = json.loads(cli.pending_hosts())
+        self.assertEqual(claim["host_id"], "peers-host")
         host.confirm_peer(device_id, sas)
         cli.confirm_peer("peers-host", sas)
+        self.assertEqual(peer_states(cli), {"peers-host": "active"})
 
         (row,) = json.loads(host.peers())
         self.assertEqual(sorted(row), PEER_FIELDS)
