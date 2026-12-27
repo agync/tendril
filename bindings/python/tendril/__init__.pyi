@@ -342,7 +342,8 @@ class Endpoint:
 
         Each row holds `peer_id`, `device_id`, `name`, `kind`, `state` (`pending`, `active` or
         `revoked`), `fingerprint`, `min_wire_version` and `has_routes`. `name` and `kind` are
-        chosen by the peer: treat them as untrusted display text.
+        chosen by the peer: treat them as untrusted display text. A host paired without a
+        pinned key is listed by `pending_hosts`, not here, until `confirm_peer`.
         """
     def pending_hosts(self) -> str: ...
     def remove_pending_host(self, host_id: str) -> None: ...

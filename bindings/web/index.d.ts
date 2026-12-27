@@ -1019,7 +1019,10 @@ export class TendrilWebClient {
    * the handshake.
    */
   pendingHosts(): PendingHostClaim[];
-  /** The roster, ordered by `peer_id`. */
+  /**
+   * The roster, ordered by `peer_id`. A host paired without a pinned key is listed by
+   * `pendingHosts`, not here, until `confirmPeer`.
+   */
   peers(): Peer[];
   /**
    * Revokes the keys of the claims whose handshake-derived `deviceId` matches. A claimed
