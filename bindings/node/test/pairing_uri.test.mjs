@@ -346,7 +346,7 @@ test("pairUri refusals happen before any dial", async () => {
   );
   await assert.rejects(
     cli.pairV2Uri(uri, null, null, JSON.stringify({ endpoint: "ws://127.0.0.1:9/v2/relay" })),
-    failure(/\/v2\/relay is not used for pairing/)
+    uriFailure(/\/v2\/relay is not used for pairing/)
   );
 });
 
