@@ -512,7 +512,7 @@ pub fn group_v2_renew(
         if book.pending_proposal_v2(group_id).is_some() {
             return Err(CoreError::GroupEquivocation(format!(
                 "a root change this root signed for {group_id} is still open and blocks renewal; \
-                 finish it first (`group v2 pending-proposal` prints it)"
+                 finish it first (group v2 pending-proposal prints it)"
             ))
             .into());
         }

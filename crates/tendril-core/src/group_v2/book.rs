@@ -1812,8 +1812,8 @@ impl GroupBook {
             {
                 return Err(CoreError::GroupEquivocation(format!(
                     "conflicting or regressed manifest seq: this root last signed seq \
-                     {last_seq}; a new body needs a higher seq; `group v2 renew` on this root \
-                     makes one or says what is open"
+                     {last_seq}; a new body needs a higher seq; a renewal on this root makes one \
+                     or says what is open"
                 )));
             }
             if manifest_body.recovery.is_none()

@@ -886,7 +886,7 @@ fn epochs_to_drop(
 /// clock window too, and that passes once the clocks agree, so it gets a code of its own.
 fn register_refusal(code: &str, relay_epoch: u64, epoch: u64) -> RuntimeError {
     let code = if code == "unauthorized" && !epoch_within_skew(relay_epoch, epoch) {
-        "epoch_skew: check this host's clock, it is more than an hour from the relay's"
+        "epoch_skew: check the clock of this host, it is more than an hour from the relay clock"
     } else {
         code
     };
@@ -2377,8 +2377,25 @@ mod tests {
         (link, conns)
     }
 
+    #[test]
+    fn a_clock_refusal_survives_redaction() {
+        let text = register_refusal("unauthorized", 500_000, 500_005).to_string();
+        assert!(text.contains("epoch_skew"), "{text}");
+        assert_eq!(crate::redact::redact_text(&text), text);
+    }
+
+    /// Puts the test clock back when a test ends, however it ends.
+    struct ClockReset;
+
+    impl Drop for ClockReset {
+        fn drop(&mut self) {
+            CLOCK_JUMP.set(0);
+        }
+    }
+
     #[tokio::test]
     async fn reconnect_after_the_host_slept_registers_the_current_epoch() {
+        let _clock = ClockReset;
         for power_profile in [PowerProfile::LowPower, PowerProfile::Standard] {
             CLOCK_JUMP.set(0);
             let (url, asked) = scripted_relay(500_000, |_, _, _| None).await;

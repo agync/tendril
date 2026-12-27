@@ -16,10 +16,11 @@ use tendril_core::group_v2::{
     GROUP_V2_VERSION, GenesisAnchor, GenesisRoot, GroupManifestV2, GroupManifestV2Unsigned,
     GroupMemberMode, GroupMemberV2, GroupRootV2, MAX_GROUP_V2_SEQ_JUMP,
     QuorumRevocationListUnsigned, SIG_SCHEME_HYBRID_V1, assemble_quorum_crl,
-    assemble_quorum_manifest, derive_genesis_hash, group_id_from_genesis_hash, sign_manifest_share,
-    sign_quorum_crl,
+    assemble_quorum_manifest, derive_genesis_hash, epoch_hash_from_signed_bytes,
+    group_id_from_genesis_hash, manifest_v2_signed_bytes, sign_manifest_share, sign_quorum_crl,
 };
 use tendril_core::identity::EndpointIdentity;
+use tendril_core::redact::redact_text;
 use tendril_core::roster::V2PeerSecrets;
 use tendril_runtime::{
     GroupV2Renewal, MAX_GROUPS_PER_SIGNER, MAX_LOCAL_GROUPS, MAX_STORED_GROUPS, RuntimeError,
@@ -1006,14 +1007,12 @@ fn v2_renew_revives_a_lapsed_group_and_skips_an_abandoned_seq() {
     let mut other = dropped.clone();
     other.expires_at = format_rfc3339_utc(now + 2 * DAY);
     let second = group_v2_prepare_and_sign_manifest(&a.store, &other, &a.identity, &[], now);
-    assert!(
-        matches!(
-            second,
-            Err(RuntimeError::Core(CoreError::GroupEquivocation(ref why)))
-                if why.contains("last signed seq 2") && why.contains("group v2 renew")
-        ),
-        "{second:?}"
-    );
+    let Err(RuntimeError::Core(CoreError::GroupEquivocation(why))) = second else {
+        panic!("{second:?}");
+    };
+    assert!(why.contains("last signed seq 2"), "{why}");
+    assert!(why.contains("a renewal on this root"), "{why}");
+    assert_eq!(redact_text(&why), why);
 
     let held = group_v2_renew(&a.store, &a.identity, &gid, 30 * DAY, false, now);
     assert!(
@@ -1173,6 +1172,32 @@ fn v2_renew_keeps_the_revocation_list_and_names_listed_members() {
     load(&late, &renewed, now);
     group_v2_ingest_crl(&late.store, &list, &late.id(), now).unwrap();
     assert!(may_send(&late).is_err());
+}
+
+#[test]
+fn v2_renew_blocked_by_an_open_root_change_says_so_in_full() {
+    let a = node(0);
+    let now = now();
+    let created =
+        group_v2_init_single(&a.store, &a.identity, "team", 2, vec![], 30 * DAY, now).unwrap();
+    let previous = created.manifest.unsigned();
+    let mut rotation = previous.clone();
+    rotation.seq = 2;
+    rotation.root_epoch = 2;
+    rotation.genesis = None;
+    rotation.root_signing_pubs = None;
+    rotation.prev_epoch_hash = Some(b64url_encode(&epoch_hash_from_signed_bytes(
+        &manifest_v2_signed_bytes(&previous).unwrap(),
+    )));
+    rotation.recovery_commitment = Some(b64url_encode(&[7u8; 32]));
+    group_v2_prepare_and_sign_manifest(&a.store, &rotation, &a.identity, &[], now).unwrap();
+
+    let blocked = group_v2_renew(&a.store, &a.identity, &created.group_id, DAY, false, now);
+    let Err(RuntimeError::Core(CoreError::GroupEquivocation(why))) = blocked else {
+        panic!("{blocked:?}");
+    };
+    assert!(why.contains("group v2 pending-proposal"), "{why}");
+    assert_eq!(redact_text(&why), why);
 }
 
 #[test]
