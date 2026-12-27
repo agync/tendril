@@ -42,6 +42,10 @@ use tendril_core::relay_auth::{
 };
 use tendril_core::roster::Roster;
 use tendril_core::routes::RouteSet;
+use tendril_core::stream::{
+    ByteStream, ByteStreamConfig, DEFAULT_STREAM_WINDOW, MAX_STREAM_CHUNK, MAX_STREAM_WINDOW,
+    MIN_STREAM_WINDOW, ReadOutcome, ResetCode, StreamError, StreamFrame,
+};
 use tendril_core::v2::{
     P2P_V2_ED25519_INFO, PAKE_ARGON2_MEMORY_KIB, PAKE_ARGON2_PARALLELISM, PAKE_ARGON2_TIME,
     PaddingPolicy, PakeArgon2Params, V2_PAKE_SALT_LEN, V2InnerFrame, canonical_relay_host,
@@ -3811,5 +3815,213 @@ mod groups_v2_vectors {
             ),
             "InvalidGroupManifest"
         );
+    }
+}
+
+fn stream_vectors() -> serde_json::Value {
+    let raw = fs::read_to_string(vectors_dir().join("stream.json")).unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+fn cases<'a>(v: &'a serde_json::Value, key: &str) -> &'a [serde_json::Value] {
+    let list = v[key].as_array().unwrap();
+    assert!(!list.is_empty(), "{key}");
+    list
+}
+
+fn stream_pattern(from: usize, len: usize) -> Vec<u8> {
+    (from..from + len).map(|i| (i % 251) as u8).collect()
+}
+
+/// `hex`, then `len` pattern bytes from position `from`.
+fn stream_payload(head: &str, from: usize, len: usize) -> Vec<u8> {
+    let mut payload = hex::decode(head).unwrap();
+    payload.extend(stream_pattern(from, len));
+    payload
+}
+
+#[test]
+fn stream_frames_match_vectors() {
+    let v = stream_vectors();
+    let c = &v["constants"];
+    assert_eq!(
+        vstr(c, "capability"),
+        tendril_core::wire::UPGRADE_CAP_STREAM_V1
+    );
+    assert_eq!(vu64(c, "min_window"), u64::from(MIN_STREAM_WINDOW));
+    assert_eq!(vu64(c, "max_window"), u64::from(MAX_STREAM_WINDOW));
+    assert_eq!(vu64(c, "default_window"), u64::from(DEFAULT_STREAM_WINDOW));
+    assert_eq!(vu64(c, "max_chunk"), MAX_STREAM_CHUNK as u64);
+    for case in cases(&v, "frames") {
+        let payload = hex::decode(vstr(case, "payload_hex")).unwrap();
+        let frame = match vstr(case, "type") {
+            "open" => StreamFrame::Open {
+                window: vu64(case, "value").try_into().unwrap(),
+            },
+            "bytes" => StreamFrame::Bytes(&payload[1..]),
+            "ack" => StreamFrame::Ack {
+                seq: vu64(case, "value"),
+            },
+            "fin" => StreamFrame::Fin,
+            "reset" => StreamFrame::Reset(ResetCode::from_wire(
+                vu64(case, "value").try_into().unwrap(),
+            )),
+            other => panic!("unknown type {other}"),
+        };
+        assert_eq!(StreamFrame::decode(&payload), Ok(frame));
+        let mut encoded = Vec::new();
+        frame.encode_into(&mut encoded);
+        assert_eq!(encoded, payload, "{}", vstr(case, "name"));
+    }
+    for case in cases(&v, "decode_rejections") {
+        let len = vu64(case, "pattern_len") as usize;
+        let payload = stream_payload(vstr(case, "hex"), 0, len);
+        assert!(
+            matches!(StreamFrame::decode(&payload), Err(StreamError::Protocol(_))),
+            "{}",
+            vstr(case, "name")
+        );
+    }
+    for case in cases(&v, "v2_padding") {
+        let payload = stream_payload("02", 0, vu64(case, "data_len") as usize);
+        let policy = PaddingPolicy::v2_default();
+        let padded = pad_inner_frame(InnerFrameType::Data, &payload, &policy).unwrap();
+        assert_eq!(padded.len() as u64, vu64(case, "padded_len"));
+    }
+}
+
+/// Sends every `SessionHello` over raw Noise to a real Wire v1 responder.
+#[test]
+fn stream_hellos_match_vectors() {
+    use tendril_core::crypto::StaticKeypair;
+    use tendril_core::identity::EndpointIdentity;
+    use tendril_core::session::{SessionAction, SessionCloseCode, SessionMachine};
+    let writes = |actions: &[SessionAction]| -> Vec<u8> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                SessionAction::WriteBytes(b) => Some(b.as_slice()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .concat()
+    };
+    let seq = |from: u8| -> [u8; 32] { std::array::from_fn(|i| from + i as u8) };
+    let host = EndpointIdentity::from_keys(
+        StaticKeypair::from_scalar(seq(0x40)),
+        SigningKeypair::from_seed(seq(0x60)),
+    );
+    // The key behind the `device_id` of every case.
+    let client = StaticKeypair::from_scalar(seq(0x20));
+    let now = 1_795_564_800;
+    for case in cases(&stream_vectors(), "hellos") {
+        let name = vstr(case, "name");
+        let hello = &case["session_hello"];
+        let device_id = vstr(hello, "device_id");
+        let mut roster = Roster::new();
+        roster
+            .record_pending_pair(
+                *client.public_bytes(),
+                None,
+                "Phone".into(),
+                "ios".into(),
+                "sas".into(),
+            )
+            .unwrap();
+        roster.confirm_peer(device_id, Some("sas")).unwrap();
+        let offer: Vec<String> = serde_json::from_value(case["host_upgrade"].clone()).unwrap();
+        let mut resp = SessionMachine::new_responder(&host, None)
+            .unwrap()
+            .with_upgrade_caps(offer)
+            .unwrap();
+        let preamble = Preamble::v1(Intent::Session).encode();
+        let mut raw = NoiseHfsHandshakeBuilder::new()
+            .local_private_key(client.secret_bytes())
+            .prologue(&preamble)
+            .build_initiator()
+            .unwrap();
+        let mut start = preamble.to_vec();
+        start.extend(encode_frame(&raw.write_message_vec(&[]).unwrap()).unwrap());
+        let msg2 = writes(&resp.feed_bytes(&start, now, 1, &mut roster).unwrap());
+        raw.read_message_vec(decode_frame(&msg2).unwrap().0)
+            .unwrap();
+        let hello = serde_json::to_vec(hello).unwrap();
+        let msg3 = encode_frame(&raw.write_message_vec(&hello).unwrap()).unwrap();
+        let answer = resp.feed_bytes(&msg3, now, 2, &mut roster).unwrap();
+        let wire = writes(&answer);
+        let got = if resp.is_established() {
+            assert!(wire.is_empty(), "{name}");
+            if resp.stream_mode() {
+                "stream"
+            } else {
+                "messages"
+            }
+        } else {
+            let mut raw = raw.into_transport_mode().unwrap();
+            let close = raw
+                .read_message_vec(decode_frame(&wire).unwrap().0)
+                .unwrap();
+            let (kind, payload) = decode_inner_frame(&close).unwrap();
+            assert_eq!(kind, InnerFrameType::Close, "{name}");
+            let code = SessionCloseCode::PROTOCOL_ERROR.to_be_bytes();
+            assert_eq!(payload[..2], code, "{name}");
+            "close_1002"
+        };
+        assert_eq!(got, vstr(case, "result"), "{name}");
+    }
+}
+
+#[test]
+fn stream_transcripts_match_vectors() {
+    for case in cases(&stream_vectors(), "transcripts") {
+        let name = vstr(case, "name");
+        let mut stream = ByteStream::new(ByteStreamConfig {
+            window: vu64(case, "window").try_into().unwrap(),
+            max_send_window: vu64(case, "max_send_window").try_into().unwrap(),
+            ..ByteStreamConfig::default()
+        })
+        .unwrap();
+        let (mut written, mut read) = (0, 0);
+        for (i, step) in cases(case, "steps").iter().enumerate() {
+            let len = step["len"].as_u64().unwrap_or(0) as usize;
+            let from = step["pattern_from"].as_u64().unwrap_or(0) as usize;
+            let payload = || stream_payload(vstr(step, "hex"), from, len);
+            match vstr(step, "op") {
+                "write" => {
+                    assert_eq!(stream.write(&stream_pattern(written, len)), Ok(len));
+                    written += len;
+                }
+                "shutdown" => stream.shutdown_write(),
+                "send" => {
+                    let mut frame = Vec::new();
+                    assert!(stream.poll_transmit(&mut frame), "{name} step {i}");
+                    assert!(frame == payload(), "{name} step {i}");
+                }
+                "idle" => assert!(!stream.poll_transmit(&mut Vec::new()), "{name} step {i}"),
+                "recv" => {
+                    let got = match stream.on_payload(&payload()) {
+                        Ok(()) => "ok",
+                        Err(StreamError::Protocol(_)) => "protocol",
+                        Err(err) => err.code(),
+                    };
+                    assert_eq!(got, vstr(step, "result"), "{name} step {i}");
+                }
+                "read" => {
+                    let mut buf = vec![0; len.max(1)];
+                    let want = match vstr(step, "result") {
+                        "data" => Ok(ReadOutcome::Data(len)),
+                        "pending" => Ok(ReadOutcome::Pending),
+                        "eof" => Ok(ReadOutcome::Eof),
+                        "error" => Err(StreamError::Reset),
+                        other => panic!("unknown result {other}"),
+                    };
+                    assert_eq!(stream.read(&mut buf), want, "{name} step {i}");
+                    assert!(buf[..len] == stream_pattern(read, len));
+                    read += len;
+                }
+                "done" => assert_eq!(stream.is_done(), vstr(step, "result") == "yes"),
+                other => panic!("unknown op {other}"),
+            }
+        }
     }
 }

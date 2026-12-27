@@ -25,6 +25,13 @@ ML-KEM-768) handshake transcripts.
   - `host_rejections`: relay hosts (`input_kind` `host`) and relay URLs (`url`) that MUST fail with `invalid_pairing_uri`, among them a U-label and an unbracketed IPv6 literal in a bare host.
   - `meeting_ticket`: a fixed issuer seed and a `register` `RelayTicket` for the base mailbox, with its `jcs`, `signed_bytes_hex` and `sig_hex`. Its `not_before` is `issued_at - 120`.
   - The Go verifier derives every value from the code, host and epoch with its own SHA-256, Argon2id, HKDF, Ed25519 and punycode, and signs the ticket itself.
+- `stream.json`: the `stream/v1` byte stream (`spec/wire-v1.md` Section 5.5). A payload is `hex` followed by `len` (or `pattern_len`) pattern bytes, where the byte at position `p` is `p % 251` and `pattern_from` gives the first position modulo 251.
+  - `constants`: the capability name, window bounds, `max_chunk` and the Wire v2 buckets.
+  - `frames`: each frame type with its `value` and `payload_hex`; `decode_rejections`: payloads that MUST be rejected.
+  - `v2_padding`: the padded inner length for `data_len` data bytes at each bucket edge.
+  - `hellos`: a host offer, a `SessionHello`, and the `result` a real Wire v1 responder gave: `stream`, `messages` or `close_1002`.
+  - `transcripts`: one endpoint with its `window` and `max_send_window`, driven step by step. `write`, `shutdown` and `read` are application calls (`read` has a `result` of `data`, `pending`, `eof`, or `error` after a `RESET`), `send` is the frame the endpoint must send next, `idle` means it has none, `recv` is a received payload (`result` `ok` or `protocol`, which closes with `1002`), and `done` tells whether both directions ended.
+  - The Go verifier runs its own endpoint that tracks positions only.
 - `verify_go/`: independent Go test suite reproducing every vector byte-for-byte (`crypto/mlkem` + `circl/mldsa65`)
 
 ## Commands

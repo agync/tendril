@@ -1,0 +1,1490 @@
+{
+  "constants": {
+    "capability": "stream/v1",
+    "min_window": 65536,
+    "max_window": 16777216,
+    "default_window": 1048576,
+    "max_chunk": 32763,
+    "pattern_modulus": 251,
+    "v2_buckets": [
+      256,
+      512,
+      1024,
+      2048,
+      4096,
+      8192,
+      16384,
+      32768,
+      65503
+    ]
+  },
+  "frames": [
+    {
+      "name": "open_min",
+      "type": "open",
+      "value": 65536,
+      "payload_hex": "0100010000"
+    },
+    {
+      "name": "open_default",
+      "type": "open",
+      "value": 1048576,
+      "payload_hex": "0100100000"
+    },
+    {
+      "name": "open_max",
+      "type": "open",
+      "value": 16777216,
+      "payload_hex": "0101000000"
+    },
+    {
+      "name": "bytes",
+      "type": "bytes",
+      "payload_hex": "0268656c6c6f"
+    },
+    {
+      "name": "ack_one",
+      "type": "ack",
+      "value": 1,
+      "payload_hex": "030000000000000001"
+    },
+    {
+      "name": "ack_large",
+      "type": "ack",
+      "value": 72623859790382856,
+      "payload_hex": "030102030405060708"
+    },
+    {
+      "name": "fin",
+      "type": "fin",
+      "payload_hex": "04"
+    },
+    {
+      "name": "reset_cancelled",
+      "type": "reset",
+      "value": 1,
+      "payload_hex": "050001"
+    },
+    {
+      "name": "reset_capability_denied",
+      "type": "reset",
+      "value": 2,
+      "payload_hex": "050002"
+    },
+    {
+      "name": "reset_internal",
+      "type": "reset",
+      "value": 3,
+      "payload_hex": "050003"
+    },
+    {
+      "name": "reset_busy",
+      "type": "reset",
+      "value": 4,
+      "payload_hex": "050004"
+    }
+  ],
+  "decode_rejections": [
+    {
+      "name": "empty",
+      "hex": "",
+      "pattern_len": 0
+    },
+    {
+      "name": "type_zero",
+      "hex": "00",
+      "pattern_len": 0
+    },
+    {
+      "name": "type_unknown",
+      "hex": "06",
+      "pattern_len": 0
+    },
+    {
+      "name": "open_window_zero",
+      "hex": "0100000000",
+      "pattern_len": 0
+    },
+    {
+      "name": "open_window_below_min",
+      "hex": "010000ffff",
+      "pattern_len": 0
+    },
+    {
+      "name": "open_window_above_max",
+      "hex": "0101000001",
+      "pattern_len": 0
+    },
+    {
+      "name": "open_short",
+      "hex": "01000100",
+      "pattern_len": 0
+    },
+    {
+      "name": "open_long",
+      "hex": "010001000000",
+      "pattern_len": 0
+    },
+    {
+      "name": "bytes_without_data",
+      "hex": "02",
+      "pattern_len": 0
+    },
+    {
+      "name": "bytes_over_the_frame_limit",
+      "hex": "02",
+      "pattern_len": 65502
+    },
+    {
+      "name": "ack_short",
+      "hex": "0300000000000001",
+      "pattern_len": 0
+    },
+    {
+      "name": "ack_long",
+      "hex": "03000000000000000100",
+      "pattern_len": 0
+    },
+    {
+      "name": "fin_with_a_body",
+      "hex": "0400",
+      "pattern_len": 0
+    },
+    {
+      "name": "reset_short",
+      "hex": "0501",
+      "pattern_len": 0
+    },
+    {
+      "name": "reset_long",
+      "hex": "05000100",
+      "pattern_len": 0
+    }
+  ],
+  "v2_padding": [
+    {
+      "data_len": 251,
+      "padded_len": 256
+    },
+    {
+      "data_len": 252,
+      "padded_len": 512
+    },
+    {
+      "data_len": 507,
+      "padded_len": 512
+    },
+    {
+      "data_len": 508,
+      "padded_len": 1024
+    },
+    {
+      "data_len": 1019,
+      "padded_len": 1024
+    },
+    {
+      "data_len": 1020,
+      "padded_len": 2048
+    },
+    {
+      "data_len": 2043,
+      "padded_len": 2048
+    },
+    {
+      "data_len": 2044,
+      "padded_len": 4096
+    },
+    {
+      "data_len": 4091,
+      "padded_len": 4096
+    },
+    {
+      "data_len": 4092,
+      "padded_len": 8192
+    },
+    {
+      "data_len": 8187,
+      "padded_len": 8192
+    },
+    {
+      "data_len": 8188,
+      "padded_len": 16384
+    },
+    {
+      "data_len": 16379,
+      "padded_len": 16384
+    },
+    {
+      "data_len": 16380,
+      "padded_len": 32768
+    },
+    {
+      "data_len": 32763,
+      "padded_len": 32768
+    }
+  ],
+  "hellos": [
+    {
+      "name": "stream",
+      "host_upgrade": [
+        "stream/v1"
+      ],
+      "session_hello": {
+        "device_id": "dev_a0289810032eb417",
+        "upgrade": [
+          "stream/v1"
+        ]
+      },
+      "result": "stream"
+    },
+    {
+      "name": "host_offers_both",
+      "host_upgrade": [
+        "webrtc/v1",
+        "stream/v1"
+      ],
+      "session_hello": {
+        "device_id": "dev_a0289810032eb417",
+        "upgrade": [
+          "stream/v1"
+        ]
+      },
+      "result": "stream"
+    },
+    {
+      "name": "not_asked",
+      "host_upgrade": [
+        "stream/v1"
+      ],
+      "session_hello": {
+        "device_id": "dev_a0289810032eb417"
+      },
+      "result": "messages"
+    },
+    {
+      "name": "other_upgrade_only",
+      "host_upgrade": [
+        "webrtc/v1",
+        "stream/v1"
+      ],
+      "session_hello": {
+        "device_id": "dev_a0289810032eb417",
+        "upgrade": [
+          "webrtc/v1"
+        ]
+      },
+      "result": "messages"
+    },
+    {
+      "name": "mixed_with_webrtc",
+      "host_upgrade": [
+        "webrtc/v1",
+        "stream/v1"
+      ],
+      "session_hello": {
+        "device_id": "dev_a0289810032eb417",
+        "upgrade": [
+          "webrtc/v1",
+          "stream/v1"
+        ]
+      },
+      "result": "close_1002"
+    },
+    {
+      "name": "mixed_with_groups",
+      "host_upgrade": [
+        "stream/v1"
+      ],
+      "session_hello": {
+        "device_id": "dev_a0289810032eb417",
+        "groups": [
+          {
+            "group_id": "grp_0011223344556677",
+            "seq": 1
+          }
+        ],
+        "upgrade": [
+          "stream/v1"
+        ]
+      },
+      "result": "close_1002"
+    },
+    {
+      "name": "mixed_with_group_v2",
+      "host_upgrade": [
+        "stream/v1"
+      ],
+      "session_hello": {
+        "device_id": "dev_a0289810032eb417",
+        "group_v2": true,
+        "upgrade": [
+          "stream/v1"
+        ]
+      },
+      "result": "close_1002"
+    },
+    {
+      "name": "mixed_with_groups_v2",
+      "host_upgrade": [
+        "stream/v1"
+      ],
+      "session_hello": {
+        "device_id": "dev_a0289810032eb417",
+        "group_v2": true,
+        "groups_v2": [
+          {
+            "group_id": "grp_0011223344556677",
+            "root_epoch": 1,
+            "seq": 1
+          }
+        ],
+        "upgrade": [
+          "stream/v1"
+        ]
+      },
+      "result": "close_1002"
+    },
+    {
+      "name": "mixed_with_quorum_grant",
+      "host_upgrade": [
+        "stream/v1"
+      ],
+      "session_hello": {
+        "device_id": "dev_a0289810032eb417",
+        "group_v2": true,
+        "groups_v2": [
+          {
+            "group_id": "grp_0011223344556677",
+            "root_epoch": 1,
+            "seq": 1
+          }
+        ],
+        "quorum_grant": {
+          "caps": [],
+          "genesis_hash": "AA",
+          "group_id": "grp_0011223344556677",
+          "mode": "spoke",
+          "nonce": "AA",
+          "not_after": "2026-12-02T00:00:00Z",
+          "not_before": "2026-12-01T00:00:00Z",
+          "root_epoch": 1,
+          "sigs": [],
+          "subject": "dev_a0289810032eb417",
+          "subject_static_pub": "AA",
+          "v": 2
+        },
+        "upgrade": [
+          "stream/v1"
+        ]
+      },
+      "result": "close_1002"
+    }
+  ],
+  "transcripts": [
+    {
+      "name": "data_then_fin",
+      "window": 65536,
+      "max_send_window": 16777216,
+      "steps": [
+        {
+          "op": "send",
+          "hex": "0100010000"
+        },
+        {
+          "op": "recv",
+          "hex": "0100010000",
+          "result": "ok"
+        },
+        {
+          "op": "write",
+          "len": 5
+        },
+        {
+          "op": "send",
+          "hex": "02",
+          "pattern_from": 0,
+          "len": 5
+        },
+        {
+          "op": "shutdown"
+        },
+        {
+          "op": "send",
+          "hex": "04"
+        },
+        {
+          "op": "idle"
+        },
+        {
+          "op": "recv",
+          "hex": "030000000000000005",
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "030000000000000006",
+          "result": "ok"
+        },
+        {
+          "op": "done",
+          "result": "no"
+        },
+        {
+          "op": "recv",
+          "hex": "04",
+          "result": "ok"
+        },
+        {
+          "op": "done",
+          "result": "no"
+        },
+        {
+          "op": "send",
+          "hex": "030000000000000001"
+        },
+        {
+          "op": "read",
+          "len": 0,
+          "result": "eof"
+        },
+        {
+          "op": "done",
+          "result": "yes"
+        }
+      ]
+    },
+    {
+      "name": "fin_alone",
+      "window": 65536,
+      "max_send_window": 16777216,
+      "steps": [
+        {
+          "op": "send",
+          "hex": "0100010000"
+        },
+        {
+          "op": "recv",
+          "hex": "0100010000",
+          "result": "ok"
+        },
+        {
+          "op": "shutdown"
+        },
+        {
+          "op": "send",
+          "hex": "04"
+        },
+        {
+          "op": "recv",
+          "hex": "04",
+          "result": "ok"
+        },
+        {
+          "op": "send",
+          "hex": "030000000000000001"
+        },
+        {
+          "op": "recv",
+          "hex": "030000000000000001",
+          "result": "ok"
+        },
+        {
+          "op": "done",
+          "result": "yes"
+        }
+      ]
+    },
+    {
+      "name": "fin_is_consumed_after_its_data",
+      "window": 65536,
+      "max_send_window": 16777216,
+      "steps": [
+        {
+          "op": "send",
+          "hex": "0100010000"
+        },
+        {
+          "op": "recv",
+          "hex": "0100010000",
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "02",
+          "pattern_from": 0,
+          "len": 5,
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "04",
+          "result": "ok"
+        },
+        {
+          "op": "idle"
+        },
+        {
+          "op": "read",
+          "len": 5,
+          "result": "data"
+        },
+        {
+          "op": "send",
+          "hex": "030000000000000006"
+        },
+        {
+          "op": "read",
+          "len": 0,
+          "result": "eof"
+        },
+        {
+          "op": "idle"
+        }
+      ]
+    },
+    {
+      "name": "ack_after_a_quarter_window",
+      "window": 65536,
+      "max_send_window": 16777216,
+      "steps": [
+        {
+          "op": "send",
+          "hex": "0100010000"
+        },
+        {
+          "op": "recv",
+          "hex": "0100010000",
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "02",
+          "pattern_from": 0,
+          "len": 16000,
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "02",
+          "pattern_from": 187,
+          "len": 16000,
+          "result": "ok"
+        },
+        {
+          "op": "read",
+          "len": 16383,
+          "result": "data"
+        },
+        {
+          "op": "idle"
+        },
+        {
+          "op": "read",
+          "len": 1,
+          "result": "data"
+        },
+        {
+          "op": "send",
+          "hex": "030000000000004000"
+        },
+        {
+          "op": "idle"
+        }
+      ]
+    },
+    {
+      "name": "ack_when_empty_with_16_kib",
+      "window": 1048576,
+      "max_send_window": 16777216,
+      "steps": [
+        {
+          "op": "send",
+          "hex": "0100100000"
+        },
+        {
+          "op": "recv",
+          "hex": "0100010000",
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "02",
+          "pattern_from": 0,
+          "len": 16383,
+          "result": "ok"
+        },
+        {
+          "op": "read",
+          "len": 16383,
+          "result": "data"
+        },
+        {
+          "op": "idle"
+        },
+        {
+          "op": "recv",
+          "hex": "02",
+          "pattern_from": 68,
+          "len": 1,
+          "result": "ok"
+        },
+        {
+          "op": "read",
+          "len": 1,
+          "result": "data"
+        },
+        {
+          "op": "send",
+          "hex": "030000000000004000"
+        }
+      ]
+    },
+    {
+      "name": "nothing_before_the_peer_opened",
+      "window": 65536,
+      "max_send_window": 16777216,
+      "steps": [
+        {
+          "op": "write",
+          "len": 3
+        },
+        {
+          "op": "shutdown"
+        },
+        {
+          "op": "send",
+          "hex": "0100010000"
+        },
+        {
+          "op": "idle"
+        },
+        {
+          "op": "recv",
+          "hex": "0100010000",
+          "result": "ok"
+        },
+        {
+          "op": "send",
+          "hex": "02",
+          "pattern_from": 0,
+          "len": 3
+        },
+        {
+          "op": "send",
+          "hex": "04"
+        },
+        {
+          "op": "idle"
+        }
+      ]
+    },
+    {
+      "name": "fin_waits_for_the_peer_open",
+      "window": 65536,
+      "max_send_window": 16777216,
+      "steps": [
+        {
+          "op": "shutdown"
+        },
+        {
+          "op": "send",
+          "hex": "0100010000"
+        },
+        {
+          "op": "idle"
+        },
+        {
+          "op": "recv",
+          "hex": "0100010000",
+          "result": "ok"
+        },
+        {
+          "op": "send",
+          "hex": "04"
+        },
+        {
+          "op": "idle"
+        }
+      ]
+    },
+    {
+      "name": "credit_and_chunks",
+      "window": 65536,
+      "max_send_window": 16777216,
+      "steps": [
+        {
+          "op": "send",
+          "hex": "0100010000"
+        },
+        {
+          "op": "recv",
+          "hex": "0100010000",
+          "result": "ok"
+        },
+        {
+          "op": "write",
+          "len": 70000
+        },
+        {
+          "op": "shutdown"
+        },
+        {
+          "op": "send",
+          "hex": "02",
+          "pattern_from": 0,
+          "len": 32763
+        },
+        {
+          "op": "send",
+          "hex": "02",
+          "pattern_from": 133,
+          "len": 32763
+        },
+        {
+          "op": "send",
+          "hex": "02",
+          "pattern_from": 15,
+          "len": 10
+        },
+        {
+          "op": "idle"
+        },
+        {
+          "op": "recv",
+          "hex": "030000000000000064",
+          "result": "ok"
+        },
+        {
+          "op": "send",
+          "hex": "02",
+          "pattern_from": 25,
+          "len": 100
+        },
+        {
+          "op": "idle"
+        },
+        {
+          "op": "recv",
+          "hex": "030000000000010064",
+          "result": "ok"
+        },
+        {
+          "op": "send",
+          "hex": "02",
+          "pattern_from": 125,
+          "len": 4364
+        },
+        {
+          "op": "send",
+          "hex": "04"
+        }
+      ]
+    },
+    {
+      "name": "own_send_cap",
+      "window": 65536,
+      "max_send_window": 65536,
+      "steps": [
+        {
+          "op": "send",
+          "hex": "0100010000"
+        },
+        {
+          "op": "recv",
+          "hex": "0101000000",
+          "result": "ok"
+        },
+        {
+          "op": "write",
+          "len": 65537
+        },
+        {
+          "op": "send",
+          "hex": "02",
+          "pattern_from": 0,
+          "len": 32763
+        },
+        {
+          "op": "send",
+          "hex": "02",
+          "pattern_from": 133,
+          "len": 32763
+        },
+        {
+          "op": "send",
+          "hex": "02",
+          "pattern_from": 15,
+          "len": 10
+        },
+        {
+          "op": "idle"
+        }
+      ]
+    },
+    {
+      "name": "window_to_the_last_byte",
+      "window": 65536,
+      "max_send_window": 16777216,
+      "steps": [
+        {
+          "op": "send",
+          "hex": "0100010000"
+        },
+        {
+          "op": "recv",
+          "hex": "0100010000",
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "02",
+          "pattern_from": 0,
+          "len": 32768,
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "02",
+          "pattern_from": 138,
+          "len": 32768,
+          "result": "ok"
+        },
+        {
+          "op": "read",
+          "len": 65536,
+          "result": "data"
+        },
+        {
+          "op": "send",
+          "hex": "030000000000010000"
+        },
+        {
+          "op": "recv",
+          "hex": "02",
+          "pattern_from": 25,
+          "len": 32768,
+          "result": "ok"
+        }
+      ]
+    },
+    {
+      "name": "reset_after_the_end_is_ignored",
+      "window": 65536,
+      "max_send_window": 16777216,
+      "steps": [
+        {
+          "op": "send",
+          "hex": "0100010000"
+        },
+        {
+          "op": "recv",
+          "hex": "0100010000",
+          "result": "ok"
+        },
+        {
+          "op": "write",
+          "len": 5
+        },
+        {
+          "op": "send",
+          "hex": "02",
+          "pattern_from": 0,
+          "len": 5
+        },
+        {
+          "op": "shutdown"
+        },
+        {
+          "op": "send",
+          "hex": "04"
+        },
+        {
+          "op": "recv",
+          "hex": "030000000000000006",
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "04",
+          "result": "ok"
+        },
+        {
+          "op": "send",
+          "hex": "030000000000000001"
+        },
+        {
+          "op": "recv",
+          "hex": "050001",
+          "result": "ok"
+        },
+        {
+          "op": "done",
+          "result": "yes"
+        }
+      ]
+    },
+    {
+      "name": "reset_after_fin_drops_unread_data",
+      "window": 65536,
+      "max_send_window": 16777216,
+      "steps": [
+        {
+          "op": "send",
+          "hex": "0100010000"
+        },
+        {
+          "op": "recv",
+          "hex": "0100010000",
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "02",
+          "pattern_from": 0,
+          "len": 5,
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "04",
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "050001",
+          "result": "ok"
+        },
+        {
+          "op": "read",
+          "len": 0,
+          "result": "error"
+        },
+        {
+          "op": "idle"
+        }
+      ]
+    },
+    {
+      "name": "frames_after_a_reset_are_ignored",
+      "window": 65536,
+      "max_send_window": 16777216,
+      "steps": [
+        {
+          "op": "send",
+          "hex": "0100010000"
+        },
+        {
+          "op": "recv",
+          "hex": "0100010000",
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "050004",
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "0100010000",
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "030000000000000009",
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "02",
+          "pattern_from": 0,
+          "len": 1,
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "06",
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "",
+          "result": "ok"
+        },
+        {
+          "op": "idle"
+        },
+        {
+          "op": "done",
+          "result": "no"
+        }
+      ]
+    },
+    {
+      "name": "violation_bytes_before_open",
+      "window": 65536,
+      "max_send_window": 65536,
+      "steps": [
+        {
+          "op": "send",
+          "hex": "0100010000"
+        },
+        {
+          "op": "recv",
+          "hex": "02",
+          "pattern_from": 0,
+          "len": 1,
+          "result": "protocol"
+        }
+      ]
+    },
+    {
+      "name": "violation_ack_before_open",
+      "window": 65536,
+      "max_send_window": 65536,
+      "steps": [
+        {
+          "op": "send",
+          "hex": "0100010000"
+        },
+        {
+          "op": "recv",
+          "hex": "030000000000000001",
+          "result": "protocol"
+        }
+      ]
+    },
+    {
+      "name": "violation_fin_before_open",
+      "window": 65536,
+      "max_send_window": 65536,
+      "steps": [
+        {
+          "op": "send",
+          "hex": "0100010000"
+        },
+        {
+          "op": "recv",
+          "hex": "04",
+          "result": "protocol"
+        }
+      ]
+    },
+    {
+      "name": "violation_bytes_before_own_open",
+      "window": 65536,
+      "max_send_window": 65536,
+      "steps": [
+        {
+          "op": "recv",
+          "hex": "0100010000",
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "02",
+          "pattern_from": 0,
+          "len": 1,
+          "result": "protocol"
+        }
+      ]
+    },
+    {
+      "name": "violation_second_open",
+      "window": 65536,
+      "max_send_window": 16777216,
+      "steps": [
+        {
+          "op": "send",
+          "hex": "0100010000"
+        },
+        {
+          "op": "recv",
+          "hex": "0100010000",
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "0100010000",
+          "result": "protocol"
+        }
+      ]
+    },
+    {
+      "name": "violation_ack_above_seq_sent",
+      "window": 65536,
+      "max_send_window": 16777216,
+      "steps": [
+        {
+          "op": "send",
+          "hex": "0100010000"
+        },
+        {
+          "op": "recv",
+          "hex": "0100010000",
+          "result": "ok"
+        },
+        {
+          "op": "write",
+          "len": 5
+        },
+        {
+          "op": "send",
+          "hex": "02",
+          "pattern_from": 0,
+          "len": 5
+        },
+        {
+          "op": "shutdown"
+        },
+        {
+          "op": "send",
+          "hex": "04"
+        },
+        {
+          "op": "recv",
+          "hex": "030000000000000007",
+          "result": "protocol"
+        }
+      ]
+    },
+    {
+      "name": "violation_ack_counts_an_unsent_fin",
+      "window": 65536,
+      "max_send_window": 16777216,
+      "steps": [
+        {
+          "op": "send",
+          "hex": "0100010000"
+        },
+        {
+          "op": "recv",
+          "hex": "0100010000",
+          "result": "ok"
+        },
+        {
+          "op": "write",
+          "len": 5
+        },
+        {
+          "op": "send",
+          "hex": "02",
+          "pattern_from": 0,
+          "len": 5
+        },
+        {
+          "op": "shutdown"
+        },
+        {
+          "op": "recv",
+          "hex": "030000000000000006",
+          "result": "protocol"
+        }
+      ]
+    },
+    {
+      "name": "violation_repeated_ack",
+      "window": 65536,
+      "max_send_window": 16777216,
+      "steps": [
+        {
+          "op": "send",
+          "hex": "0100010000"
+        },
+        {
+          "op": "recv",
+          "hex": "0100010000",
+          "result": "ok"
+        },
+        {
+          "op": "write",
+          "len": 5
+        },
+        {
+          "op": "send",
+          "hex": "02",
+          "pattern_from": 0,
+          "len": 5
+        },
+        {
+          "op": "shutdown"
+        },
+        {
+          "op": "send",
+          "hex": "04"
+        },
+        {
+          "op": "recv",
+          "hex": "030000000000000005",
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "030000000000000005",
+          "result": "protocol"
+        }
+      ]
+    },
+    {
+      "name": "violation_ack_goes_back",
+      "window": 65536,
+      "max_send_window": 16777216,
+      "steps": [
+        {
+          "op": "send",
+          "hex": "0100010000"
+        },
+        {
+          "op": "recv",
+          "hex": "0100010000",
+          "result": "ok"
+        },
+        {
+          "op": "write",
+          "len": 5
+        },
+        {
+          "op": "send",
+          "hex": "02",
+          "pattern_from": 0,
+          "len": 5
+        },
+        {
+          "op": "shutdown"
+        },
+        {
+          "op": "send",
+          "hex": "04"
+        },
+        {
+          "op": "recv",
+          "hex": "030000000000000005",
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "030000000000000004",
+          "result": "protocol"
+        }
+      ]
+    },
+    {
+      "name": "violation_ack_zero",
+      "window": 65536,
+      "max_send_window": 16777216,
+      "steps": [
+        {
+          "op": "send",
+          "hex": "0100010000"
+        },
+        {
+          "op": "recv",
+          "hex": "0100010000",
+          "result": "ok"
+        },
+        {
+          "op": "write",
+          "len": 5
+        },
+        {
+          "op": "send",
+          "hex": "02",
+          "pattern_from": 0,
+          "len": 5
+        },
+        {
+          "op": "shutdown"
+        },
+        {
+          "op": "send",
+          "hex": "04"
+        },
+        {
+          "op": "recv",
+          "hex": "030000000000000000",
+          "result": "protocol"
+        }
+      ]
+    },
+    {
+      "name": "violation_bytes_after_fin",
+      "window": 65536,
+      "max_send_window": 16777216,
+      "steps": [
+        {
+          "op": "send",
+          "hex": "0100010000"
+        },
+        {
+          "op": "recv",
+          "hex": "0100010000",
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "04",
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "02",
+          "pattern_from": 0,
+          "len": 1,
+          "result": "protocol"
+        }
+      ]
+    },
+    {
+      "name": "violation_second_fin",
+      "window": 65536,
+      "max_send_window": 16777216,
+      "steps": [
+        {
+          "op": "send",
+          "hex": "0100010000"
+        },
+        {
+          "op": "recv",
+          "hex": "0100010000",
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "04",
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "04",
+          "result": "protocol"
+        }
+      ]
+    },
+    {
+      "name": "violation_data_beyond_the_window",
+      "window": 65536,
+      "max_send_window": 16777216,
+      "steps": [
+        {
+          "op": "send",
+          "hex": "0100010000"
+        },
+        {
+          "op": "recv",
+          "hex": "0100010000",
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "02",
+          "pattern_from": 0,
+          "len": 32768,
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "02",
+          "pattern_from": 138,
+          "len": 32768,
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "02",
+          "pattern_from": 25,
+          "len": 1,
+          "result": "protocol"
+        }
+      ]
+    },
+    {
+      "name": "violation_consumed_but_unacked_is_no_credit",
+      "window": 65536,
+      "max_send_window": 16777216,
+      "steps": [
+        {
+          "op": "send",
+          "hex": "0100010000"
+        },
+        {
+          "op": "recv",
+          "hex": "0100010000",
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "02",
+          "pattern_from": 0,
+          "len": 32768,
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "02",
+          "pattern_from": 138,
+          "len": 32768,
+          "result": "ok"
+        },
+        {
+          "op": "read",
+          "len": 65536,
+          "result": "data"
+        },
+        {
+          "op": "recv",
+          "hex": "02",
+          "pattern_from": 25,
+          "len": 1,
+          "result": "protocol"
+        }
+      ]
+    },
+    {
+      "name": "violation_data_after_the_end",
+      "window": 65536,
+      "max_send_window": 16777216,
+      "steps": [
+        {
+          "op": "send",
+          "hex": "0100010000"
+        },
+        {
+          "op": "recv",
+          "hex": "0100010000",
+          "result": "ok"
+        },
+        {
+          "op": "shutdown"
+        },
+        {
+          "op": "send",
+          "hex": "04"
+        },
+        {
+          "op": "recv",
+          "hex": "030000000000000001",
+          "result": "ok"
+        },
+        {
+          "op": "recv",
+          "hex": "04",
+          "result": "ok"
+        },
+        {
+          "op": "send",
+          "hex": "030000000000000001"
+        },
+        {
+          "op": "done",
+          "result": "yes"
+        },
+        {
+          "op": "recv",
+          "hex": "02",
+          "pattern_from": 0,
+          "len": 1,
+          "result": "protocol"
+        }
+      ]
+    }
+  ]
+}

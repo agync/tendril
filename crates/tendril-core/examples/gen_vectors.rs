@@ -38,6 +38,10 @@ use tendril_core::relay_auth::{
 };
 use tendril_core::roster::Roster;
 use tendril_core::session::{SessionAction, SessionCloseCode, SessionMachine};
+use tendril_core::stream::{
+    ByteStream, ByteStreamConfig, DEFAULT_STREAM_WINDOW, MAX_STREAM_CHUNK, MAX_STREAM_WINDOW,
+    MIN_STREAM_WINDOW, ReadOutcome, ResetCode, StreamError, StreamFrame,
+};
 use tendril_core::v2::{
     P2P_V2_ED25519_INFO, PAKE_ARGON2_MEMORY_KIB, PAKE_ARGON2_PARALLELISM, PAKE_ARGON2_TIME,
     PaddingPolicy, PakeArgon2Params, V2_PAKE_SALT_LEN, canonical_relay_host, compute_pake_init_mac,
@@ -55,8 +59,8 @@ use tendril_core::v2::{
 };
 use tendril_core::wire::{
     HostHello, InnerFrameType, Intent, NOISE_PATTERN, PREAMBLE_FLAG_NONE, PairClaim, PairResponse,
-    Preamble, RouteSetField, SessionHello, WIRE_VERSION_V2, decode_frame, encode_frame,
-    encode_inner_frame,
+    Preamble, RouteSetField, SessionHello, UPGRADE_CAP_STREAM_V1, UPGRADE_CAP_WEBRTC_V1,
+    WIRE_VERSION_V2, decode_frame, encode_frame, encode_inner_frame,
 };
 
 #[derive(Serialize)]
@@ -836,8 +840,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let wire_v2_vec = generate_wire_v2_vector()?;
     write_json(&vectors_dir, "wire_v2.json", &wire_v2_vec)?;
 
+    // 8. stream.json
+    write_json(&vectors_dir, "stream.json", &build_stream_vector()?)?;
+
     println!(
-        "Generated 7 canonical vector files under {}",
+        "Generated 8 canonical vector files under {}",
         vectors_dir.display()
     );
     Ok(())
@@ -2355,5 +2362,658 @@ fn build_v2_refusal_vector() -> Result<V2RefusalVector, Box<dyn std::error::Erro
         remote_static_pub_hex: hex::encode(remote_static),
         cases,
         negatives: out,
+    })
+}
+
+#[derive(Serialize)]
+struct StreamVector {
+    constants: StreamConstants,
+    frames: Vec<StreamFrameCase>,
+    decode_rejections: Vec<StreamPayload>,
+    v2_padding: Vec<StreamPaddingCase>,
+    hellos: Vec<StreamHelloCase>,
+    transcripts: Vec<StreamTranscript>,
+}
+
+#[derive(Serialize)]
+struct StreamConstants {
+    capability: &'static str,
+    min_window: u32,
+    max_window: u32,
+    default_window: u32,
+    max_chunk: usize,
+    pattern_modulus: usize,
+    v2_buckets: Vec<usize>,
+}
+
+#[derive(Serialize)]
+struct StreamFrameCase {
+    name: &'static str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<u64>,
+    payload_hex: String,
+}
+
+/// A payload: `hex`, then `pattern_len` bytes whose value is `position % 251`.
+#[derive(Serialize)]
+struct StreamPayload {
+    name: &'static str,
+    hex: String,
+    pattern_len: usize,
+}
+
+#[derive(Serialize)]
+struct StreamPaddingCase {
+    data_len: usize,
+    padded_len: usize,
+}
+
+#[derive(Serialize)]
+struct StreamHelloCase {
+    name: &'static str,
+    host_upgrade: Vec<&'static str>,
+    session_hello: serde_json::Value,
+    result: &'static str,
+}
+
+#[derive(Serialize)]
+struct StreamTranscript {
+    name: &'static str,
+    window: u32,
+    max_send_window: u32,
+    steps: Vec<StreamStep>,
+}
+
+#[derive(Serialize, Default)]
+struct StreamStep {
+    op: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pattern_from: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    len: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<&'static str>,
+}
+
+fn stream_pattern(from: usize, len: usize) -> Vec<u8> {
+    (from..from + len).map(|i| (i % 251) as u8).collect()
+}
+
+fn stream_frame(frame: StreamFrame<'_>) -> Vec<u8> {
+    let mut out = Vec::new();
+    frame.encode_into(&mut out);
+    out
+}
+
+/// Runs one endpoint and records what it accepts, refuses and sends.
+struct StreamRecorder {
+    stream: ByteStream,
+    out: StreamTranscript,
+    written: usize,
+    sent: usize,
+    received: usize,
+    read: usize,
+}
+
+impl StreamRecorder {
+    fn new(name: &'static str, window: u32, max_send_window: u32) -> Self {
+        let stream = ByteStream::new(ByteStreamConfig {
+            window,
+            max_send_window,
+            ..ByteStreamConfig::default()
+        })
+        .expect("valid window");
+        Self {
+            stream,
+            out: StreamTranscript {
+                name,
+                window,
+                max_send_window,
+                steps: Vec::new(),
+            },
+            written: 0,
+            sent: 0,
+            received: 0,
+            read: 0,
+        }
+    }
+
+    /// Both `OPEN` frames exchanged.
+    fn opened(name: &'static str, peer_window: u32) -> Self {
+        Self::new(name, MIN_STREAM_WINDOW, MAX_STREAM_WINDOW)
+            .send()
+            .recv(StreamFrame::Open {
+                window: peer_window,
+            })
+    }
+
+    fn step(mut self, step: StreamStep) -> Self {
+        self.out.steps.push(step);
+        self
+    }
+
+    fn write(mut self, len: usize) -> Self {
+        let took = self
+            .stream
+            .write(&stream_pattern(self.written, len))
+            .expect("writable");
+        assert_eq!(took, len, "{}", self.out.name);
+        self.written += len;
+        self.step(StreamStep {
+            op: "write",
+            len: Some(len),
+            ..StreamStep::default()
+        })
+    }
+
+    fn shutdown(mut self) -> Self {
+        self.stream.shutdown_write();
+        self.step(StreamStep {
+            op: "shutdown",
+            ..StreamStep::default()
+        })
+    }
+
+    /// Records the next frame, which must exist.
+    fn send(mut self) -> Self {
+        let mut frame = Vec::new();
+        assert!(self.stream.poll_transmit(&mut frame), "{}", self.out.name);
+        let from = self.sent;
+        let data = if frame[0] == 0x02 { frame.len() - 1 } else { 0 };
+        self.sent += data;
+        self.frame_step("send", &frame, from, data, None)
+    }
+
+    fn idle(self) -> Self {
+        assert!(!self.stream.wants_transmit(), "{}", self.out.name);
+        self.step(StreamStep {
+            op: "idle",
+            ..StreamStep::default()
+        })
+    }
+
+    fn recv(self, frame: StreamFrame<'_>) -> Self {
+        self.recv_raw(&stream_frame(frame), "ok")
+    }
+
+    fn recv_data(mut self, len: usize) -> Self {
+        let from = self.received;
+        self.received += len;
+        self.recv(StreamFrame::Bytes(&stream_pattern(from, len)))
+    }
+
+    /// The last step of a case: the payload is a violation.
+    fn violation(self, payload: &[u8]) -> StreamTranscript {
+        self.recv_raw(payload, "protocol").out
+    }
+
+    fn recv_raw(mut self, payload: &[u8], expected: &'static str) -> Self {
+        let result = match self.stream.on_payload(payload) {
+            Ok(()) => "ok",
+            Err(StreamError::Protocol(_)) => "protocol",
+            Err(err) => err.code(),
+        };
+        assert_eq!(result, expected, "{}", self.out.name);
+        let data = match payload.first() {
+            Some(0x02) => payload.len() - 1,
+            _ => 0,
+        };
+        let from = payload.get(1).map_or(0, |b| usize::from(*b));
+        self.frame_step("recv", payload, from, data, Some(result))
+    }
+
+    fn frame_step(
+        self,
+        op: &'static str,
+        payload: &[u8],
+        from: usize,
+        data: usize,
+        result: Option<&'static str>,
+    ) -> Self {
+        let head = &payload[..payload.len() - data];
+        assert_eq!(&payload[head.len()..], stream_pattern(from, data));
+        self.step(StreamStep {
+            op,
+            hex: Some(hex::encode(head)),
+            pattern_from: (data > 0).then_some(from % 251),
+            len: (data > 0).then_some(data),
+            result,
+        })
+    }
+
+    fn read(mut self, max: usize) -> Self {
+        let mut buf = vec![0u8; max];
+        let (len, result) = match self.stream.read(&mut buf) {
+            Ok(ReadOutcome::Data(n)) => {
+                assert_eq!(buf[..n], stream_pattern(self.read, n));
+                self.read += n;
+                (n, "data")
+            }
+            Ok(ReadOutcome::Pending) => (0, "pending"),
+            Ok(ReadOutcome::Eof) => (0, "eof"),
+            Err(_) => (0, "error"),
+        };
+        self.step(StreamStep {
+            op: "read",
+            len: Some(len),
+            result: Some(result),
+            ..StreamStep::default()
+        })
+    }
+
+    fn done(self, done: bool) -> Self {
+        assert_eq!(self.stream.is_done(), done, "{}", self.out.name);
+        self.step(StreamStep {
+            op: "done",
+            result: Some(if done { "yes" } else { "no" }),
+            ..StreamStep::default()
+        })
+    }
+}
+
+fn stream_transcripts() -> Vec<StreamTranscript> {
+    use StreamFrame::{Ack, Fin, Open, Reset};
+    const W: u32 = MIN_STREAM_WINDOW;
+    let opened = |name| StreamRecorder::opened(name, W);
+    // 5 data bytes and FIN sent: the highest valid ACK is 6.
+    let six_sent = |name| opened(name).write(5).send().shutdown().send();
+    vec![
+        six_sent("data_then_fin")
+            .idle()
+            .recv(Ack { seq: 5 })
+            .recv(Ack { seq: 6 })
+            .done(false)
+            .recv(Fin)
+            .done(false)
+            .send()
+            .read(1)
+            .done(true)
+            .out,
+        opened("fin_alone")
+            .shutdown()
+            .send()
+            .recv(Fin)
+            .send()
+            .recv(Ack { seq: 1 })
+            .done(true)
+            .out,
+        opened("fin_is_consumed_after_its_data")
+            .recv_data(5)
+            .recv(Fin)
+            .idle()
+            .read(5)
+            .send()
+            .read(1)
+            .idle()
+            .out,
+        opened("ack_after_a_quarter_window")
+            .recv_data(16_000)
+            .recv_data(16_000)
+            .read(16_383)
+            .idle()
+            .read(1)
+            .send()
+            .idle()
+            .out,
+        StreamRecorder::new("ack_when_empty_with_16_kib", 1_048_576, MAX_STREAM_WINDOW)
+            .send()
+            .recv(Open { window: W })
+            .recv_data(16_383)
+            .read(20_000)
+            .idle()
+            .recv_data(1)
+            .read(20_000)
+            .send()
+            .out,
+        StreamRecorder::new("nothing_before_the_peer_opened", W, MAX_STREAM_WINDOW)
+            .write(3)
+            .shutdown()
+            .send()
+            .idle()
+            .recv(Open { window: W })
+            .send()
+            .send()
+            .idle()
+            .out,
+        StreamRecorder::new("fin_waits_for_the_peer_open", W, MAX_STREAM_WINDOW)
+            .shutdown()
+            .send()
+            .idle()
+            .recv(Open { window: W })
+            .send()
+            .idle()
+            .out,
+        opened("credit_and_chunks")
+            .write(70_000)
+            .shutdown()
+            .send()
+            .send()
+            .send()
+            .idle()
+            .recv(Ack { seq: 100 })
+            .send()
+            .idle()
+            .recv(Ack { seq: 65_636 })
+            .send()
+            .send()
+            .out,
+        StreamRecorder::new("own_send_cap", W, W)
+            .send()
+            .recv(Open {
+                window: MAX_STREAM_WINDOW,
+            })
+            .write(65_537)
+            .send()
+            .send()
+            .send()
+            .idle()
+            .out,
+        opened("window_to_the_last_byte")
+            .recv_data(32_768)
+            .recv_data(32_768)
+            .read(65_536)
+            .send()
+            .recv_data(32_768)
+            .out,
+        six_sent("reset_after_the_end_is_ignored")
+            .recv(Ack { seq: 6 })
+            .recv(Fin)
+            .send()
+            .recv(Reset(ResetCode::Cancelled))
+            .done(true)
+            .out,
+        opened("reset_after_fin_drops_unread_data")
+            .recv_data(5)
+            .recv(Fin)
+            .recv(Reset(ResetCode::Cancelled))
+            .read(5)
+            .idle()
+            .out,
+        opened("frames_after_a_reset_are_ignored")
+            .recv(Reset(ResetCode::Busy))
+            .recv(Open { window: W })
+            .recv(Ack { seq: 9 })
+            .recv_raw(&[0x02, 0], "ok")
+            .recv_raw(&[0x06], "ok")
+            .recv_raw(&[], "ok")
+            .idle()
+            .done(false)
+            .out,
+        StreamRecorder::new("violation_bytes_before_open", W, W)
+            .send()
+            .violation(&[0x02, 0]),
+        StreamRecorder::new("violation_ack_before_open", W, W)
+            .send()
+            .violation(&stream_frame(Ack { seq: 1 })),
+        StreamRecorder::new("violation_fin_before_open", W, W)
+            .send()
+            .violation(&stream_frame(Fin)),
+        StreamRecorder::new("violation_bytes_before_own_open", W, W)
+            .recv(Open { window: W })
+            .violation(&[0x02, 0]),
+        opened("violation_second_open").violation(&stream_frame(Open { window: W })),
+        six_sent("violation_ack_above_seq_sent").violation(&stream_frame(Ack { seq: 7 })),
+        opened("violation_ack_counts_an_unsent_fin")
+            .write(5)
+            .send()
+            .shutdown()
+            .violation(&stream_frame(Ack { seq: 6 })),
+        six_sent("violation_repeated_ack")
+            .recv(Ack { seq: 5 })
+            .violation(&stream_frame(Ack { seq: 5 })),
+        six_sent("violation_ack_goes_back")
+            .recv(Ack { seq: 5 })
+            .violation(&stream_frame(Ack { seq: 4 })),
+        six_sent("violation_ack_zero").violation(&stream_frame(Ack { seq: 0 })),
+        opened("violation_bytes_after_fin")
+            .recv(Fin)
+            .violation(&[0x02, 0]),
+        opened("violation_second_fin")
+            .recv(Fin)
+            .violation(&stream_frame(Fin)),
+        opened("violation_data_beyond_the_window")
+            .recv_data(32_768)
+            .recv_data(32_768)
+            .violation(&[0x02, 25]),
+        opened("violation_consumed_but_unacked_is_no_credit")
+            .recv_data(32_768)
+            .recv_data(32_768)
+            .read(65_536)
+            .violation(&[0x02, 25]),
+        opened("violation_data_after_the_end")
+            .shutdown()
+            .send()
+            .recv(Ack { seq: 1 })
+            .recv(Fin)
+            .send()
+            .done(true)
+            .violation(&[0x02, 0]),
+    ]
+}
+
+/// Sends `session_hello` over raw Noise to a real Wire v1 responder and reports its answer.
+fn stream_hello_result(
+    host_upgrade: &[&str],
+    session_hello: &serde_json::Value,
+    host: &EndpointIdentity,
+    client: &EndpointIdentity,
+) -> Result<&'static str, Box<dyn std::error::Error>> {
+    let now_unix = 1_795_564_800u64;
+    let mut roster = Roster::new();
+    roster.record_pending_pair(
+        *client.static_key().public_bytes(),
+        None,
+        "Phone".into(),
+        "ios".into(),
+        "sas".into(),
+    )?;
+    roster.confirm_peer(&client.device_id(), Some("sas"))?;
+    let mut resp = SessionMachine::new_responder(host, None)?
+        .with_upgrade_caps(host_upgrade.iter().map(ToString::to_string).collect())?;
+    let preamble = Preamble::v1(Intent::Session).encode();
+    let mut raw = NoiseHfsHandshakeBuilder::new()
+        .local_private_key(client.static_key().secret_bytes())
+        .prologue(&preamble)
+        .build_initiator()?;
+    let mut start = preamble.to_vec();
+    start.extend(encode_frame(&raw.write_message_vec(&[])?)?);
+    let msg2 = v1_writes(&resp.feed_bytes(&start, now_unix, 1, &mut roster)?);
+    raw.read_message_vec(decode_frame(&msg2)?.0)?;
+    let msg3 = encode_frame(&raw.write_message_vec(&serde_json::to_vec(session_hello)?)?)?;
+    let actions = resp.feed_bytes(&msg3, now_unix, 2, &mut roster)?;
+    Ok(match actions.last() {
+        Some(SessionAction::CloseTransport {
+            code: SessionCloseCode::PROTOCOL_ERROR,
+            ..
+        }) => "close_1002",
+        _ if resp.stream_mode() => "stream",
+        _ if resp.is_established() => "messages",
+        other => return Err(format!("unexpected answer {other:?}").into()),
+    })
+}
+
+fn stream_hellos() -> Result<Vec<StreamHelloCase>, Box<dyn std::error::Error>> {
+    let host = EndpointIdentity::from_keys(
+        StaticKeypair::from_scalar(seq_bytes(0x00)),
+        SigningKeypair::from_seeds(seq_bytes(0x71), seq_bytes(0x75)),
+    );
+    let client = EndpointIdentity::from_keys(
+        StaticKeypair::from_scalar(seq_bytes(0x20)),
+        SigningKeypair::from_seeds(seq_bytes(0x72), seq_bytes(0x76)),
+    );
+    let (stream, webrtc) = (UPGRADE_CAP_STREAM_V1, UPGRADE_CAP_WEBRTC_V1);
+    let group_id = "grp_0011223344556677";
+    let id = client.device_id();
+    let cases = [
+        (
+            "stream",
+            vec![stream],
+            serde_json::json!({ "upgrade": [stream] }),
+        ),
+        (
+            "host_offers_both",
+            vec![webrtc, stream],
+            serde_json::json!({ "upgrade": [stream] }),
+        ),
+        ("not_asked", vec![stream], serde_json::json!({})),
+        (
+            "other_upgrade_only",
+            vec![webrtc, stream],
+            serde_json::json!({ "upgrade": [webrtc] }),
+        ),
+        (
+            "mixed_with_webrtc",
+            vec![webrtc, stream],
+            serde_json::json!({ "upgrade": [webrtc, stream] }),
+        ),
+        (
+            "mixed_with_groups",
+            vec![stream],
+            serde_json::json!({
+                "upgrade": [stream],
+                "groups": [{ "group_id": group_id, "seq": 1 }],
+            }),
+        ),
+        (
+            "mixed_with_group_v2",
+            vec![stream],
+            serde_json::json!({ "upgrade": [stream], "group_v2": true }),
+        ),
+        (
+            "mixed_with_groups_v2",
+            vec![stream],
+            serde_json::json!({
+                "upgrade": [stream],
+                "group_v2": true,
+                "groups_v2": [{ "group_id": group_id, "seq": 1, "root_epoch": 1 }],
+            }),
+        ),
+        (
+            "mixed_with_quorum_grant",
+            vec![stream],
+            serde_json::json!({
+                "upgrade": [stream],
+                "group_v2": true,
+                "groups_v2": [{ "group_id": group_id, "seq": 1, "root_epoch": 1 }],
+                "quorum_grant": {
+                    "v": 2, "group_id": group_id, "genesis_hash": "AA", "root_epoch": 1,
+                    "subject": id, "mode": "spoke", "subject_static_pub": "AA", "caps": [],
+                    "not_before": "2026-12-01T00:00:00Z", "not_after": "2026-12-02T00:00:00Z",
+                    "nonce": "AA", "sigs": [],
+                },
+            }),
+        ),
+    ];
+    cases
+        .into_iter()
+        .map(|(name, host_upgrade, mut session_hello)| {
+            session_hello["device_id"] = id.clone().into();
+            let result = stream_hello_result(&host_upgrade, &session_hello, &host, &client)?;
+            Ok(StreamHelloCase {
+                name,
+                host_upgrade,
+                session_hello,
+                result,
+            })
+        })
+        .collect()
+}
+
+fn build_stream_vector() -> Result<StreamVector, Box<dyn std::error::Error>> {
+    let case = |name, kind, value, frame| StreamFrameCase {
+        name,
+        kind,
+        value,
+        payload_hex: hex::encode(stream_frame(frame)),
+    };
+    let open = |name, window| {
+        case(
+            name,
+            "open",
+            Some(u64::from(window)),
+            StreamFrame::Open { window },
+        )
+    };
+    let ack = |name, seq| case(name, "ack", Some(seq), StreamFrame::Ack { seq });
+    let reset = |name, code: ResetCode| {
+        case(
+            name,
+            "reset",
+            Some(u64::from(code.code())),
+            StreamFrame::Reset(code),
+        )
+    };
+    let reject = |name, head: &[u8], pattern_len| {
+        let mut payload = head.to_vec();
+        payload.extend(stream_pattern(0, pattern_len));
+        assert!(StreamFrame::decode(&payload).is_err(), "{name}");
+        StreamPayload {
+            name,
+            hex: hex::encode(head),
+            pattern_len,
+        }
+    };
+    let policy = PaddingPolicy::v2_default();
+    let mut v2_padding = Vec::new();
+    for bucket in policy.buckets() {
+        for data_len in [bucket - 5, bucket - 4] {
+            if data_len > MAX_STREAM_CHUNK {
+                continue;
+            }
+            let payload = stream_frame(StreamFrame::Bytes(&stream_pattern(0, data_len)));
+            let padded = pad_inner_frame(InnerFrameType::Data, &payload, &policy)?;
+            v2_padding.push(StreamPaddingCase {
+                data_len,
+                padded_len: padded.len(),
+            });
+        }
+    }
+    Ok(StreamVector {
+        constants: StreamConstants {
+            capability: UPGRADE_CAP_STREAM_V1,
+            min_window: MIN_STREAM_WINDOW,
+            max_window: MAX_STREAM_WINDOW,
+            default_window: DEFAULT_STREAM_WINDOW,
+            max_chunk: MAX_STREAM_CHUNK,
+            pattern_modulus: 251,
+            v2_buckets: policy.buckets().to_vec(),
+        },
+        frames: vec![
+            open("open_min", MIN_STREAM_WINDOW),
+            open("open_default", DEFAULT_STREAM_WINDOW),
+            open("open_max", MAX_STREAM_WINDOW),
+            case("bytes", "bytes", None, StreamFrame::Bytes(b"hello")),
+            ack("ack_one", 1),
+            ack("ack_large", 0x0102_0304_0506_0708),
+            case("fin", "fin", None, StreamFrame::Fin),
+            reset("reset_cancelled", ResetCode::Cancelled),
+            reset("reset_capability_denied", ResetCode::CapabilityDenied),
+            reset("reset_internal", ResetCode::Internal),
+            reset("reset_busy", ResetCode::Busy),
+        ],
+        decode_rejections: vec![
+            reject("empty", &[], 0),
+            reject("type_zero", &[0x00], 0),
+            reject("type_unknown", &[0x06], 0),
+            reject("open_window_zero", &[0x01, 0, 0, 0, 0], 0),
+            reject("open_window_below_min", &[0x01, 0, 0, 0xFF, 0xFF], 0),
+            reject("open_window_above_max", &[0x01, 1, 0, 0, 1], 0),
+            reject("open_short", &[0x01, 0, 1, 0], 0),
+            reject("open_long", &[0x01, 0, 1, 0, 0, 0], 0),
+            reject("bytes_without_data", &[0x02], 0),
+            reject("bytes_over_the_frame_limit", &[0x02], 65_502),
+            reject("ack_short", &[0x03, 0, 0, 0, 0, 0, 0, 1], 0),
+            reject("ack_long", &[0x03, 0, 0, 0, 0, 0, 0, 0, 1, 0], 0),
+            reject("fin_with_a_body", &[0x04, 0], 0),
+            reject("reset_short", &[0x05, 1], 0),
+            reject("reset_long", &[0x05, 0, 1, 0], 0),
+        ],
+        v2_padding,
+        hellos: stream_hellos()?,
+        transcripts: stream_transcripts(),
     })
 }
