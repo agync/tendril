@@ -9,7 +9,7 @@ use iroh::address_lookup::{
     AddressLookup, AddressLookupBuilder, AddressLookupBuilderError, EndpointData, EndpointInfo,
     Error as LookupError, Item,
 };
-use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
+use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, presets};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, TransportAddr,
 };
@@ -380,6 +380,15 @@ fn filter_discovered(item: &Item) -> Option<Item> {
     ))
 }
 
+/// The host may open no stream and send no datagram; the dialer uses only its own stream.
+fn dialer_transport_config() -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(0u32.into())
+        .max_concurrent_uni_streams(0u32.into())
+        .datagram_receive_buffer_size(None)
+        .build()
+}
+
 async fn dial_with_relay_mode(
     addr: EndpointAddr,
     relay_mode: RelayMode,
@@ -387,7 +396,9 @@ async fn dial_with_relay_mode(
     timeout_ms: Option<u32>,
 ) -> Result<WasmIrohStream, JsValue> {
     let budget = Duration::from_millis(u64::from(timeout_ms.unwrap_or(15_000).clamp(100, 120_000)));
-    let mut builder = Endpoint::builder(presets::Minimal).relay_mode(relay_mode);
+    let mut builder = Endpoint::builder(presets::Minimal)
+        .relay_mode(relay_mode)
+        .transport_config(dialer_transport_config());
     if allow_n0_dns && addr.relay_urls().next().is_none() {
         builder =
             builder.address_lookup(EgressLookup(iroh::address_lookup::PkarrResolver::n0_dns()));
@@ -749,6 +760,7 @@ impl WasmIrohStream {
                         per_attempt,
                         Endpoint::builder(presets::Minimal)
                             .relay_mode(relay_mode.clone())
+                            .transport_config(dialer_transport_config())
                             .bind(),
                     )
                     .await

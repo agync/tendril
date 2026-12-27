@@ -24,3 +24,4 @@ Entries from December 2026.
 - [Relay listeners reconnect, tickets stay with their relay, half-open slots by path](24-relay-listeners-reconnect-tickets-stay-with.md)
 - [Let a groups v2 member whose manifest expired fetch the renewal by itself.](24-let-a-groups-v2-member-whose.md)
 - [Error texts for a clock that is off and for a blocked group renewal now reach SDK callers whole; group watcher timing, leaving a group and the client relay ticket rule are corrected in the docs.](27-error-texts-for-a-clock-that.md)
+- [Limit what a P2P peer can make the other side buffer before it is authenticated](27-limit-what-a-p2p-peer-can.md)

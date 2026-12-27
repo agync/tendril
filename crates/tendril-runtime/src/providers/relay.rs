@@ -538,6 +538,10 @@ impl PathStream for RelayStream {
         self.inner.set_write_timeout(limit);
     }
 
+    fn peer_authenticated(&mut self) {
+        self.inner.peer_authenticated();
+    }
+
     fn into_split(
         self: Box<Self>,
     ) -> (

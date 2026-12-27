@@ -135,6 +135,10 @@ impl PathStream for PairStream {
         self.inner.shutdown_write().await
     }
 
+    fn peer_authenticated(&mut self) {
+        self.inner.peer_authenticated();
+    }
+
     fn into_split(self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>) {
         self.inner.into_split()
     }

@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -30,6 +31,10 @@ use tendril_runtime::{
     V2SessionDriver, group_v2_ingest_manifest, group_v2_install_secrets,
     handle_session_group_v2_frame,
 };
+
+mod common;
+
+use common::Authenticated;
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -470,7 +475,7 @@ fn install_m_and_rv(node: &Node, m: &GroupManifestV2, rv_key: [u8; 32], now: u64
 
 fn spawn_hub_accept_loop(
     hub: Arc<GroupHub>,
-    mut listener: DirectListener,
+    mut listener: impl PathListener + 'static,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let v2_state = V2ResponderState::new();
@@ -551,7 +556,14 @@ async fn two_of_three_mesh_hub_routing_and_silent_refusal() {
     let pool_c = hub_c.sync_v2().unwrap().pop().unwrap();
 
     let la = spawn_hub_accept_loop(Arc::clone(&hub_a), a.listener.take().unwrap());
-    let lb = spawn_hub_accept_loop(Arc::clone(&hub_b), b.listener.take().unwrap());
+    let authenticated = Arc::new(AtomicUsize::new(0));
+    let lb = spawn_hub_accept_loop(
+        Arc::clone(&hub_b),
+        Authenticated {
+            inner: b.listener.take().unwrap(),
+            count: Arc::clone(&authenticated),
+        },
+    );
     let lc = spawn_hub_accept_loop(Arc::clone(&hub_c), c.listener.take().unwrap());
 
     let report = pool_a.broadcast(None, b"hello mesh v2").await.unwrap();
@@ -563,6 +575,12 @@ async fn two_of_three_mesh_hub_routing_and_silent_refusal() {
     assert_eq!(
         wait_app_data(&pool_c, Duration::from_secs(5)).await.1,
         b"hello mesh v2"
+    );
+
+    assert_eq!(
+        authenticated.load(Ordering::SeqCst),
+        1,
+        "the hub's group pool reports the accepted peer to its stream"
     );
 
     // Unknown groups_v2 fails closed on GroupHub without falling through to admit_ordinary.

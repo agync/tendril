@@ -1,7 +1,7 @@
 //! Hermetic 4-node group mesh over loopback TCP: A is the root, B, C, and D pair only with A.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,6 +27,10 @@ use tendril_runtime::{
     V2SessionDriver, WakeAdapterKind, WakeProvider, WakeSecret, WakeTarget, group_forget,
     handle_session_group_frame, ingest_pushed_manifest, ingest_pushed_rendezvous,
 };
+
+mod common;
+
+use common::Authenticated;
 
 fn now() -> u64 {
     SystemTime::now()
@@ -446,7 +450,11 @@ async fn run_mesh(wire: u8) {
     let pool_c = pool_for(&c, &gid, direct_dialers());
     let pool_d = pool_for(&d, &gid, direct_dialers());
     pool_b.serve(Box::new(b.listener.take().unwrap()));
-    pool_c.serve(Box::new(c.listener.take().unwrap()));
+    let authenticated = Arc::new(AtomicUsize::new(0));
+    pool_c.serve(Box::new(Authenticated {
+        inner: c.listener.take().unwrap(),
+        count: Arc::clone(&authenticated),
+    }));
     pool_d.serve(Box::new(d.listener.take().unwrap()));
 
     // B broadcasts: C and D are dialed lazily from the manifest alone; A is offline.
@@ -469,6 +477,11 @@ async fn run_mesh(wire: u8) {
         );
     }
     assert_eq!(pool_b.connected_peers(), ids([c.id(), d.id()]));
+    assert_eq!(
+        authenticated.load(Ordering::SeqCst),
+        1,
+        "C's pool reports the accepted peer to its stream"
+    );
     let recorded = wake.recorded();
     assert_eq!(
         recorded.len(),

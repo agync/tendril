@@ -3256,6 +3256,7 @@ impl V2SessionDriver {
             webrtc_upgrade_handle: None,
         };
         driver.check_stream_offered(wants_stream).await?;
+        driver.stream.peer_authenticated();
         Ok(driver)
     }
 
@@ -3852,6 +3853,7 @@ impl V2SessionDriver {
             webrtc_upgrade_handle,
         };
         if driver.take_stream_slot(slots) {
+            driver.stream.peer_authenticated();
             return Ok(driver);
         }
         Err(driver.refuse_stream(now_unix, backend, refusal).await)

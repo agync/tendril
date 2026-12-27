@@ -2072,6 +2072,7 @@ impl SessionDriver {
             .drive_until_established(now_unix, &mut roster, None, Some(DEFAULT_PRE_AUTH_TIMEOUT))
             .await?;
         driver.check_stream_offered(wants_stream).await?;
+        driver.stream.peer_authenticated();
         Ok(driver)
     }
 
@@ -2331,7 +2332,10 @@ impl SessionDriver {
             .drive_until_established(now_unix, &mut roster, rate_limiter, Some(handshake_timeout))
             .await;
         match established {
-            Ok(()) if driver.take_stream_slot(slots) => Ok(driver),
+            Ok(()) if driver.take_stream_slot(slots) => {
+                driver.stream.peer_authenticated();
+                Ok(driver)
+            }
             Ok(()) => Err(driver.refuse_stream(now_unix, &roster).await),
             Err(err) => match driver.refused.take() {
                 Some((peer, code)) => Err(driver.finish_refusal(peer, code)),
@@ -5654,6 +5658,7 @@ impl SessionDriver {
             return Err(err);
         }
         driver.check_stream_offered(wants_stream).await?;
+        driver.stream.peer_authenticated();
         Ok((driver, roster))
     }
 }

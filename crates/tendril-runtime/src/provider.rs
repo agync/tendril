@@ -112,6 +112,11 @@ pub trait PathStream: Send + Sync {
     /// As [`PathWriter::set_write_timeout`]; [`Self::into_split`] carries the limit over.
     fn set_write_timeout(&mut self, _limit: Duration) {}
 
+    /// Lifts a limit the transport keeps while its peer is unknown. A session driver calls this
+    /// once it has authenticated and accepted the peer, before [`Self::into_split`]. A stream
+    /// that wraps another must forward it. The default does nothing.
+    fn peer_authenticated(&mut self) {}
+
     /// Splits this stream into independent read and write halves for full-duplex operation.
     fn into_split(self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>);
 }
@@ -415,6 +420,10 @@ impl PathStream for PrefixedPathStream {
 
     fn set_write_timeout(&mut self, limit: Duration) {
         self.inner.set_write_timeout(limit);
+    }
+
+    fn peer_authenticated(&mut self) {
+        self.inner.peer_authenticated();
     }
 
     fn into_split(self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>) {

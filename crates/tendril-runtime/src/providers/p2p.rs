@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
+use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, VarInt, presets};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayConfig as IrohRelayConfig, RelayMap, RelayMode,
     RelayUrl, SecretKey, TransportAddr,
@@ -737,6 +737,23 @@ fn iroh_portmapper_config(port_mapping: bool) -> iroh::endpoint::PortmapperConfi
     }
 }
 
+/// Bytes a listener's connection takes unread until its peer is authenticated.
+const P2P_PRE_AUTH_WINDOW: u32 = 64 * 1024;
+
+/// The limits on what a peer may open and send: a listener takes the dialer's one stream, a
+/// dialer takes none, and neither takes datagrams. The window of one stream stays the library's,
+/// which bounds a dialer.
+fn p2p_transport_config(listener: bool) -> QuicTransportConfig {
+    let mut config = QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(u32::from(listener).into())
+        .max_concurrent_uni_streams(0u32.into())
+        .datagram_receive_buffer_size(None);
+    if listener {
+        config = config.receive_window(P2P_PRE_AUTH_WINDOW.into());
+    }
+    config.build()
+}
+
 /// Builds the `iroh` endpoint builder for `options` without binding any socket.
 fn assemble_iroh_builder(
     options: &P2pOptions,
@@ -767,7 +784,9 @@ fn assemble_iroh_builder(
     let mut builder = Endpoint::builder(presets::Minimal)
         .relay_mode(relay_mode)
         .secret_key(secret_key)
-        .portmapper_config(iroh_portmapper_config(options.port_mapping));
+        .portmapper_config(iroh_portmapper_config(options.port_mapping))
+        // Only a listener has ALPNs to accept.
+        .transport_config(p2p_transport_config(!alpns.is_empty()));
     if let P2pBindAddrs::Only { v4, v6 } = &options.bind_addrs {
         builder = builder.clear_ip_transports();
         for addr in v4
@@ -1613,6 +1632,19 @@ impl PathStream for P2pStream {
 
     fn set_write_timeout(&mut self, limit: Duration) {
         self.write_timeout = limit;
+    }
+
+    fn peer_authenticated(&mut self) {
+        // A dialer's connection window never was limited, so this changes nothing there.
+        if let Some(conn) = self
+            .conn_drop
+            .conn
+            .lock()
+            .expect("p2p conn mutex poisoned")
+            .as_ref()
+        {
+            conn.set_receive_window(VarInt::MAX);
+        }
     }
 
     fn into_split(self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>) {

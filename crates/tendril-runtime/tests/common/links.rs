@@ -45,7 +45,8 @@ pub fn identities() -> (EndpointIdentity, EndpointIdentity) {
     (host, cli)
 }
 
-fn rosters(
+/// The host's and the client's rosters of a paired client.
+pub fn rosters(
     host: &EndpointIdentity,
     cli: &EndpointIdentity,
     secrets: Option<&V2PeerSecrets>,
