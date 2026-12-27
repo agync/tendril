@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::sync::Arc;
 
 use zeroize::Zeroizing;
 
@@ -11,7 +12,7 @@ use crate::crypto::{
 use crate::error::{CoreError, RefusalReason};
 use crate::grants::{
     AuditEvent, Grant, RevocationList, authorize_grant, authorize_path_capability,
-    verify_grant_with_chain,
+    check_delivered_size, verify_grant_with_chain,
 };
 use crate::group::{
     GroupManifest, GroupRendezvousFrame, GroupSeq, decode_group_rendezvous_frame,
@@ -117,6 +118,58 @@ impl SessionPeer<'_> {
                 Ok(())
             }
         }
+    }
+
+    /// The subject of a grant for this peer, which the roster names `peer_id`.
+    ///
+    /// A client takes only a grant for its own device id. A peer that never paired as a client
+    /// and is known by a custom host id goes by that id, so no grant for it can work: this fails
+    /// with [`CoreError::PeerNotFound`]. Fails with [`CoreError::NotReady`] on a dialed session
+    /// ([`Self::Host`]): only a host delivers a grant.
+    pub fn grant_subject(self, peer_id: &str) -> Result<&str, CoreError> {
+        match self {
+            Self::Host(_) => Err(CoreError::NotReady("only a host delivers a grant")),
+            Self::Device(static_pub) if device_id(static_pub) != peer_id => {
+                Err(CoreError::PeerNotFound(format!(
+                    "{peer_id} is known only as a host; pair it as a device to grant to it"
+                )))
+            }
+            Self::Device(_) => Ok(peer_id),
+        }
+    }
+
+    /// The checks a host makes before it installs `grant` on a session with this peer and sends
+    /// it: the roster admits the peer now, it can take a grant ([`Self::grant_subject`]), and
+    /// `grant` has at most [`crate::grants::MAX_DELIVERED_GRANT_LEN`] bytes and verifies for the
+    /// peer under the host's own key and CRL. The session's previous grant plays no part, so a
+    /// lapsed one can be renewed.
+    pub fn check_delivery(
+        self,
+        grant: &Grant,
+        peer_device_id: &str,
+        local_host_id: &str,
+        local_signing_pub: &HybridSigningPublicKey,
+        now_unix: u64,
+        roster: &Roster,
+    ) -> Result<(), CoreError> {
+        let peer_device_id = self.grant_subject(peer_device_id)?;
+        self.check_active(roster)?;
+        roster.require_active(peer_device_id)?;
+        check_delivered_size(grant)?;
+        verify_grant_with_chain(
+            grant,
+            peer_device_id,
+            local_host_id,
+            now_unix,
+            roster.crl(local_host_id),
+            |issuer| {
+                if issuer == local_host_id {
+                    Some(local_signing_pub.clone())
+                } else {
+                    roster.lookup_active_signing_key(issuer)
+                }
+            },
+        )
     }
 
     /// The `0x07 CLOSE` code to send when [`Self::check_active`] fails on an open session that
@@ -589,6 +642,56 @@ impl SessionGroupV2 {
     }
 }
 
+/// Undoes one grant delivery whose frame could not be written
+/// ([`SessionMachine::deliver_grant`] and its v2 form). It acts only on the session that made
+/// it, and only while that delivery is still the latest.
+#[derive(Debug)]
+pub struct GrantRestore {
+    delivery: Arc<()>,
+    installed: Grant,
+    previous: Option<Grant>,
+}
+
+impl GrantRestore {
+    /// `latest` is the session's marker of its latest delivery. Each delivery takes a new one,
+    /// so a token of another session or of an earlier delivery never matches.
+    pub(crate) fn install(active: &mut Option<Grant>, latest: &mut Arc<()>, grant: &Grant) -> Self {
+        *latest = Arc::new(());
+        Self {
+            delivery: Arc::clone(latest),
+            installed: grant.clone(),
+            previous: active.replace(grant.clone()),
+        }
+    }
+
+    /// Also leaves alone a grant that a received frame put in place of the delivered one.
+    pub(crate) fn undo(self, active: &mut Option<Grant>, latest: &Arc<()>) {
+        if Arc::ptr_eq(&self.delivery, latest) && active.as_ref() == Some(&self.installed) {
+            *active = self.previous;
+        }
+    }
+}
+
+/// The first delivered grant a client session ignored. Only that one is reported, so a host
+/// cannot fill a log.
+#[derive(Default)]
+pub(crate) struct IgnoredGrant {
+    seen: bool,
+    why: Option<Box<CoreError>>,
+}
+
+impl IgnoredGrant {
+    pub(crate) fn note(&mut self, err: CoreError) {
+        if !std::mem::replace(&mut self.seen, true) {
+            self.why = Some(Box::new(err));
+        }
+    }
+
+    pub(crate) fn take(&mut self) -> Option<CoreError> {
+        self.why.take().map(|err| *err)
+    }
+}
+
 /// Pure Sans-I/O `intent = session` protocol driver (`Noise_XXhfs_25519+MLKEM768_ChaChaPoly_SHA256`).
 pub struct SessionMachine {
     role: SessionRole,
@@ -601,6 +704,11 @@ pub struct SessionMachine {
     applied_rotation: Vec<RotationRecord>,
     target_host_id: Option<String>,
     initial_grant: Option<Grant>,
+    /// `initial_grant` came from storage, so it is checked again before the hello is built.
+    grant_is_held: bool,
+    ignored_grant: IgnoredGrant,
+    /// Marks the latest grant delivery, for [`GrantRestore`].
+    latest_delivery: Arc<()>,
     initial_crl_seq: Option<u64>,
     initial_groups: Option<Vec<GroupSeq>>,
     peer_crl_seq: Option<u64>,
@@ -662,6 +770,9 @@ impl SessionMachine {
             applied_rotation: Vec::new(),
             target_host_id: Some(target_host_id.into()),
             initial_grant: initial_grant.clone(),
+            grant_is_held: false,
+            ignored_grant: IgnoredGrant::default(),
+            latest_delivery: Arc::default(),
             initial_crl_seq: crl_seq,
             initial_groups: None,
             peer_crl_seq: None,
@@ -745,6 +856,9 @@ impl SessionMachine {
             applied_rotation: Vec::new(),
             target_host_id: None,
             initial_grant: None,
+            grant_is_held: false,
+            ignored_grant: IgnoredGrant::default(),
+            latest_delivery: Arc::default(),
             initial_crl_seq: None,
             initial_groups: None,
             peer_crl_seq: None,
@@ -1436,6 +1550,97 @@ impl SessionMachine {
         self.send_inner(InnerFrameType::Grant, &json, now_ms)
     }
 
+    /// Presents `grant`, one this device holds from the target host ([`Roster::held_grant`]),
+    /// in `SessionHello` (initiator, before [`Self::start`]). A grant given to the constructor
+    /// wins: this call then changes nothing.
+    ///
+    /// The grant is checked again once the host's rotation chain is applied. When it no longer
+    /// passes, the hello carries no grant and [`Self::active_grant`] is `None`.
+    pub fn set_held_grant(&mut self, grant: Grant) -> Result<(), CoreError> {
+        self.require_unstarted_initiator()?;
+        if self.initial_grant.is_none() || self.grant_is_held {
+            self.initial_grant = Some(grant.clone());
+            self.active_grant = Some(grant);
+            self.grant_is_held = true;
+        }
+        Ok(())
+    }
+
+    /// Makes `grant` this host session's grant and returns the `0x02 GRANT` frame that carries it
+    /// to the client. [`Self::authorize`] sees it as soon as this returns.
+    ///
+    /// Write the frame before any later one. If the write fails, hand the [`GrantRestore`] to
+    /// [`Self::restore_grant`]. Nothing changes when [`SessionPeer::check_delivery`] refuses, or
+    /// on a dialed session ([`CoreError::NotReady`]). Replacing a grant does not revoke the
+    /// earlier one, which stays valid until it expires or its nonce is revoked.
+    pub fn deliver_grant(
+        &mut self,
+        grant: &Grant,
+        now_unix: u64,
+        now_ms: u64,
+        roster: &Roster,
+    ) -> Result<(Vec<SessionAction>, GrantRestore), CoreError> {
+        let peer_id = self
+            .peer_device_id
+            .as_deref()
+            .ok_or(CoreError::NotReady("session not established"))?;
+        self.session_peer()?.check_delivery(
+            grant,
+            peer_id,
+            &self.local_host_id,
+            &self.local_signing_pub,
+            now_unix,
+            roster,
+        )?;
+        let actions = self.send_grant(grant, now_ms)?;
+        Ok((
+            actions,
+            GrantRestore::install(&mut self.active_grant, &mut self.latest_delivery, grant),
+        ))
+    }
+
+    /// Puts back the grant that was active before a delivery whose frame was not written.
+    pub fn restore_grant(&mut self, restore: GrantRestore) {
+        restore.undo(&mut self.active_grant, &self.latest_delivery);
+    }
+
+    /// Why the first delivered grant that did not verify was ignored, once per session, for a
+    /// warning (initiator). Log its [`CoreError::code`]: the text can quote the grant, which the
+    /// host chose.
+    pub fn take_ignored_grant(&mut self) -> Option<CoreError> {
+        self.ignored_grant.take()
+    }
+
+    /// The initiator rule for `0x02`: a grant that does not verify is ignored and the previous
+    /// one stays.
+    fn receive_delivered_grant(
+        &mut self,
+        payload: &[u8],
+        now_unix: u64,
+        roster: &Roster,
+        actions: &mut Vec<SessionAction>,
+    ) -> Result<(), CoreError> {
+        let grant: Grant =
+            serde_json::from_slice(payload).map_err(|err| CoreError::Json(err.to_string()))?;
+        let root_id = self.authoritative_root_id()?;
+        let verdict = verify_grant_with_chain(
+            &grant,
+            &self.local_device_id,
+            root_id,
+            now_unix,
+            roster.crl(root_id),
+            |issuer| self.lookup_issuer_key(roster, issuer),
+        );
+        match verdict {
+            Ok(()) => {
+                self.active_grant = Some(grant.clone());
+                actions.push(SessionAction::GrantUpdated(grant));
+            }
+            Err(err) => self.ignored_grant.note(err),
+        }
+        Ok(())
+    }
+
     /// Sends an encrypted `0x03 REVOCATION` CRL update.
     pub fn send_revocation(
         &mut self,
@@ -1729,6 +1934,14 @@ impl SessionMachine {
                 let negotiated_upgrade =
                     negotiate_upgrade_caps(&self.local_upgrade_caps, &host_hello.upgrade);
                 self.peer_upgrade_caps = host_hello.upgrade;
+                if self.grant_is_held
+                    && self.initial_grant.as_ref().is_some_and(|grant| {
+                        !roster.may_present_grant(grant, target_id, &self.local_device_id, now_unix)
+                    })
+                {
+                    self.initial_grant = None;
+                    self.active_grant = None;
+                }
                 let hello = SessionHello {
                     device_id: self.local_device_id.clone(),
                     grant: self.initial_grant.clone(),
@@ -1964,6 +2177,9 @@ impl SessionMachine {
                         }
                     }
                     InnerFrameType::Data => actions.push(SessionAction::AppData(payload.to_vec())),
+                    InnerFrameType::Grant if self.role == SessionRole::Initiator => {
+                        self.receive_delivered_grant(payload, now_unix, roster, actions)?;
+                    }
                     InnerFrameType::Grant => {
                         let grant: Grant = serde_json::from_slice(payload)
                             .map_err(|err| CoreError::Json(err.to_string()))?;
@@ -1978,6 +2194,7 @@ impl SessionMachine {
                             |issuer| self.lookup_issuer_key(roster, issuer),
                         )?;
                         self.active_grant = Some(grant.clone());
+                        self.latest_delivery = Arc::default();
                         actions.push(SessionAction::GrantUpdated(grant));
                     }
                     InnerFrameType::Revocation => {
@@ -2376,6 +2593,13 @@ mod tests {
 
     fn feed(m: &mut SessionMachine, bytes: &[u8]) -> Result<Vec<SessionAction>, CoreError> {
         m.feed_bytes(bytes, 1_795_564_800, 10, &mut Roster::new())
+    }
+
+    #[test]
+    fn a_grant_that_is_not_json_still_ends_the_initiator_session() {
+        let (mut init, mut resp) = established_pair();
+        let frame = raw_frame(&mut resp, InnerFrameType::Grant, b"{");
+        assert!(matches!(feed(&mut init, &frame), Err(CoreError::Json(_))));
     }
 
     #[test]

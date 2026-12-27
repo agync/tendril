@@ -89,3 +89,18 @@ An implementation that sends or receives refusals MUST pass each case below. `RE
 | `REF-24` | both | Close codes `4002`, `4003` and `1000` received by an initiator; `4450` received by an initiator; `4001` received by a responder | No refusal for the first three; `Other(4450)`; the responder keeps the raw code |
 
 IDs `REF-12` to `REF-14`, `REF-17` and `REF-18` are reserved for implementation tests (roster storage, secret accessors, runtime candidate racing, C ABI and bindings) that do not define wire behaviour.
+
+---
+
+## 5. Grant Delivery
+
+Grant delivery is specified in `spec/wire-v1.md` Section 5.6 and `spec/grants-v1.md` Section 6. It adds no frame, field or vector. An implementation that delivers or keeps grants MUST pass each case below on Wire v1 and v2.
+
+| ID | Case | Expected |
+|---|---|---|
+| `GRD-01` | A host delivers a grant on an open session | The host authorizes it at once; the client reports the new grant and authorizes it |
+| `GRD-02` | The client keeps that grant and connects again without one of its own | The host authorizes it with no new delivery |
+| `GRD-03` | The held grant has expired, or the host has rotated its signing key | The session opens with no grant; a new delivery restores access |
+| `GRD-04` | A client receives a grant for another subject, from another issuer, or outside its time | Ignored; the previous grant stays and the session carries data |
+| `GRD-05` | A host delivers to a peer that is revoked, listed on a `RevocationList`, pending or removed | Refused; no frame is sent |
+| `GRD-06` | A grant is replaced by a narrower one, then the earlier one is presented | It still verifies until it expires or its nonce is revoked |

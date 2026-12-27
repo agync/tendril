@@ -147,3 +147,56 @@ Every grant check (at session connect, on `0x04 REKEY`, and on `authorize(reques
 6. Look up `grant.issuer` in the roster (confirming `active` status) and strictly verify `grant.sig`.
 7. If `delegated_from` is present, verify delegation subset rules (Section 3) against the immediate parent and recursively evaluate that parent link starting from step 1.
 8. Match `requested_cap` against `grant.caps` (denying by default if unmatched) and emit a structured `AuditEvent { ts, subject, cap, grant_nonce, allow, reason }`.
+
+---
+
+## 6. Delivery and Storage
+
+A host delivers a grant to a connected client as `0x02 GRANT` (`spec/wire-v1.md` Section 5.6). The client may keep it and present it in `SessionHello.grant` on later connections. A delivered grant is an ordinary grant of Section 2.
+
+On a client, a grant answers what the client may do on the host that signed it. A client MUST NOT use it to decide what the host may do: a hostile host can sign itself a yes.
+
+### 6.1 Before a Host Delivers
+
+The host checks its current roster and refuses, sending nothing, unless all of these hold:
+
+1. The session peer is still admitted: its entry is `active`, and it is not revoked by its own state, by a stored `RevocationList`, or by a revoked entry or trust anchor that shares its id or keys.
+2. The host knows the peer by the `device_id` of its static key. A client accepts only a grant for its own `device_id`, so a peer known only as a host under a custom host id must pair as a device first.
+3. The grant passes Section 5 for that peer.
+4. The compact JSON of the grant, with its chain, has at most `32768` bytes.
+
+A host that mints for the delivery makes checks 1, 2 and 4 before it stores the new grant.
+
+The grant the session had before is not checked, so a lapsed grant can be renewed. Only a responder delivers.
+
+### 6.2 Held Grants
+
+A grant is **held** when its subject is this endpoint's `device_id` and the root issuer of its chain is the host it came from. A client keeps at most one held grant per host. A new one replaces it, and a set of capabilities is always granted whole.
+
+One roster entry can be both a client and a host of this endpoint. The two kinds of grant are told apart by the grant itself: a grant minted for the peer names the peer as its subject. When the host's id equals this endpoint's `device_id`, both can read alike, and a grant is then held only when the signature of the root link of its chain verifies under the host key pinned on that entry. Storing or replacing a held grant MUST NOT change the grants minted for the peer, and minting MUST NOT change a held grant. A host MAY drop minted copies of a peer when it mints another, and SHOULD bound how many it keeps: a client that keeps no grant is granted one on every connection. The reference roster keeps the 8 newest that have not expired. Dropping a copy does not revoke the grant.
+
+A client uses a received grant of more than `32768` bytes for the session, but does not hold it.
+
+A client presents a held grant only when all of these hold. It checks them when it picks the grant, and again after the host's rotation chain is applied, before `msg3`:
+
+| Check | On failure |
+|---|---|
+| The host is admitted on the client's roster | Not presented |
+| The subject is this device and the root issuer is this host | Not presented |
+| Signature under the pinned key, chain, time and stored `RevocationList` (Section 5) | Not presented |
+| At least `60 s` left before `not_after` | Not presented |
+| At most `32768` bytes of compact JSON | Not presented |
+
+When the second check fails, `SessionHello` carries no grant and the client has no active grant for the session. So a client connects with no grant rather than with a bad one. A grant that the application passes itself wins over a held one and is not filtered by these checks.
+
+### 6.3 Lifecycle
+
+| Event | Effect on the held grant |
+|---|---|
+| New delivery | Replaced |
+| Expiry | Never presented; the next delivery overwrites it |
+| The client revokes the host, or the host entry is revoked | Cleared |
+| A `RevocationList` lists its nonce | Not presented |
+| Host key rotation, or a new pairing with another signing key | Not presented; the host grants again |
+
+**Replacing a grant does not revoke the earlier one.** A grant of fewer capabilities replaces the active grant of the session, but a peer can present the earlier, wider grant again until it expires. To narrow what a peer may do before then, revoke the earlier nonce (Section 4), or mint short lifetimes. A byte stream that requires a capability (`spec/wire-v1.md` Section 5.5) is no protection against a modified client that presents an older, wider grant.

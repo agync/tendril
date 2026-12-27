@@ -13,11 +13,13 @@ use crate::crypto::{
 };
 use crate::error::{CoreError, RefusalReason};
 use crate::grants::{
-    Capability, Grant, GrantUnsigned, RevocationList, RevocationListUnsigned, check_minted_path,
-    sign_crl, sign_grant, verify_crl_signature,
+    Capability, Grant, GrantUnsigned, RevocationList, RevocationListUnsigned, check_delivered_size,
+    check_minted_path, sign_crl, sign_grant, verify_crl_signature, verify_grant_signature,
+    verify_grant_with_chain,
 };
 use crate::identity::{
-    EndpointIdentity, RotationRecord, format_rfc3339_utc, is_valid_host_id, verify_rotation_chain,
+    EndpointIdentity, RotationRecord, format_rfc3339_utc, is_valid_host_id, parse_rfc3339_utc,
+    verify_rotation_chain,
 };
 use crate::identity::{detect_rotation_fork, verify_rotation_record};
 use crate::pairing::{
@@ -28,6 +30,34 @@ use crate::pairing::{
 use crate::policy::ProviderId;
 use crate::routes::{MAX_ROUTE_SEQ, RouteSet};
 use crate::wire::{WIRE_VERSION, WIRE_VERSION_V2};
+
+/// A held grant with less than this left before `not_after` is not presented, to cover small
+/// clock differences.
+const HELD_GRANT_MARGIN_SECS: u64 = 60;
+
+/// How many grants minted for one peer its entry keeps. Nothing decides by them, and a client that
+/// keeps no grant is granted one on every connect.
+const MAX_MINTED_COPIES: usize = 8;
+
+/// The root link of `grant`'s delegation chain.
+fn root_link(grant: &Grant) -> &Grant {
+    grant.delegated_from.first().map_or(grant, root_link)
+}
+
+/// `true` for a grant the host of `entry`, stored under `host_id`, issued to this device and
+/// this endpoint therefore holds. A grant minted for the peer of that entry names `host_id` as
+/// its subject. A host whose id equals `local_device_id` makes the two read the same, and then
+/// only the host's signature makes a grant a held one.
+fn is_held_from(entry: &RosterEntry, grant: &Grant, host_id: &str, local_device_id: &str) -> bool {
+    let root = root_link(grant);
+    grant.subject == local_device_id
+        && root.issuer == host_id
+        && (host_id != local_device_id
+            || entry
+                .signing_pub
+                .as_ref()
+                .is_some_and(|key| verify_grant_signature(root, key).is_ok()))
+}
 
 fn default_min_wire_version() -> u8 {
     WIRE_VERSION
@@ -1703,6 +1733,10 @@ impl Roster {
     }
 
     /// Mints a signed [`Grant`] (`pair.mint`) for an already `Active` peer on this roster.
+    ///
+    /// `not_before_unix` is taken as the present: copies minted for this peer that have expired
+    /// by then are dropped from the entry. It keeps the 8 newest of the others. A dropped copy
+    /// stays valid at the peer until it expires or its nonce is revoked.
     pub fn mint_grant(
         &mut self,
         issuer: &EndpointIdentity,
@@ -1739,10 +1773,95 @@ impl Roster {
             },
             issuer.signing_key(),
         )?;
-        self.entry_mut(subject_device_id)?
-            .grants
-            .push(grant.clone());
+        let local = issuer.device_id();
+        let entry = self.entry_mut(subject_device_id)?;
+        let (copies, mut kept): (Vec<Grant>, Vec<Grant>) =
+            entry.grants.iter().cloned().partition(|g| {
+                g.subject == subject_device_id && !is_held_from(entry, g, subject_device_id, &local)
+            });
+        let mut copies: Vec<Grant> = copies
+            .into_iter()
+            .filter(|g| parse_rfc3339_utc(&g.not_after).is_ok_and(|end| end > not_before_unix))
+            .collect();
+        copies.push(grant.clone());
+        kept.extend(copies.split_off(copies.len().saturating_sub(MAX_MINTED_COPIES)));
+        entry.grants = kept;
         Ok(grant)
+    }
+
+    /// The grant this device (`local_device_id`) holds from the host `host_id` and may present
+    /// at `now_unix` (`spec/grants-v1.md` Section 6.2), if any.
+    #[must_use]
+    pub fn held_grant(&self, host_id: &str, local_device_id: &str, now_unix: u64) -> Option<Grant> {
+        let entry = self.entries.get(host_id)?;
+        entry
+            .grants
+            .iter()
+            .find(|g| {
+                is_held_from(entry, g, host_id, local_device_id)
+                    && self.may_present_grant(g, host_id, local_device_id, now_unix)
+            })
+            .cloned()
+    }
+
+    /// Whether `grant` passes [`Self::check_held_grant`] with the margin still left.
+    pub(crate) fn may_present_grant(
+        &self,
+        grant: &Grant,
+        host_id: &str,
+        local_device_id: &str,
+        now_unix: u64,
+    ) -> bool {
+        self.check_held_grant(grant, host_id, local_device_id, now_unix)
+            .is_ok()
+            && parse_rfc3339_utc(&grant.not_after)
+                .is_ok_and(|end| end >= now_unix.saturating_add(HELD_GRANT_MARGIN_SECS))
+    }
+
+    /// The host is admitted, and `grant` is small enough, for this device, rooted at that host and
+    /// valid now under its pinned key and stored CRL.
+    fn check_held_grant(
+        &self,
+        grant: &Grant,
+        host_id: &str,
+        local_device_id: &str,
+        now_unix: u64,
+    ) -> Result<(), CoreError> {
+        self.require_active(host_id)?;
+        check_delivered_size(grant)?;
+        verify_grant_with_chain(
+            grant,
+            local_device_id,
+            host_id,
+            now_unix,
+            self.crl(host_id),
+            |issuer| self.lookup_active_signing_key(issuer),
+        )
+    }
+
+    /// Makes `grant` the one grant held from the host `host_id`, after checking it as
+    /// [`Self::held_grant`] does (without the margin). Grants minted for that peer are kept.
+    /// Returns `false` when it already was the held grant, so nothing needs to be stored.
+    pub fn store_held_grant(
+        &mut self,
+        host_id: &str,
+        local_device_id: &str,
+        grant: Grant,
+        now_unix: u64,
+    ) -> Result<bool, CoreError> {
+        self.check_held_grant(&grant, host_id, local_device_id, now_unix)?;
+        let entry = self.entry_mut(host_id)?;
+        let (held, mut kept): (Vec<Grant>, Vec<Grant>) = entry
+            .grants
+            .iter()
+            .cloned()
+            .partition(|g| is_held_from(entry, g, host_id, local_device_id));
+        if held == std::slice::from_ref(&grant) {
+            return Ok(false);
+        }
+        kept.push(grant);
+        entry.grants = kept;
+        Ok(true)
     }
 
     /// Updates cached `relay_hints` for an existing non-revoked peer without modifying cryptographic pins or grants.
@@ -2283,8 +2402,8 @@ impl Roster {
     /// CRL revokes or that shares its signing identity with a `Revoked` entry, makes the key
     /// revoked. Otherwise an `Active` entry wins over a `Pending` one. Among several `Active`
     /// entries the one keyed by the key's device id names the peer (a two-way pair under a custom
-    /// host id has both), else the first by roster key. Unconfirmed host claims are not entries and never match; they count
-    /// only toward the wire floor ([`Self::pairing_floor`]).
+    /// host id has both), else the first by roster key. Unconfirmed host claims are not entries
+    /// and never match; they count only toward the wire floor ([`Self::pairing_floor`]).
     #[must_use]
     pub fn resolve_static(&self, static_pub: &[u8; 32]) -> StaticResolution<'_> {
         let mut revoked: Option<&RosterEntry> = None;
@@ -2763,7 +2882,7 @@ impl Roster {
             .ok_or_else(|| CoreError::PeerNotFound(peer_id.to_string()))
     }
 
-    fn require_active(&self, peer_id: &str) -> Result<&RosterEntry, CoreError> {
+    pub(crate) fn require_active(&self, peer_id: &str) -> Result<&RosterEntry, CoreError> {
         let entry = self
             .entries
             .get(peer_id)

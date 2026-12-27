@@ -23,6 +23,26 @@ pub const MAX_DELEGATION_DEPTH: usize = 4;
 /// Maximum tolerated clock skew before `not_before` in seconds.
 pub const MAX_CLOCK_SKEW_SECS: u64 = 30;
 
+/// Largest compact JSON of a grant that a host delivers and a client keeps
+/// (`spec/grants-v1.md` Section 6). It leaves room for the rest of the `SessionHello` that
+/// presents the grant.
+pub const MAX_DELIVERED_GRANT_LEN: usize = 32 * 1024;
+
+/// Fails with [`CoreError::FrameTooLarge`] when `grant` is larger than
+/// [`MAX_DELIVERED_GRANT_LEN`].
+pub fn check_delivered_size(grant: &Grant) -> Result<(), CoreError> {
+    let len = serde_json::to_vec(grant)
+        .map_err(|err| CoreError::Json(err.to_string()))?
+        .len();
+    if len > MAX_DELIVERED_GRANT_LEN {
+        return Err(CoreError::FrameTooLarge {
+            len,
+            max: MAX_DELIVERED_GRANT_LEN,
+        });
+    }
+    Ok(())
+}
+
 /// Parsed capability string `namespace.verb[:resource]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Capability {

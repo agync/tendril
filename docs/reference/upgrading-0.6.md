@@ -43,6 +43,14 @@ A `%` in a path is now checked strictly, in grants and in checks alike. The rule
 - A segment of only dots and spaces (`...`, `..%20`, `%20`) is refused in a path, so a grant for such a name no longer covers it, and `mint_grant` refuses it. A group request with one, or with a raw `?` or `#`, is now denied.
 - What URL path encoders usually write still passes (`%20`, `%C3%A9`, `%25`). Make the grant and the check with the same encoder.
 
+## Grant delivery
+
+A host can now deliver a grant on an open session and the client can keep it. The rules are in `spec/grants-v1.md`.
+
+- **A client no longer ends the session on a delivered grant that does not verify.** It keeps the grant it had. A 0.5 client still ends the session, for example when its clock is more than 30 s behind the host's.
+- **Replacing a grant does not revoke the earlier one.** To narrow what a peer may do before the earlier grant expires, revoke its nonce.
+- `Roster::mint_grant` keeps the 8 newest copies of a peer's grants that have not expired by the new `not_before`, and drops the others. A dropped grant stays valid at the peer. Keep your own record if you need the history of what you issued.
+
 ## Pairing accept calls
 
 `tendril_endpoint_pair_accept` and `tendril_endpoint_pair_v2_accept` (Go: `PairAccept`, `PairV2Accept`) no longer return on a rejected attempt. The call logs it, keeps waiting and takes a later good one.

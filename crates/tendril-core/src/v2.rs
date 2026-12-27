@@ -11,6 +11,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr};
+use std::sync::Arc;
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
@@ -57,10 +58,11 @@ use crate::roster::{
 };
 use crate::routes::RouteSet;
 use crate::session::{
-    NO_MESSAGES, NO_STREAM, REKEY_MAX_AGE_MS, REKEY_MAX_FRAMES, RekeyDirection, RouteExpectation,
-    SESSION_CLOSING, STREAM_PATH_UPGRADE, SessionCloseCode, SessionPeer, SessionRole, StreamClose,
-    check_route_seq, check_route_set_send, close_payload, receive_route_set, receive_stream_data,
-    refusal_decision, refuse_message_on_stream, verify_session_host,
+    GrantRestore, IgnoredGrant, NO_MESSAGES, NO_STREAM, REKEY_MAX_AGE_MS, REKEY_MAX_FRAMES,
+    RekeyDirection, RouteExpectation, SESSION_CLOSING, STREAM_PATH_UPGRADE, SessionCloseCode,
+    SessionPeer, SessionRole, StreamClose, check_route_seq, check_route_set_send, close_payload,
+    receive_route_set, receive_stream_data, refusal_decision, refuse_message_on_stream,
+    verify_session_host,
 };
 use crate::stream::{ByteStream, ResetCode, StreamError, StreamFrame, StreamIntake};
 use crate::wire::{
@@ -2641,6 +2643,9 @@ pub struct V2SessionInitiator {
     target_host_id: String,
     reconnect_secret: Zeroizing<[u8; 32]>,
     initial_grant: Option<Grant>,
+    /// `initial_grant` came from storage, so it is checked again before the hello is built.
+    grant_is_held: bool,
+    ignored_grant: IgnoredGrant,
     initial_crl_seq: Option<u64>,
     initial_groups: Option<Vec<GroupSeq>>,
     active_grant: Option<Grant>,
@@ -2700,6 +2705,8 @@ impl V2SessionInitiator {
             target_host_id: target_host_id.into(),
             reconnect_secret: Zeroizing::new(reconnect_secret),
             initial_grant: initial_grant.clone(),
+            grant_is_held: false,
+            ignored_grant: IgnoredGrant::default(),
             initial_crl_seq: crl_seq,
             initial_groups: None,
             active_grant: initial_grant,
@@ -3296,6 +3303,19 @@ impl V2SessionInitiator {
                 let negotiated_upgrade =
                     negotiate_upgrade_caps(&self.local_upgrade_caps, &host_hello.upgrade);
                 self.peer_upgrade_caps = host_hello.upgrade;
+                if self.grant_is_held
+                    && self.initial_grant.as_ref().is_some_and(|grant| {
+                        !roster.may_present_grant(
+                            grant,
+                            &self.target_host_id,
+                            &self.local_device_id,
+                            now_unix,
+                        )
+                    })
+                {
+                    self.initial_grant = None;
+                    self.active_grant = None;
+                }
                 let (stream_mode, path_caps) = split_stream_cap(negotiated_upgrade.clone());
                 self.stream = StreamIntake::new(stream_mode);
                 self.upgrade_state.set_negotiated(path_caps);
@@ -3385,18 +3405,23 @@ impl V2SessionInitiator {
                 InnerFrameType::Grant => {
                     let grant: Grant = serde_json::from_slice(&payload)
                         .map_err(|err| CoreError::Json(err.to_string()))?;
-                    let root_id = self.target_host_id.clone();
-                    let subject = self.local_device_id.clone();
-                    verify_grant_with_chain(
+                    let root_id = &self.target_host_id;
+                    let verdict = verify_grant_with_chain(
                         &grant,
-                        &subject,
-                        &root_id,
+                        &self.local_device_id,
+                        root_id,
                         now_unix,
-                        roster.crl(&root_id),
+                        roster.crl(root_id),
                         |issuer| roster.lookup_active_signing_key(issuer),
-                    )?;
-                    self.active_grant = Some(grant.clone());
-                    actions.push(V2SessionAction::GrantUpdated(grant));
+                    );
+                    match verdict {
+                        Ok(()) => {
+                            self.active_grant = Some(grant.clone());
+                            actions.push(V2SessionAction::GrantUpdated(grant));
+                        }
+                        // A grant that does not verify is ignored; the previous one stays.
+                        Err(err) => self.ignored_grant.note(err),
+                    }
                 }
                 InnerFrameType::Revocation => {
                     let crl: RevocationList = serde_json::from_slice(&payload)
@@ -3608,6 +3633,24 @@ impl V2SessionInitiator {
         refuse_message_on_stream(&self.stream)?;
         let sealed = self.transport_mut()?;
         seal_transport_action(sealed, InnerFrameType::Data, payload, now_ms)
+    }
+
+    /// Presents a grant this device holds from the target host, as
+    /// [`crate::session::SessionMachine::set_held_grant`] does (before [`Self::start`]).
+    pub fn set_held_grant(&mut self, grant: Grant) -> Result<(), CoreError> {
+        self.require_unstarted()?;
+        if self.initial_grant.is_none() || self.grant_is_held {
+            self.initial_grant = Some(grant.clone());
+            self.active_grant = Some(grant);
+            self.grant_is_held = true;
+        }
+        Ok(())
+    }
+
+    /// Why the first delivered grant that did not verify was ignored, as
+    /// [`crate::session::SessionMachine::take_ignored_grant`] reports it.
+    pub fn take_ignored_grant(&mut self) -> Option<CoreError> {
+        self.ignored_grant.take()
     }
 
     /// Seals a `0x02 GRANT` update frame.
@@ -3922,6 +3965,8 @@ pub struct V2SessionResponder {
     peer_groups: Option<Vec<GroupSeq>>,
     peer_route_seq: Option<u64>,
     active_grant: Option<Grant>,
+    /// Marks the latest grant delivery, for [`GrantRestore`].
+    latest_delivery: Arc<()>,
     exported_secrets: Option<V2PeerSecrets>,
     matched_rendezvous_secret: Option<Zeroizing<[u8; 32]>>,
     group_v2_candidates: Vec<V2GroupMsg1Candidate>,
@@ -3985,6 +4030,7 @@ impl V2SessionResponder {
             peer_groups: None,
             peer_route_seq: None,
             active_grant: None,
+            latest_delivery: Arc::default(),
             exported_secrets: None,
             matched_rendezvous_secret: None,
             group_v2_candidates: Vec::new(),
@@ -4928,6 +4974,7 @@ impl V2SessionResponder {
                         |issuer| self.lookup_issuer_key(roster, issuer),
                     )?;
                     self.active_grant = Some(grant.clone());
+                    self.latest_delivery = Arc::default();
                     actions.push(V2SessionAction::GrantUpdated(grant));
                 }
                 InnerFrameType::Revocation => {
@@ -5151,6 +5198,39 @@ impl V2SessionResponder {
         };
         refuse_message_on_stream(&self.stream)?;
         seal_transport_action(sealed, InnerFrameType::Data, payload, now_ms)
+    }
+
+    /// Makes `grant` this session's grant and returns the `0x02 GRANT` frame that carries it, as
+    /// [`crate::session::SessionMachine::deliver_grant`] does.
+    pub fn deliver_grant(
+        &mut self,
+        grant: &Grant,
+        now_unix: u64,
+        now_ms: u64,
+        roster: &Roster,
+    ) -> Result<(Vec<V2SessionAction>, GrantRestore), CoreError> {
+        let (Some(peer_static), Some(peer_id)) = (&self.peer_static_pub, &self.peer_device_id)
+        else {
+            return Err(CoreError::NotReady("v2 session not established"));
+        };
+        SessionPeer::Device(peer_static).check_delivery(
+            grant,
+            peer_id,
+            &self.local_host_id,
+            &self.local_signing_pub,
+            now_unix,
+            roster,
+        )?;
+        let actions = self.seal_grant(grant, now_ms)?;
+        Ok((
+            actions,
+            GrantRestore::install(&mut self.active_grant, &mut self.latest_delivery, grant),
+        ))
+    }
+
+    /// Puts back the grant that was active before a delivery whose frame was not written.
+    pub fn restore_grant(&mut self, restore: GrantRestore) {
+        restore.undo(&mut self.active_grant, &self.latest_delivery);
     }
 
     /// Seals a `0x02 GRANT` update frame.
@@ -7372,6 +7452,20 @@ mod tests {
         assert!(resp.is_established());
 
         (host, cli, host_roster, cli_roster, init, resp)
+    }
+
+    #[test]
+    fn a_grant_that_is_not_json_still_ends_the_initiator_session() {
+        let (_, _, _, mut cli_roster, mut init, mut resp) = established_v2_pair();
+        let V2RespPhase::Transport(ref mut sealed) = resp.phase else {
+            panic!("not established");
+        };
+        let outcome = sealed.seal(InnerFrameType::Grant, b"{", 10).unwrap();
+        let frame = encode_frame(&outcome.ciphertext).unwrap();
+        assert!(matches!(
+            init.feed_bytes(&frame, TEST_NOW_UNIX, 11, &mut cli_roster),
+            Err(CoreError::Json(_))
+        ));
     }
 
     fn assert_init_not_ready(init: &mut V2SessionInitiator, now_ms: u64) {

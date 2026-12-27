@@ -132,7 +132,7 @@ For human pairing, confirming the peer (`pair.confirm`) and minting capabilities
    Resolution of `s` considers every roster entry and every pending host claim (`spec/pairing-v1.md` Section 5) whose static key is `s`, and never depends on roster key order:
 
    - **Floor:** the effective floor is the highest `min_wire_version` across all of those records. When it is above `1`, the responder fails closed before any admission or refusal, so it never writes a transport frame to a peer whose floor forbids `0x01`.
-   - **State, revoked wins:** `s` resolves as revoked when any matching entry is `revoked`, when a matching `active` entry is revoked by a stored CRL, or when a matching `active` entry shares its signing identity with a `revoked` entry. Otherwise it resolves as `active` when a matching entry is `active`, otherwise as `pending` when a matching entry is `pending`, otherwise as not found.
+   - **State, revoked wins:** `s` resolves as revoked when any matching entry is `revoked`, when a matching `active` entry is revoked by a stored CRL, or when a matching `active` entry shares its signing identity with a `revoked` entry. Otherwise it resolves as `active` when a matching entry is `active`, otherwise as `pending` when a matching entry is `pending`, otherwise as not found. When more than one matching entry is `active`, the entry stored under the `device_id` derived from `s`, when there is one, names the peer.
    - **Notice:** when `s` resolves as revoked, a notice is live when any matching entry that is not manifest-pinned (a group sibling pin) carries a live refusal notice (`spec/pairing-v1.md` Section 5.1). An `active` entry revoked by a stored CRL counts as carrying a live notice while `revoked_notice_ttl_secs` is not `0`.
 
    | Resolution of `s` | Action |
@@ -203,7 +203,7 @@ An endpoint that sends from more than one task MUST write frames in the order in
 | `frame_type` | Name | Payload Layout | Semantics |
 |---|---|---|---|
 | `0x01` | `DATA` | `0..=65502 B` opaque app bytes | Delivered to application `recv()` stream; on a stream session, one stream frame (Section 5.5) |
-| `0x02` | `GRANT` | Compact UTF-8 JSON `Grant` | Presents or updates a signed capability grant |
+| `0x02` | `GRANT` | Compact UTF-8 JSON `Grant` | Presents (initiator to responder) or delivers (responder to initiator) a signed capability grant (Section 5.6) |
 | `0x03` | `REVOCATION` | Compact UTF-8 JSON `RevocationList` | Synchronizes signed device/nonce revocations |
 | `0x04` | `REKEY` | Empty (`0` bytes) | Triggers Noise `CipherState::rekey()` |
 | `0x05` | `PING` | `8 B` big-endian `u64` cookie | Liveness probe; peer responds with `0x06 PONG` |
@@ -421,3 +421,20 @@ A close that arrives before the stream is done ends it. The first cause stays.
 | `1008` | Not permitted; do not retry |
 | `4001`, `4004`, `4400..=4499`, on the initiator | Refusal (Section 5.4.1); do not retry |
 | The same codes on the responder, any other code, or a connection that ends without a close | The stream was cut; a retry may succeed |
+
+### 5.6 Grant Delivery (`0x02 GRANT`)
+
+`0x02` travels in both directions and carries one `Grant` as compact JSON. Each side has at most one active grant per session: a grant it accepts replaces that one and is never merged with it.
+
+| Direction | Meaning | Receiver rule |
+|---|---|---|
+| Initiator to responder | The initiator presents a grant | The responder verifies it for the initiator (`spec/grants-v1.md` Section 5); only a grant that verifies becomes active |
+| Responder to initiator | The host delivers a grant | The initiator verifies it with its own `device_id` as the subject and the host as the root issuer. A grant that verifies becomes active and is reported to the application. One that parses but does not verify is ignored: the previous grant stays, nothing is reported as updated and the session continues |
+
+A payload that is not a `Grant` in JSON closes the session in either direction.
+
+A responder that delivers a grant MUST make the checks of `spec/grants-v1.md` Section 6.1 and MUST install the grant as the session's active grant before it writes the frame, so that the grant already holds when the initiator acts on it. If the write fails, it puts the previous grant back.
+
+Replacing the active grant does not revoke the earlier one (`spec/grants-v1.md` Section 6.3).
+
+An initiator built before this section closes the session on a delivered grant that does not verify for it, for example when its clock is more than 30 s behind the host's.

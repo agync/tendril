@@ -288,6 +288,8 @@ An endpoint that sends from more than one task MUST write frames in the order in
 
 `0x07 CLOSE` reason codes, including refusal codes, follow the registry of `spec/wire-v1.md` Section 5.4.1. A responder that refuses at `msg3` time (Section 3.1.4) seals the refusal `0x07 CLOSE` through the session's own padding policy: inside `0x09 PADDED` at the smallest configured bucket when padding is enabled, or as a bare `0x07` when padding is disabled, because a session with padding disabled rejects `0x09`.
 
+`0x02 GRANT` follows the direction and receive rules of `spec/wire-v1.md` Section 5.6, sealed inside `0x09 PADDED` like any other frame.
+
 Receivers MUST reject `0x08` and `0x09` on v1 (`0x01`) sessions (`UnknownInnerFrameType`). Direct application `seal()` calls MUST reject `0x04 REKEY`, `0x08 PADDING`, and `0x09 PADDED` (callers use `seal_rekey()` and `seal_dummy_cover()`). Bare unpadded `0x0A..=0x0F` frames on v2 are rejected (`UnknownInnerFrameType`).
 
 ### 5.2 Standard Padding Buckets and Validation
