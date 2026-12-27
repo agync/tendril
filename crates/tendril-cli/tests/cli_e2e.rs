@@ -4752,6 +4752,9 @@ async fn proxy_that_stops_reading(
         let (client, _) = listener.accept().await.unwrap();
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.set_recv_buffer_size(4096).unwrap();
+        // Linux sizes a new send buffer by the segment size: 2.6 MB on loopback without this.
+        #[cfg(target_os = "linux")]
+        socket2::SockRef::from(&socket).set_tcp_mss(536).unwrap();
         let server = socket.connect(upstream).await.unwrap();
         let (mut client_read, mut client_write) = client.into_split();
         let (mut server_read, mut server_write) = server.into_split();
@@ -4819,7 +4822,8 @@ enum Flood {
 }
 
 impl Flood {
-    /// Sends PINGs without reading until the session fails.
+    /// Sends PINGs without reading until the session fails. It pauses often: a peer that falls
+    /// behind answers only the newest 8, which would not fill its socket buffer.
     async fn run(mut self) {
         for cookie in 0.. {
             let sent = match &mut self {
@@ -4828,6 +4832,9 @@ impl Flood {
             };
             if sent.is_err() {
                 break;
+            }
+            if cookie % 8 == 7 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
         }
         // The peer's write must stay blocked while this side stays open.
@@ -4899,7 +4906,7 @@ async fn serve_applies_its_write_timeout_flag() {
     let closed = next_event(&events);
 
     assert_eq!(closed["event"], "closed", "{closed}");
-    let reason = closed["reason"].as_str().expect("reason");
-    assert!(reason.contains("write timed out"), "{closed}");
+    assert_eq!(closed["code"], 1011, "{closed}");
+    assert_eq!(closed["reason"], "write failed", "{closed}");
     flood.abort();
 }

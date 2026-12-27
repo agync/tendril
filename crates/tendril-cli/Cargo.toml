@@ -39,5 +39,8 @@ zeroize.workspace = true
 tempfile.workspace = true
 tendril-relay.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+socket2 = { version = "0.6", features = ["all"] }
+
 [lints]
 workspace = true

@@ -4107,6 +4107,7 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "socket2",
  "tempfile",
  "tendril-core",
  "tendril-relay",
