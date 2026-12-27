@@ -146,6 +146,8 @@ for (const wire of [1, 2]) {
       ["fs.read", "/photos/Summer 2026.jpg"],
       ["fs.read", "/photos/%2e%2e/secret"],
       ["fs.read", "/photos/%c3%a9.jpg"],
+      ["fs.read", "/photos/..?x"],
+      ["fs.read", "/photos/..#x"],
       ["fs.read", "/photos/../secret"],
     ]) {
       assert.equal(hostSess.authorizePath(action, p), false, `${action} ${p}`);
