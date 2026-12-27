@@ -304,6 +304,9 @@ int32_t tendril_endpoint_enroll_initiate(
  *
  * session_write_timeout_ms (1000..=120000, default 30000, refused outside) limits one write on a
  * session opened after the call. A write that exceeds it ends the write side of that session.
+ * Group pools keep their own 1 s write limit, on purpose: this key does not change it. Each call
+ * replaces the whole configuration, so a later call without the key sets the limit back to 30000.
+ * The merging helpers of the Go, Kotlin and Swift bindings, such as ConfigureRoutes, keep it.
  */
 /* options_json_opt: NULL or {"kind": "auto"|"lan"|"remote", "host_name": str, "sign_routes": bool}.
  * out_json: {"uri", "code_kind", "dropped", "uri_len", "qr_version_m", "route_seq"}.
