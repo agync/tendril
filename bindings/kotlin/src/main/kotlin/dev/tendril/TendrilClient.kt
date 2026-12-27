@@ -620,6 +620,13 @@ class TendrilEndpoint private constructor(handle: Long) : Closeable {
       TendrilNative.endpointPairInitiate(it, endpoint, relayHost, code, deviceName, deviceKind)
     }
 
+  /**
+   * Waits up to [timeoutMs] for a pairing that succeeds and returns its JSON, or
+   * `{"status":"would_block"}` when the time is used up. A bad attempt (wrong code, bad frame,
+   * hang-up) does not end the call. Use one long call: with several at once, any of them may take
+   * the result. After a [TendrilPairingException] with code `storage` the pairing may exist: read
+   * [peers]. Its code is `pairing_code_burned` once failed guesses left no live code.
+   */
   fun pairAccept(timeoutMs: Long): String =
     withHandle { TendrilNative.endpointPairAccept(it, timeoutMs) }
 
@@ -643,6 +650,10 @@ class TendrilEndpoint private constructor(handle: Long) : Closeable {
       )
     }
 
+  /**
+   * [pairAccept] for Wire v2 PAKE pairing: make one long call. A wrong guess burns no code, so it
+   * never fails with `pairing_code_burned`.
+   */
   fun pairV2Accept(timeoutMs: Long): String =
     withHandle { TendrilNative.endpointPairV2Accept(it, timeoutMs) }
 
@@ -675,8 +686,20 @@ class TendrilEndpoint private constructor(handle: Long) : Closeable {
   fun pairMeeting(relayUrl: String, code: String, optionsJson: String? = null): String =
     withHandle { TendrilNative.endpointPairMeeting(it, relayUrl, code, optionsJson) }
 
+  /**
+   * Promotes a pending peer. A wrong SAS throws [TendrilPairingException] with code
+   * `pairing_sas_mismatch`, and a missing one that is needed `pairing_sas_required`.
+   */
   fun confirmPeer(peerId: String, sas: String? = null) =
     withHandle { TendrilNative.endpointConfirmPeer(it, peerId, sas) }
+
+  /**
+   * The roster's peers as a JSON array ordered by `peer_id`, the key to pass to connect, confirm
+   * and revoke. Each row has `peer_id`, `device_id`, `name`, `kind`, `state` (`pending`, `active`
+   * or `revoked`), `fingerprint`, `min_wire_version` and `has_routes`. `name` and `kind` are chosen
+   * by the peer: treat them as untrusted display text.
+   */
+  fun peers(): String = withHandle { TendrilNative.endpointPeers(it) }
 
   fun mintGrant(peerId: String, capsJson: String, ttlSecs: Long = 3600): String =
     withHandle { TendrilNative.endpointMintGrant(it, peerId, capsJson, ttlSecs) }
@@ -1184,8 +1207,34 @@ class TendrilSession internal constructor(handle: Long) : Closeable {
   fun pollEvent(timeoutMs: Long): String =
     withHandle { TendrilNative.sessionPollEvent(it, timeoutMs) }
 
+  /**
+   * Default-deny check of capability text such as `shell.exec`. The text is matched as it is, with
+   * no path rules: check a path with [authorizePath].
+   */
   fun authorize(requestedCap: String): Boolean =
     withHandle { TendrilNative.sessionAuthorize(it, requestedCap) }
+
+  /**
+   * Default-deny check of [action] (such as `fs.read`, with no `:`) on an absolute [path] against
+   * the grant of the session. A `.` or `..` segment, `//`, `*`, a backslash, a space or a
+   * non-ASCII character is refused: percent-encode such names with uppercase hex and leave
+   * `A-Z a-z 0-9 - . _ ~` and `/` as they are
+   * ([spec/grants-v1.md](https://github.com/agync/tendril/blob/main/spec/grants-v1.md)).
+   *
+   * The text is never decoded, so make the grant and the check with the same encoder:
+   * `java.net.URI(null, null, path, null).toASCIIString()`, which writes non-ASCII names in
+   * Unicode NFC. Do not use `java.net.URLEncoder`: it writes a space as `+`, a literal plus sign
+   * here, and encodes `~` and `/`. Decode exactly once, after the check, with
+   * `java.net.URI(encoded).path`.
+   */
+  fun authorizePath(action: String, path: String): Boolean =
+    withHandle { TendrilNative.sessionAuthorizePath(it, action, path) }
+
+  /**
+   * The path provider of the session: `local`, `direct`, `overlay`, `p2p`, `relay` or `broker`,
+   * and more may be added. It is not the network: `p2p` may still pass through a relay.
+   */
+  fun path(): String = withHandle { TendrilNative.sessionPath(it) }
 
   fun rekey() =
     withHandle { TendrilNative.sessionRekey(it) }

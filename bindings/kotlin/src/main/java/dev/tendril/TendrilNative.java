@@ -126,6 +126,8 @@ final class TendrilNative {
 
   public static native void endpointConfirmPeer(long ptr, String peerId, String sas);
 
+  public static native String endpointPeers(long ptr);
+
   public static native String endpointMintGrant(
       long ptr, String peerId, String capsJson, long ttlSecs);
 
@@ -204,6 +206,10 @@ final class TendrilNative {
   public static native String sessionPollEvent(long ptr, long timeoutMs);
 
   public static native boolean sessionAuthorize(long ptr, String cap);
+
+  public static native String sessionPath(long ptr);
+
+  public static native boolean sessionAuthorizePath(long ptr, String action, String path);
 
   public static native void sessionRekey(long ptr);
 

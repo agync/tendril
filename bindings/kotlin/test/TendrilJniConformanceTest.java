@@ -782,27 +782,6 @@ public final class TendrilJniConformanceTest {
           asStr(initRes.get("device_id")).equals(asStr(accRes.get("device_id"))),
           "device_id mismatch");
 
-      Thread repPt =
-          new Thread(
-              () -> {
-                try {
-                  TendrilNative.endpointPairAccept(hostEp, 5000);
-                } catch (IllegalStateException ignored) {
-                }
-              });
-      activeBg[0] = repPt;
-      repPt.start();
-      boolean replayRejected = false;
-      try {
-        TendrilNative.endpointEnrollInitiate(
-            cliEp, ep, null, "jni-m2m-host", hostStatic, hostSigning, 0, tokJson, "r", "machine");
-      } catch (IllegalStateException e) {
-        replayRejected = e.getMessage() != null && e.getMessage().contains("token_replayed");
-      }
-      repPt.join(5000);
-      activeBg[0] = null;
-      check(replayRejected, "replayed M2M token must fail closed with token_replayed");
-
       String grant =
           TendrilNative.endpointMintGrant(
               hostEp, asStr(initRes.get("device_id")), Json.stringify(List.of("fs.read")), 3600);
@@ -831,61 +810,44 @@ public final class TendrilJniConformanceTest {
         TendrilNative.sessionFree(hostSess);
       }
 
-      TendrilNative.endpointRevokeTrustAnchor(hostEp, "jni-m2m-anchor");
-      String freshTok =
-          TendrilNative.endpointMintEnrollmentToken(anchorEp, "jni-m2m-host", null, 900);
-      Thread revPt =
-          new Thread(
-              () -> {
-                try {
-                  TendrilNative.endpointPairAccept(hostEp, 5000);
-                } catch (IllegalStateException ignored) {
-                }
-              });
-      activeBg[0] = revPt;
-      revPt.start();
-      boolean soleAnchorDisabled = false;
-      try {
-        TendrilNative.endpointEnrollInitiate(
-            cli2Ep, ep, null, "jni-m2m-host", hostStatic, hostSigning, 0, freshTok, "r2", "machine");
-      } catch (IllegalStateException e) {
-        soleAnchorDisabled = e.getMessage() != null && e.getMessage().contains("unauthorized");
-      }
-      revPt.join(5000);
-      activeBg[0] = null;
-      check(soleAnchorDisabled, "revoking sole anchor must disable M2M (unauthorized)");
-
-      String selfTok =
-          TendrilNative.endpointMintEnrollmentToken(hostEp, "jni-m2m-host", null, 900);
-      Thread revPt2 =
-          new Thread(
-              () -> {
-                try {
-                  TendrilNative.endpointPairAccept(hostEp, 5000);
-                } catch (IllegalStateException ignored) {
-                }
-              });
-      activeBg[0] = revPt2;
-      revPt2.start();
-      boolean revokedRejected = false;
-      try {
-        TendrilNative.endpointEnrollInitiate(
-            cli2Ep, ep, null, "jni-m2m-host", hostStatic, hostSigning, 0, freshTok, "r2", "machine");
-      } catch (IllegalStateException e) {
-        revokedRejected = e.getMessage() != null && e.getMessage().contains("untrusted_anchor");
-      }
-      revPt2.join(5000);
-      activeBg[0] = null;
-      check(revokedRejected, "revoked trust anchor token must fail with untrusted_anchor");
-
+      // A rejected attempt does not end an accept call: one long call outlives every rejection
+      // below and takes the last, good attempt.
       final String[] selfAcc = new String[1];
       Thread selfPt =
           new Thread(
               () -> {
-                selfAcc[0] = TendrilNative.endpointPairAccept(hostEp, 5000);
+                selfAcc[0] = TendrilNative.endpointPairAccept(hostEp, 30000);
               });
       activeBg[0] = selfPt;
       selfPt.start();
+      check(
+          "enrollment_token_replayed"
+              .equals(
+                  pairingCodeOf(
+                      () ->
+                          TendrilNative.endpointEnrollInitiate(
+                              cliEp, ep, null, "jni-m2m-host", hostStatic, hostSigning, 0, tokJson,
+                              "r", "machine"))),
+          "replayed M2M token must fail closed");
+
+      TendrilNative.endpointRevokeTrustAnchor(hostEp, "jni-m2m-anchor");
+      String freshTok =
+          TendrilNative.endpointMintEnrollmentToken(anchorEp, "jni-m2m-host", null, 900);
+      Runnable enrollFresh =
+          () ->
+              TendrilNative.endpointEnrollInitiate(
+                  cli2Ep, ep, null, "jni-m2m-host", hostStatic, hostSigning, 0, freshTok, "r2",
+                  "machine");
+      check(
+          "pairing_auth_failed".equals(pairingCodeOf(enrollFresh)),
+          "revoking sole anchor must disable M2M");
+
+      String selfTok =
+          TendrilNative.endpointMintEnrollmentToken(hostEp, "jni-m2m-host", null, 900);
+      check(
+          "enrollment_anchor_untrusted".equals(pairingCodeOf(enrollFresh)),
+          "revoked trust anchor token must fail");
+
       Map<String, Object> selfInit =
           asObj(
               Json.parse(
@@ -900,7 +862,7 @@ public final class TendrilJniConformanceTest {
                       selfTok,
                       "jni-worker-2",
                       "machine")));
-      selfPt.join(5000);
+      selfPt.join(30000);
       activeBg[0] = null;
       check("active".equals(selfInit.get("status")), "self-issued M2M init must succeed");
       check(
@@ -919,6 +881,169 @@ public final class TendrilJniConformanceTest {
       TendrilNative.endpointFree(cliEp);
       TendrilNative.endpointFree(anchorEp);
       TendrilNative.endpointFree(hostEp);
+    }
+  }
+
+  private static String pairingCodeOf(Runnable call) {
+    try {
+      call.run();
+    } catch (TendrilPairingException e) {
+      return e.getCode();
+    }
+    throw new AssertionError("expected a TendrilPairingException");
+  }
+
+  private static Map<String, Object> onlyPeer(long ep) {
+    List<Object> peers = asArr(Json.parse(TendrilNative.endpointPeers(ep)));
+    check(peers.size() == 1, "expected one peer: " + peers);
+    return asObj(peers.get(0));
+  }
+
+  private static void verifyPeersPathAndPairingCodes() throws Exception {
+    String dir = tempStateDir("tendril-jni-peers-");
+    final long host = TendrilNative.endpointNew(dir, "jni-peers-host");
+    final long client = TendrilNative.endpointNew(null, "jni-peers-client");
+    boolean hostOpen = true;
+    Thread accept = null;
+    try {
+      String addr = TendrilNative.endpointServeDirect(host, "127.0.0.1:0");
+      check(asArr(Json.parse(TendrilNative.endpointPeers(host))).isEmpty(), "a new roster");
+
+      // A malformed code is refused before any dial: nothing listens on this address.
+      for (boolean v2 : new boolean[] {false, true}) {
+        Runnable malformed =
+            v2
+                ? () ->
+                    TendrilNative.endpointPairV2Initiate(
+                        client, "127.0.0.1:9", null, "nonsense", "j", "jni", null)
+                : () ->
+                    TendrilNative.endpointPairInitiate(
+                        client, "127.0.0.1:9", null, "nonsense", "j", "jni");
+        check("pairing_code_invalid".equals(pairingCodeOf(malformed)), "malformed code, v2=" + v2);
+      }
+
+      // One accept call outlives a wrong code and takes the right one.
+      String code = TendrilNative.endpointIssueCode(host, "lan");
+      final String[] acc = new String[1];
+      accept = new Thread(() -> acc[0] = TendrilNative.endpointPairAccept(host, 30000));
+      accept.start();
+      check(
+          "pairing_auth_failed"
+              .equals(
+                  pairingCodeOf(
+                      () ->
+                          TendrilNative.endpointPairInitiate(
+                              client, addr, null, "TND-0000-0000", "j", "jni"))),
+          "wrong code");
+      check(accept.isAlive(), "a wrong code ended the accept call");
+      Map<String, Object> init =
+          asObj(
+              Json.parse(
+                  TendrilNative.endpointPairInitiate(client, addr, null, code, "jni-phone", "jni")));
+      accept.join(30000);
+      String peerId = asStr(asObj(Json.parse(acc[0])).get("device_id"));
+      String sas = asStr(init.get("sas"));
+
+      Map<String, Object> peer = onlyPeer(host);
+      check(
+          peerId.equals(peer.get("peer_id"))
+              && "pending".equals(peer.get("state"))
+              && "jni-phone".equals(peer.get("name")),
+          "pending peer: " + peer);
+      check(
+          "pairing_sas_mismatch"
+              .equals(
+                  pairingCodeOf(
+                      () ->
+                          TendrilNative.endpointConfirmPeer(host, peerId, "0000 0000 0000 0000"))),
+          "wrong SAS");
+      check(
+          "pairing_sas_required"
+              .equals(pairingCodeOf(() -> TendrilNative.endpointConfirmPeer(host, peerId, null))),
+          "missing SAS");
+      check(
+          "peer_not_found"
+              .equals(
+                  pairingCodeOf(
+                      () ->
+                          TendrilNative.endpointConfirmPeer(host, "dev_0000000000000000", null))),
+          "unknown peer");
+      TendrilNative.endpointConfirmPeer(host, peerId, sas);
+      TendrilNative.endpointConfirmPeer(client, "jni-peers-host", sas);
+      check("active".equals(onlyPeer(host).get("state")), "active peer");
+
+      verifyPathChecks(host, client, peerId, addr);
+
+      TendrilNative.endpointRevokePeer(host, peerId);
+      Map<String, Object> revoked = onlyPeer(host);
+      check("revoked".equals(revoked.get("state")), "revoked peer: " + revoked);
+      TendrilNative.endpointClose(host);
+      TendrilNative.endpointFree(host);
+      hostOpen = false;
+      long reopened = TendrilNative.endpointNew(dir, "jni-peers-host");
+      try {
+        check(revoked.equals(onlyPeer(reopened)), "reopened peer: " + onlyPeer(reopened));
+      } finally {
+        TendrilNative.endpointFree(reopened);
+      }
+    } finally {
+      if (hostOpen) {
+        TendrilNative.endpointClose(host);
+      }
+      if (accept != null) {
+        accept.join(30000);
+      }
+      if (hostOpen) {
+        TendrilNative.endpointFree(host);
+      }
+      TendrilNative.endpointFree(client);
+    }
+  }
+
+  private static void verifyPathChecks(long host, long client, String peerId, String addr)
+      throws Exception {
+    // The encoder the Kotlin docs name. URLEncoder writes a space as "+", a plain plus sign here.
+    String path = "/docs/Summer 2026 ~ \u00e9t\u00e9 (1)+.txt";
+    String encoded = new java.net.URI(null, null, path, null).toASCIIString();
+    String formEncoded =
+        "/docs/"
+            + java.net.URLEncoder.encode(path.substring("/docs/".length()), StandardCharsets.UTF_8);
+    check(formEncoded.startsWith("/docs/Summer+2026"), "URLEncoder form: " + formEncoded);
+    check(path.equals(new java.net.URI(encoded).getPath()), "decoded once: " + encoded);
+
+    String grant =
+        TendrilNative.endpointMintGrant(
+            host, peerId, Json.stringify(List.of("fs.read:/photos/*", "fs.read:" + encoded)), 3600);
+    long[] s =
+        connectAndAccept(
+            host,
+            false,
+            10000,
+            () -> TendrilNative.sessionConnect(client, addr, null, "jni-peers-host", grant));
+    try {
+      check("direct".equals(TendrilNative.sessionPath(s[0])), "client path");
+      check("direct".equals(TendrilNative.sessionPath(s[1])), "host path");
+      long hostSess = s[1];
+      check(TendrilNative.sessionAuthorizePath(hostSess, "fs.read", "/photos/a.jpg"), "allowed");
+      check(TendrilNative.sessionAuthorizePath(hostSess, "fs.read", encoded), "encoded " + encoded);
+      for (String[] denied :
+          new String[][] {
+            {"fs.read", path},
+            {"fs.read", formEncoded},
+            {"fs.write", "/photos/a.jpg"},
+            {"fs.read", "/music/a.mp3"},
+            {"fs.read", "/photos/../etc/passwd"},
+            {"fs.read", "/photos/%2e%2e/x"},
+            {"fs.read", "/photos/%c3%a9"},
+            {"fs.read", "/photos/%"}
+          }) {
+        check(
+            !TendrilNative.sessionAuthorizePath(hostSess, denied[0], denied[1]),
+            "must be denied: " + denied[0] + " " + denied[1]);
+      }
+    } finally {
+      TendrilNative.sessionFree(s[0]);
+      TendrilNative.sessionFree(s[1]);
     }
   }
 
@@ -2741,6 +2866,8 @@ public final class TendrilJniConformanceTest {
     System.out.println("JNI_LIVE_INTEROP_OK=true");
     verifyM2mEnrollment();
     System.out.println("JNI_M2M_OK=true");
+    verifyPeersPathAndPairingCodes();
+    System.out.println("JNI_PEERS_PATH_OK=true");
     verifyConfigureTransportsAndRelayAdmission(root);
     verifyWireV2ConformancePeer(peerBin);
     System.out.println("JNI_V2_RELAY_OK=true");

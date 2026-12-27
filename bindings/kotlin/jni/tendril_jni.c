@@ -192,6 +192,10 @@ static int throw_group_v2(JNIEnv *env, const char *code, const char *msg) {
   return throw_coded(env, "dev/tendril/TendrilGroupV2Exception", code, msg);
 }
 
+static int throw_pairing(JNIEnv *env, const char *code, const char *msg) {
+  return throw_coded(env, "dev/tendril/TendrilPairingException", code, msg);
+}
+
 /* Reads tendril_last_error and tendril_last_error_code back to back, first thing after the
  * failing call and on its thread: any other FFI entry point clears both. */
 static void throw_ffi_error_kind(JNIEnv *env, int32_t rc, const char *fallback, int kind) {
@@ -233,6 +237,8 @@ static void throw_ffi_error_kind(JNIEnv *env, int32_t rc, const char *fallback, 
     threw = throw_meeting(env, err_code, text);
   } else if (kind == 2 && err_code[0] != '\0') {
     threw = throw_group_v2(env, err_code, text);
+  } else if (kind == 3 && err_code[0] != '\0') {
+    threw = throw_pairing(env, err_code, text);
   }
   if (!threw) {
     throw_ex(env, class_name, text);
@@ -256,6 +262,12 @@ static void throw_meeting_error(JNIEnv *env, int32_t rc, const char *fallback) {
  * dev.tendril.TendrilGroupV2Exception(code, message). */
 static void throw_group_v2_error(JNIEnv *env, int32_t rc, const char *fallback) {
   throw_ffi_error_kind(env, rc, fallback, 2);
+}
+
+/* Like throw_ffi_error, but a failure that carries a stable core code throws
+ * dev.tendril.TendrilPairingException(code, message). */
+static void throw_pairing_error(JNIEnv *env, int32_t rc, const char *fallback) {
+  throw_ffi_error_kind(env, rc, fallback, 3);
 }
 
 static int dup_opt_utf8(JNIEnv *env, jstring s, char **out_buf) {
@@ -1055,7 +1067,7 @@ JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_endpointPairInitiate(
     return NULL;
   }
   if (rc != TENDRIL_OK) {
-    throw_ffi_error(env, rc, "tendril_endpoint_pair_initiate failed");
+    throw_pairing_error(env, rc, "tendril_endpoint_pair_initiate failed");
     return NULL;
   }
   return take_out_string(env, out);
@@ -1078,7 +1090,7 @@ JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_endpointPairAccept(
     return utf8_to_jstring(env, "{\"status\":\"would_block\"}");
   }
   if (rc != TENDRIL_OK) {
-    throw_ffi_error(env, rc, "tendril_endpoint_pair_accept failed");
+    throw_pairing_error(env, rc, "tendril_endpoint_pair_accept failed");
     return NULL;
   }
   return take_out_string(env, out);
@@ -1119,7 +1131,7 @@ JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_endpointPairV2Initiate(
     return NULL;
   }
   if (rc != TENDRIL_OK) {
-    throw_ffi_error(env, rc, "tendril_endpoint_pair_v2_initiate failed");
+    throw_pairing_error(env, rc, "tendril_endpoint_pair_v2_initiate failed");
     return NULL;
   }
   return take_out_string(env, out);
@@ -1142,7 +1154,7 @@ JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_endpointPairV2Accept(
     return utf8_to_jstring(env, "{\"status\":\"would_block\"}");
   }
   if (rc != TENDRIL_OK) {
-    throw_ffi_error(env, rc, "tendril_endpoint_pair_v2_accept failed");
+    throw_pairing_error(env, rc, "tendril_endpoint_pair_v2_accept failed");
     return NULL;
   }
   return take_out_string(env, out);
@@ -1320,8 +1332,24 @@ JNIEXPORT void JNICALL Java_dev_tendril_TendrilNative_endpointConfirmPeer(
     return;
   }
   if (rc != TENDRIL_OK) {
-    throw_ffi_error(env, rc, "tendril_endpoint_confirm_peer failed");
+    throw_pairing_error(env, rc, "tendril_endpoint_confirm_peer failed");
   }
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_endpointPeers(
+    JNIEnv *env, jclass cls, jlong ptr) {
+  (void)cls;
+  if (ptr == 0) {
+    throw_ex(env, "java/lang/IllegalStateException", "endpoint closed");
+    return NULL;
+  }
+  char *out = NULL;
+  int32_t rc = tendril_endpoint_peers((TendrilEndpoint *)(uintptr_t)ptr, &out);
+  if (rc != TENDRIL_OK) {
+    throw_ffi_error(env, rc, "tendril_endpoint_peers failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
 }
 
 JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_endpointMintGrant(
@@ -1568,7 +1596,7 @@ JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_endpointEnrollInitiate(
     return NULL;
   }
   if (rc != TENDRIL_OK) {
-    throw_ffi_error(env, rc, "tendril_endpoint_enroll_initiate failed");
+    throw_pairing_error(env, rc, "tendril_endpoint_enroll_initiate failed");
     return NULL;
   }
   return take_out_string(env, out);
@@ -1625,7 +1653,7 @@ static jstring pair_uri_common(
     return NULL;
   }
   if (rc != TENDRIL_OK) {
-    throw_ffi_error(env, rc, what);
+    throw_pairing_error(env, rc, what);
     return NULL;
   }
   return take_out_string(env, out);
@@ -1948,6 +1976,49 @@ JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_sessionPeerId(
     return NULL;
   }
   return take_out_string(env, out);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_sessionPath(
+    JNIEnv *env, jclass cls, jlong ptr) {
+  (void)cls;
+  if (ptr == 0) {
+    throw_ex(env, "java/lang/IllegalStateException", "session freed");
+    return NULL;
+  }
+  char *out = NULL;
+  int32_t rc = tendril_session_path((const TendrilSession *)(uintptr_t)ptr, &out);
+  if (rc != TENDRIL_OK) {
+    throw_ffi_error(env, rc, "tendril_session_path failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+JNIEXPORT jboolean JNICALL Java_dev_tendril_TendrilNative_sessionAuthorizePath(
+    JNIEnv *env, jclass cls, jlong ptr, jstring action, jstring path) {
+  (void)cls;
+  if (ptr == 0 || action == NULL || path == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid sessionAuthorizePath arguments");
+    return JNI_FALSE;
+  }
+  char *c_action = NULL;
+  char *c_path = NULL;
+  uint8_t allowed = 0;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, action, &c_action) && dup_opt_utf8(env, path, &c_path)) {
+    rc = tendril_session_authorize_path(
+        (const TendrilSession *)(uintptr_t)ptr, c_action, c_path, &allowed);
+  }
+  free(c_action);
+  free(c_path);
+  if ((*env)->ExceptionCheck(env)) {
+    return JNI_FALSE;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_ffi_error(env, rc, "tendril_session_authorize_path failed");
+    return JNI_FALSE;
+  }
+  return allowed == 1 ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL Java_dev_tendril_TendrilNative_sessionFree(

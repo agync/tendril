@@ -8,6 +8,21 @@ import org.junit.Test
 
 class TendrilClientUnitTest {
   @Test
+  fun pairingExceptionKeepsItsCodeAndStaysAnIllegalState() {
+    val err: IllegalStateException = TendrilPairingException("pairing_auth_failed", "refused")
+    assertEquals("pairing_auth_failed", (err as TendrilPairingException).code)
+    assertEquals("refused", err.message)
+  }
+
+  @Test
+  fun peersAndPathCallsAreExposed() {
+    val endpoint = TendrilEndpoint::class.java.declaredMethods.map { it.name }.toSet()
+    assertTrue(endpoint.contains("peers"))
+    val session = TendrilSession::class.java.declaredMethods.map { it.name }.toSet()
+    assertTrue(session.containsAll(listOf("path", "authorizePath")))
+  }
+
+  @Test
   fun keystoreCipherRejectsShortPayload() {
     val cipher = KeystoreStateCipher("tendril.unit.test.v1")
     val err =

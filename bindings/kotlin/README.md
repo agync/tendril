@@ -45,6 +45,20 @@ SDK calls are in one file that a desktop JVM also runs, shown in the
 | Get the grant | `connect(targetHostId = hostId)`, `pollEvent` | The host sends it as data |
 | Talk | `connect(targetHostId = hostId, grantJson = grant)`, `sendData`, `pollEvent` | |
 
+| Also | Call | Note |
+|---|---|---|
+| List peers | `peers()` | JSON ordered by `peer_id`. `name` and `kind` are peer-chosen text |
+| Show the path | `session.path()` | `direct`, `p2p`, `relay` and so on |
+| Check a capability | `authorize(cap)` | The text is matched as it is, with no path rules |
+| Check a path | `authorizePath(action, path)` | Percent-encode spaces and non-ASCII with uppercase hex ([rule](https://github.com/agync/tendril/blob/main/spec/grants-v1.md)) |
+| Handle a failed pairing | `TendrilPairingException.code` | For example `pairing_auth_failed`, `pairing_sas_mismatch` |
+
+`pairAccept` waits past a bad attempt, so make one long call: with several at once, any of them may
+take the result. After its error `storage` the pairing may exist: read `peers()`.
+
+Encode the grant and the check the same way, with `URI(null, null, path, null).toASCIIString()`,
+not `URLEncoder`, which writes a space as `+`. Decode exactly once, after the check.
+
 Calls block, so run them off the main thread. One message holds [at most 65,499 bytes](https://github.com/agync/tendril/blob/main/docs/usage/layering-sync-engines.md#2-frame-or-chunk-sync-messages-within-data-limits).
 
 License: Apache-2.0
