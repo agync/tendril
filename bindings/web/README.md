@@ -101,6 +101,18 @@ const paired = await client.pairMeeting({
 
 The relay URL and code are checked before any Argon2id or dial. The PAKE Argon2id passes run on the calling thread, like `pairV2`; only the mailbox derivation uses a Web Worker, and it falls back to the calling thread if the Worker cannot be created (for example under a CSP) or fails without a core error code, and the Worker is terminated when the `signal` aborts or the deadline passes. Timeouts have code `timeout` and an early stream close `transport_closed`. The result is an unconfirmed claim whose `confirmPeer` needs the SAS, and no route is saved. Options match `pairV2`: `expectedHost`, `name`, `kind`, `relayAuthTicket`, `relayAuthSecret`, `relayAuthOrigins`, `allowInsecureWs`, `timeoutMs` and `signal`. A failure is a `TendrilAttemptError` with a stable `code` (`pairing_code_invalid`, `invalid_pairing_uri`, `meeting_not_found`, ...). `meetingMailboxPub(code, relayHost, epoch)` and `meetingMailboxPubForUrl(code, relayUrl, epoch)` are diagnostic helpers that return the mailbox public key and nothing secret, in a Web Worker when the page has one.
 
+## Peers, paths and pairing codes
+
+```js
+client.peers(); // [{ peer_id, state: "active", ... }], ordered by peer_id
+session.path; // "direct", "p2p", "relay" or "broker"
+session.authorizePath("fs.read", "/photos/Summer%202026.jpg");
+```
+
+`authorize` matches a capability as opaque text: check paths with `authorizePath`. A space, an accent or a `%` in a path must be percent-encoded with uppercase hex digits, in the grant and in the check alike ([the rule](https://github.com/agync/tendril/blob/main/spec/grants-v1.md)). Use one encoder for both: `encodeURIComponent(segment)` writes what Python's `quote(segment, safe="!'()*")` writes. To open a file, call `decodeURIComponent(path)` on the checked text, once, after the check. Never parse the path as a URL.
+
+A failed pairing or `confirmPeer` carries a stable `code`, such as `pairing_code_invalid` (refused before anything is dialed), `pairing_auth_failed` or `pairing_sas_mismatch`. The browser client only pairs, so it has no accept call.
+
 ## Refusals
 
 A host that knows this device and refuses it says so. A refused Wire v2 `connectV2` rejects with a `TendrilAttemptError` whose `code` is `refused_revoked` (the host blocks this device key for good, so re-pairing needs a new device identity), `refused_pending` (the host has not confirmed this device yet, so retry with backoff) or `refused`. A Wire v1 `connect` resolves before the refusal arrives and never rejects with it: `session.pollEvent()` then returns a `closed` event whose `refusal` is `"revoked"`, `"pending"` or `"other"`. A host sends at most one notice per peer in a short window, so a rapid retry can fail with another code.

@@ -95,6 +95,21 @@ export interface TendrilAttemptError extends Error {
   failures?: CandidateFailure[];
 }
 
+/** One roster entry, as listed by `TendrilWebClient.peers`. */
+export interface Peer {
+  /** The key to pass to `connect`, `confirmPeer` and `revokePeer`. */
+  peer_id: string;
+  device_id: string;
+  /** Chosen by the peer: untrusted display text. */
+  name: string;
+  /** Chosen by the peer: untrusted display text. */
+  kind: string;
+  state: "pending" | "active" | "revoked";
+  fingerprint: string;
+  min_wire_version: number;
+  has_routes: boolean;
+}
+
 /** One unconfirmed host claim, as listed by `TendrilWebClient.pendingHosts`. */
 export interface PendingHostClaim {
   host_id: string;
@@ -866,6 +881,7 @@ export class WasmV2SessionInitiator {
   next_ping_delay_ms(): number;
   send_ping(cookie: number, now_ms: number): Uint8Array;
   authorize(requested_cap: string, now_unix: number, roster: unknown): boolean;
+  authorize_path(action: string, path: string, now_unix: number, roster: unknown): boolean;
   rekey(now_ms: number): Uint8Array;
   close(code: number, reason: string, now_ms: number): Uint8Array;
   tick(now_unix: number, now_ms: number, roster: unknown): Uint8Array;
@@ -1003,6 +1019,8 @@ export class TendrilWebClient {
    * the handshake.
    */
   pendingHosts(): PendingHostClaim[];
+  /** The roster, ordered by `peer_id`. */
+  peers(): Peer[];
   /**
    * Revokes the keys of the claims whose handshake-derived `deviceId` matches. A claimed
    * `host_id` never matches, and no roster entry holding other keys is touched.
@@ -1148,6 +1166,12 @@ export class TendrilWebSession {
   private constructor();
   /** Device id derived from the static key authenticated by the handshake. */
   readonly peerDeviceId: string | null;
+  /**
+   * The path provider: `direct` (WebTransport), `p2p` (iroh and WebRTC), `relay` or `broker`;
+   * more values may be added. It names the provider, not the network: `p2p` may still pass
+   * through a relay.
+   */
+  readonly path: ProviderName;
   /** What a `recoveryUri` given to `connect` did to the stored routes, or null. */
   readonly recoveryRoutes: RouteApplyResult | null;
   /** Outcome of the last host route set this session received, or null. */
@@ -1166,7 +1190,26 @@ export class TendrilWebSession {
   rekey(): Promise<void>;
   ping(cookie?: number): Promise<void>;
   tick(): Promise<void>;
+  /**
+   * Whether the grant of this session allows `requestedCap`. The capability is matched as opaque
+   * text and no path is checked: use `authorizePath` for paths. Only the host's answer is a gate.
+   */
   authorize(requestedCap: string): boolean;
+  /**
+   * Whether the grant of this session covers `action` (`fs.read`) on `path`.
+   *
+   * `path` is absolute. A space, an accent or a `%` must be percent-encoded with uppercase hex
+   * digits, in the grant and in the check alike, so `fs.read:/photos/*` allows
+   * `/photos/Summer%202026.jpg` and refuses `/photos/Summer 2026.jpg`. The whole rule is in
+   * [spec/grants-v1.md](https://github.com/agync/tendril/blob/main/spec/grants-v1.md).
+   *
+   * Make the grant and the check with the same encoder, because `(` and `%28` do not match.
+   * `encodeURIComponent(segment)` writes what Python's `quote(segment, safe="!'()*")` writes. A
+   * name that holds `*` or a backslash has no accepted form. The library never decodes. To open
+   * the file, call `decodeURIComponent(path)` on the checked text, once, after this check. Never
+   * parse the path as a URL.
+   */
+  authorizePath(action: string, path: string): boolean;
   negotiatedUpgradeCaps(): string[];
   canSendPathUpgrade(): boolean;
   upgradeToWebRtc(options?: WebRtcUpgradeOptions): Promise<WebRtcUpgradeResult>;

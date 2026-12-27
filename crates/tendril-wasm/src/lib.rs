@@ -31,7 +31,7 @@ use tendril_core::pairing::{
     PairAction, PairOutcome, PairingCodeKind, PairingInitiator, PairingUri, PersistOpts,
     PersistPlan, PinnedHost, RouteCheck, RoutePolicy, VerifiedRouteStatement,
     classify_endpoint_hint, is_v2_p2p_hint, is_v2_relay_hint,
-    mint_enrollment_token as core_mint_enrollment_token, persistable_routes,
+    mint_enrollment_token as core_mint_enrollment_token, pair_reject_code, persistable_routes,
 };
 use tendril_core::policy::{
     CandidateEndpoint, PathPlanner, PathPolicyConfig, PlannerAction, ProviderId, sort_key,
@@ -806,17 +806,6 @@ pub fn parse_pairing_uri_json(uri: &str) -> Result<String, JsValue> {
         .map_err(to_js_err)
 }
 
-fn provider_name(provider: ProviderId) -> &'static str {
-    match provider {
-        ProviderId::Local => "local",
-        ProviderId::Direct => "direct",
-        ProviderId::Overlay => "overlay",
-        ProviderId::P2p => "p2p",
-        ProviderId::Relay => "relay",
-        ProviderId::Broker => "broker",
-    }
-}
-
 fn parse_pairing_uri_value(uri: &str) -> Result<serde_json::Value, WasmError> {
     let parsed = PairingUri::parse(uri).map_err(WasmError::from)?;
     let rotation_seq = parsed.rotation_seq.map(u64_to_f64).transpose()?;
@@ -826,7 +815,7 @@ fn parse_pairing_uri_value(uri: &str) -> Result<serde_json::Value, WasmError> {
         .iter()
         .map(|ep| {
             classify_endpoint_hint(ep)
-                .map(provider_name)
+                .map(ProviderId::as_str)
                 .map_err(WasmError::from)
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -1596,7 +1585,7 @@ fn session_candidates_value(
                 json!({
                     "hint": hint,
                     "endpoint": endpoint,
-                    "provider": provider_name(provider),
+                    "provider": provider.as_str(),
                     "source": source,
                 }),
             )),
@@ -2140,6 +2129,13 @@ impl WasmRoster {
         self.inner.pending_hosts_json().to_string()
     }
 
+    /// The roster as a JSON array ordered by `peer_id`.
+    #[wasm_bindgen]
+    #[must_use]
+    pub fn peers_json(&self) -> String {
+        self.inner.peers_json().to_string()
+    }
+
     #[wasm_bindgen]
     #[must_use]
     pub fn get_peer_json(&self, peer_id: &str) -> Option<String> {
@@ -2485,6 +2481,11 @@ fn bind_routes<M>(
     }
 }
 
+/// The outcome of a claim the host refused: the wire reason and the stable code it maps to.
+fn rejected_outcome(error: &str) -> serde_json::Value {
+    json!({ "status": "rejected", "error": error, "code": pair_reject_code(error) })
+}
+
 fn annotate_outcome(outcome: &mut serde_json::Value, merge: &PairMergeOutcome, route_check: &str) {
     outcome["route_check"] = json!(route_check);
     outcome["routes"] =
@@ -2626,27 +2627,19 @@ impl WasmPairInitiator {
                 }) => {
                     let (plan, route_check) = self.routes.plan(check);
                     let name = self.routes.host_name(&host_id);
-                    let merge = if host_pin_verified {
-                        roster.inner.insert_pinned_host_with_plan(
-                            host_id.clone(),
-                            name,
-                            host_static_pub,
-                            Some(host_signing_pub),
-                            host_rotation_seq,
-                            &plan,
-                        )
-                    } else {
-                        roster.inner.record_pending_host_with_plan(
-                            host_id.clone(),
-                            name,
-                            host_static_pub,
-                            host_signing_pub,
-                            host_rotation_seq,
-                            pairing_sas.clone(),
-                            &plan,
-                        )
-                    }
-                    .map_err(WasmError::from)?;
+                    let applied = PairOutcome::InitiatorPending {
+                        device_id: device_id.clone(),
+                        host_id: host_id.clone(),
+                        host_static_pub,
+                        host_signing_pub,
+                        host_rotation_seq,
+                        pairing_sas: pairing_sas.clone(),
+                        host_pin_verified,
+                    };
+                    let (_, merge) = roster
+                        .inner
+                        .apply_pair_initiator_outcome_with_plan(&applied, name, &plan)
+                        .map_err(WasmError::from)?;
                     sas = Some(pairing_sas.clone());
                     let mut outcome = json!({
                         "status": "pending",
@@ -2689,10 +2682,7 @@ impl WasmPairInitiator {
                     outcome_json = Some(outcome);
                 }
                 PairAction::Completed(PairOutcome::Rejected { error }) => {
-                    outcome_json = Some(json!({
-                        "status": "rejected",
-                        "error": error,
-                    }));
+                    outcome_json = Some(rejected_outcome(&error));
                 }
                 PairAction::Completed(PairOutcome::ResponderPending { .. })
                 | PairAction::Completed(PairOutcome::ResponderEnrolled { .. }) => {
@@ -3470,6 +3460,25 @@ impl WasmSessionClient {
             .is_ok_and(|m| m.authorize(requested_cap, now_u, &roster.inner).0.is_ok())
     }
 
+    /// Whether the grant of this session covers `action` on `path`.
+    #[wasm_bindgen]
+    pub fn authorize_path(
+        &self,
+        action: &str,
+        path: &str,
+        now_unix: f64,
+        roster: &WasmRoster,
+    ) -> bool {
+        let Ok(now_u) = f64_to_u64(now_unix, "now_unix") else {
+            return false;
+        };
+        self.machine().is_ok_and(|m| {
+            m.authorize_path(action, path, now_u, &roster.inner)
+                .0
+                .is_ok()
+        })
+    }
+
     /// Device id derived from the static key authenticated by the handshake, once established.
     #[wasm_bindgen]
     #[must_use]
@@ -3781,10 +3790,7 @@ impl WasmV2PakePairInitiator {
                     outcome_json = Some(obj);
                 }
                 V2PairAction::Completed(V2PairOutcome::Rejected { error }) => {
-                    let obj = json!({
-                        "status": "rejected",
-                        "error": error,
-                    });
+                    let obj = rejected_outcome(&error);
                     self.pending_events.push(json!({
                         "event": "completed",
                         "outcome": obj,
@@ -4708,6 +4714,27 @@ impl WasmV2SessionInitiator {
             .is_ok()
     }
 
+    /// Whether the grant of this session covers `action` on `path`.
+    #[wasm_bindgen]
+    pub fn authorize_path(
+        &self,
+        action: &str,
+        path: &str,
+        now_unix: f64,
+        roster: &WasmRoster,
+    ) -> bool {
+        let V2WasmSessionPhase::Active(ref machine) = self.phase else {
+            return false;
+        };
+        let Ok(now_u) = f64_to_u64(now_unix, "now_unix") else {
+            return false;
+        };
+        machine
+            .authorize_path(action, path, now_u, &roster.inner)
+            .0
+            .is_ok()
+    }
+
     #[wasm_bindgen]
     pub fn rekey(&mut self, now_ms: f64) -> Result<Vec<u8>, JsValue> {
         let now_m = f64_to_u64(now_ms, "now_ms").map_err(to_js_err)?;
@@ -4962,7 +4989,7 @@ fn parse_route_source(name: &str) -> Result<RouteSource, WasmError> {
 fn candidate_endpoint_json(c: &CandidateEndpoint) -> serde_json::Value {
     json!({
         "id": c.id,
-        "provider": provider_name(c.provider),
+        "provider": c.provider.as_str(),
         "addr": c.addr,
         "is_numeric_host": c.is_numeric_host,
     })

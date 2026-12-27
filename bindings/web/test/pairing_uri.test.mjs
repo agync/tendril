@@ -1700,3 +1700,137 @@ test("iroh://v2 hints skip pairing, derive v2 IDs on connectV2, and suppress sam
     pairer.free();
   }
 });
+
+/** A code of the right shape that is not `code`. */
+const wrongCode = (code) => code.slice(0, -1) + (code.endsWith("A") ? "B" : "A");
+
+test("live: a wrong code carries a stable code on both wires", async () => {
+  await ensureWasm();
+  const host = await liveHost("code-host");
+  const { relay, peer, fields, seedB64 } = host;
+  const client = await TendrilWebClient.create({ hostId: "code-client" });
+  try {
+    let accept = peer.call({ op: "pair" }).catch(() => null);
+    await assert.rejects(
+      () => client.pair({ relayUrl: `${relay.wsUrl}#${fields.rp}`, code: wrongCode(fields.code) }),
+      (err) => err.code === "pairing_auth_failed"
+    );
+    await accept;
+    accept = peer.call({ op: "pair_v2_accept" }).catch(() => null);
+    const code = (await peer.call({ op: "issue_code", kind: "remote" })).code;
+    await assert.rejects(
+      () =>
+        client.pairV2({
+          pairingUri: buildUri({
+            ...fields,
+            code: wrongCode(code),
+            ep: [relay.wsUrl],
+            rq: 3,
+            seedB64,
+          }),
+          timeoutMs: 8000,
+        }),
+      (err) => err.code === "pairing_auth_failed"
+    );
+    await accept;
+  } finally {
+    client.free();
+    host.close();
+  }
+});
+
+/** Pairs `client` through a URI that pins the host. */
+async function pairByUri({ relay, peer, fields, seedB64 }, client) {
+  const peerPair = peer.call({ op: "pair" });
+  const paired = await client.pair({
+    pairingUri: buildUri({ ...fields, ep: [relay.wsUrl], rq: 3, seedB64 }),
+  });
+  return { paired, hostPair: await peerPair };
+}
+
+test("live: a confirm repeats with the same SAS after a URI pairing and a reopen", async () => {
+  await ensureWasm();
+  const host = await liveHost("repeat-host");
+  const client = await TendrilWebClient.create({ hostId: "repeat-client" });
+  let reopened = null;
+  try {
+    const { paired } = await pairByUri(host, client);
+    const otherSas = paired.sas === "000000" ? "111111" : "000000";
+    const mismatch = (err) => err.code === "pairing_sas_mismatch";
+    await client.confirmPeer(paired.host_id, paired.sas);
+    await assert.rejects(() => client.confirmPeer(paired.host_id, otherSas), mismatch);
+    reopened = await TendrilWebClient.create({
+      hostId: "repeat-client",
+      identityBytes: client.exportIdentityBytes(),
+      rosterBytes: client.exportRosterBytes(),
+    });
+    await reopened.confirmPeer(paired.host_id, paired.sas);
+    await assert.rejects(() => reopened.confirmPeer(paired.host_id, otherSas), mismatch);
+  } finally {
+    reopened?.free();
+    client.free();
+    host.close();
+  }
+});
+
+test("live: peers, session path and path checks", async () => {
+  await ensureWasm();
+  const host = await liveHost("peers-host");
+  const { relay, peer, fields } = host;
+  const client = await TendrilWebClient.create({ hostId: "peers-client" });
+  let reopened = null;
+  try {
+    const { paired, hostPair } = await pairByUri(host, client);
+    const [row] = client.peers();
+    assert.deepEqual(Object.keys(row).sort(), [
+      "device_id",
+      "fingerprint",
+      "has_routes",
+      "kind",
+      "min_wire_version",
+      "name",
+      "peer_id",
+      "state",
+    ]);
+    assert.equal(row.peer_id, paired.host_id);
+    assert.equal(row.state, "active");
+    assert.equal(row.has_routes, true);
+    reopened = await TendrilWebClient.create({
+      hostId: "peers-client",
+      identityBytes: client.exportIdentityBytes(),
+      rosterBytes: client.exportRosterBytes(),
+    });
+    assert.deepEqual(reopened.peers(), client.peers());
+
+    await peer.call({ op: "confirm", peer_id: hostPair.device_id, sas: hostPair.sas });
+    const { grant } = await peer.call({
+      op: "mint",
+      peer_id: hostPair.device_id,
+      caps: ["fs.read:/photos/*"],
+    });
+    const peerConnect = peer.call({ op: "connect" });
+    const session = await client.connect({
+      relayUrl: relay.wsUrl,
+      targetHostId: fields.id,
+      grantJson: JSON.stringify(grant),
+    });
+    await peerConnect;
+    assert.equal(session.path, "relay");
+    assert.equal(session.authorizePath("fs.read", "/photos/a.jpg"), true);
+    assert.equal(session.authorizePath("fs.read", "/photos/Summer%202026.jpg"), true);
+    for (const [action, p] of [
+      ["fs.write", "/photos/a.jpg"],
+      ["fs.read", "/docs/a.jpg"],
+      ["fs.read", "/photos/Summer 2026.jpg"],
+      ["fs.read", "/photos/%2e%2e/secret"],
+      ["fs.read", "/photos/%c3%a9.jpg"],
+    ]) {
+      assert.equal(session.authorizePath(action, p), false, `${action} ${p}`);
+    }
+    await session.close(1000, "done");
+  } finally {
+    reopened?.free();
+    client.free();
+    host.close();
+  }
+});

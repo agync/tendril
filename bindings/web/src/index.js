@@ -1385,6 +1385,12 @@ export class TendrilWebClient {
     return JSON.parse(this.#roster.pending_hosts_json());
   }
 
+  /** The roster, ordered by `peer_id`. */
+  peers() {
+    this.#ensureOpen();
+    return JSON.parse(this.#roster.peers_json());
+  }
+
   /**
    * Revokes the keys of the claims whose handshake-derived `deviceId` matches. A claimed
    * `host_id` never matches, and no roster entry holding other keys is touched.
@@ -2060,7 +2066,7 @@ export class TendrilWebClient {
               };
             }
             if (res.outcome.status === "rejected") {
-              throw new Error(`m2m enrollment rejected: ${res.outcome.error}`);
+              throw codedError(res.outcome.code, `m2m enrollment rejected: ${res.outcome.error}`);
             }
             throw new Error(`unexpected enrollment outcome: ${JSON.stringify(res.outcome)}`);
           }
@@ -2571,7 +2577,7 @@ export class TendrilWebClient {
         }
         if (res.outcome) {
           if (res.outcome.status === "rejected") {
-            throw new Error(`${label} rejected: ${res.outcome.error}`);
+            throw codedError(res.outcome.code, `${label} rejected: ${res.outcome.error}`);
           }
           throw new Error(`unexpected ${label} outcome: ${JSON.stringify(res.outcome)}`);
         }
@@ -2631,7 +2637,7 @@ export class TendrilWebClient {
             };
           }
           if (res.outcome.status === "rejected") {
-            throw new Error(`${label} rejected: ${res.outcome.error}`);
+            throw codedError(res.outcome.code, `${label} rejected: ${res.outcome.error}`);
           }
           throw new Error(`unexpected ${label} outcome: ${JSON.stringify(res.outcome)}`);
         }
@@ -4240,6 +4246,11 @@ export class TendrilWebSession {
     return this.#peerDeviceId;
   }
 
+  /** The path provider: `direct` (WebTransport), `p2p` (also WebRTC), `relay` or `broker`. */
+  get path() {
+    return this.#routeProvider;
+  }
+
   /** What a recovery URI given to `connect` did to the stored routes, or null. */
   get recoveryRoutes() {
     return this.#recoveryRoutes;
@@ -4548,6 +4559,12 @@ export class TendrilWebSession {
   authorize(requestedCap) {
     this.#ensureOpen();
     return this.#session.authorize(requestedCap, nowUnixSecs(), this.#roster);
+  }
+
+  /** Whether the grant of this session covers `action` on `path`. */
+  authorizePath(action, path) {
+    this.#ensureOpen();
+    return this.#session.authorize_path(action, path, nowUnixSecs(), this.#roster);
   }
 
   negotiatedUpgradeCaps() {
