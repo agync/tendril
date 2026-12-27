@@ -589,6 +589,31 @@ async fn a_failed_session_does_not_open_again() {
     }
 }
 
+/// The poll already waits when the drain time runs out, and finds bytes and the end together.
+#[tokio::test]
+async fn bytes_past_the_drain_time_count_towards_the_last_look() {
+    for wire in WIRES {
+        let (host, client) = connect(wire, None, |listen| listen).await;
+        let until = TokioInstant::now() + Duration::from_secs(1);
+        with_shared!(client, |shared| shared.drain_until.set(until).unwrap());
+        let mut poll = Box::pin(client.session.next(&client.roster));
+        assert!(
+            timeout(Duration::from_millis(20), &mut poll).await.is_err(),
+            "{wire:?}"
+        );
+        host.session.send(b"late").await.unwrap();
+        // Blocks the only thread, so the poll cannot run before the time is over.
+        let left = until.saturating_duration_since(TokioInstant::now());
+        std::thread::sleep(left + Duration::from_millis(20));
+        tokio::task::yield_now().await;
+        let polled = timeout(WAIT, poll).await.unwrap();
+        assert_eq!(show(&polled), "late", "{wire:?}");
+        with_reader!(client, |_shared, read| {
+            assert!(read.late_bytes > 0, "{wire:?}");
+        });
+    }
+}
+
 /// Bytes arrive, and another task closes the session before the poll takes them in.
 #[tokio::test]
 async fn bytes_beside_a_close_end_the_poll_without_an_error() {
@@ -710,6 +735,15 @@ async fn a_farewell_fails_beside_another_close() {
         assert!(
             matches!(farewell, Err(RuntimeError::Closed)),
             "{wire:?}: {farewell:?}"
+        );
+        // The close is done by now, and the answer is the same.
+        let late = match &*host.session {
+            Session::V1(s) => s.send_farewell(1000, "mine").await,
+            Session::V2(s) => s.send_farewell(1000, "mine").await,
+        };
+        assert!(
+            matches!(late, Err(RuntimeError::Closed)),
+            "{wire:?}: {late:?}"
         );
     }
 }

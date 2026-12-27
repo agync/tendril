@@ -362,6 +362,11 @@ async fn a_close_is_not_held_up_by_a_send_that_nobody_polls() {
                 "{wire:?}: {closed:?}"
             );
             assert_eq!(read_to_end(&client).await, ["end"], "{wire:?}");
+            let late = timeout(WAIT, client.session.send(b"late")).await;
+            assert!(
+                matches!(late, Ok(Err(RuntimeError::Closed))),
+                "{wire:?}: {late:?}"
+            );
             if dropped {
                 drop(held);
             } else {

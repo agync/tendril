@@ -300,6 +300,11 @@ impl<C: SessionCore> Shared<C> {
         self.drain_until.get().is_some()
     }
 
+    fn is_past_drain(&self) -> bool {
+        let until = self.drain_until.get();
+        until.is_some_and(|until| TokioInstant::now() >= *until)
+    }
+
     fn push_events(&self, events: Vec<SessionEvent>) {
         if events.is_empty() {
             return;
@@ -316,7 +321,8 @@ impl<C: SessionCore> Shared<C> {
         }
     }
 
-    /// Nothing may be sealed after a lost write or a stop. Call it under the writer lock.
+    /// Nothing may be sealed after a lost write or a stop. Only an answer under the writer lock
+    /// allows a seal.
     fn check_writable(&self) -> Result<(), RuntimeError> {
         if self.is_lost() || *self.stop.borrow() != Stop::Run {
             return Err(RuntimeError::Closed);
@@ -331,6 +337,8 @@ impl<C: SessionCore> Shared<C> {
         authority: impl FnOnce() -> Result<(), RuntimeError>,
         seal: impl FnOnce(&mut C, u64) -> Result<Batch, CoreError>,
     ) -> Result<(), RuntimeError> {
+        // A blocked send that nobody polls can keep the writer of a session that has ended.
+        self.check_writable()?;
         let mut writer = self.writer.lock().await;
         self.check_writable()?;
         authority()?;
@@ -464,7 +472,7 @@ impl<C: SessionCore> Shared<C> {
         self.transport_closed().await;
         self.event_notify.notify_waiters();
         let mut core = lock(&self.core);
-        if !core.is_closed() || (self.is_shut_down() && !farewell) {
+        if farewell || !core.is_closed() || self.is_shut_down() {
             return Err(RuntimeError::Closed);
         }
         match core.seal_close(code, reason, self.elapsed_ms()) {
@@ -726,7 +734,7 @@ impl<C: SessionCore> Shared<C> {
                         continue;
                     }
                 };
-                if read.last_look.is_some() {
+                if self.is_past_drain() {
                     read.late_bytes += received;
                 }
                 if received == 0 {
@@ -738,11 +746,14 @@ impl<C: SessionCore> Shared<C> {
                 Ok(Some(input)) => self.feed(read, ctx, input, now_fn(), roster),
                 Ok(None) => {}
                 Err(err) => {
-                    if !lock(&self.core).is_closed() {
-                        read.after = After::Ended(Some(err));
+                    {
+                        let mut core = lock(&self.core);
+                        if !core.is_closed() {
+                            core.mark_closed();
+                            read.after = After::Ended(Some(err));
+                        }
                     }
                     self.start_close(CloseFrame::Bare);
-                    lock(&self.core).mark_closed();
                 }
             }
         }
@@ -793,7 +804,12 @@ impl<C: SessionCore> Shared<C> {
                 return;
             }
             let mut roster = lock(roster);
-            core.feed(input, &read.recv_buf, now_unix, now_ms, &mut roster)
+            let fed = core.feed(input, &read.recv_buf, now_unix, now_ms, &mut roster);
+            // No CLOSE of ours may come between this error and the end.
+            if fed.error.is_some() && !core.close_is_pending() {
+                core.mark_closed();
+            }
+            fed
         };
         self.keep(read, ctx.ingest, ctx.store, fed);
     }
@@ -823,8 +839,9 @@ impl<C: SessionCore> Shared<C> {
             close
         } else {
             if closed || fed.error.is_some() {
-                self.start_close(CloseFrame::Bare);
+                // First, or a CLOSE that cannot be sealed could open the session again.
                 lock(&self.core).mark_closed();
+                self.start_close(CloseFrame::Bare);
             }
             None
         };
@@ -1029,9 +1046,9 @@ impl After {
             }
         };
         if let Some(err) = failed {
-            shared.start_close(CloseFrame::Bare);
-            // A CLOSE that waits for the writer must not open the session again.
+            // First, or a CLOSE that cannot be sealed could open the session again.
             lock(&shared.core).mark_closed();
+            shared.start_close(CloseFrame::Bare);
             end = Some(Some(err));
         } else {
             shared.push_events(events);

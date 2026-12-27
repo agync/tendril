@@ -7679,14 +7679,19 @@ mod round1_tests {
         assert!(sub.borrow().is_empty());
     }
 
-    #[tokio::test]
-    async fn tendril_stream_read_budget_charges_chunk_overhead_and_releases_on_read() {
-        use super::super::v2_stream::STREAM_READ_CHUNK_OVERHEAD;
-        use tokio::io::AsyncReadExt;
+    /// Two pools with one link, and the stream that the first pool opened on it.
+    struct StreamPair {
+        _dirs: (tempfile::TempDir, tempfile::TempDir),
+        pool_a: GroupPoolV2,
+        pool_b: GroupPoolV2,
+        peer: String,
+        stream: TendrilStream,
+    }
 
+    async fn open_stream_pair() -> StreamPair {
         let now = now_secs();
-        let (_da, store_a, id_a) = make_node(75);
-        let (_db, store_b, id_b) = make_node(76);
+        let (dir_a, store_a, id_a) = make_node(75);
+        let (dir_b, store_b, id_b) = make_node(76);
         let mut listener = DirectListener::bind("127.0.0.1:0".parse().unwrap(), None)
             .await
             .unwrap();
@@ -7749,14 +7754,35 @@ mod round1_tests {
         });
         let cfg =
             TendrilStreamConfig::new().with_max_read_queue_bytes(tendril_core::MAX_APP_DATA_LEN);
-        let mut stream = pool_a
+        let stream = pool_a
             .open_stream_with_config(&id_b.device_id(), cfg)
             .await
             .unwrap();
         acc.await.unwrap();
+        StreamPair {
+            _dirs: (dir_a, dir_b),
+            pool_a,
+            pool_b,
+            peer: id_b.device_id(),
+            stream,
+        }
+    }
+
+    #[tokio::test]
+    async fn tendril_stream_read_budget_charges_chunk_overhead_and_releases_on_read() {
+        use super::super::v2_stream::STREAM_READ_CHUNK_OVERHEAD;
+        use tokio::io::AsyncReadExt;
+
+        let StreamPair {
+            _dirs,
+            pool_a,
+            pool_b,
+            peer,
+            mut stream,
+        } = open_stream_pair().await;
 
         let cap = stream.max_read_queue_bytes();
-        let link = pool_a.inner.healthy_link(&id_b.device_id()).unwrap();
+        let link = pool_a.inner.healthy_link(&peer).unwrap();
         let attach = link.stream_attach().unwrap();
         let unit = u32::try_from(stream_read_chunk_cost(1)).unwrap();
         assert_eq!(unit as usize, STREAM_READ_CHUNK_OVERHEAD);
@@ -7796,6 +7822,24 @@ mod round1_tests {
 
         pool_a.close();
         pool_b.close();
+    }
+
+    /// The pool has shut the link down, but its own CLOSE has not started yet.
+    #[tokio::test]
+    async fn a_stream_on_a_closed_link_reports_no_clean_end() {
+        use tokio::io::AsyncWriteExt;
+
+        let mut pair = open_stream_pair().await;
+        let link = pair.pool_a.inner.healthy_link(&pair.peer).unwrap();
+        link.shutdown();
+        let end = timeout(Duration::from_secs(10), pair.stream.shutdown()).await;
+        let end = end.expect("the shutdown ends");
+        assert_eq!(
+            end.expect_err("the pool closed first").kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        pair.pool_a.close();
+        pair.pool_b.close();
     }
 
     #[tokio::test]

@@ -435,6 +435,8 @@ async fn run_stream_writer(ctx: StreamWriterCtx, mut write_rx: mpsc::Receiver<Wr
             WriteCmd::Shutdown { seq } => {
                 drop_close_state.store(DROP_STATE_CLEAN_SHUTDOWN, Ordering::Release);
                 // Do not cancel on link.cancelled() so Drop after poll_shutdown still sends CLOSE(1000).
+                // Read before the CLOSE only: the peer's answer to it can close the link.
+                let was_closed = link.is_closed();
                 let res = timeout(CLOSE_GRACE, link.send_close(1000, "stream shutdown")).await;
                 if let Some(inner) = inner.upgrade() {
                     inner.remove_slot_and_shutdown(&link);
@@ -442,10 +444,10 @@ async fn run_stream_writer(ctx: StreamWriterCtx, mut write_rx: mpsc::Receiver<Wr
                     link.shutdown();
                 }
                 match res {
-                    Ok(Ok(())) => {
+                    Ok(Ok(())) if !was_closed => {
                         let _ = completed_tx.send(seq);
                     }
-                    Ok(Err(RuntimeError::Closed)) => {
+                    Ok(Ok(()) | Err(RuntimeError::Closed)) => {
                         store_err(
                             &write_err,
                             io::ErrorKind::BrokenPipe,
