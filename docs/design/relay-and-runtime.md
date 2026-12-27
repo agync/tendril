@@ -92,7 +92,7 @@ A session that negotiated `stream/v1` (`spec/wire-v1.md` Section 5.5) carries on
 | Side | How it asks | Without agreement |
 |---|---|---|
 | Host | `V2ResponderState::set_accept_streams(true)`, for both wires. Off by default | a message session |
-| Client | `stream/v1` in the `connect*_with_upgrade_caps` calls | `CLOSE` 1000, and the connect fails with `stream_unsupported` at once |
+| Client | `ConnectOpts::with_stream(true)`, or `stream/v1` in the `connect*_with_upgrade_caps` calls | `CLOSE` 1000, and the connect fails with `stream_unsupported` at once, on every route of a policy connect |
 
 It works the same on every path, P2P included; only `webrtc/v1` is left out there. On Wire v1 the switch counts for `SessionDriver::accept_locked_with_state` and for `GroupHub::accept`, on Wire v2 for every accept. A `stream/v1` in a host's list of upgrade capabilities is ignored, as such a session would escape the limits below. A listener that never refuses a peer (a group pool, a group listener, a group mailbox) never offers a stream.
 

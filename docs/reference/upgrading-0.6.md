@@ -103,6 +103,7 @@ A host can now [grant on an open session](ffi-and-bindings.md#granting-on-an-ope
 For Rust callers of `tendril-runtime`. Nothing changes on the wire until a host turns streams on.
 
 - `RuntimeError` has a new variant, `Stream`, so a `match` without a wildcard arm needs one more. Its `code()` is a `stream_*` code, `peer_revoked`, or the `refused_*` code of the host.
+- `ConnectOpts` has a new public field, `stream`. Code that writes out every field must set it; `ConnectOpts::new` sets it to `false`.
 - **A host that calls `V2ResponderState::set_accept_streams(true)` cannot serve 0.1.0 clients any more**: they reject its greeting. It is off by default.
 
 How such sessions behave: [Byte stream sessions](../design/relay-and-runtime.md#byte-stream-sessions).

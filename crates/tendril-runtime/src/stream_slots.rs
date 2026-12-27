@@ -87,6 +87,13 @@ impl Drop for StreamPermit {
     }
 }
 
+/// What a client asks for. A stream session has no other upgrade.
+pub(crate) fn stream_caps(want: bool) -> Vec<String> {
+    want.then(|| UPGRADE_CAP_STREAM_V1.to_owned())
+        .into_iter()
+        .collect()
+}
+
 pub(crate) fn asks_for_stream(caps: &[String]) -> bool {
     caps.iter().any(|cap| cap == UPGRADE_CAP_STREAM_V1)
 }

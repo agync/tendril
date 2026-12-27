@@ -69,7 +69,9 @@ use crate::session_jobs::{
     seal_stream_refusal,
 };
 use crate::store::StateStore;
-use crate::stream_slots::{StreamPermit, StreamSlots, asks_for_stream, offered_caps, path_caps};
+use crate::stream_slots::{
+    StreamPermit, StreamSlots, asks_for_stream, offered_caps, path_caps, stream_caps,
+};
 use crate::v2_driver::{V2ResponderState, peer_v2_secrets, require_v2_secrets};
 use zeroize::Zeroizing;
 
@@ -4899,6 +4901,9 @@ pub struct ConnectOpts {
     pub idle_timeout: Option<Duration>,
     /// Limit of one write once the session is established, clamped to 1..=120 s.
     pub write_timeout: Duration,
+    /// Asks for a byte stream (`stream/v1`) instead of messages. The connect fails with
+    /// [`StreamError::Unsupported`] when the host does not offer one.
+    pub stream: bool,
 }
 
 impl std::fmt::Debug for ConnectOpts {
@@ -4914,6 +4919,7 @@ impl std::fmt::Debug for ConnectOpts {
             .field("power_profile", &self.power_profile)
             .field("idle_timeout", &self.idle_timeout)
             .field("write_timeout", &self.write_timeout)
+            .field("stream", &self.stream)
             .finish_non_exhaustive()
     }
 }
@@ -4938,7 +4944,15 @@ impl ConnectOpts {
             power_profile: PowerProfile::Standard,
             idle_timeout: None,
             write_timeout: DEFAULT_SESSION_WRITE_TIMEOUT,
+            stream: false,
         }
+    }
+
+    /// Sets [`Self::stream`].
+    #[must_use]
+    pub const fn with_stream(mut self, stream: bool) -> Self {
+        self.stream = stream;
+        self
     }
 
     /// Sets [`Self::skip_held_grant`].
@@ -5253,9 +5267,14 @@ pub(crate) fn finalize_connect(
 
 /// Classifies a Day-2 candidate failure. An invalid recovery route statement is reported only
 /// after the candidate's `k` and `sh` matched the presented host keys, so every candidate would
-/// get the same answer: it ends the connect and is never masked by another candidate's error.
+/// get the same answer: it ends the connect and is never masked by another candidate's error. So
+/// does a host that offers no stream.
 pub(crate) fn day2_candidate_error(error: RuntimeError) -> CandidateError {
-    if matches!(error, RuntimeError::Core(CoreError::InvalidPairingUri(_))) {
+    if matches!(
+        error,
+        RuntimeError::Core(CoreError::InvalidPairingUri(_))
+            | RuntimeError::Stream(StreamError::Unsupported)
+    ) {
         CandidateError::fatal(error)
     } else {
         CandidateError::retry(error)
@@ -5315,6 +5334,7 @@ impl SessionDriver {
         let mut skipped = set.skipped.clone();
         let evidence = SharedEvidence::default();
         let offer = Offer::choose(&opts, &roster, target, &identity);
+        let wants_stream = opts.stream;
         let roster = Arc::new(roster);
         let target_owned = target.to_owned();
         let ev = Arc::clone(&evidence);
@@ -5340,6 +5360,7 @@ impl SessionDriver {
                         crl_seq,
                         expectation,
                         route_seq,
+                        wants_stream,
                         roster,
                         &ev,
                     )
@@ -5437,6 +5458,7 @@ impl SessionDriver {
         crl_seq: Option<u64>,
         expectation: Option<RouteExpectation>,
         route_seq: Option<u64>,
+        wants_stream: bool,
         mut roster: Roster,
         evidence: &SharedEvidence,
     ) -> Result<(Self, Roster), RuntimeError> {
@@ -5448,7 +5470,9 @@ impl SessionDriver {
         if let Some(expectation) = expectation {
             machine = machine.with_route_expectation(expectation)?;
         }
-        let mut machine = machine.with_route_seq(route_seq)?;
+        let mut machine = machine
+            .with_route_seq(route_seq)?
+            .with_upgrade_caps(stream_caps(wants_stream))?;
         let start_actions = machine.start()?;
         let init_bytes = match start_actions.as_slice() {
             [SessionAction::WriteBytes(bytes)] if !bytes.is_empty() => Some(bytes.as_slice()),
@@ -5521,6 +5545,7 @@ impl SessionDriver {
             let _ = driver.stream.close().await;
             return Err(err);
         }
+        driver.check_stream_offered(wants_stream).await?;
         Ok((driver, roster))
     }
 }

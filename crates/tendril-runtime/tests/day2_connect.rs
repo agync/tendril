@@ -190,14 +190,17 @@ impl Host {
         tokio::time::sleep(self.delay).await;
         let stream: Box<dyn PathStream> = Box::new(PrefixedPathStream::new(stream, prefix));
         let session = match self.wire {
-            Wire::V1 => SessionDriver::accept_locked(
+            Wire::V1 => SessionDriver::accept_locked_with_state(
                 stream,
                 &self.identity,
                 &self.roster,
                 now(),
+                &self.v2_state,
                 None,
                 None,
                 DEFAULT_PRE_AUTH_TIMEOUT,
+                Vec::new(),
+                Some(self.v2_state.refusal_state()),
             )
             .await
             .map(|s| HostSession::V1(Arc::new(s.into_concurrent()))),
@@ -2275,4 +2278,51 @@ async fn v2_day2_connect_uses_iroh_v2_and_suppresses_stored_v1() {
         routes(&store, &host.id(), RouteSource::Signed),
         vec![v1_hint, v2_hint]
     );
+}
+
+impl HostSession {
+    fn is_stream(&self) -> bool {
+        match self {
+            Self::V1(s) => s.is_stream(),
+            Self::V2(s) => s.is_stream(),
+        }
+    }
+}
+
+/// A client that asks for a stream gets one on a stored direct route and on a relay route, and
+/// `stream_unsupported` at once from a host that does not accept streams.
+#[tokio::test]
+async fn a_reconnect_asks_for_a_stream() {
+    for wire in [Wire::V1, Wire::V2] {
+        let me = Arc::new(identity(0x91));
+        let (host, mut rx) = Host::new(0x93, wire, &me);
+        let relay = local_relay().await;
+        relay_listener_for(&host, &relay).await;
+        let live = [direct(host.serve().await), direct(host.serve().await)];
+        for accepts in [true, false] {
+            host.v2_state.set_accept_streams(accepts);
+            for route in [vec![relay.ws_url()], live.to_vec()] {
+                let mut roster = client_roster(&host);
+                set_operator(&mut roster, &host.id(), &route);
+                let store = RosterAccess::memory(roster);
+                let case = format!("{wire:?} {route:?}");
+                let id = host.id();
+                let connecting = connect(wire, &me, &id, &store, opts().with_stream(true));
+                let res = tokio::time::timeout(Duration::from_secs(20), connecting).await;
+                let res = res.unwrap_or_else(|_| panic!("{case}: hangs"));
+                if accepts {
+                    let res = res.unwrap_or_else(|err| panic!("{case}: {err}"));
+                    let client = match &res.session {
+                        Client::V1(s) => s.is_stream(),
+                        Client::V2(s) => s.is_stream(),
+                    };
+                    let accepted = rx.recv().await.expect("host session");
+                    assert!(client && accepted.is_stream(), "{case}");
+                } else {
+                    let err = res.err().unwrap_or_else(|| panic!("{case}: connected"));
+                    assert_eq!(err.error.code(), "stream_unsupported", "{case}");
+                }
+            }
+        }
+    }
 }

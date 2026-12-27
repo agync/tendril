@@ -78,7 +78,9 @@ use crate::session_jobs::{
     Stop, persist_ingested_crl, seal_stream_refusal,
 };
 use crate::store::StateStore;
-use crate::stream_slots::{StreamPermit, StreamSlots, asks_for_stream, offered_caps, path_caps};
+use crate::stream_slots::{
+    StreamPermit, StreamSlots, asks_for_stream, offered_caps, path_caps, stream_caps,
+};
 use crate::wake::{DEFAULT_WAKE_TIMEOUT, WakeOutcome, WakeProvider, WakeSecret, WakeTarget};
 
 /// Default maximum concurrent 19 MiB Argon2id derivations on a v2 PAKE responder (`4`).
@@ -5887,6 +5889,7 @@ impl V2SessionDriver {
         let mut skipped = set.skipped.clone();
         let evidence = SharedEvidence::default();
         let offer = Offer::choose(&opts, &roster, target, &identity);
+        let wants_stream = opts.stream;
         let roster = Arc::new(roster);
         let target_owned = target.to_owned();
         let ev = Arc::clone(&evidence);
@@ -5924,7 +5927,7 @@ impl V2SessionDriver {
                                 evidence: Some((Arc::clone(&ev), crl_seq)),
                                 held_grant: held,
                             },
-                            Vec::new(),
+                            stream_caps(wants_stream),
                             None,
                         )
                         .await?;
