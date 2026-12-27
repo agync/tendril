@@ -1,9 +1,11 @@
-//! The C ABI peer list, the path of a session, and path-scoped authorization.
+//! The C ABI peer list, the path of a session, path-scoped authorization and the session write
+//! limit.
 
 mod common;
 
 use std::ffi::{CStr, CString, c_char};
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use common::while_blocked;
 use serde_json::Value;
@@ -11,14 +13,15 @@ use tempfile::TempDir;
 use tendril_core::grants::{GrantUnsigned, sign_grant};
 use tendril_ffi::{
     TENDRIL_ERR_INVALID_ARG, TENDRIL_OK, TendrilEndpoint, TendrilSession, tendril_endpoint_close,
-    tendril_endpoint_confirm_peer, tendril_endpoint_export_identity_json, tendril_endpoint_free,
-    tendril_endpoint_info_json, tendril_endpoint_issue_pairing_uri, tendril_endpoint_mint_grant,
-    tendril_endpoint_new, tendril_endpoint_pair_accept, tendril_endpoint_pair_uri,
-    tendril_endpoint_pair_v2_accept, tendril_endpoint_pair_v2_uri, tendril_endpoint_peers,
-    tendril_endpoint_revoke_peer, tendril_endpoint_serve_direct, tendril_endpoint_serve_relay,
-    tendril_last_error, tendril_session_accept, tendril_session_accept_v2,
-    tendril_session_authorize_path, tendril_session_connect, tendril_session_connect_v2,
-    tendril_session_free, tendril_session_path, tendril_string_free,
+    tendril_endpoint_configure_transports_json, tendril_endpoint_confirm_peer,
+    tendril_endpoint_export_identity_json, tendril_endpoint_free, tendril_endpoint_info_json,
+    tendril_endpoint_issue_pairing_uri, tendril_endpoint_mint_grant, tendril_endpoint_new,
+    tendril_endpoint_pair_accept, tendril_endpoint_pair_uri, tendril_endpoint_pair_v2_accept,
+    tendril_endpoint_pair_v2_uri, tendril_endpoint_peers, tendril_endpoint_revoke_peer,
+    tendril_endpoint_serve_direct, tendril_endpoint_serve_relay, tendril_last_error,
+    tendril_session_accept, tendril_session_accept_v2, tendril_session_authorize_path,
+    tendril_session_connect, tendril_session_connect_v2, tendril_session_free,
+    tendril_session_path, tendril_session_send_data, tendril_string_free,
 };
 use tendril_relay::{RelayConfig, RelayServer};
 use tendril_runtime::deserialize_identity_json;
@@ -140,6 +143,11 @@ impl Ep {
             },
         );
         accepted["sas"].as_str().expect("sas").to_owned()
+    }
+
+    fn configure(&self, json: &str) -> i32 {
+        let json = cs(json);
+        unsafe { tendril_endpoint_configure_transports_json(self.ptr, json.as_ptr()) }
     }
 
     fn confirm(&self, peer: &str, sas: &str) {
@@ -466,4 +474,50 @@ fn path_and_peer_calls_refuse_null_arguments() {
         },
         TENDRIL_ERR_INVALID_ARG
     );
+}
+
+#[test]
+fn the_session_write_limit_is_refused_outside_its_range() {
+    let host = Ep::open("limit-host");
+    for ms in [1000, 30_000, 120_000] {
+        let rc = host.configure(&format!(r#"{{"session_write_timeout_ms": {ms}}}"#));
+        assert_eq!(rc, TENDRIL_OK, "{ms}: {}", last_error());
+    }
+    for ms in ["0", "999", "120001", "-1", "1000.5", r#""1000""#] {
+        let rc = host.configure(&format!(r#"{{"session_write_timeout_ms": {ms}}}"#));
+        assert_eq!(rc, TENDRIL_ERR_INVALID_ARG, "{ms}");
+    }
+}
+
+/// Sends to a peer that reads nothing until a write fails, and returns how long that write took.
+fn blocked_write(sess: &Sess) -> Duration {
+    let chunk = vec![0u8; 60_000];
+    for _ in 0..4096 {
+        let started = Instant::now();
+        if unsafe { tendril_session_send_data(sess.0, chunk.as_ptr(), chunk.len()) } != TENDRIL_OK {
+            return started.elapsed();
+        }
+    }
+    panic!("every write to a peer that reads nothing went through");
+}
+
+#[test]
+fn the_session_write_limit_applies_to_dialled_and_accepted_sessions() {
+    for wire in [1, 2] {
+        let (host, client, grant) = granted(wire);
+        for ep in [&host, &client] {
+            let rc = ep.configure(r#"{"session_write_timeout_ms": 1000}"#);
+            assert_eq!(rc, TENDRIL_OK, "{}", last_error());
+        }
+        for dialled in [true, false] {
+            let (client_sess, host_sess) = connect(&host, &client, &grant, None, wire);
+            let sender = if dialled { &client_sess } else { &host_sess };
+            let took = blocked_write(sender);
+            // Well below the default limit of 30 s.
+            assert!(
+                took < Duration::from_secs(10),
+                "wire {wire}, dialled {dialled}: {took:?}"
+            );
+        }
+    }
 }

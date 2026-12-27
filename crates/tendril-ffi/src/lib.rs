@@ -44,6 +44,7 @@ use tendril_core::roster::{
 use tendril_core::v2::{V2PairOutcome, V2PinnedHost, canonical_relay_host};
 use tendril_runtime::announce::unix_ms;
 use tendril_runtime::driver::{AttemptError, ConnectOpts, PairPolicyOptions};
+use tendril_runtime::provider::session_write_timeout_from_ms;
 use tendril_runtime::providers::SkippedHint;
 use tendril_runtime::providers::hints::{
     HintDialerConfig, HintDialers, RouteApplyOpts, apply_signed_route_uri, clear_peer_routes_in,
@@ -410,6 +411,8 @@ struct TransportConfigInput {
     sign_routes: Option<bool>,
     #[zeroize(skip)]
     power_profile: Option<PowerProfile>,
+    #[zeroize(skip)]
+    session_write_timeout_ms: Option<u64>,
 }
 
 #[derive(Clone, Default)]
@@ -442,6 +445,8 @@ struct EndpointTransportConfig {
     /// `None` means the default, signed issuance.
     sign_routes: Option<bool>,
     power_profile: Option<PowerProfile>,
+    /// `None` keeps the runtime's default session write limit.
+    session_write_timeout: Option<Duration>,
 }
 
 impl fmt::Debug for EndpointTransportConfig {
@@ -469,6 +474,7 @@ impl fmt::Debug for EndpointTransportConfig {
             .field("route_policy", &self.route_policy)
             .field("sign_routes", &self.sign_routes)
             .field("power_profile", &self.power_profile)
+            .field("session_write_timeout", &self.session_write_timeout)
             .finish()
     }
 }
@@ -524,6 +530,17 @@ impl EndpointTransportConfig {
                 "p2p_relay_mode and p2p_relay_urls are mutually exclusive".to_owned(),
             ));
         }
+
+        let session_write_timeout = input
+            .session_write_timeout_ms
+            .map(session_write_timeout_from_ms)
+            .transpose()
+            .map_err(|e| {
+                (
+                    TENDRIL_ERR_INVALID_ARG,
+                    format!("session_write_timeout_ms: {e}"),
+                )
+            })?;
 
         let relay_auth = if let Some(sec) = input.relay_auth_secret.take().map(Zeroizing::new) {
             let trimmed = sec.trim_end_matches(['\r', '\n']);
@@ -684,6 +701,7 @@ impl EndpointTransportConfig {
             route_policy: input.route_policy.unwrap_or_default(),
             sign_routes: input.sign_routes,
             power_profile: input.power_profile,
+            session_write_timeout,
             relay_auth,
             #[cfg(feature = "p2p-iroh")]
             p2p_relay_mode,
@@ -1489,6 +1507,13 @@ impl TendrilEndpoint {
             .clone()
     }
 
+    fn session_write_limit(&self) -> Option<Duration> {
+        self.transport_cfg
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .session_write_timeout
+    }
+
     fn effective_power_profile(&self, cfg: &EndpointTransportConfig) -> PowerProfile {
         cfg.effective_power_profile(self.default_power_profile)
     }
@@ -1908,11 +1933,18 @@ enum SessionBackend {
 }
 
 impl SessionBackend {
-    fn v1(driver: SessionDriver) -> Self {
+    /// `write_limit` is the endpoint's `session_write_timeout_ms`.
+    fn v1(mut driver: SessionDriver, write_limit: Option<Duration>) -> Self {
+        if let Some(limit) = write_limit {
+            driver.set_write_timeout(limit);
+        }
         Self::V1(Arc::new(driver.into_concurrent()))
     }
 
-    fn v2(driver: V2SessionDriver) -> Self {
+    fn v2(mut driver: V2SessionDriver, write_limit: Option<Duration>) -> Self {
+        if let Some(limit) = write_limit {
+            driver.set_write_timeout(limit);
+        }
         Self::V2(Arc::new(driver.into_concurrent()))
     }
 
@@ -4560,11 +4592,21 @@ async fn policy_connect(
     if wire == 2 {
         V2SessionDriver::connect_with_policy_and_store(identity, target, &ep.route_access, opts)
             .await
-            .map(|r| (SessionBackend::v2(r.session), r.route.addr))
+            .map(|r| {
+                (
+                    SessionBackend::v2(r.session, ep.session_write_limit()),
+                    r.route.addr,
+                )
+            })
     } else {
         SessionDriver::connect_with_policy_and_store(identity, target, &ep.route_access, opts)
             .await
-            .map(|r| (SessionBackend::v1(r.session), r.route.addr))
+            .map(|r| {
+                (
+                    SessionBackend::v1(r.session, ep.session_write_limit()),
+                    r.route.addr,
+                )
+            })
     }
 }
 
@@ -4733,7 +4775,7 @@ pub unsafe extern "C" fn tendril_session_accept(
                     set_last_error(e);
                     return ptr::null_mut();
                 }
-                let session = SessionBackend::v1(driver);
+                let session = SessionBackend::v1(driver, ep.session_write_limit());
                 if let Err(e) = ep.register_route_session(&session) {
                     set_last_error(e);
                     return ptr::null_mut();
@@ -6397,7 +6439,7 @@ pub unsafe extern "C" fn tendril_session_accept_v2(
                     set_last_error(e);
                     return ptr::null_mut();
                 }
-                let session = SessionBackend::v2(driver);
+                let session = SessionBackend::v2(driver, ep.session_write_limit());
                 if let Err(e) = ep.register_route_session(&session) {
                     set_last_error(e);
                     return ptr::null_mut();

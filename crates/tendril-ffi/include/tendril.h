@@ -301,6 +301,9 @@ int32_t tendril_endpoint_enroll_initiate(
  * to these origins or to the explicit endpoint of a call), advertise ("auto", default, or
  * "explicit"), route_policy ("all_signed", default, "committed_only" or "none") and sign_routes
  * (default true).
+ *
+ * session_write_timeout_ms (1000..=120000, default 30000, refused outside) limits one write on a
+ * session opened after the call. A write that exceeds it ends the write side of that session.
  */
 /* options_json_opt: NULL or {"kind": "auto"|"lan"|"remote", "host_name": str, "sign_routes": bool}.
  * out_json: {"uri", "code_kind", "dropped", "uri_len", "qr_version_m", "route_seq"}.
