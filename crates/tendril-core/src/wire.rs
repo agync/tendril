@@ -55,6 +55,11 @@ pub const MAX_READ_BUFFER_LEN: usize = 4 * (2 + MAX_FRAME_LEN);
 /// Upgrade capability string for in-band WebRTC DataChannel direct path upgrade.
 pub const UPGRADE_CAP_WEBRTC_V1: &str = "webrtc/v1";
 
+/// Upgrade capability string that turns `0x01 DATA` into one flow-controlled byte stream.
+///
+/// It excludes every other upgrade and the group fields of `SessionHello`.
+pub const UPGRADE_CAP_STREAM_V1: &str = "stream/v1";
+
 /// Maximum number of upgrade capability strings advertised in `HostHello` / `SessionHello`.
 pub const MAX_UPGRADE_CAPS: usize = 4;
 
@@ -555,6 +560,18 @@ impl SessionHello {
         }
         Ok(())
     }
+
+    /// `true` when `stream/v1` comes with another upgrade or any group field.
+    ///
+    /// Not part of [`Self::validate`]: a responder answers it with `CLOSE 1002`.
+    pub(crate) fn mixes_stream(&self) -> bool {
+        self.upgrade.iter().any(|c| c == UPGRADE_CAP_STREAM_V1)
+            && (self.upgrade.len() > 1
+                || self.groups.is_some()
+                || self.group_v2.is_some()
+                || self.groups_v2.is_some()
+                || self.quorum_grant.is_some())
+    }
 }
 
 fn deserialize_group_v2_flag<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
@@ -614,6 +631,37 @@ pub fn validate_upgrade_caps(caps: &[String]) -> Result<(), CoreError> {
         }
     }
     Ok(())
+}
+
+pub(crate) const STREAM_EXCLUSIVE: &str = "stream/v1 excludes other upgrades and group fields";
+
+/// Refuses, before the handshake starts, a local request for a stream beside group fields.
+pub(crate) fn check_stream_request(caps: &[String], has_groups: bool) -> Result<(), CoreError> {
+    if has_groups && caps.iter().any(|c| c == UPGRADE_CAP_STREAM_V1) {
+        return Err(CoreError::NotReady(STREAM_EXCLUSIVE));
+    }
+    Ok(())
+}
+
+/// The caps an initiator sends: `local` without what the host did not offer. `stream/v1` is
+/// then the only entry.
+pub(crate) fn negotiate_upgrade_caps(local: &[String], offered: &[String]) -> Vec<String> {
+    let mut caps: Vec<String> = local
+        .iter()
+        .filter(|c| offered.contains(c))
+        .cloned()
+        .collect();
+    if caps.iter().any(|c| c == UPGRADE_CAP_STREAM_V1) {
+        caps.retain(|c| c == UPGRADE_CAP_STREAM_V1);
+    }
+    caps
+}
+
+/// Splits negotiated caps into the stream mode and the path upgrade caps.
+pub(crate) fn split_stream_cap(mut caps: Vec<String>) -> (bool, Vec<String>) {
+    let before = caps.len();
+    caps.retain(|c| c != UPGRADE_CAP_STREAM_V1);
+    (caps.len() != before, caps)
 }
 
 fn deserialize_upgrade_caps<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
@@ -1534,6 +1582,42 @@ mod tests {
                 max: MAX_TRANSPORT_PLAINTEXT
             })
         );
+    }
+
+    /// `validate` ties the v2 group fields together, so only this shows each one alone.
+    #[test]
+    fn every_group_field_alone_mixes_with_a_stream() {
+        let parse = |field: &str| {
+            let mut hello: SessionHello = serde_json::from_value(serde_json::json!({
+                "device_id": "dev_0123456789abcdef",
+                "upgrade": [UPGRADE_CAP_STREAM_V1],
+                "group_v2": true,
+                "groups_v2": [{ "group_id": "grp_0011223344556677", "root_epoch": 1, "seq": 1 }],
+                "quorum_grant": {
+                    "v": 2, "group_id": "grp_0011223344556677", "genesis_hash": "AA",
+                    "root_epoch": 1, "subject": "dev_0123456789abcdef", "mode": "spoke",
+                    "subject_static_pub": "AA", "caps": [],
+                    "not_before": "2026-12-01T00:00:00Z", "not_after": "2026-12-02T00:00:00Z",
+                    "nonce": "AA", "sigs": [],
+                },
+            }))
+            .unwrap();
+            if field != "group_v2" {
+                hello.group_v2 = None;
+            }
+            if field != "groups_v2" {
+                hello.groups_v2 = None;
+            }
+            if field != "quorum_grant" {
+                hello.quorum_grant = None;
+            }
+            hello.groups = (field == "groups").then(Vec::new);
+            hello
+        };
+        assert!(!parse("none").mixes_stream());
+        for field in ["groups", "group_v2", "groups_v2", "quorum_grant"] {
+            assert!(parse(field).mixes_stream(), "{field}");
+        }
     }
 
     #[test]

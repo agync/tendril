@@ -57,16 +57,19 @@ use crate::roster::{
 };
 use crate::routes::RouteSet;
 use crate::session::{
-    REKEY_MAX_AGE_MS, REKEY_MAX_FRAMES, RekeyDirection, RouteExpectation, SessionCloseCode,
-    SessionRole, check_route_seq, check_route_set_send, receive_route_set, refusal_decision,
-    verify_session_host,
+    NO_MESSAGES, NO_STREAM, REKEY_MAX_AGE_MS, REKEY_MAX_FRAMES, RekeyDirection, RouteExpectation,
+    SESSION_CLOSING, STREAM_PATH_UPGRADE, SessionCloseCode, SessionPeer, SessionRole, StreamClose,
+    check_route_seq, check_route_set_send, close_payload, receive_route_set, receive_stream_data,
+    refusal_decision, refuse_message_on_stream, verify_session_host,
 };
+use crate::stream::{ByteStream, ResetCode, StreamError, StreamFrame, StreamIntake};
 use crate::wire::{
     AEAD_TAG_LEN, FLAG_PAKE_PAIR, HostHello, InnerFrameType, Intent, MAX_FRAME_LEN,
     MAX_TRANSPORT_PLAINTEXT, PREAMBLE_FLAG_NONE, PREAMBLE_LEN, PairClaim, PairResponse,
-    PathUpgradeMsg, PathUpgradeState, Preamble, ResumableFrameReader, SessionHello, WIRE_VERSION,
-    WIRE_VERSION_V2, decode_inner_frame, encode_frame, encode_inner_frame, validate_inner_payload,
-    validate_upgrade_caps,
+    PathUpgradeMsg, PathUpgradeState, Preamble, ResumableFrameReader, STREAM_EXCLUSIVE,
+    SessionHello, WIRE_VERSION, WIRE_VERSION_V2, check_stream_request, decode_inner_frame,
+    encode_frame, encode_inner_frame, negotiate_upgrade_caps, split_stream_cap,
+    validate_inner_payload, validate_upgrade_caps,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -1568,6 +1571,21 @@ pub struct SealedSession {
     jitter: Option<ScheduleJitterPolicy>,
     frames_sent: u64,
     last_rekey_ms: u64,
+    closing: Closing,
+    stream_mode: bool,
+    refusal_mode: RefusalMode,
+    /// End of the stream found while sealing, for the next [`SealedSession::drain_stream`].
+    stream_end: Option<StreamError>,
+    /// `RESET` this side sealed, for the next call that has the intake.
+    reset_sent: Option<ResetCode>,
+}
+
+/// Progress of the one close recorded by [`SealedSession::request_close`].
+#[derive(Clone, Copy)]
+enum Closing {
+    No,
+    Pending(StreamClose),
+    Sealed,
 }
 
 impl SealedSession {
@@ -1581,6 +1599,11 @@ impl SealedSession {
             jitter: None,
             frames_sent: 0,
             last_rekey_ms: 0,
+            closing: Closing::No,
+            stream_mode: false,
+            refusal_mode: RefusalMode::Off,
+            stream_end: None,
+            reset_sent: None,
         }
     }
 
@@ -1605,6 +1628,163 @@ impl SealedSession {
             jitter,
             frames_sent: 0,
             last_rekey_ms: now_ms,
+            closing: Closing::No,
+            stream_mode: false,
+            refusal_mode: RefusalMode::Off,
+            stream_end: None,
+            reset_sent: None,
+        }
+    }
+
+    /// Records what the handshake settled about this session.
+    const fn with_modes(mut self, stream_mode: bool, refusal_mode: RefusalMode) -> Self {
+        self.stream_mode = stream_mode;
+        self.refusal_mode = refusal_mode;
+        self
+    }
+
+    /// `true` when every `0x01 DATA` payload of this session is a stream frame.
+    #[must_use]
+    pub const fn stream_mode(&self) -> bool {
+        self.stream_mode
+    }
+
+    /// The mode this session was accepted under, for [`SessionPeer::inactive_close_code`].
+    #[must_use]
+    pub const fn refusal_mode(&self) -> RefusalMode {
+        self.refusal_mode
+    }
+
+    /// Connects the application's `stream` to `intake`, once; see [`StreamIntake::attach`] for
+    /// the errors. `intake` is the one [`V2SessionInitiator::into_sealed_parts`] or
+    /// [`V2SessionResponder::into_sealed_parts`] returned with this session.
+    ///
+    /// A violation received before this has already recorded its close.
+    pub fn attach_stream(
+        &mut self,
+        intake: &mut StreamIntake,
+        stream: &mut ByteStream,
+    ) -> Result<(), StreamError> {
+        self.settle(intake);
+        intake.attach(stream)
+    }
+
+    /// Moves received payloads, then a recorded end, into the attached `stream`. Call it after
+    /// every [`Self::receive_stream_data`], after a failed [`Self::seal_stream_frame`] and at the
+    /// end of input.
+    ///
+    /// On a violation `stream` has failed and the `1002` close is recorded
+    /// ([`Self::pending_close`]).
+    pub fn drain_stream(
+        &mut self,
+        intake: &mut StreamIntake,
+        stream: &mut ByteStream,
+    ) -> Result<(), StreamError> {
+        self.settle(intake);
+        let res = intake.drain(stream);
+        if let Err(err @ StreamError::Protocol(_)) = res {
+            self.request_close(StreamClose::violation(err));
+        }
+        res
+    }
+
+    /// Takes one unsealed `0x01 DATA` payload of a stream session: checks that `roster` still
+    /// admits `peer`, then hands the payload to `intake`.
+    ///
+    /// On a violation or an inactive peer `intake` holds the cause and the close is recorded
+    /// ([`Self::pending_close`]).
+    pub fn receive_stream_data(
+        &mut self,
+        intake: &mut StreamIntake,
+        payload: Vec<u8>,
+        peer: SessionPeer<'_>,
+        roster: &Roster,
+        now_unix: u64,
+    ) {
+        self.settle(intake);
+        let mode = self.refusal_mode;
+        if let Err(close) = receive_stream_data(intake, payload, peer, roster, now_unix, mode) {
+            self.request_close(close);
+        }
+    }
+
+    /// Seals one stream frame after checking that `roster` still admits `peer`, with a
+    /// `0x04 REKEY` before it when one is due. Write both or abandon the transport.
+    ///
+    /// When the peer is not active, this seals nothing, records [`StreamError::PeerRevoked`] for
+    /// the next [`Self::drain_stream`], records the close ([`Self::pending_close`]) and returns
+    /// the roster error.
+    pub fn seal_stream_frame(
+        &mut self,
+        frame: &[u8],
+        peer: SessionPeer<'_>,
+        roster: &Roster,
+        now_unix: u64,
+        now_ms: u64,
+    ) -> Result<(Option<Vec<u8>>, SealOutcome), CoreError> {
+        if !self.stream_mode {
+            return Err(NO_STREAM);
+        }
+        self.check_not_closing()?;
+        if let Err(err) = peer.check_active(roster) {
+            self.stream_end.get_or_insert(StreamError::PeerRevoked);
+            self.request_close(peer.inactive_close(roster, now_unix, self.refusal_mode));
+            return Err(err);
+        }
+        let plaintext = self.encode_plaintext(InnerFrameType::Data, frame)?;
+        let sealed = self.seal_plaintext_auto_rekey(&plaintext, now_ms)?;
+        if let Ok(StreamFrame::Reset(code)) = StreamFrame::decode(frame) {
+            self.reset_sent.get_or_insert(code);
+        }
+        Ok(sealed)
+    }
+
+    /// Tells `intake` what sealing found out about the stream.
+    fn settle(&self, intake: &mut StreamIntake) {
+        // Nothing but the close can follow the `RESET`, so it is the first cause.
+        if let Some(code) = self.reset_sent {
+            intake.reset_sent(code);
+        }
+        if let Some(err) = self.stream_end {
+            intake.fail(err);
+        }
+    }
+
+    /// Records the `0x07 CLOSE` that ends this session, without sealing it. The first one stays.
+    ///
+    /// From then on [`Self::unseal`] and every seal fail, except the one
+    /// [`Self::seal_pending_close`], which the caller runs under the lock that orders its writes.
+    pub const fn request_close(&mut self, close: StreamClose) {
+        if matches!(self.closing, Closing::No) {
+            self.closing = Closing::Pending(close);
+        }
+    }
+
+    /// The recorded close that [`Self::seal_pending_close`] has not sealed yet.
+    #[must_use]
+    pub const fn pending_close(&self) -> Option<StreamClose> {
+        match self.closing {
+            Closing::Pending(close) => Some(close),
+            Closing::No | Closing::Sealed => None,
+        }
+    }
+
+    /// Seals the recorded close as the last frame of the session. Works once.
+    pub fn seal_pending_close(&mut self) -> Result<Vec<u8>, CoreError> {
+        let close = self
+            .pending_close()
+            .ok_or(CoreError::NotReady("no close is pending"))?;
+        let payload = close_payload(close.code, close.reason);
+        let plaintext = self.prepare_inner_plaintext(InnerFrameType::Close, &payload)?;
+        self.closing = Closing::Sealed;
+        self.stream_end.get_or_insert(StreamError::Closed);
+        self.transport.write_message_vec(&plaintext)
+    }
+
+    const fn check_not_closing(&self) -> Result<(), CoreError> {
+        match self.closing {
+            Closing::No => Ok(()),
+            Closing::Pending(_) | Closing::Sealed => Err(SESSION_CLOSING),
         }
     }
 
@@ -1660,7 +1840,20 @@ impl SealedSession {
     }
 
     /// Pre-validates and encodes (with padding when enabled) an inner frame without mutating TX state.
+    ///
+    /// Refuses `Data` on a stream session: use [`Self::seal_stream_frame`].
     pub fn prepare_inner_plaintext(
+        &self,
+        kind: InnerFrameType,
+        payload: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        if self.stream_mode && kind == InnerFrameType::Data {
+            return Err(NO_MESSAGES);
+        }
+        self.encode_plaintext(kind, payload)
+    }
+
+    fn encode_plaintext(
         &self,
         kind: InnerFrameType,
         payload: &[u8],
@@ -1705,6 +1898,7 @@ impl SealedSession {
         plaintext: &[u8],
         now_ms: u64,
     ) -> Result<SealOutcome, CoreError> {
+        self.check_not_closing()?;
         if self.frames_sent >= MAX_REKEY_FRAMES_CEILING {
             return Err(CoreError::ProtocolViolation(
                 "hard rekey frame ceiling reached; call seal_rekey()",
@@ -1750,6 +1944,7 @@ impl SealedSession {
     /// Pre-pads the `REKEY` frame and samples the next epoch's thresholds BEFORE mutating the
     /// outgoing cipher state so any failure leaves TX keys and nonces unchanged.
     pub fn seal_rekey(&mut self, now_ms: u64) -> Result<Vec<u8>, CoreError> {
+        self.check_not_closing()?;
         let plaintext = if self.padding.enabled {
             Zeroizing::new(pad_inner_frame(InnerFrameType::Rekey, &[], &self.padding)?)
         } else {
@@ -1779,6 +1974,14 @@ impl SealedSession {
         now_ms: u64,
     ) -> Result<(Option<Vec<u8>>, SealOutcome), CoreError> {
         let plaintext = self.prepare_inner_plaintext(kind, payload)?;
+        self.seal_plaintext_auto_rekey(&plaintext, now_ms)
+    }
+
+    fn seal_plaintext_auto_rekey(
+        &mut self,
+        plaintext: &[u8],
+        now_ms: u64,
+    ) -> Result<(Option<Vec<u8>>, SealOutcome), CoreError> {
         if plaintext.len().saturating_add(AEAD_TAG_LEN) > MAX_FRAME_LEN {
             return Err(CoreError::FrameTooLarge {
                 len: plaintext.len().saturating_add(AEAD_TAG_LEN),
@@ -1790,7 +1993,7 @@ impl SealedSession {
         } else {
             None
         };
-        let outcome = self.seal_prepared_plaintext(&plaintext, now_ms)?;
+        let outcome = self.seal_prepared_plaintext(plaintext, now_ms)?;
         Ok((rekey_ct, outcome))
     }
 
@@ -1820,6 +2023,7 @@ impl SealedSession {
     /// In v2 mode, handles `0x08` cover and `0x09` padded frames, and automatically calls
     /// `rekey_incoming()` on `0x04 REKEY`.
     pub fn unseal(&mut self, ciphertext: &[u8]) -> Result<V2InnerFrame, CoreError> {
+        self.check_not_closing()?;
         let plaintext = self.transport.read_message_vec(ciphertext)?;
         let decoded = if !self.padding.enabled {
             let (kind, payload) = decode_inner_frame(&plaintext)?;
@@ -2456,6 +2660,7 @@ pub struct V2SessionInitiator {
     local_quorum_grant: Option<QuorumGrant>,
     group_v2: GroupV2SessionState,
     remote_refusal: Option<u16>,
+    stream: StreamIntake,
     #[cfg(any(test, feature = "test-utils"))]
     fixed_rendezvous_nonce: Option<[u8; 16]>,
 }
@@ -2514,6 +2719,7 @@ impl V2SessionInitiator {
             local_quorum_grant: None,
             group_v2: GroupV2SessionState::new(true),
             remote_refusal: None,
+            stream: StreamIntake::new(false),
             #[cfg(any(test, feature = "test-utils"))]
             fixed_rendezvous_nonce: None,
         })
@@ -2641,6 +2847,20 @@ impl V2SessionInitiator {
     #[must_use]
     pub fn negotiated_upgrade_caps(&self) -> &[String] {
         self.upgrade_state.negotiated_caps()
+    }
+
+    /// `true` when both sides negotiated `stream/v1`: every `0x01 DATA` payload is a stream
+    /// frame and never [`V2SessionAction::AppData`].
+    #[must_use]
+    pub const fn stream_mode(&self) -> bool {
+        self.stream.is_stream()
+    }
+
+    /// Why the stream is over, if it is. A driver reads it when the session ended before
+    /// [`Self::into_sealed_parts`].
+    #[must_use]
+    pub fn stream_error(&self) -> Option<StreamError> {
+        self.stream.error()
     }
 
     /// Returns the raw upgrade capabilities advertised by the host in `HostHello`.
@@ -2898,6 +3118,11 @@ impl V2SessionInitiator {
                 "groups_v2 requires padding enabled",
             ));
         }
+        let has_groups = self.initial_groups.is_some()
+            || self.local_group_v2.is_some()
+            || self.local_groups_v2.is_some()
+            || self.local_quorum_grant.is_some();
+        check_stream_request(&self.local_upgrade_caps, has_groups)?;
         let preamble = Preamble::v2(Intent::Session, PREAMBLE_FLAG_NONE).encode();
         #[cfg(any(test, feature = "test-utils"))]
         let rendezvous_nonce = match self.fixed_rendezvous_nonce {
@@ -2945,6 +3170,8 @@ impl V2SessionInitiator {
     }
 
     /// Feeds inbound transport bytes into the v2 initiator state machine.
+    ///
+    /// Does nothing while a close is pending ([`Self::pending_close`]), as [`Self::tick`].
     pub fn feed_bytes(
         &mut self,
         chunk: &[u8],
@@ -2955,8 +3182,12 @@ impl V2SessionInitiator {
         if matches!(self.phase, V2InitPhase::Closed) {
             return Err(self.closed_error());
         }
+        if self.pending_close().is_some() {
+            return Ok(Vec::new());
+        }
         if let Err(err) = self.reader.push(chunk) {
             self.phase = V2InitPhase::Closed;
+            self.stream.disconnect(StreamError::Reset);
             return Err(err);
         }
         let mut actions = Vec::new();
@@ -2966,14 +3197,16 @@ impl V2SessionInitiator {
                 Ok(None) => return Ok(actions),
                 Err(err) => {
                     self.phase = V2InitPhase::Closed;
+                    self.stream.disconnect(StreamError::Reset);
                     return Err(err);
                 }
             };
             if let Err(err) = self.handle_frame(&body, now_unix, now_ms, roster, &mut actions) {
                 self.phase = V2InitPhase::Closed;
+                self.stream.session_failed(&err);
                 return Err(err);
             }
-            if matches!(self.phase, V2InitPhase::Closed) {
+            if matches!(self.phase, V2InitPhase::Closed) || self.pending_close().is_some() {
                 return Ok(actions);
             }
         }
@@ -3058,15 +3291,12 @@ impl V2SessionInitiator {
                     self.local_quorum_grant = None;
                     self.group_v2.set_group_v2_supported(false);
                 }
-                let negotiated_upgrade: Vec<String> = self
-                    .local_upgrade_caps
-                    .iter()
-                    .filter(|c| host_hello.upgrade.contains(c))
-                    .cloned()
-                    .collect();
+                let negotiated_upgrade =
+                    negotiate_upgrade_caps(&self.local_upgrade_caps, &host_hello.upgrade);
                 self.peer_upgrade_caps = host_hello.upgrade;
-                self.upgrade_state
-                    .set_negotiated(negotiated_upgrade.clone());
+                let (stream_mode, path_caps) = split_stream_cap(negotiated_upgrade.clone());
+                self.stream = StreamIntake::new(stream_mode);
+                self.upgrade_state.set_negotiated(path_caps);
                 let hello = SessionHello {
                     device_id: self.local_device_id.clone(),
                     grant: self.initial_grant.clone(),
@@ -3099,7 +3329,8 @@ impl V2SessionInitiator {
                     thresholds,
                     Some(self.jitter),
                     now_ms,
-                );
+                )
+                .with_modes(stream_mode, RefusalMode::Off);
                 self.peer_static_pub = Some(peer_static);
                 self.phase = V2InitPhase::Transport(Box::new(sealed));
 
@@ -3132,6 +3363,20 @@ impl V2SessionInitiator {
         match decoded {
             V2InnerFrame::DummyCover { .. } => {}
             V2InnerFrame::Frame { kind, mut payload } => match kind {
+                InnerFrameType::Data if self.stream_mode() => {
+                    let peer = SessionPeer::Host(&self.target_host_id);
+                    let payload = std::mem::take(&mut *payload);
+                    if let Err(close) = receive_stream_data(
+                        &mut self.stream,
+                        payload,
+                        peer,
+                        roster,
+                        now_unix,
+                        RefusalMode::Off,
+                    ) {
+                        self.request_close(close);
+                    }
+                }
                 InnerFrameType::Data => {
                     actions.push(V2SessionAction::AppData(std::mem::take(&mut *payload)));
                 }
@@ -3220,6 +3465,8 @@ impl V2SessionInitiator {
                     if RefusalReason::from_close_code(code).is_some() {
                         self.remote_refusal = Some(code);
                     }
+                    self.stream
+                        .disconnect(StreamError::from_close(code, SessionRole::Initiator));
                     actions.push(V2SessionAction::CloseTransport { code, reason });
                 }
                 InnerFrameType::RouteSet => receive_route_set(
@@ -3228,6 +3475,13 @@ impl V2SessionInitiator {
                     &payload,
                     &mut self.route_sets,
                 )?,
+                InnerFrameType::PathUpgrade if self.stream_mode() => {
+                    self.stream.fail(StreamError::Protocol(STREAM_PATH_UPGRADE));
+                    self.request_close(StreamClose {
+                        code: SessionCloseCode::PROTOCOL_ERROR,
+                        reason: STREAM_PATH_UPGRADE,
+                    });
+                }
                 InnerFrameType::PathUpgrade => {
                     let msg = self.upgrade_state.receive(&payload)?;
                     actions.push(V2SessionAction::PathUpgradeReceived(msg));
@@ -3358,6 +3612,7 @@ impl V2SessionInitiator {
         payload: &[u8],
         now_ms: u64,
     ) -> Result<Vec<V2SessionAction>, CoreError> {
+        refuse_message_on_stream(&self.stream)?;
         let sealed = self.transport_mut()?;
         seal_transport_action(sealed, InnerFrameType::Data, payload, now_ms)
     }
@@ -3445,7 +3700,40 @@ impl V2SessionInitiator {
         let sealed = self.transport_mut()?;
         let actions = seal_close_payload(sealed, code, reason, now_ms)?;
         self.phase = V2InitPhase::Closed;
+        self.stream.fail(StreamError::Closed);
         Ok(actions)
+    }
+
+    /// Records the close that ends this session; see [`SealedSession::request_close`]. A stream
+    /// violation or a revoked peer found while receiving does the same.
+    pub fn request_close(&mut self, close: StreamClose) {
+        if let V2InitPhase::Transport(ref mut sealed) = self.phase {
+            sealed.request_close(close);
+        }
+    }
+
+    /// The recorded close that [`Self::seal_pending_close`] has not sealed yet. It moves with
+    /// [`Self::into_sealed_session`] and [`Self::into_sealed_parts`].
+    #[must_use]
+    pub fn pending_close(&self) -> Option<StreamClose> {
+        match self.phase {
+            V2InitPhase::Transport(ref sealed) => sealed.pending_close(),
+            _ => None,
+        }
+    }
+
+    /// Seals the recorded close as the last frame and closes the session. Works once.
+    pub fn seal_pending_close(&mut self) -> Result<Vec<V2SessionAction>, CoreError> {
+        let Some(close) = self.pending_close() else {
+            return Err(CoreError::NotReady("no close is pending"));
+        };
+        let V2InitPhase::Transport(ref mut sealed) = self.phase else {
+            return Err(CoreError::NotReady("v2 session not established"));
+        };
+        self.stream.fail(StreamError::Closed);
+        let frame = encode_frame(&sealed.seal_pending_close()?)?;
+        self.phase = V2InitPhase::Closed;
+        Ok(close_actions(frame, close.code, close.reason))
     }
 
     /// Samples the next jittered keepalive ping delay in milliseconds using the platform CSPRNG.
@@ -3460,11 +3748,12 @@ impl V2SessionInitiator {
         now_ms: u64,
         roster: &Roster,
     ) -> Result<Vec<V2SessionAction>, CoreError> {
-        if !self.is_established() {
+        if !self.is_established() || self.pending_close().is_some() {
             return Ok(Vec::new());
         }
         if let Err(err) = self.verify_peer_and_active_grant(now_unix, roster) {
             self.phase = V2InitPhase::Closed;
+            self.stream.session_failed(&err);
             return Err(err);
         }
         self.check_bundle_timeout(now_ms)?;
@@ -3478,10 +3767,23 @@ impl V2SessionInitiator {
     }
 
     /// Extracts the underlying [`SealedSession`] once the handshake is established.
-    pub fn into_sealed_session(mut self) -> Result<SealedSession, CoreError> {
-        let prev = std::mem::replace(&mut self.phase, V2InitPhase::Closed);
-        match prev {
-            V2InitPhase::Transport(sealed) => Ok(*sealed),
+    ///
+    /// Fails on a stream session, whose receive side would be lost: use
+    /// [`Self::into_sealed_parts`].
+    pub fn into_sealed_session(self) -> Result<SealedSession, CoreError> {
+        match self.into_sealed_parts()? {
+            (_, intake) if intake.is_stream() => Err(CoreError::NotReady(
+                "a stream session needs into_sealed_parts",
+            )),
+            (sealed, _) => Ok(sealed),
+        }
+    }
+
+    /// Extracts the [`SealedSession`] and the receive side of its stream. On a message session
+    /// [`StreamIntake::is_stream`] is `false`.
+    pub fn into_sealed_parts(self) -> Result<(SealedSession, StreamIntake), CoreError> {
+        match self.phase {
+            V2InitPhase::Transport(sealed) => Ok((*sealed, self.stream)),
             _ => Err(CoreError::NotReady("v2 session not established")),
         }
     }
@@ -3640,6 +3942,7 @@ pub struct V2SessionResponder {
     peer_quorum_grant: Option<QuorumGrant>,
     group_v2: GroupV2SessionState,
     refusal_mode: RefusalMode,
+    stream: StreamIntake,
     #[cfg(any(test, feature = "test-utils"))]
     fixed_ephemeral: Option<[u8; 32]>,
 }
@@ -3702,6 +4005,7 @@ impl V2SessionResponder {
             peer_quorum_grant: None,
             group_v2: GroupV2SessionState::new(false),
             refusal_mode,
+            stream: StreamIntake::new(false),
             #[cfg(any(test, feature = "test-utils"))]
             fixed_ephemeral: None,
         })
@@ -3791,6 +4095,20 @@ impl V2SessionResponder {
     #[must_use]
     pub fn negotiated_upgrade_caps(&self) -> &[String] {
         self.upgrade_state.negotiated_caps()
+    }
+
+    /// `true` when both sides negotiated `stream/v1`: every `0x01 DATA` payload is a stream
+    /// frame and never [`V2SessionAction::AppData`].
+    #[must_use]
+    pub const fn stream_mode(&self) -> bool {
+        self.stream.is_stream()
+    }
+
+    /// Why the stream is over, if it is. A driver reads it when the session ended before
+    /// [`Self::into_sealed_parts`].
+    #[must_use]
+    pub fn stream_error(&self) -> Option<StreamError> {
+        self.stream.error()
     }
 
     /// Returns the raw upgrade capabilities sent by the initiator in `SessionHello`.
@@ -4003,6 +4321,8 @@ impl V2SessionResponder {
     }
 
     /// Feeds raw transport bytes into the v2 responder state machine using an internal replay cache.
+    ///
+    /// Does nothing while a close is pending ([`Self::pending_close`]), as [`Self::tick`].
     pub fn feed_bytes(
         &mut self,
         chunk: &[u8],
@@ -4060,8 +4380,12 @@ impl V2SessionResponder {
                 reason: "v2 session closed".to_string(),
             });
         }
+        if self.pending_close().is_some() {
+            return Ok(Vec::new());
+        }
         if let Err(err) = self.reader.push(chunk) {
             self.phase = V2RespPhase::Closed;
+            self.stream.disconnect(StreamError::Reset);
             return Err(err);
         }
         let mut actions = Vec::new();
@@ -4083,6 +4407,7 @@ impl V2SessionResponder {
                 Ok(None) => return Ok(actions),
                 Err(err) => {
                     self.phase = V2RespPhase::Closed;
+                    self.stream.disconnect(StreamError::Reset);
                     return Err(err);
                 }
             }
@@ -4094,6 +4419,7 @@ impl V2SessionResponder {
                 Ok(None) => return Ok(actions),
                 Err(err) => {
                     self.phase = V2RespPhase::Closed;
+                    self.stream.disconnect(StreamError::Reset);
                     return Err(err);
                 }
             };
@@ -4107,9 +4433,10 @@ impl V2SessionResponder {
                 &mut actions,
             ) {
                 self.phase = V2RespPhase::Closed;
+                self.stream.session_failed(&err);
                 return Err(err);
             }
-            if matches!(self.phase, V2RespPhase::Closed) {
+            if matches!(self.phase, V2RespPhase::Closed) || self.pending_close().is_some() {
                 return Ok(actions);
             }
         }
@@ -4313,6 +4640,7 @@ impl V2SessionResponder {
                         "unoffered upgrade capability in session hello",
                     ));
                 }
+                let mixes_stream = hello.mixes_stream();
                 if !self.padding.is_enabled()
                     && (hello.group_v2.is_some()
                         || hello.groups_v2.is_some()
@@ -4330,6 +4658,9 @@ impl V2SessionResponder {
                 }
 
                 if self.matched_via_group_v2 {
+                    if mixes_stream {
+                        return Err(CoreError::ProtocolViolation(STREAM_EXCLUSIVE));
+                    }
                     if !self.padding.is_enabled()
                         || hello.group_v2 != Some(true)
                         || !hello.groups_v2.as_ref().is_some_and(|g| g.len() == 1)
@@ -4451,6 +4782,23 @@ impl V2SessionResponder {
                 {
                     return Err(CoreError::PeerRevoked(canonical_peer_id));
                 }
+                if mixes_stream {
+                    // Only an admitted peer learns why: everyone else took a branch above.
+                    let mut sealed = SealedSession::with_v2_policies(
+                        hs.into_transport_mode()?,
+                        self.padding.clone(),
+                        RekeyThresholds::default(),
+                        None,
+                        now_ms,
+                    );
+                    actions.append(&mut seal_close_payload(
+                        &mut sealed,
+                        SessionCloseCode::PROTOCOL_ERROR,
+                        STREAM_EXCLUSIVE,
+                        now_ms,
+                    )?);
+                    return Ok(());
+                }
                 if let Some(ref grant) = hello.grant {
                     verify_grant_with_chain(
                         grant,
@@ -4483,7 +4831,9 @@ impl V2SessionResponder {
                 self.peer_groups = hello.groups;
                 self.peer_route_seq = hello.route_seq;
                 self.peer_upgrade_caps = hello.upgrade.clone();
-                self.upgrade_state.set_negotiated(hello.upgrade);
+                let (stream_mode, path_caps) = split_stream_cap(hello.upgrade);
+                self.stream = StreamIntake::new(stream_mode);
+                self.upgrade_state.set_negotiated(path_caps);
                 self.group_v2.set_group_v2_supported(
                     self.padding.is_enabled()
                         && (hello.group_v2 == Some(true) || hello.groups_v2.is_some()),
@@ -4502,7 +4852,9 @@ impl V2SessionResponder {
                 }
                 self.peer_device_id = Some(canonical_peer_id.clone());
                 self.peer_static_pub = Some(peer_static);
-                self.phase = V2RespPhase::Transport(Box::new(sealed));
+                self.phase = V2RespPhase::Transport(Box::new(
+                    sealed.with_modes(stream_mode, self.refusal_mode),
+                ));
 
                 actions.push(V2SessionAction::Established {
                     peer_device_id: canonical_peer_id,
@@ -4535,6 +4887,24 @@ impl V2SessionResponder {
         match decoded {
             V2InnerFrame::DummyCover { .. } => {}
             V2InnerFrame::Frame { kind, mut payload } => match kind {
+                InnerFrameType::Data if self.stream_mode() => {
+                    let peer = SessionPeer::Device(
+                        self.peer_static_pub
+                            .as_ref()
+                            .ok_or(CoreError::NotReady("peer static missing"))?,
+                    );
+                    let payload = std::mem::take(&mut *payload);
+                    if let Err(close) = receive_stream_data(
+                        &mut self.stream,
+                        payload,
+                        peer,
+                        roster,
+                        now_unix,
+                        self.refusal_mode,
+                    ) {
+                        self.request_close(close);
+                    }
+                }
                 InnerFrameType::Data => {
                     actions.push(V2SessionAction::AppData(std::mem::take(&mut *payload)));
                 }
@@ -4622,12 +4992,21 @@ impl V2SessionResponder {
                         CoreError::InvalidInnerFramePayload("CLOSE reason must be UTF-8")
                     })?;
                     self.phase = V2RespPhase::Closed;
+                    self.stream
+                        .disconnect(StreamError::from_close(code, SessionRole::Responder));
                     actions.push(V2SessionAction::CloseTransport { code, reason });
                 }
                 InnerFrameType::RouteSet => {
                     return Err(CoreError::InvalidInnerFramePayload(
                         "route set from initiator",
                     ));
+                }
+                InnerFrameType::PathUpgrade if self.stream_mode() => {
+                    self.stream.fail(StreamError::Protocol(STREAM_PATH_UPGRADE));
+                    self.request_close(StreamClose {
+                        code: SessionCloseCode::PROTOCOL_ERROR,
+                        reason: STREAM_PATH_UPGRADE,
+                    });
                 }
                 InnerFrameType::PathUpgrade => {
                     let msg = self.upgrade_state.receive(&payload)?;
@@ -4768,6 +5147,7 @@ impl V2SessionResponder {
         let V2RespPhase::Transport(ref mut sealed) = self.phase else {
             return Err(CoreError::NotReady("v2 session not established"));
         };
+        refuse_message_on_stream(&self.stream)?;
         seal_transport_action(sealed, InnerFrameType::Data, payload, now_ms)
     }
 
@@ -4870,7 +5250,40 @@ impl V2SessionResponder {
         };
         let actions = seal_close_payload(sealed, code, reason, now_ms)?;
         self.phase = V2RespPhase::Closed;
+        self.stream.fail(StreamError::Closed);
         Ok(actions)
+    }
+
+    /// Records the close that ends this session; see [`SealedSession::request_close`]. A stream
+    /// violation or a revoked peer found while receiving does the same.
+    pub fn request_close(&mut self, close: StreamClose) {
+        if let V2RespPhase::Transport(ref mut sealed) = self.phase {
+            sealed.request_close(close);
+        }
+    }
+
+    /// The recorded close that [`Self::seal_pending_close`] has not sealed yet. It moves with
+    /// [`Self::into_sealed_session`] and [`Self::into_sealed_parts`].
+    #[must_use]
+    pub fn pending_close(&self) -> Option<StreamClose> {
+        match self.phase {
+            V2RespPhase::Transport(ref sealed) => sealed.pending_close(),
+            _ => None,
+        }
+    }
+
+    /// Seals the recorded close as the last frame and closes the session. Works once.
+    pub fn seal_pending_close(&mut self) -> Result<Vec<V2SessionAction>, CoreError> {
+        let Some(close) = self.pending_close() else {
+            return Err(CoreError::NotReady("no close is pending"));
+        };
+        let V2RespPhase::Transport(ref mut sealed) = self.phase else {
+            return Err(CoreError::NotReady("v2 session not established"));
+        };
+        self.stream.fail(StreamError::Closed);
+        let frame = encode_frame(&sealed.seal_pending_close()?)?;
+        self.phase = V2RespPhase::Closed;
+        Ok(close_actions(frame, close.code, close.reason))
     }
 
     /// Samples the next jittered keepalive ping delay in milliseconds using the platform CSPRNG.
@@ -4885,11 +5298,12 @@ impl V2SessionResponder {
         now_ms: u64,
         roster: &Roster,
     ) -> Result<Vec<V2SessionAction>, CoreError> {
-        if !self.is_established() {
+        if !self.is_established() || self.pending_close().is_some() {
             return Ok(Vec::new());
         }
         if let Err(err) = self.verify_peer_and_active_grant(now_unix, roster) {
             self.phase = V2RespPhase::Closed;
+            self.stream.session_failed(&err);
             return Err(err);
         }
         self.check_bundle_timeout(now_ms)?;
@@ -4903,10 +5317,23 @@ impl V2SessionResponder {
     }
 
     /// Extracts the underlying [`SealedSession`] once established.
-    pub fn into_sealed_session(mut self) -> Result<SealedSession, CoreError> {
-        let prev = std::mem::replace(&mut self.phase, V2RespPhase::Closed);
-        match prev {
-            V2RespPhase::Transport(sealed) => Ok(*sealed),
+    ///
+    /// Fails on a stream session, whose receive side would be lost: use
+    /// [`Self::into_sealed_parts`].
+    pub fn into_sealed_session(self) -> Result<SealedSession, CoreError> {
+        match self.into_sealed_parts()? {
+            (_, intake) if intake.is_stream() => Err(CoreError::NotReady(
+                "a stream session needs into_sealed_parts",
+            )),
+            (sealed, _) => Ok(sealed),
+        }
+    }
+
+    /// Extracts the [`SealedSession`] and the receive side of its stream. On a message session
+    /// [`StreamIntake::is_stream`] is `false`.
+    pub fn into_sealed_parts(self) -> Result<(SealedSession, StreamIntake), CoreError> {
+        match self.phase {
+            V2RespPhase::Transport(sealed) => Ok((*sealed, self.stream)),
             _ => Err(CoreError::NotReady("v2 session not established")),
         }
     }
@@ -5106,18 +5533,20 @@ fn seal_close_payload(
     reason: &str,
     now_ms: u64,
 ) -> Result<Vec<V2SessionAction>, CoreError> {
-    let mut payload = Vec::with_capacity(2 + reason.len());
-    payload.extend_from_slice(&code.to_be_bytes());
-    payload.extend_from_slice(reason.as_bytes());
+    let payload = close_payload(code, reason);
     let outcome = sealed.seal(InnerFrameType::Close, &payload, now_ms)?;
     let frame = encode_frame(&outcome.ciphertext)?;
-    Ok(vec![
+    Ok(close_actions(frame, code, reason))
+}
+
+fn close_actions(frame: Vec<u8>, code: u16, reason: &str) -> Vec<V2SessionAction> {
+    vec![
         V2SessionAction::WriteBytes(frame),
         V2SessionAction::CloseTransport {
             code,
             reason: reason.to_string(),
         },
-    ])
+    ]
 }
 
 // ---------------------------------------------------------------------------

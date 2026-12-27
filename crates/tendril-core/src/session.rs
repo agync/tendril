@@ -1,5 +1,6 @@
 //! Sans-I/O Noise XX session state machine with grant enforcement, auto-rekey, and CRL checks.
 
+use std::collections::VecDeque;
 use std::fmt;
 
 use zeroize::Zeroizing;
@@ -26,10 +27,12 @@ use crate::pairing::{PairingUri, RouteCheck, VerifiedRouteStatement};
 use crate::refusal::{RefusalLimiter, RefusalMode};
 use crate::roster::{PeerState, Roster, StaticResolution};
 use crate::routes::{MAX_ROUTE_SEQ, RouteSet};
+use crate::stream::{ByteStream, StreamError, StreamFrame, StreamIntake};
 use crate::wire::{
     HostHello, InnerFrameType, Intent, PathUpgradeMsg, PathUpgradeState, Preamble,
-    ResumableFrameReader, SessionHello, WIRE_VERSION, decode_inner_frame, encode_frame,
-    encode_inner_frame, validate_upgrade_caps,
+    ResumableFrameReader, STREAM_EXCLUSIVE, SessionHello, WIRE_VERSION, check_stream_request,
+    decode_inner_frame, encode_frame, encode_inner_frame, negotiate_upgrade_caps, split_stream_cap,
+    validate_upgrade_caps,
 };
 
 /// Maximum encrypted transport frames sent before triggering automatic `0x04 REKEY` (`2^20`).
@@ -40,6 +43,12 @@ pub const REKEY_MAX_AGE_MS: u64 = 15 * 60 * 1_000;
 
 /// Maximum decoded `0x0C ROUTE_SET` frames queued per session; older entries are dropped.
 pub const MAX_QUEUED_ROUTE_SETS: usize = 4;
+
+/// Maximum `0x05 PING` cookies a [`PongQueue`] holds; the oldest is dropped.
+pub const MAX_QUEUED_PONGS: usize = 8;
+
+/// Close text for a `0x0D` frame on a stream session.
+pub(crate) const STREAM_PATH_UPGRADE: &str = "path upgrade on a stream session";
 
 /// Canonical `0x07 CLOSE` reason codes.
 pub struct SessionCloseCode;
@@ -74,6 +83,159 @@ pub enum RekeyDirection {
 pub enum SessionRole {
     Initiator,
     Responder,
+}
+
+/// The authenticated peer of an established session, as its roster lookup needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionPeer<'a> {
+    /// The host an initiator dialed, by its roster key.
+    Host(&'a str),
+    /// The device a responder accepted, by its Noise static key.
+    Device(&'a [u8; 32]),
+}
+
+impl SessionPeer<'_> {
+    /// Checks that `roster` still admits this peer. Never looks at a grant.
+    pub fn check_active(self, roster: &Roster) -> Result<(), CoreError> {
+        let host_id = match self {
+            Self::Device(static_pub) => {
+                return roster.lookup_active_by_static(static_pub).map(|_| ());
+            }
+            Self::Host(host_id) => host_id,
+        };
+        let entry = roster
+            .get(host_id)
+            .ok_or_else(|| roster.missing_peer_error(host_id))?;
+        match entry.state {
+            PeerState::Pending => Err(CoreError::PeerPending(host_id.to_string())),
+            PeerState::Revoked => Err(CoreError::PeerRevoked(host_id.to_string())),
+            PeerState::Active => {
+                if roster.crl_revokes_entry(entry) {
+                    return Err(CoreError::PeerRevoked(host_id.to_string()));
+                }
+                entry.require_complete_pin()?;
+                Ok(())
+            }
+        }
+    }
+
+    /// The `0x07 CLOSE` code to send when [`Self::check_active`] fails on an open session that
+    /// was accepted under `mode`.
+    ///
+    /// A host sends `4001` only when its listener may refuse and the entry holds a live refusal
+    /// notice. With [`RefusalMode::Off`] and after a silent revocation it sends a plain `1000`:
+    /// a group listener must not show that it knows the device. A client that revoked its host
+    /// sends `1008` in every mode, because `4001` is for responders only
+    /// (`spec/wire-v1.md` Section 5.4.1).
+    #[must_use]
+    pub fn inactive_close_code(self, roster: &Roster, now_unix: u64, mode: RefusalMode) -> u16 {
+        match self {
+            Self::Host(_) => SessionCloseCode::POLICY_VIOLATION,
+            Self::Device(static_pub)
+                if mode.is_enabled()
+                    && roster.refusal_for_static(static_pub, now_unix)
+                        == Some(RefusalReason::Revoked) =>
+            {
+                SessionCloseCode::PEER_REVOKED
+            }
+            Self::Device(_) => SessionCloseCode::NORMAL,
+        }
+    }
+
+    /// The close to request when [`Self::check_active`] fails: no text that says more.
+    pub(crate) fn inactive_close(
+        self,
+        roster: &Roster,
+        now_unix: u64,
+        mode: RefusalMode,
+    ) -> StreamClose {
+        StreamClose {
+            code: self.inactive_close_code(roster, now_unix, mode),
+            reason: "",
+        }
+    }
+}
+
+/// The `0x07 CLOSE` a session must send because its stream cannot continue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamClose {
+    pub code: u16,
+    pub reason: &'static str,
+}
+
+impl StreamClose {
+    /// The `1002` close for a violation reported by a [`StreamIntake`].
+    #[must_use]
+    pub const fn violation(err: StreamError) -> Self {
+        Self {
+            code: SessionCloseCode::PROTOCOL_ERROR,
+            reason: match err {
+                StreamError::Protocol(reason) => reason,
+                _ => "stream frame",
+            },
+        }
+    }
+}
+
+/// Error of every seal once a close is pending ([`SessionMachine::request_close`]).
+pub(crate) const SESSION_CLOSING: CoreError = CoreError::NotReady("session is closing");
+
+/// Receives one `0x01 DATA` payload of a stream session: checks the peer, then hands the payload
+/// to `intake`. On failure `intake` records the cause and the caller requests the returned close.
+pub(crate) fn receive_stream_data(
+    intake: &mut StreamIntake,
+    payload: Vec<u8>,
+    peer: SessionPeer<'_>,
+    roster: &Roster,
+    now_unix: u64,
+    mode: RefusalMode,
+) -> Result<(), StreamClose> {
+    if peer.check_active(roster).is_err() {
+        intake.fail(StreamError::PeerRevoked);
+        return Err(peer.inactive_close(roster, now_unix, mode));
+    }
+    intake.on_data(payload).map_err(StreamClose::violation)
+}
+
+/// Refuses an application message on a stream session, before anything is sealed.
+pub(crate) fn refuse_message_on_stream(intake: &StreamIntake) -> Result<(), CoreError> {
+    if intake.is_stream() {
+        return Err(NO_MESSAGES);
+    }
+    Ok(())
+}
+
+/// Error of an application message on a stream session.
+pub(crate) const NO_MESSAGES: CoreError =
+    CoreError::NotReady("application messages are not available on a stream session");
+
+/// Error of a stream frame on a message session.
+pub(crate) const NO_STREAM: CoreError = CoreError::NotReady("session did not negotiate a stream");
+
+/// Cookies of received `0x05 PING` frames whose `0x06 PONG` is not sealed yet.
+#[derive(Debug, Default)]
+pub struct PongQueue {
+    cookies: VecDeque<u64>,
+}
+
+impl PongQueue {
+    /// Queues a cookie, dropping the oldest above [`MAX_QUEUED_PONGS`].
+    pub fn push(&mut self, cookie: u64) {
+        if self.cookies.len() >= MAX_QUEUED_PONGS {
+            self.cookies.pop_front();
+        }
+        self.cookies.push_back(cookie);
+    }
+
+    /// Takes the oldest cookie.
+    pub fn pop(&mut self) -> Option<u64> {
+        self.cookies.pop_front()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.cookies.is_empty()
+    }
 }
 
 /// Outbound bytes and protocol events produced by [`SessionMachine`].
@@ -462,6 +624,10 @@ pub struct SessionMachine {
     group_v2: Box<SessionGroupV2>,
     refusal_mode: RefusalMode,
     remote_refusal: Option<u16>,
+    /// Boxed to keep the machine small inside the enums of its drivers.
+    stream: Box<StreamIntake>,
+    deferred_pongs: Option<PongQueue>,
+    pending_close: Option<StreamClose>,
 }
 
 impl fmt::Debug for SessionMachine {
@@ -519,6 +685,9 @@ impl SessionMachine {
             group_v2: Box::new(SessionGroupV2::new(true)),
             refusal_mode: RefusalMode::Off,
             remote_refusal: None,
+            stream: Box::new(StreamIntake::new(false)),
+            deferred_pongs: None,
+            pending_close: None,
         })
     }
 
@@ -599,6 +768,9 @@ impl SessionMachine {
             group_v2: Box::new(SessionGroupV2::new(false)),
             refusal_mode,
             remote_refusal: None,
+            stream: Box::new(StreamIntake::new(false)),
+            deferred_pongs: None,
+            pending_close: None,
         })
     }
 
@@ -623,6 +795,154 @@ impl SessionMachine {
         self.upgrade_state.negotiated_caps()
     }
 
+    /// `true` when both sides negotiated `stream/v1`: every `0x01 DATA` payload is a stream
+    /// frame and never [`SessionAction::AppData`].
+    #[must_use]
+    pub fn stream_mode(&self) -> bool {
+        self.stream.is_stream()
+    }
+
+    /// Connects the application's `stream`, once; see [`StreamIntake::attach`] for the errors.
+    ///
+    /// A violation received before this has already recorded its close.
+    pub fn attach_stream(&mut self, stream: &mut ByteStream) -> Result<(), StreamError> {
+        self.stream.attach(stream)
+    }
+
+    /// Moves received payloads, then a recorded end, into the attached `stream`. Call it after
+    /// every feed, after a failed [`Self::send_stream_frame`] and at the end of input.
+    ///
+    /// On a violation `stream` has failed and the `1002` close is recorded
+    /// ([`Self::pending_close`]).
+    pub fn drain_stream(&mut self, stream: &mut ByteStream) -> Result<(), StreamError> {
+        let res = self.stream.drain(stream);
+        if let Err(err @ StreamError::Protocol(_)) = res {
+            self.request_close(StreamClose::violation(err));
+        }
+        res
+    }
+
+    /// Records a local end of the stream (denied, timeout) for the next attach or drain. The
+    /// first cause stays.
+    pub fn fail_stream(&mut self, err: StreamError) {
+        self.stream.fail(err);
+    }
+
+    /// Records that the transport ended or failed without a `0x07 CLOSE`: the stream was cut,
+    /// but input that the peer finished with `FIN` stays readable.
+    pub fn disconnect_stream(&mut self) {
+        self.stream.disconnect(StreamError::Reset);
+    }
+
+    /// Seals one stream frame after checking that `roster` still admits the peer.
+    ///
+    /// When it does not, this seals nothing, records [`StreamError::PeerRevoked`] for the next
+    /// [`Self::drain_stream`], records the close ([`Self::pending_close`]) and returns the
+    /// roster error.
+    pub fn send_stream_frame(
+        &mut self,
+        frame: &[u8],
+        now_unix: u64,
+        now_ms: u64,
+        roster: &Roster,
+    ) -> Result<Vec<SessionAction>, CoreError> {
+        if !self.stream_mode() {
+            return Err(NO_STREAM);
+        }
+        self.check_not_closing()?;
+        let peer = self.session_peer()?;
+        if let Err(err) = peer.check_active(roster) {
+            let close = peer.inactive_close(roster, now_unix, self.refusal_mode);
+            self.stream.fail(StreamError::PeerRevoked);
+            self.request_close(close);
+            return Err(err);
+        }
+        let actions = self.send_inner(InnerFrameType::Data, frame, now_ms)?;
+        if let Ok(StreamFrame::Reset(code)) = StreamFrame::decode(frame) {
+            self.stream.reset_sent(code);
+        }
+        Ok(actions)
+    }
+
+    /// The mode this session was accepted under, for [`SessionPeer::inactive_close_code`].
+    #[must_use]
+    pub const fn refusal_mode(&self) -> RefusalMode {
+        self.refusal_mode
+    }
+
+    /// The authenticated peer once established.
+    pub fn session_peer(&self) -> Result<SessionPeer<'_>, CoreError> {
+        session_peer(
+            self.role,
+            self.target_host_id.as_deref(),
+            self.peer_static_pub.as_ref(),
+        )
+    }
+
+    /// Queues received `0x05 PING` cookies instead of sealing each `0x06 PONG` inside
+    /// [`Self::feed_bytes`]. The caller then sends them with [`Self::send_next_pong`] under the
+    /// lock that orders its writes.
+    pub fn defer_pongs(&mut self) {
+        self.deferred_pongs.get_or_insert_with(PongQueue::default);
+    }
+
+    /// `true` when [`Self::send_next_pong`] has a cookie to answer.
+    #[must_use]
+    pub fn has_deferred_pong(&self) -> bool {
+        self.deferred_pongs.as_ref().is_some_and(|q| !q.is_empty())
+    }
+
+    /// Seals the oldest deferred `0x06 PONG`, or returns no action.
+    pub fn send_next_pong(&mut self, now_ms: u64) -> Result<Vec<SessionAction>, CoreError> {
+        match self.deferred_pongs.as_mut().and_then(PongQueue::pop) {
+            Some(cookie) => self.send_inner(InnerFrameType::Pong, &cookie.to_be_bytes(), now_ms),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Records the `0x07 CLOSE` that ends this session, without sealing it. The first one stays.
+    ///
+    /// A stream violation or a revoked peer does the same. From then on feeding does nothing and
+    /// every seal fails, except the one [`Self::send_pending_close`], which the caller runs under
+    /// the lock that orders its writes.
+    pub fn request_close(&mut self, close: StreamClose) {
+        if self.is_established() {
+            self.pending_close.get_or_insert(close);
+        }
+    }
+
+    /// The recorded close that [`Self::send_pending_close`] has not sealed yet.
+    #[must_use]
+    pub const fn pending_close(&self) -> Option<StreamClose> {
+        self.pending_close
+    }
+
+    /// Seals the recorded close as the last frame of the session. Works once.
+    pub fn send_pending_close(&mut self) -> Result<Vec<SessionAction>, CoreError> {
+        let close = self
+            .pending_close
+            .take()
+            .ok_or(CoreError::NotReady("no close is pending"))?;
+        self.send_close(close.code, close.reason)
+    }
+
+    /// Closes the session without sealing a `0x07 CLOSE`; a pending close is dropped.
+    ///
+    /// An attached stream ends with [`StreamError::Closed`] unless a cause was recorded before
+    /// ([`Self::fail_stream`], [`Self::disconnect_stream`]).
+    pub fn mark_closed(&mut self) {
+        self.phase = SessionPhase::Closed;
+        self.pending_close = None;
+        self.stream.fail(StreamError::Closed);
+    }
+
+    const fn check_not_closing(&self) -> Result<(), CoreError> {
+        if self.pending_close.is_some() {
+            return Err(SESSION_CLOSING);
+        }
+        Ok(())
+    }
+
     /// Returns the raw upgrade capabilities advertised by the peer during handshake.
     #[must_use]
     pub fn peer_upgrade_caps(&self) -> &[String] {
@@ -636,6 +956,7 @@ impl SessionMachine {
         now_ms: u64,
     ) -> Result<Vec<SessionAction>, CoreError> {
         self.check_not_refused()?;
+        self.check_not_closing()?;
         if !self.is_established() {
             return Err(CoreError::NotReady("session not in transport mode"));
         }
@@ -876,6 +1197,7 @@ impl SessionMachine {
         now_ms: u64,
     ) -> Result<Vec<SessionAction>, CoreError> {
         self.check_not_refused()?;
+        self.check_not_closing()?;
         if !self.is_established() {
             return Err(CoreError::NotReady("session not in transport mode"));
         }
@@ -909,6 +1231,7 @@ impl SessionMachine {
         now_ms: u64,
     ) -> Result<Vec<SessionAction>, CoreError> {
         self.check_not_refused()?;
+        self.check_not_closing()?;
         if !self.is_established() {
             return Err(CoreError::NotReady("session not in transport mode"));
         }
@@ -927,6 +1250,11 @@ impl SessionMachine {
         if self.role != SessionRole::Initiator {
             return Err(CoreError::NotReady("only initiator calls start()"));
         }
+        let has_groups = self.initial_groups.is_some()
+            || self.group_v2.local_group_v2.is_some()
+            || self.group_v2.local_groups_v2.is_some()
+            || self.group_v2.local_quorum_grant.is_some();
+        check_stream_request(&self.local_upgrade_caps, has_groups)?;
         let prev = std::mem::replace(&mut self.phase, SessionPhase::Closed);
         let SessionPhase::Init(mut hs) = prev else {
             return Err(CoreError::NotReady("initiator already started"));
@@ -952,6 +1280,7 @@ impl SessionMachine {
     }
 
     /// Feeds raw transport bytes into the session state machine under explicit virtual time.
+    /// Does nothing while a close is pending ([`Self::pending_close`]), as [`Self::tick`].
     ///
     /// A responder fed this way never refuses; see [`Self::feed_bytes_with_limiter`].
     pub fn feed_bytes(
@@ -998,6 +1327,24 @@ impl SessionMachine {
         now_unix: u64,
         now_ms: u64,
         roster: &mut Roster,
+        limiter: Option<&mut RefusalLimiter>,
+    ) -> Result<Vec<SessionAction>, CoreError> {
+        if self.pending_close.is_some() {
+            return Ok(Vec::new());
+        }
+        let res = self.feed_frames(chunk, now_unix, now_ms, roster, limiter);
+        if let Err(ref err) = res {
+            self.stream.session_failed(err);
+        }
+        res
+    }
+
+    fn feed_frames(
+        &mut self,
+        chunk: &[u8],
+        now_unix: u64,
+        now_ms: u64,
+        roster: &mut Roster,
         mut limiter: Option<&mut RefusalLimiter>,
     ) -> Result<Vec<SessionAction>, CoreError> {
         if self.is_closed() {
@@ -1005,6 +1352,7 @@ impl SessionMachine {
         }
         if let Err(err) = self.reader.push(chunk) {
             self.phase = SessionPhase::Closed;
+            self.disconnect_stream();
             return Err(err);
         }
 
@@ -1030,6 +1378,7 @@ impl SessionMachine {
                 Ok(None) => return Ok(actions),
                 Err(err) => {
                     self.phase = SessionPhase::Closed;
+                    self.disconnect_stream();
                     return Err(err);
                 }
             }
@@ -1041,6 +1390,7 @@ impl SessionMachine {
                 Ok(None) => return Ok(actions),
                 Err(err) => {
                     self.phase = SessionPhase::Closed;
+                    self.disconnect_stream();
                     return Err(err);
                 }
             };
@@ -1056,18 +1406,21 @@ impl SessionMachine {
                 self.phase = SessionPhase::Closed;
                 return Err(err);
             }
-            if self.is_closed() {
+            if self.is_closed() || self.pending_close.is_some() {
                 return Ok(actions);
             }
         }
     }
 
     /// Sends an encrypted `0x01 DATA` payload, automatically triggering `0x04 REKEY` when due.
+    ///
+    /// Refused before sealing on a stream session ([`Self::stream_mode`]).
     pub fn send_data(
         &mut self,
         payload: &[u8],
         now_ms: u64,
     ) -> Result<Vec<SessionAction>, CoreError> {
+        refuse_message_on_stream(&self.stream)?;
         self.send_inner(InnerFrameType::Data, payload, now_ms)
     }
 
@@ -1117,6 +1470,7 @@ impl SessionMachine {
     /// Explicitly initiates a Noise `0x04 REKEY` transition on the outgoing cipher state.
     pub fn send_rekey(&mut self, now_ms: u64) -> Result<Vec<SessionAction>, CoreError> {
         self.check_not_refused()?;
+        self.check_not_closing()?;
         let SessionPhase::Transport(ref mut tx) = self.phase else {
             return Err(CoreError::NotReady("session not in transport mode"));
         };
@@ -1140,17 +1494,17 @@ impl SessionMachine {
     /// Sends an encrypted `0x07 CLOSE` frame and transitions to terminal closed state.
     pub fn send_close(&mut self, code: u16, reason: &str) -> Result<Vec<SessionAction>, CoreError> {
         self.check_not_refused()?;
+        self.check_not_closing()?;
         if !matches!(self.phase, SessionPhase::Transport(_)) {
             return Err(CoreError::NotReady("session not in transport mode"));
         }
-        let mut payload = Vec::with_capacity(2 + reason.len());
-        payload.extend_from_slice(&code.to_be_bytes());
-        payload.extend_from_slice(reason.as_bytes());
+        let payload = close_payload(code, reason);
         let inner = Zeroizing::new(encode_inner_frame(InnerFrameType::Close, &payload)?);
         let prev = std::mem::replace(&mut self.phase, SessionPhase::Closed);
         let SessionPhase::Transport(mut tx) = prev else {
             unreachable!("validated transport phase above");
         };
+        self.stream.fail(StreamError::Closed);
         let frame = encrypt_encoded_inner(&mut tx, &inner)?;
         Ok(vec![
             SessionAction::WriteBytes(frame),
@@ -1169,11 +1523,12 @@ impl SessionMachine {
         now_ms: u64,
         roster: &Roster,
     ) -> Result<Vec<SessionAction>, CoreError> {
-        if !self.is_established() {
+        if !self.is_established() || self.pending_close.is_some() {
             return Ok(Vec::new());
         }
         if let Err(err) = self.verify_peer_and_active_grant(now_unix, roster) {
             self.phase = SessionPhase::Closed;
+            self.stream.session_failed(&err);
             return Err(err);
         }
         self.check_bundle_timeout(now_ms)?;
@@ -1285,6 +1640,7 @@ impl SessionMachine {
         if self.is_closed() {
             return Err(self.closed_error("session closed"));
         }
+        self.check_not_closing()?;
         if !matches!(self.phase, SessionPhase::Transport(_)) {
             return Err(CoreError::NotReady("session not in transport mode"));
         }
@@ -1370,28 +1726,24 @@ impl SessionMachine {
                 }
                 self.verified_recovery = verified.recovery_statement.map(Box::new);
 
-                let negotiated_upgrade: Vec<String> = self
-                    .local_upgrade_caps
-                    .iter()
-                    .filter(|c| host_hello.upgrade.contains(c))
-                    .cloned()
-                    .collect();
+                let negotiated_upgrade =
+                    negotiate_upgrade_caps(&self.local_upgrade_caps, &host_hello.upgrade);
                 self.peer_upgrade_caps = host_hello.upgrade;
-                self.upgrade_state
-                    .set_negotiated(negotiated_upgrade.clone());
-
                 let hello = SessionHello {
                     device_id: self.local_device_id.clone(),
                     grant: self.initial_grant.clone(),
                     crl_seq: self.initial_crl_seq,
                     groups: self.initial_groups.clone(),
                     route_seq: self.local_route_seq,
-                    upgrade: negotiated_upgrade,
+                    upgrade: negotiated_upgrade.clone(),
                     group_v2: self.group_v2.local_group_v2,
                     groups_v2: self.group_v2.local_groups_v2.clone(),
                     quorum_grant: self.group_v2.local_quorum_grant.clone(),
                 };
                 hello.validate()?;
+                let (stream_mode, path_caps) = split_stream_cap(negotiated_upgrade);
+                *self.stream = StreamIntake::new(stream_mode);
+                self.upgrade_state.set_negotiated(path_caps);
                 self.group_v2.state.set_group_v2_supported(
                     hello.group_v2 == Some(true) || hello.groups_v2.is_some(),
                 );
@@ -1463,6 +1815,7 @@ impl SessionMachine {
                         "unoffered upgrade capability in session hello",
                     ));
                 }
+                let mixes_stream = hello.mixes_stream();
 
                 // Floor first: a peer whose floor forbids `0x01` never gets a transport frame.
                 let floor = roster.pairing_floor(&peer_static);
@@ -1521,6 +1874,22 @@ impl SessionMachine {
                 {
                     return Err(CoreError::PeerRevoked(canonical_peer_id));
                 }
+                if mixes_stream {
+                    // Only an admitted peer learns why: everyone else took a branch above.
+                    let mut tx = hs.into_transport_mode()?;
+                    let code = SessionCloseCode::PROTOCOL_ERROR;
+                    let frame = encrypt_inner(
+                        &mut tx,
+                        InnerFrameType::Close,
+                        &close_payload(code, STREAM_EXCLUSIVE),
+                    )?;
+                    actions.push(SessionAction::WriteBytes(frame));
+                    actions.push(SessionAction::CloseTransport {
+                        code,
+                        reason: STREAM_EXCLUSIVE.to_string(),
+                    });
+                    return Ok(());
+                }
 
                 if let Some(ref grant) = hello.grant {
                     verify_grant_with_chain(
@@ -1541,7 +1910,9 @@ impl SessionMachine {
                 self.peer_groups = hello.groups;
                 self.peer_route_seq = hello.route_seq;
                 self.peer_upgrade_caps = hello.upgrade.clone();
-                self.upgrade_state.set_negotiated(hello.upgrade);
+                let (stream_mode, path_caps) = split_stream_cap(hello.upgrade);
+                *self.stream = StreamIntake::new(stream_mode);
+                self.upgrade_state.set_negotiated(path_caps);
                 self.group_v2.state.set_group_v2_supported(
                     hello.group_v2 == Some(true) || hello.groups_v2.is_some(),
                 );
@@ -1575,6 +1946,23 @@ impl SessionMachine {
                 self.phase = SessionPhase::Transport(tx);
 
                 match kind {
+                    InnerFrameType::Data if self.stream_mode() => {
+                        let peer = session_peer(
+                            self.role,
+                            self.target_host_id.as_deref(),
+                            self.peer_static_pub.as_ref(),
+                        )?;
+                        if let Err(close) = receive_stream_data(
+                            &mut self.stream,
+                            payload.to_vec(),
+                            peer,
+                            roster,
+                            now_unix,
+                            self.refusal_mode,
+                        ) {
+                            self.request_close(close);
+                        }
+                    }
                     InnerFrameType::Data => actions.push(SessionAction::AppData(payload.to_vec())),
                     InnerFrameType::Grant => {
                         let grant: Grant = serde_json::from_slice(payload)
@@ -1643,8 +2031,13 @@ impl SessionMachine {
                         let cookie: [u8; 8] = payload.try_into().map_err(|_| {
                             CoreError::InvalidInnerFramePayload("PING must be 8 bytes")
                         })?;
-                        let mut reply = self.send_inner(InnerFrameType::Pong, &cookie, now_ms)?;
-                        actions.append(&mut reply);
+                        if let Some(queue) = self.deferred_pongs.as_mut() {
+                            queue.push(u64::from_be_bytes(cookie));
+                        } else {
+                            let mut reply =
+                                self.send_inner(InnerFrameType::Pong, &cookie, now_ms)?;
+                            actions.append(&mut reply);
+                        }
                     }
                     InnerFrameType::Pong => {
                         let cookie: [u8; 8] = payload.try_into().map_err(|_| {
@@ -1663,6 +2056,8 @@ impl SessionMachine {
                         {
                             self.remote_refusal = Some(code);
                         }
+                        self.stream
+                            .disconnect(StreamError::from_close(code, self.role));
                         actions.push(SessionAction::CloseTransport { code, reason });
                     }
                     InnerFrameType::RouteSet => receive_route_set(
@@ -1671,6 +2066,13 @@ impl SessionMachine {
                         payload,
                         &mut self.route_sets,
                     )?,
+                    InnerFrameType::PathUpgrade if self.stream_mode() => {
+                        self.stream.fail(StreamError::Protocol(STREAM_PATH_UPGRADE));
+                        self.request_close(StreamClose {
+                            code: SessionCloseCode::PROTOCOL_ERROR,
+                            reason: STREAM_PATH_UPGRADE,
+                        });
+                    }
                     InnerFrameType::PathUpgrade => {
                         let msg = self.upgrade_state.receive(payload)?;
                         actions.push(SessionAction::PathUpgradeReceived(msg));
@@ -1722,35 +2124,7 @@ impl SessionMachine {
     }
 
     fn ensure_peer_active_in_roster(&self, roster: &Roster) -> Result<(), CoreError> {
-        match self.role {
-            SessionRole::Responder => {
-                let peer_static = self
-                    .peer_static_pub
-                    .ok_or(CoreError::NotReady("peer static missing"))?;
-                roster.lookup_active_by_static(&peer_static)?;
-                Ok(())
-            }
-            SessionRole::Initiator => {
-                let host_id = self
-                    .target_host_id
-                    .as_deref()
-                    .ok_or(CoreError::NotReady("target host missing"))?;
-                let entry = roster
-                    .get(host_id)
-                    .ok_or_else(|| roster.missing_peer_error(host_id))?;
-                match entry.state {
-                    PeerState::Pending => Err(CoreError::PeerPending(host_id.to_string())),
-                    PeerState::Revoked => Err(CoreError::PeerRevoked(host_id.to_string())),
-                    PeerState::Active => {
-                        if roster.crl_revokes_entry(entry) {
-                            return Err(CoreError::PeerRevoked(host_id.to_string()));
-                        }
-                        entry.require_complete_pin()?;
-                        Ok(())
-                    }
-                }
-            }
-        }
+        self.session_peer()?.check_active(roster)
     }
 
     fn authoritative_root_id(&self) -> Result<&str, CoreError> {
@@ -1840,6 +2214,29 @@ fn build_handshake(
     } else {
         builder.build_responder()
     }
+}
+
+fn session_peer<'a>(
+    role: SessionRole,
+    target_host_id: Option<&'a str>,
+    peer_static_pub: Option<&'a [u8; 32]>,
+) -> Result<SessionPeer<'a>, CoreError> {
+    match role {
+        SessionRole::Responder => peer_static_pub
+            .map(SessionPeer::Device)
+            .ok_or(CoreError::NotReady("peer static missing")),
+        SessionRole::Initiator => target_host_id
+            .map(SessionPeer::Host)
+            .ok_or(CoreError::NotReady("target host missing")),
+    }
+}
+
+/// The payload of a `0x07 CLOSE` frame.
+pub(crate) fn close_payload(code: u16, reason: &str) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(2 + reason.len());
+    payload.extend_from_slice(&code.to_be_bytes());
+    payload.extend_from_slice(reason.as_bytes());
+    payload
 }
 
 fn encrypt_encoded_inner(tx: &mut NoiseTransport, inner: &[u8]) -> Result<Vec<u8>, CoreError> {
