@@ -58,7 +58,7 @@ fmt/check: ## Fail if Rust formatting differs from rustfmt output
 
 vectors/check: ## Verify canonical conformance vectors in Rust and Go
 	cargo test -p tendril-core --test vectors
-	cd spec/vectors/verify_go && go test ./...
+	cd spec/vectors/verify_go && go test -count=1 ./...
 
 check: lint test vectors/check bindings/check examples/check relay/cloudflare ## Full quality gate
 	@printf 'check: ok\n'
