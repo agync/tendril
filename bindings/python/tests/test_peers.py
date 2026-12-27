@@ -308,5 +308,48 @@ class EnrollmentPolicyTest(PeersTestCase):
         self.assertEqual(accept.done()["sas"], sas)
 
 
+class WriteLimitTest(PeersTestCase):
+    def test_accepts_1_to_120_s_and_refuses_the_rest(self) -> None:
+        ep = self.endpoint(None, "limit-range")
+        for ms in (1000, 30000, 120000):
+            ep.configure_transports_json(json.dumps({"session_write_timeout_ms": ms}))
+        for ms in (0, 999, 120001):
+            with self.assertRaisesRegex(ValueError, "session write limit"):
+                ep.configure_transports_json(json.dumps({"session_write_timeout_ms": ms}))
+
+    def test_a_send_to_a_peer_that_does_not_read_fails_at_the_limit(self) -> None:
+        for wire in (1, 2):
+            for sender in ("client", "host"):
+                with self.subTest(wire=wire, sender=sender):
+                    name = f"limit-{wire}-{sender}"
+                    host = self.endpoint(self.state_dir(), f"{name}-host")
+                    cli = self.endpoint(None, f"{name}-cli")
+                    (host if sender == "host" else cli).configure_transports_json(
+                        json.dumps({"session_write_timeout_ms": 1000})
+                    )
+                    addr = host.serve_direct("127.0.0.1:0")
+                    device_id, sas = self.pair(host, cli, addr, wire)
+                    host.confirm_peer(device_id, sas)
+                    cli.confirm_peer(f"{name}-host", sas)
+                    grant = host.mint_grant(device_id, ["notes.sync"], 3600)
+
+                    accept = host.accept_session if wire == 1 else host.accept_v2
+                    connect = cli.connect if wire == 1 else cli.connect_v2
+                    holder: dict = {}
+                    thread = threading.Thread(target=lambda: holder.update(sess=accept(10000)))
+                    thread.start()
+                    cli_sess = connect(addr, f"{name}-host", grant)
+                    thread.join(timeout=15)
+                    session = cli_sess if sender == "client" else holder["sess"]
+
+                    chunk = b"x" * 60000
+                    started = time.monotonic()
+                    with self.assertRaises(RuntimeError):
+                        for _ in range(2000):
+                            session.send_data(chunk)
+                    # The default limit of 30 s would still be waiting here.
+                    self.assertLess(time.monotonic() - started, 10)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -47,6 +47,7 @@ use tendril_runtime::driver::{
     AttemptError, ConnectOpts, PairPolicyOptions, PairPolicyResult,
     drive_pair_initiator_with_policy,
 };
+use tendril_runtime::provider::{DEFAULT_SESSION_WRITE_TIMEOUT, session_write_timeout_from_ms};
 use tendril_runtime::providers::SkippedHint;
 use tendril_runtime::providers::hints::{
     HintDialerConfig, HintDialers, RouteApplyOpts, apply_signed_route_uri, clear_peer_routes,
@@ -426,6 +427,8 @@ struct TransportConfigInput {
     sign_routes: Option<bool>,
     #[zeroize(skip)]
     power_profile: Option<PowerProfile>,
+    #[zeroize(skip)]
+    session_write_timeout_ms: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -448,6 +451,7 @@ struct EndpointTransportConfig {
     route_policy: RoutePolicy,
     sign_routes: bool,
     power_profile: PowerProfile,
+    session_write_timeout: Duration,
 }
 
 impl Default for EndpointTransportConfig {
@@ -469,6 +473,7 @@ impl Default for EndpointTransportConfig {
             route_policy: RoutePolicy::AllSigned,
             sign_routes: true,
             power_profile: PowerProfile::platform_default(),
+            session_write_timeout: DEFAULT_SESSION_WRITE_TIMEOUT,
         }
     }
 }
@@ -495,6 +500,7 @@ impl fmt::Debug for EndpointTransportConfig {
             .field("route_policy", &self.route_policy)
             .field("sign_routes", &self.sign_routes)
             .field("power_profile", &self.power_profile)
+            .field("session_write_timeout", &self.session_write_timeout)
             .finish()
     }
 }
@@ -524,6 +530,13 @@ impl EndpointTransportConfig {
                 "p2p_relay_mode and p2p_relay_urls are mutually exclusive",
             ));
         }
+
+        let session_write_timeout = input
+            .session_write_timeout_ms
+            .map(session_write_timeout_from_ms)
+            .transpose()
+            .map_err(value_err)?
+            .unwrap_or(DEFAULT_SESSION_WRITE_TIMEOUT);
 
         let relay_auth = if let Some(sec) = input.relay_auth_secret.take().map(Zeroizing::new) {
             let trimmed = sec.trim_end_matches(['\r', '\n']);
@@ -665,6 +678,7 @@ impl EndpointTransportConfig {
             route_policy,
             sign_routes: input.sign_routes.unwrap_or(true),
             power_profile,
+            session_write_timeout,
         })
     }
 
@@ -1517,6 +1531,7 @@ impl Endpoint {
     /// skips its initial route set. A sealed route set the peer cannot take (no padding bucket
     /// fits) stays the announcer's non-fatal outcome.
     fn accepted_session(&self, py: Python<'_>, backend: SessionBackend) -> PyResult<Session> {
+        backend.set_write_timeout(self.snapshot_transport_cfg().session_write_timeout);
         if let Some(peer_seq) = backend.peer_route_seq() {
             let sink = backend.route_sink();
             let rt = Arc::clone(&self.rt);
@@ -1615,7 +1630,8 @@ impl Endpoint {
             self.dialers_for(&cfg, args.relay_host.as_deref(), args.endpoint.as_deref())?;
         let mut opts = ConnectOpts::new(dialers)
             .with_power_profile(cfg.power_profile)
-            .with_idle_timeout(args.idle_timeout);
+            .with_idle_timeout(args.idle_timeout)
+            .with_write_timeout(cfg.session_write_timeout);
         opts.grant = args.grant;
         opts.recovery_uri = args.recovery_uri;
         opts.replace_routes = args.replace_routes;
@@ -4318,6 +4334,13 @@ impl SessionBackend {
         match self {
             Self::V1(s) => s.peer_route_seq(),
             Self::V2(s) => s.peer_route_seq(),
+        }
+    }
+
+    fn set_write_timeout(&self, limit: Duration) {
+        match self {
+            Self::V1(s) => s.set_write_timeout(limit),
+            Self::V2(s) => s.set_write_timeout(limit),
         }
     }
 

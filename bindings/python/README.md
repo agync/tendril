@@ -168,6 +168,10 @@ except tendril.PairingError as err:
     print(err.code)  # "pairing_code_invalid", "pairing_auth_failed", ...
 ```
 
+## Write limit
+
+One write on a session waits up to 30 s for the path to take it, then the session's write side ends and later sends fail. Set another limit, from 1000 to 120000 ms, with `configure_transports_json('{"session_write_timeout_ms": 60000}')`. It applies to sessions connected or accepted after the call, and a value outside the range raises `ValueError`.
+
 ## Refusals
 
 A host that knows this device and refuses it says so, instead of timing out. A refused `connect_v2` raises `tendril.RefusedError`, a `RuntimeError` with `reason` (`"revoked"`, `"pending"` or `"other"`), `close_code` and `code` (`refused_revoked`, `refused_pending`, `refused`):

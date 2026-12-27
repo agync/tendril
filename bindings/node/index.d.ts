@@ -291,8 +291,10 @@ export class Endpoint {
    * (string[] of at most one IPv4 and one IPv6 address such as "0.0.0.0:0"; camelCase
    * `p2pPortMapping`, `p2pEphemeral`, `p2pBindAddrs`), `route_policy` ("all_signed" |
    * "committed_only" | "none"), `sign_routes` (boolean), `power_profile` ("standard" | "low_power",
-   * camelCase `powerProfile`), and `wake_retry_max_delay_ms` (number, camelCase
-   * `wakeRetryMaxDelayMs`). A changed advertise set is published off the calling thread, and the
+   * camelCase `powerProfile`), `session_write_timeout_ms` (number from 1000 to 120000, default
+   * 30000, camelCase `sessionWriteTimeoutMs`: how long one write on a session may wait before
+   * the session's write side ends; applies to sessions connected or accepted after this call),
+   * and `wake_retry_max_delay_ms` (number, camelCase `wakeRetryMaxDelayMs`). A changed advertise set is published off the calling thread, and the
    * next `issuePairingUri` or `refreshRoutes` waits for that publish; a publish error is not an
    * error of this call (the issuance or refresh reports it).
    */

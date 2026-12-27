@@ -174,6 +174,10 @@ try {
 }
 ```
 
+## Write limit
+
+One write on a session waits up to 30 s for the path to take it, then the session's write side ends and later sends reject. Set another limit, from 1000 to 120000 ms, with `configureTransportsJson(JSON.stringify({ sessionWriteTimeoutMs: 60000 }))`. It applies to sessions connected or accepted after the call, and a value outside the range throws.
+
 ## Refusals
 
 A host that knows this device and refuses it says so, instead of timing out. A refused `connectV2` rejects with an `Error` whose `code` is `refused_revoked`, `refused_pending` or `refused` and whose `closeCode` is the wire close code:

@@ -305,3 +305,49 @@ test("the enrolment policy is read for each attempt of a waiting call", async (t
   const sas = JSON.parse(await workers[2].pairInitiate(addr, code)).sas;
   assert.equal((await accept.result).sas, sas);
 });
+
+test("the session write limit accepts 1 to 120 s and refuses the rest", async (t) => {
+  const ep = scope(t).endpoint(null, "limit-range");
+  for (const ms of [1000, 30000, 120000]) {
+    ep.configureTransportsJson(JSON.stringify({ session_write_timeout_ms: ms }));
+  }
+  for (const ms of [0, 999, 120001]) {
+    assert.throws(
+      () => ep.configureTransportsJson(JSON.stringify({ sessionWriteTimeoutMs: ms })),
+      /session write limit/,
+    );
+  }
+});
+
+for (const wire of [1, 2]) {
+  for (const sender of ["client", "host"]) {
+    test(`a ${sender} send to a peer that does not read fails at the limit, wire ${wire}`, async (t) => {
+      const s = scope(t);
+      const name = `limit-${wire}-${sender}`;
+      const host = s.endpoint(s.stateDir(), `${name}-host`);
+      const cli = s.endpoint(null, `${name}-cli`);
+      (sender === "host" ? host : cli).configureTransportsJson(
+        JSON.stringify({ sessionWriteTimeoutMs: 1000 }),
+      );
+      const addr = await host.serveDirect("127.0.0.1:0");
+      const { deviceId, sas } = await pair(host, cli, addr, wire);
+      host.confirmPeer(deviceId, sas);
+      cli.confirmPeer(`${name}-host`, sas);
+      const grant = host.mintGrant(deviceId, ["notes.sync"], 3600);
+      const [hostSess, cliSess] = await Promise.all(
+        wire === 1
+          ? [host.acceptSession(10000), cli.connect(addr, `${name}-host`, grant, null)]
+          : [host.acceptV2(10000), cli.connectV2(addr, `${name}-host`, grant, null)],
+      );
+      const session = sender === "client" ? cliSess : hostSess;
+
+      const chunk = Buffer.alloc(60000, "x");
+      const started = Date.now();
+      await assert.rejects(async () => {
+        for (let i = 0; i < 2000; i += 1) await session.sendData(chunk);
+      });
+      // The default limit of 30 s would still be waiting here.
+      assert.ok(Date.now() - started < 10000);
+    });
+  }
+}
