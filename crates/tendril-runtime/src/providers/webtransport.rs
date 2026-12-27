@@ -15,10 +15,12 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use wtransport::config::{DnsLookupFuture, DnsResolver, IpBindConfig};
 use wtransport::endpoint::endpoint_side;
+use wtransport::quinn;
 use wtransport::tls::Sha256Digest;
 use wtransport::tls::self_signed::time::{Duration as TimeDuration, OffsetDateTime};
 use wtransport::{
     ClientConfig, Connection, Endpoint, Identity, RecvStream, SendStream, ServerConfig, VarInt,
+    config::QuicTransportConfig,
 };
 
 use super::egress::{
@@ -39,6 +41,25 @@ const MAX_CONCURRENT_ACCEPTS: usize = 64;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const CLOSE_FINISH_TIMEOUT: Duration = Duration::from_millis(200);
+/// Stream data a peer can have in flight on one connection before it is authenticated.
+const PRE_AUTH_RECEIVE_WINDOW: u32 = 64 * 1024;
+/// The HTTP/3 `CONNECT` request and the session's own stream.
+const MAX_BIDI_STREAMS: u32 = 2;
+/// HTTP/3 control and the two QPACK streams, plus room for the reserved stream types that a
+/// browser may open.
+const MAX_UNI_STREAMS: u32 = 5;
+/// Datagrams are never read, but WebTransport requires that support for them is announced.
+const DATAGRAM_RECEIVE_BUFFER: usize = u16::MAX as usize;
+
+fn listener_transport() -> QuicTransportConfig {
+    let mut transport = QuicTransportConfig::default();
+    transport
+        .max_concurrent_bidi_streams(MAX_BIDI_STREAMS.into())
+        .max_concurrent_uni_streams(MAX_UNI_STREAMS.into())
+        .receive_window(PRE_AUTH_RECEIVE_WINDOW.into())
+        .datagram_receive_buffer_size(Some(DATAGRAM_RECEIVE_BUFFER));
+    transport
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct ParsedWtUrl {
@@ -221,7 +242,7 @@ impl WtListener {
 
         let config = ServerConfig::builder()
             .with_bind_address(addr)
-            .with_identity(identity)
+            .with_custom_transport(identity, listener_transport())
             .max_idle_timeout(Some(IDLE_TIMEOUT))
             .map_err(|err| RuntimeError::Protocol(format!("invalid idle timeout: {err}")))?
             .keep_alive_interval(Some(KEEP_ALIVE_INTERVAL))
@@ -594,6 +615,14 @@ impl PathStream for WtPathStream {
 
     fn set_write_timeout(&mut self, limit: Duration) {
         self.write_timeout = limit;
+    }
+
+    fn peer_authenticated(&mut self) {
+        // A dialed connection never had the small window, so there this changes nothing.
+        self.conn
+            .0
+            .quic_connection()
+            .set_receive_window(quinn::VarInt::MAX);
     }
 
     fn into_split(self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>) {
