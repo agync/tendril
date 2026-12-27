@@ -399,7 +399,7 @@ A `0x0D` frame that fails the checks of Section 5.3 item 2 is an invalid inner f
 
 #### 5.5.6 Revocation
 
-A side checks the roster for its peer on every received stream frame and before it seals one. When the peer is no longer `active`, it seals no further stream frame, drops buffered input and sends exactly one `0x07 CLOSE` with empty text:
+A side checks the roster for its peer on every received stream frame and before it seals one. An initiator applies the revocation rule of Section 3.3 step 3 to the entry of its host: a stored CRL revokes it, or a `revoked` entry shares its signing identity, whatever label either entry has. When the peer is no longer `active`, it seals no further stream frame, drops buffered input and sends exactly one `0x07 CLOSE` with empty text:
 
 | Closing side | Code |
 |---|---|

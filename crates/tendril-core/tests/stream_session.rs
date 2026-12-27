@@ -10,7 +10,7 @@ use tendril_core::group_v2::{GroupSeqV2, QuorumGrant};
 use tendril_core::identity::EndpointIdentity;
 use tendril_core::noise::{NoiseHfsHandshake, NoiseHfsHandshakeBuilder, NoiseTransport};
 use tendril_core::refusal::RefusalMode;
-use tendril_core::roster::{RefusalPolicy, Roster, V2PeerSecrets};
+use tendril_core::roster::{PeerState, RefusalPolicy, Roster, V2PeerSecrets};
 use tendril_core::session::{
     MAX_QUEUED_PONGS, PongQueue, SessionAction, SessionCloseCode, SessionMachine, SessionPeer,
     StreamClose,
@@ -1843,4 +1843,252 @@ fn a_v1_session_can_close_without_sealing() {
     assert!(m.send_close(1_000, "").is_err());
     assert!(host.ping().is_err() && host.feed(&[0], &mut roster).is_err());
     assert_eq!(host.attach_code(), "stream_closed");
+}
+
+/// `roster` plus a stored `Revoked` entry that no API call can put beside an `Active` one.
+fn with_stored_revoked(roster: &Roster, key: &str, label: &str, of: &EndpointIdentity) -> Roster {
+    let mut stored = serde_json::to_value(roster).unwrap();
+    let mut other = Roster::new();
+    other
+        .insert_pinned_host(
+            label.into(),
+            "Old".into(),
+            *of.static_key().public_bytes(),
+            Some(of.signing_key().public_key().clone()),
+            0,
+            vec![],
+        )
+        .unwrap();
+    other.revoke_peer(label).unwrap();
+    stored["entries"][key] = serde_json::to_value(&other).unwrap()["entries"][label].clone();
+    serde_json::from_value(stored).unwrap()
+}
+
+fn tick(m: &mut Machine, roster: &Roster) -> Result<(), CoreError> {
+    each!(m, m => m.tick(NOW, MS, roster).map(|_| ()))
+}
+
+fn authorize(m: &Machine, roster: &Roster) -> Result<(), CoreError> {
+    each!(m, m => m.authorize("sessions.read", NOW, roster).0)
+}
+
+/// The client session goes on for messages and streams under `roster`.
+fn assert_session_goes_on(mut open: impl FnMut(&[&str]) -> Session, name: &str) {
+    let mut s = open(&[]);
+    tick(&mut s.client, &s.client_roster).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let sent = s.host.send_data(b"hi").unwrap().wire;
+    let got = s.client.feed(&sent, &mut s.client_roster).unwrap();
+    assert_eq!(got.app, [b"hi".to_vec()], "{name}");
+
+    let mut s = open(STREAM);
+    let sent = send_open(&mut s.host, &s.host_roster);
+    s.client.feed(&sent, &mut s.client_roster).unwrap();
+    assert_eq!(s.client.pending_close(), None, "{name}");
+    send_open(&mut s.client, &s.client_roster);
+}
+
+#[test]
+fn a_host_that_shares_a_revoked_signing_key_is_not_active() {
+    // The host signs with a key the client revoked under another label and static key.
+    let sibling = EndpointIdentity::from_keys(
+        StaticKeypair::from_scalar([0x31; 32]),
+        SigningKeypair::from_seed([0x21; 32]),
+    );
+    for wire in WIRES {
+        let roster = with_stored_revoked(&client_roster(), "old", "old", &sibling);
+        let peer = SessionPeer::Host("laptop-host");
+        assert!(
+            matches!(peer.check_active(&roster), Err(CoreError::PeerRevoked(_))),
+            "{wire:?}"
+        );
+
+        let mut s = establish(wire, &[], STREAM);
+        assert!(
+            matches!(
+                authorize(&s.client, &roster),
+                Err(CoreError::PeerRevoked(_))
+            ),
+            "{wire:?} authorize"
+        );
+        assert!(
+            matches!(tick(&mut s.client, &roster), Err(CoreError::PeerRevoked(_))),
+            "{wire:?} messages"
+        );
+
+        let mut s = establish(wire, STREAM, STREAM);
+        let sent = send_open(&mut s.host, &s.host_roster);
+        s.client.feed(&sent, &mut roster.clone()).unwrap();
+        assert_eq!(s.client.pending_close().map(|c| c.code), Some(1_008));
+        assert_eq!(s.client.attach_code(), "peer_revoked", "{wire:?}");
+        if wire == Wire::V1 {
+            let mut s = establish(wire, STREAM, STREAM);
+            let Machine::V1(ref mut m) = s.client else {
+                unreachable!()
+            };
+            let open = enc(StreamFrame::Open { window: W });
+            assert!(matches!(
+                m.send_stream_frame(&open, NOW, MS, &roster),
+                Err(CoreError::PeerRevoked(_))
+            ));
+        }
+    }
+}
+
+/// A host picks its own label, so a label says nothing about which key was revoked.
+#[test]
+fn a_revoked_entry_with_the_same_label_and_other_keys_changes_nothing() {
+    let stranger = EndpointIdentity::from_keys(
+        StaticKeypair::from_scalar([0x32; 32]),
+        SigningKeypair::from_seed([0x42; 32]),
+    );
+    for wire in WIRES {
+        assert_session_goes_on(
+            |ask| {
+                let mut s = establish(wire, ask, STREAM);
+                s.client_roster =
+                    with_stored_revoked(&s.client_roster, "old", "laptop-host", &stranger);
+                s
+            },
+            "same label",
+        );
+    }
+}
+
+fn rotated_host() -> EndpointIdentity {
+    let mut rotated = host();
+    rotated
+        .rotate(
+            StaticKeypair::from_scalar([0x13; 32]),
+            SigningKeypair::from_seed([0x23; 32]),
+            NOW,
+        )
+        .unwrap();
+    rotated
+}
+
+fn host_machine(identity: &EndpointIdentity, wire: Wire) -> Machine {
+    match wire {
+        Wire::V1 => Machine::V1(Box::new(
+            SessionMachine::new_responder(identity, None)
+                .unwrap()
+                .with_upgrade_caps(caps(STREAM))
+                .unwrap(),
+        )),
+        Wire::V2 => Machine::Resp(Box::new(
+            V2SessionResponder::new(identity)
+                .unwrap()
+                .with_upgrade_caps(caps(STREAM))
+                .unwrap(),
+        )),
+    }
+}
+
+#[test]
+fn a_client_that_followed_a_host_rotation_keeps_its_sessions() {
+    for wire in WIRES {
+        for revoke_old_alias in [false, true] {
+            let open = |ask: &[&str]| {
+                let mut roster = client_roster();
+                let old = host();
+                roster
+                    .insert_pinned_host(
+                        "alias".into(),
+                        "Alias".into(),
+                        *old.static_key().public_bytes(),
+                        Some(old.signing_key().public_key().clone()),
+                        0,
+                        vec![],
+                    )
+                    .unwrap();
+                let mut s = establish_with(
+                    Machine::client(wire, ask),
+                    host_machine(&rotated_host(), wire),
+                    roster,
+                );
+                let entry = s.client_roster.get("laptop-host").unwrap();
+                assert_eq!(entry.rotation_seq, 1, "the pin moved in place");
+                assert_eq!(entry.state, PeerState::Active);
+                assert!(
+                    s.client_roster
+                        .entries()
+                        .all(|(_, e)| e.state != PeerState::Revoked),
+                    "a rotation leaves no revoked entry"
+                );
+                if revoke_old_alias {
+                    // The alias still holds the keys the host gave up.
+                    s.client_roster.revoke_peer("alias").unwrap();
+                }
+                s
+            };
+            assert_session_goes_on(open, &format!("{wire:?} {revoke_old_alias}"));
+        }
+    }
+}
+
+#[test]
+fn a_revoked_host_can_only_be_paired_again_with_new_keys() {
+    let (old, new) = (host(), rotated_host());
+    let pin = |roster: &mut Roster, label: &str, of: &EndpointIdentity, scalar: u8| {
+        roster
+            .insert_pinned_host(
+                label.into(),
+                "Host".into(),
+                *StaticKeypair::from_scalar([scalar; 32]).public_bytes(),
+                Some(of.signing_key().public_key().clone()),
+                of.rotation_seq(),
+                vec![],
+            )
+            .map(|_| ())
+    };
+    let refused = |res: Result<(), CoreError>| matches!(res, Err(CoreError::PeerRevoked(_)));
+    let mut roster = Roster::new();
+    pin(&mut roster, "first", &old, 0x11).unwrap();
+    roster.revoke_peer("first").unwrap();
+
+    // Same signing key, other static key and label: every way to add a peer refuses it.
+    let (key, signing) = (
+        *StaticKeypair::from_scalar([0x33; 32]).public_bytes(),
+        old.signing_key().public_key().clone(),
+    );
+    assert!(refused(pin(&mut roster, "again", &old, 0x33)));
+    assert!(refused(
+        roster
+            .record_pending_host(
+                "again".into(),
+                "Host".into(),
+                key,
+                signing.clone(),
+                0,
+                "abcd".into(),
+                vec![]
+            )
+            .map(|_| ())
+    ));
+    assert!(refused(
+        roster
+            .record_pending_pair(
+                key,
+                Some(signing.clone()),
+                "Host".into(),
+                "host".into(),
+                "abcd".into()
+            )
+            .map(|_| ())
+    ));
+    assert!(refused(
+        roster
+            .record_enrolled_machine(key, signing, "Host".into(), "host".into())
+            .map(|_| ())
+    ));
+
+    // With new keys the old entry stays revoked and does not touch the new session.
+    for wire in WIRES {
+        let open = |ask: &[&str]| {
+            let mut roster = roster.clone();
+            pin(&mut roster, "laptop-host", &new, 0x13).unwrap();
+            assert_eq!(roster.get("first").unwrap().state, PeerState::Revoked);
+            establish_with(Machine::client(wire, ask), host_machine(&new, wire), roster)
+        };
+        assert_session_goes_on(open, &format!("{wire:?} paired again"));
+    }
 }

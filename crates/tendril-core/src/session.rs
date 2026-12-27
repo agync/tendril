@@ -110,7 +110,7 @@ impl SessionPeer<'_> {
             PeerState::Pending => Err(CoreError::PeerPending(host_id.to_string())),
             PeerState::Revoked => Err(CoreError::PeerRevoked(host_id.to_string())),
             PeerState::Active => {
-                if roster.crl_revokes_entry(entry) {
+                if roster.active_entry_revoked(entry) {
                     return Err(CoreError::PeerRevoked(host_id.to_string()));
                 }
                 entry.require_complete_pin()?;

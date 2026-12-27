@@ -2239,7 +2239,9 @@ impl Roster {
         })
     }
 
-    fn active_entry_revoked(&self, entry: &RosterEntry) -> bool {
+    /// `true` when a stored CRL revokes `entry` or a `Revoked` entry shares its signing identity.
+    /// Compares keys, never the label a peer picked.
+    pub(crate) fn active_entry_revoked(&self, entry: &RosterEntry) -> bool {
         self.crl_revokes_entry(entry) || self.revoked_signing_sibling(entry)
     }
 

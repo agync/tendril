@@ -3499,23 +3499,14 @@ impl V2SessionInitiator {
         now_unix: u64,
         roster: &Roster,
     ) -> Result<(), CoreError> {
-        let entry = roster
-            .get(&self.target_host_id)
-            .ok_or_else(|| roster.missing_peer_error(&self.target_host_id))?;
-        match entry.state {
-            PeerState::Pending => return Err(CoreError::PeerPending(self.target_host_id.clone())),
-            PeerState::Revoked => return Err(CoreError::PeerRevoked(self.target_host_id.clone())),
-            PeerState::Active => {
-                entry.require_complete_pin()?;
-            }
-        }
+        SessionPeer::Host(&self.target_host_id).check_active(roster)?;
         let crl = roster.crl(&self.target_host_id);
         let local_revoked = crl.is_some_and(|list| {
             list.revoked_devices
                 .iter()
                 .any(|d| d == &self.local_device_id)
         });
-        if roster.crl_revokes_entry(entry) || local_revoked {
+        if local_revoked {
             return Err(CoreError::PeerRevoked(self.local_device_id.clone()));
         }
         if let Some(ref grant) = self.active_grant {
