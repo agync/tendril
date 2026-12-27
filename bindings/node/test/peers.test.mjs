@@ -1,0 +1,307 @@
+// The peers list, session path, path checks, pairing error codes and the accept call.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+
+import tendril from "../index.js";
+
+const { Endpoint } = tendril;
+
+const PEER_FIELDS = [
+  "device_id",
+  "fingerprint",
+  "has_routes",
+  "kind",
+  "min_wire_version",
+  "name",
+  "peer_id",
+  "state",
+];
+
+const info = (ep) => JSON.parse(ep.infoJson());
+const peers = async (ep) => JSON.parse(await ep.peers());
+const peerStates = async (ep) => Object.fromEntries((await peers(ep)).map((p) => [p.peer_id, p.state]));
+const otherSas = (sas) => (sas === "000000" ? "111111" : "000000");
+/** A code of the right shape that is not `code`. */
+const wrong = (code) => code.slice(0, -1) + (code.endsWith("A") ? "B" : "A");
+
+/** Endpoints and state directories that close with the test. */
+function scope(t) {
+  const endpoints = [];
+  const dirs = [];
+  t.after(() => {
+    for (const ep of endpoints) ep.close();
+    for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return {
+    stateDir() {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tendril-node-peers-"));
+      dirs.push(dir);
+      return dir;
+    },
+    endpoint(stateDir, hostId) {
+      const ep = new Endpoint(stateDir, hostId);
+      endpoints.push(ep);
+      return ep;
+    },
+  };
+}
+
+/** An accept call, watched for whether it is still waiting. */
+function watch(call) {
+  const state = { settled: false, error: null };
+  const result = call.then(
+    (json) => {
+      state.settled = true;
+      return JSON.parse(json);
+    },
+    (err) => {
+      state.settled = true;
+      state.error = err;
+      throw err;
+    },
+  );
+  result.catch(() => {});
+  return {
+    result,
+    async running() {
+      await sleep(300);
+      return !state.settled;
+    },
+  };
+}
+
+/** Pairs with a typed code; returns the device id and the SAS, unconfirmed. */
+async function pair(host, cli, addr, wire = 1) {
+  const code = host.issueCode("lan");
+  const [cliRaw, accRaw] = await Promise.all(
+    wire === 1
+      ? [cli.pairInitiate(addr, code), host.pairAccept(10000)]
+      : [cli.pairV2Initiate(addr, code), host.pairV2Accept(10000)],
+  );
+  return { deviceId: JSON.parse(accRaw).device_id, sas: JSON.parse(cliRaw).sas };
+}
+
+test("peers lists states after pairing, revoke and reopen", async (t) => {
+  const s = scope(t);
+  const hostDir = s.stateDir();
+  const host = s.endpoint(hostDir, "peers-host");
+  const cli = s.endpoint(s.stateDir(), "peers-cli");
+  const addr = await host.serveDirect("127.0.0.1:0");
+  assert.deepEqual(await peers(host), []);
+
+  const { deviceId, sas } = await pair(host, cli, addr);
+  assert.deepEqual(await peerStates(host), { [deviceId]: "pending" });
+  assert.deepEqual(await peerStates(cli), { "peers-host": "pending" });
+  host.confirmPeer(deviceId, sas);
+  cli.confirmPeer("peers-host", sas);
+
+  const [row] = await peers(host);
+  assert.deepEqual(Object.keys(row).sort(), PEER_FIELDS);
+  assert.equal(row.state, "active");
+  assert.equal(row.device_id, deviceId);
+  assert.ok(!(await host.peers()).includes(sas));
+
+  host.revokePeer(deviceId);
+  assert.deepEqual(await peerStates(host), { [deviceId]: "revoked" });
+  host.close();
+  assert.deepEqual(await peerStates(s.endpoint(hostDir, null)), { [deviceId]: "revoked" });
+});
+
+for (const wire of [1, 2]) {
+  test(`session path, authorize and path checks on wire ${wire}`, async (t) => {
+    const s = scope(t);
+    const host = s.endpoint(s.stateDir(), `path-host-${wire}`);
+    const cli = s.endpoint(null, `path-cli-${wire}`);
+    const addr = await host.serveDirect("127.0.0.1:0");
+    const { deviceId, sas } = await pair(host, cli, addr, wire);
+    host.confirmPeer(deviceId, sas);
+    cli.confirmPeer(`path-host-${wire}`, sas);
+    const grant = host.mintGrant(deviceId, ["fs.read:/photos/*"], 3600);
+
+    const [hostSess, cliSess] = await Promise.all(
+      wire === 1
+        ? [host.acceptSession(10000), cli.connect(addr, `path-host-${wire}`, grant, null)]
+        : [host.acceptV2(10000), cli.connectV2(addr, `path-host-${wire}`, grant, null)],
+    );
+    t.after(() => cliSess.close().catch(() => {}));
+
+    // Read without await: a Promise here would be truthy and allow everything.
+    assert.equal(hostSess.authorize("x"), false);
+    assert.equal(hostSess.path, "direct");
+    assert.equal(cliSess.path, "direct");
+
+    assert.equal(hostSess.authorizePath("fs.read", "/photos/a.jpg"), true);
+    assert.equal(hostSess.authorizePath("fs.read", "/photos/Summer%202026.jpg"), true);
+    for (const [action, p] of [
+      ["fs.write", "/photos/a.jpg"],
+      ["fs.read", "/docs/a.jpg"],
+      ["fs.read", "/photos/Summer 2026.jpg"],
+      ["fs.read", "/photos/%2e%2e/secret"],
+      ["fs.read", "/photos/%c3%a9.jpg"],
+      ["fs.read", "/photos/../secret"],
+    ]) {
+      assert.equal(hostSess.authorizePath(action, p), false, `${action} ${p}`);
+    }
+  });
+}
+
+test("a malformed or wrong code rejects with a code, and the accept call goes on", async (t) => {
+  const s = scope(t);
+  const host = s.endpoint(null, "code-host");
+  const cli = s.endpoint(null, "code-cli");
+  const addr = await host.serveDirect("127.0.0.1:0");
+  for (const code of ["1234-5678", "TND-ABCD", ""]) {
+    await assert.rejects(cli.pairInitiate(addr, code), { code: "pairing_code_invalid" });
+    await assert.rejects(cli.pairV2Initiate(addr, code), { code: "pairing_code_invalid" });
+  }
+
+  const accept = watch(host.pairAccept(15000));
+  const code = host.issueCode("lan");
+  await assert.rejects(cli.pairInitiate(addr, wrong(code)), (err) => {
+    assert.equal(err.code, "pairing_auth_failed", err.message);
+    assert.ok(!err.message.includes("[tendril-code:"), err.message);
+    return true;
+  });
+  assert.ok(await accept.running(), "the accept call ended");
+  const sas = JSON.parse(await cli.pairInitiate(addr, code)).sas;
+  assert.equal((await accept.result).sas, sas);
+});
+
+test("one v2 accept call survives a wrong code", async (t) => {
+  const s = scope(t);
+  const host = s.endpoint(s.stateDir(), "code2-host");
+  const cli = s.endpoint(null, "code2-cli");
+  const addr = await host.serveDirect("127.0.0.1:0");
+  const accept = watch(host.pairV2Accept(15000));
+  const code = host.issueCode("lan");
+  await assert.rejects(cli.pairV2Initiate(addr, wrong(code)), { code: "pairing_auth_failed" });
+  assert.ok(await accept.running(), "the accept call ended");
+  const sas = JSON.parse(await cli.pairV2Initiate(addr, code)).sas;
+  assert.equal((await accept.result).sas, sas);
+});
+
+test("an accept timeout carries no code", async (t) => {
+  const host = scope(t).endpoint(null, "quiet-host");
+  await host.serveDirect("127.0.0.1:0");
+  await assert.rejects(host.pairAccept(100), (err) => {
+    assert.ok(!err.code?.startsWith("pairing"), String(err.code));
+    return true;
+  });
+});
+
+test("confirm errors are typed and a repeated confirm works", async (t) => {
+  const s = scope(t);
+  const host = s.endpoint(s.stateDir(), "conf-host");
+  const cli = s.endpoint(null, "conf-cli");
+  const addr = await host.serveDirect("127.0.0.1:0");
+  const { deviceId, sas } = await pair(host, cli, addr);
+
+  assert.throws(() => host.confirmPeer("no-such-peer", sas), { code: "peer_not_found" });
+  assert.throws(() => host.confirmPeer(deviceId, null), { code: "pairing_sas_required" });
+  assert.throws(() => host.confirmPeer(deviceId, otherSas(sas)), { code: "pairing_sas_mismatch" });
+  host.confirmPeer(deviceId, sas);
+  host.confirmPeer(deviceId, sas);
+  assert.throws(() => host.confirmPeer(deviceId, otherSas(sas)), { code: "pairing_sas_mismatch" });
+  host.revokePeer(deviceId);
+  assert.throws(() => host.confirmPeer(deviceId, sas), { code: "peer_revoked" });
+});
+
+function assertRepeatConfirm(cli, hostId, sas) {
+  cli.confirmPeer(hostId, sas);
+  assert.throws(() => cli.confirmPeer(hostId, otherSas(sas)), { code: "pairing_sas_mismatch" });
+}
+
+for (const wire of [1, 2]) {
+  for (const stored of [true, false]) {
+    test(`repeat confirm after a pairing URI, wire ${wire}, stored ${stored}`, async (t) => {
+      const s = scope(t);
+      const name = `uri-host-${wire}-${Number(stored)}`;
+      const host = s.endpoint(s.stateDir(), name);
+      const cliDir = stored ? s.stateDir() : null;
+      const cli = s.endpoint(cliDir, `uri-cli-${wire}-${Number(stored)}`);
+      await host.serveDirect("127.0.0.1:0");
+      const { uri } = JSON.parse(await host.issuePairingUri());
+      const [raw] = await Promise.all(
+        wire === 1
+          ? [cli.pairUri(uri), host.pairAccept(10000)]
+          : [cli.pairV2Uri(uri), host.pairV2Accept(10000)],
+      );
+      const res = JSON.parse(raw);
+      assert.equal(res.status, "active");
+      assertRepeatConfirm(cli, name, res.sas);
+      if (cliDir) {
+        cli.close();
+        assertRepeatConfirm(s.endpoint(cliDir, null), name, res.sas);
+      }
+    });
+  }
+}
+
+for (const stored of [true, false]) {
+  test(`repeat confirm after a pinned Wire v2 code, stored ${stored}`, async (t) => {
+    const s = scope(t);
+    const name = `pin-host-${Number(stored)}`;
+    const host = s.endpoint(null, name);
+    const cliDir = stored ? s.stateDir() : null;
+    const cli = s.endpoint(cliDir, `pin-cli-${Number(stored)}`);
+    const addr = await host.serveDirect("127.0.0.1:0");
+    const pin = JSON.stringify({
+      host_id: name,
+      static_pub_b64: info(host).static_pub,
+      signing_pin_b64: info(host).signing_pub_hash,
+    });
+    const [raw] = await Promise.all([
+      cli.pairV2Initiate(addr, host.issueCode("lan"), null, null, null, pin),
+      host.pairV2Accept(10000),
+    ]);
+    const res = JSON.parse(raw);
+    assert.equal(res.status, "active");
+    assertRepeatConfirm(cli, name, res.sas);
+    if (cliDir) {
+      cli.close();
+      assertRepeatConfirm(s.endpoint(cliDir, null), name, res.sas);
+    }
+  });
+}
+
+test("the enrolment policy is read for each attempt of a waiting call", async (t) => {
+  const s = scope(t);
+  const host = s.endpoint(s.stateDir(), "m2m-host");
+  const anchor = s.endpoint(null, "m2m-anchor");
+  const workers = [0, 1, 2].map((i) => s.endpoint(null, `m2m-cli-${i}`));
+  const addr = await host.serveDirect("127.0.0.1:0");
+  const hostStatic = Buffer.from(info(host).static_pub, "base64url");
+  const hostSigning = Buffer.from(info(host).signing_pub, "base64url");
+  const enroll = (cli) =>
+    cli.enrollInitiate(
+      addr,
+      "m2m-host",
+      hostStatic,
+      hostSigning,
+      anchor.mintEnrollmentToken("m2m-host", null, 900),
+    );
+
+  // On while the call waits.
+  let accept = watch(host.pairAccept(15000));
+  await sleep(300);
+  host.addTrustAnchor("m2m-anchor", Buffer.from(info(anchor).signing_pub, "base64url"));
+  assert.equal(JSON.parse(await enroll(workers[0])).status, "active");
+  assert.equal((await accept.result).status, "active");
+
+  // Off while the call waits: the claim is refused and the call goes on.
+  accept = watch(host.pairAccept(15000));
+  await sleep(300);
+  host.revokeTrustAnchor("m2m-anchor");
+  await assert.rejects(enroll(workers[1]), (err) => {
+    assert.ok(["pairing_auth_failed", "enrollment_anchor_untrusted"].includes(err.code), err.message);
+    return true;
+  });
+  assert.ok(await accept.running(), "the accept call ended");
+  const code = host.issueCode("lan");
+  const sas = JSON.parse(await workers[2].pairInitiate(addr, code)).sas;
+  assert.equal((await accept.result).sas, sas);
+});

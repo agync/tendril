@@ -83,6 +83,19 @@ export interface MeetingError extends Error {
   code: string;
 }
 
+/**
+ * A pairing or confirm call failed. `code` is the stable machine code, such as
+ * `pairing_code_invalid`, `pairing_auth_failed`, `pairing_code_burned`, `rate_limited`,
+ * `pairing_path_disallowed`, `pairing_sas_mismatch`, `pairing_sas_required`, `peer_not_found`,
+ * `peer_revoked`, `enrollment_token_expired`, `pairing_rejected` or `storage`. A code that does
+ * not have the right shape is `pairing_code_invalid` before anything is dialed. A refusal
+ * reported over an authenticated channel stays a [`RefusedError`](#refusederror). An accept call
+ * that times out, or whose listener closed, rejects with an `Error` without one of these codes.
+ */
+export interface PairingError extends Error {
+  code: string;
+}
+
 /** Options of `Endpoint.openMeeting`. */
 export interface MeetingOpenOptions {
   /** The host the relay proves, when it differs from the URL host. It is the salt host. */
@@ -179,8 +192,22 @@ export class Endpoint {
     name?: string | null,
     kind?: string | null
   ): Promise<string>;
+  /**
+   * Resolves to JSON with the `device_id` and `sas` of the next device that pairs. One long call:
+   * it keeps waiting through a wrong code, a hang-up or a rate limit until a pairing succeeds or
+   * `timeoutMs` passes. With several calls at once, any of them may take the result. After a
+   * [`PairingError`](#pairingerror) with code `storage` the pairing may exist, so read `peers`;
+   * a code whose claim could not be stored is spent.
+   */
   pairAccept(timeoutMs?: number | null): Promise<string>;
   confirmPeer(peerId: string, sas?: string | null): void;
+  /**
+   * Resolves to the roster as a JSON array ordered by `peer_id`. Each row holds `peer_id`,
+   * `device_id`, `name`, `kind`, `state` (`pending`, `active` or `revoked`), `fingerprint`,
+   * `min_wire_version` and `has_routes`. `name` and `kind` are chosen by the peer: treat them as
+   * untrusted display text.
+   */
+  peers(): Promise<string>;
   mintGrant(peerId: string, caps: string[], ttlSecs?: number | null): string;
   /**
    * Revokes `peerId` and clears its grants. `notify` unset follows the refusal policy, which
@@ -289,6 +316,7 @@ export class Endpoint {
     kind?: string | null,
     pinnedHostJson?: string | null
   ): Promise<string>;
+  /** `pairAccept` for Wire v2. */
   pairV2Accept(timeoutMs?: number | null): Promise<string>;
   /**
    * Issues a typed meeting code and registers its mailbox on the relay at `relayUrl`. Resolves
@@ -482,10 +510,34 @@ export class GroupV2 {
 export class Session {
   private constructor();
   readonly peerId: string;
+  /**
+   * The path provider: `local`, `direct`, `overlay`, `p2p`, `relay` or `broker`; more values may
+   * be added. It names the provider, not the network: `p2p` may still pass through a relay. A
+   * path upgrade opens a new session.
+   */
+  readonly path: string;
   sendData(payload: Buffer): Promise<void>;
   pollEvent(timeoutMs?: number | null): Promise<string>;
-  /** Whether the grant of this session allows `requestedCap`. Returns at once, not a Promise. */
+  /**
+   * Whether the grant of this session allows `requestedCap`. The capability is matched as opaque
+   * text and no path is checked: use `authorizePath` for paths. Only the host's answer is a gate.
+   */
   authorize(requestedCap: string): boolean;
+  /**
+   * Whether the grant of this session covers `action` (`fs.read`) on `path`.
+   *
+   * `path` is absolute. A space, an accent or a `%` must be percent-encoded with uppercase hex
+   * digits, in the grant and in the check alike, so `fs.read:/photos/*` allows
+   * `/photos/Summer%202026.jpg` and refuses `/photos/Summer 2026.jpg`. The whole rule is in
+   * [spec/grants-v1.md](https://github.com/agync/tendril/blob/main/spec/grants-v1.md).
+   *
+   * Make the grant and the check with the same encoder, because `(` and `%28` do not match.
+   * `encodeURIComponent(segment)` writes what Python's `quote(segment, safe="!'()*")` writes. A
+   * name that holds `*` or a backslash has no accepted form. The library never decodes. To open
+   * the file, call `decodeURIComponent(path)` on the checked text, once, after this check. Never
+   * parse the path as a URL.
+   */
+  authorizePath(action: string, path: string): boolean;
   rekey(): Promise<void>;
   close(code?: number | null, reason?: string | null): Promise<void>;
 }

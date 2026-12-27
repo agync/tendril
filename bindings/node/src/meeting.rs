@@ -34,18 +34,18 @@ const CODE_TAG: &str = "tendril-code";
 /// Rejects with `code` and `message`. The `index.js` wrapper reads the `[tendril-code:CODE] `
 /// prefix back into the `code` property, because an async N-API method can reject only with a
 /// napi status code.
-fn coded(code: &str, message: impl AsRef<str>) -> Error {
+pub(super) fn coded(code: &str, message: impl AsRef<str>) -> Error {
     Error::new(
         Status::GenericFailure,
         format!("[{CODE_TAG}:{code}] {}", redact_text(message.as_ref())),
     )
 }
 
-fn core_err(err: &CoreError) -> Error {
+pub(super) fn core_err(err: &CoreError) -> Error {
     coded(err.code(), err.to_string())
 }
 
-fn runtime_err(err: &RuntimeError) -> Error {
+pub(super) fn runtime_err(err: &RuntimeError) -> Error {
     coded(err.code(), redact_error(err))
 }
 

@@ -154,6 +154,26 @@ process.exit(0);
 
 More languages, and what each step does: [quick starts](https://github.com/agync/tendril/blob/main/docs/usage/quick-start.md).
 
+## Peers, paths and pairing codes
+
+```js
+JSON.parse(await host.peers()); // [{ peer_id, state: "active", ... }], ordered by peer_id
+session.path; // "direct", "p2p", "relay", ...
+session.authorizePath("fs.read", "/photos/Summer%202026.jpg");
+```
+
+`Session.authorize` and `authorizePath` return a plain boolean. `authorize` matches a capability as opaque text: check paths with `authorizePath`. A space, an accent or a `%` in a path must be percent-encoded with uppercase hex digits, in the grant and in the check alike ([the rule](https://github.com/agync/tendril/blob/main/spec/grants-v1.md)). Use one encoder for both: `encodeURIComponent(segment)` writes what Python's `quote(segment, safe="!'()*")` writes. To open a file, call `decodeURIComponent(path)` on the checked text, once, after the check. Never parse the path as a URL.
+
+`pairAccept` and `pairV2Accept` are one long call: a wrong code or a hang-up does not end them. A failed pairing or confirm carries a stable `err.code`, and a code of the wrong shape is refused before anything is dialed. After a `storage` error from an accept call, read `peers()`: the pairing may exist.
+
+```js
+try {
+  await client.pairInitiate(addr, typedCode);
+} catch (err) {
+  console.error(err.code); // "pairing_code_invalid", "pairing_auth_failed", ...
+}
+```
+
 ## Refusals
 
 A host that knows this device and refuses it says so, instead of timing out. A refused `connectV2` rejects with an `Error` whose `code` is `refused_revoked`, `refused_pending` or `refused` and whose `closeCode` is the wire close code:

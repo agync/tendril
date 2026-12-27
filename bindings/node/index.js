@@ -52,7 +52,8 @@ const native = loadNative();
 // fields onto the error.
 const REFUSAL_TAG = /^\[tendril:(refused(?:_revoked|_pending)?):(\d+)\] /;
 
-// Meeting calls reject with `[tendril-code:CODE] ` ahead of the message for the same reason.
+// Meeting, pairing and confirm calls fail with `[tendril-code:CODE] ` ahead of the message for the
+// same reason.
 const CODE_TAG = /^\[tendril-code:([a-z0-9_]+)\] /;
 
 function typed(err) {
@@ -98,6 +99,13 @@ wrap(native.Endpoint.prototype, [
   "connect",
   "connectV2",
   "connectWithOptions",
+  "pairInitiate",
+  "pairAccept",
+  "pairV2Initiate",
+  "pairV2Accept",
+  "pairUri",
+  "pairV2Uri",
+  "enrollInitiate",
   "groupV2InitSingle",
   "groupV2ValidateProposal",
   "groupV2PrepareAndSignManifest",
@@ -120,23 +128,12 @@ wrap(native.GroupV2.prototype, [
   "pushQuorumGrant",
   "pollEvent",
 ]);
-for (const name of ["setMeshRoutesEdges", "verifiedMemberPinsJson", "authorizePeer"]) {
-  const original = native.GroupV2.prototype[name];
-  Object.defineProperty(native.GroupV2.prototype, name, {
-    value: {
-      [name](...args) {
-        try {
-          return original.apply(this, args);
-        } catch (err) {
-          throw typed(err);
-        }
-      },
-    }[name],
-    writable: true,
-    configurable: true,
-    enumerable: false,
-  });
-}
+wrapSync(native.Endpoint.prototype, ["confirmPeer"]);
+wrapSync(native.GroupV2.prototype, [
+  "setMeshRoutesEdges",
+  "verifiedMemberPinsJson",
+  "authorizePeer",
+]);
 for (const name of [
   "groupV2DeriveGenesis",
   "groupV2AssembleManifest",
@@ -153,6 +150,26 @@ for (const name of [
       }
     },
   }[name];
+}
+
+function wrapSync(proto, names) {
+  for (const name of names) {
+    const original = proto[name];
+    Object.defineProperty(proto, name, {
+      value: {
+        [name](...args) {
+          try {
+            return original.apply(this, args);
+          } catch (err) {
+            throw typed(err);
+          }
+        },
+      }[name],
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+  }
 }
 
 function abortReason(signal) {

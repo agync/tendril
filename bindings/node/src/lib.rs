@@ -33,7 +33,7 @@ use tendril_core::identity::{
 use tendril_core::pairing::{
     EnrollmentPolicy, IssueOptions, PairAction, PairOutcome, PairingCodeKind, PairingConfig,
     PairingInitiator, PairingManager, PairingUri, PersistOpts, PinnedHost, RoutePolicy,
-    mint_enrollment_token as core_mint_enrollment_token,
+    mint_enrollment_token as core_mint_enrollment_token, pair_reject_code,
 };
 use tendril_core::policy::ProviderId;
 use tendril_core::relay_auth::{RelayAuthRole, RelayAuthSecret, RelayTicket, origin_allowed};
@@ -56,25 +56,25 @@ use tendril_runtime::providers::hints::{
 use tendril_runtime::redact::{redact_error, redact_hint, redact_json_error, redact_text};
 use tendril_runtime::v2_driver::drive_v2_pair_initiator_with_policy;
 use tendril_runtime::{
-    ApnsPushMode, BroadcastReport, BrokerDialer, ConcurrentSession, ConcurrentV2Session,
+    ApnsPushMode, BroadcastReport, BrokerDialer, BurnExit, ConcurrentSession, ConcurrentV2Session,
     DEFAULT_PRE_AUTH_TIMEOUT, DEFAULT_WRITE_TIMEOUT, DirectDialer, DirectListener, GroupEvent,
     GroupFrameKind, GroupFrameOutcome, GroupPool, GroupPoolConfig, GroupPoolV2, InboundRouter,
     LocalDialer, LocalReachability, M2mEnrollOptions, MAX_OUTER_FRAME_LEN, OverlayDialer,
-    P2pDialer, P2pListener, P2pOptions, P2pRelayAuth, P2pRelayMode, P2pV2RosterSync, PathDialer,
-    PathListener, PathStream, PowerProfile, RelayClientAuth, RelayDialer, RelayListener,
-    RelayListenerConfig, RelayV2Dialer, RelayV2Listener, RelayV2ListenerConfig, RuntimeError,
-    SessionDriver, SessionEvent, StateStore, V2ResponderState, V2SessionDriver, WakeAdapterKind,
-    WakeConfigSpec, WakeTag, WakeTransportSettings, active_v2_mailbox_secrets, build_wake_provider,
-    connect_with_wake_policy, default_p2p_dialer_port_mapping, default_p2p_listener_port_mapping,
-    dial_endpoint_with_auth, drive_m2m_enroll_initiator_with_floor,
-    drive_m2m_enroll_initiator_with_routes, drive_pair_initiator_with_store,
-    drive_pair_responder_with_policy_and_store, drive_pair_responder_with_store,
-    drive_v2_pake_pair_initiator_with_store, drive_v2_pake_pair_initiator_with_timeout,
-    drive_v2_pake_pair_responder_with_options, drive_v2_pake_pair_responder_with_store,
-    group_add_member as rt_group_add_member, group_create as rt_group_create,
-    group_ingest_manifest as rt_group_ingest_manifest,
+    P2pDialer, P2pListener, P2pOptions, P2pRelayAuth, P2pRelayMode, P2pV2RosterSync, PairAccepted,
+    PairAttempt, PathDialer, PathListener, PathStream, PowerProfile, RelayClientAuth, RelayDialer,
+    RelayListener, RelayListenerConfig, RelayV2Dialer, RelayV2Listener, RelayV2ListenerConfig,
+    RuntimeError, SessionDriver, SessionEvent, StateStore, V2ResponderState, V2SessionDriver,
+    WakeAdapterKind, WakeConfigSpec, WakeTag, WakeTransportSettings, accept_pair_until,
+    active_v2_mailbox_secrets, build_wake_provider, connect_with_wake_policy,
+    default_p2p_dialer_port_mapping, default_p2p_listener_port_mapping, dial_endpoint_with_auth,
+    drive_m2m_enroll_initiator_with_floor, drive_m2m_enroll_initiator_with_routes,
+    drive_pair_initiator_with_store, drive_pair_responder_with_policy_and_store,
+    drive_pair_responder_with_store, drive_v2_pake_pair_initiator_with_store,
+    drive_v2_pake_pair_initiator_with_timeout, drive_v2_pake_pair_responder_with_options,
+    drive_v2_pake_pair_responder_with_store, group_add_member as rt_group_add_member,
+    group_create as rt_group_create, group_ingest_manifest as rt_group_ingest_manifest,
     group_remove_member as rt_group_remove_member, handle_session_group_frame,
-    lookup_v2_mailbox_secret_for_pair, lookup_v2_mailbox_secret_for_target,
+    lookup_v2_mailbox_secret_for_pair, lookup_v2_mailbox_secret_for_target, pair_inbound,
     pairing_path_kind_for_stream, parse_p2p_relay_mode, parse_p2p_relay_modes,
     pinned_pairing_floor, probe_p2p_v2_endpoint, usable_v2_mailbox_map,
     verify_epoch_wake_tag_window,
@@ -176,16 +176,34 @@ where
     T: Send + 'static,
     F: FnOnce(&mut Roster) -> std::result::Result<T, RuntimeError> + Send + 'static,
 {
+    commit_roster_async(store, store_lock, roster, identity, p2p_v2_sync, f)
+        .await
+        .map_err(to_generic_err)
+}
+
+/// [`update_roster_async`] keeping the typed error.
+async fn commit_roster_async<T, F>(
+    store: Option<&Arc<StateStore>>,
+    store_lock: &AsyncMutex<()>,
+    roster: &Arc<StdMutex<Roster>>,
+    identity: &Arc<EndpointIdentity>,
+    p2p_v2_sync: &P2pV2RosterSync,
+    f: F,
+) -> std::result::Result<T, RuntimeError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Roster) -> std::result::Result<T, RuntimeError> + Send + 'static,
+{
     let res = if let Some(store) = store {
         let _guard = store_lock.lock().await;
         let access = session_access(Some(store), roster, identity);
         tokio::task::spawn_blocking(move || access.update(f))
             .await
-            .map_err(to_generic_err)?
-            .map_err(to_generic_err)
+            .map_err(|e| RuntimeError::Storage(e.to_string()))
+            .and_then(|res| res)
     } else {
         let mut guard = lock_roster(roster);
-        f(&mut guard).map_err(to_generic_err)
+        f(&mut guard)
     };
     p2p_v2_sync.stop_unusable_with(|| usable_v2_mailbox_map(&lock_roster(roster)));
     res
@@ -294,6 +312,33 @@ fn session_err(err: &RuntimeError, msg: String) -> Error {
             ),
         ),
         None => to_generic_err(msg),
+    }
+}
+
+/// The error of a failed pairing or confirm. It carries the stable `code` the way a meeting
+/// error does; an authenticated refusal keeps its own tag.
+fn pairing_err(err: &RuntimeError) -> Error {
+    match err.refusal() {
+        Some(_) => session_err(err, redact_error(err)),
+        None => meeting::runtime_err(err),
+    }
+}
+
+/// The error of a claim the host refused. The code comes from the known wire reasons only.
+fn pairing_rejected_err(error: &str) -> Error {
+    meeting::coded(pair_reject_code(error), error)
+}
+
+/// The drive of a finished accept call. A timeout and a closed listener carry no code.
+fn pair_accept_result<T>(
+    res: std::result::Result<PairAccepted<T>, RuntimeError>,
+    timed_out: &str,
+) -> Result<T> {
+    match res {
+        Ok(PairAccepted::Done(drive)) => Ok(drive),
+        Ok(PairAccepted::ListenerClosed) => Err(to_generic_err("listener closed")),
+        Ok(PairAccepted::TimedOut) => Err(to_generic_err(timed_out)),
+        Err(err) => Err(pairing_err(&err)),
     }
 }
 
@@ -1123,17 +1168,6 @@ const fn code_kind_name(kind: PairingCodeKind) -> &'static str {
     }
 }
 
-const fn provider_name(provider: ProviderId) -> &'static str {
-    match provider {
-        ProviderId::Local => "local",
-        ProviderId::Direct => "direct",
-        ProviderId::Overlay => "overlay",
-        ProviderId::P2p => "p2p",
-        ProviderId::Relay => "relay",
-        ProviderId::Broker => "broker",
-    }
-}
-
 fn routes_json_array(routes: &[StoredRoute]) -> serde_json::Value {
     routes
         .iter()
@@ -1207,7 +1241,7 @@ fn attempt_message(err: &AttemptError) -> String {
                 format!(
                     "{} [{}]: {}",
                     redact_hint(&f.hint),
-                    provider_name(f.provider),
+                    f.provider.as_str(),
                     redact_error(&f.error)
                 )
             })
@@ -1273,7 +1307,7 @@ struct PairReport {
 impl PairReport {
     fn from_result<D>(res: &PairPolicyResult<D>) -> Self {
         Self {
-            provider: provider_name(res.route.provider),
+            provider: res.route.provider.as_str(),
             endpoint: res.route.addr.clone(),
             committed: res.committed,
             route_check: res.route_check.as_str(),
@@ -1562,14 +1596,20 @@ impl Endpoint {
         &self,
         f: impl FnOnce(&mut Roster) -> std::result::Result<T, RuntimeError>,
     ) -> Result<T> {
+        self.commit_roster_sync(f).map_err(to_generic_err)
+    }
+
+    /// [`Self::update_roster_sync`] keeping the typed error.
+    fn commit_roster_sync<T>(
+        &self,
+        f: impl FnOnce(&mut Roster) -> std::result::Result<T, RuntimeError>,
+    ) -> std::result::Result<T, RuntimeError> {
         let res = if let Some(store) = &self.store {
             let _guard = self.store_lock.blocking_lock();
-            session_access(Some(store), &self.roster, &self.identity)
-                .update(f)
-                .map_err(to_generic_err)
+            session_access(Some(store), &self.roster, &self.identity).update(f)
         } else {
             let mut guard = lock_roster(&self.roster);
-            f(&mut guard).map_err(to_generic_err)
+            f(&mut guard)
         };
         self.stop_unusable_p2p_v2_listeners();
         res
@@ -1826,10 +1866,13 @@ impl Endpoint {
         .await
         .map_err(to_generic_err)?;
         let synced = self.sync_roster_from_store().await;
-        let (outcome, report) = res.map_err(|e| to_generic_err(attempt_message(&e)))?;
+        let (outcome, report) = res.map_err(|e| match e.error.refusal() {
+            Some(_) => attempt_err(e),
+            None => meeting::coded(e.error.code(), attempt_message(&e)),
+        })?;
         synced?;
         self.v2_sync_ctx().sync_listeners_async().await;
-        let mut json = outcome.map_err(to_generic_err)?;
+        let mut json = outcome.map_err(|e| pairing_rejected_err(&e))?;
         if v2 {
             json["wire_version"] = serde_json::json!(2);
         }
@@ -2503,13 +2546,15 @@ impl Endpoint {
         name: Option<String>,
         kind: Option<String>,
     ) -> Result<String> {
+        // A mistyped code must not reach a host, where it would count as a guess.
+        PairingCodeKind::from_typed(&code).map_err(|e| meeting::core_err(&e))?;
         let cfg = self.snapshot_transport_cfg();
         self.sync_roster_from_store().await?;
         let roster_snapshot = lock_roster(&self.roster).clone();
         let v2_secret = if is_v2_relay_endpoint(&endpoint) {
             Some(
                 *lookup_v2_mailbox_secret_for_pair(&roster_snapshot, None, &endpoint, now_unix())
-                    .map_err(to_generic_err)?,
+                    .map_err(|e| pairing_err(&e))?,
             )
         } else {
             None
@@ -2517,7 +2562,7 @@ impl Endpoint {
         let mut stream =
             dial_endpoint_v2_with_options(&endpoint, relay_host.as_deref(), &cfg, v2_secret)
                 .await
-                .map_err(to_generic_err)?;
+                .map_err(|e| pairing_err(&e))?;
         let device_name = name.unwrap_or_else(|| "node-device".to_owned());
         let device_kind = kind.unwrap_or_else(|| "node".to_owned());
         let outcome = if let Some(ref store) = self.store {
@@ -2545,55 +2590,34 @@ impl Endpoint {
             .await
         };
         let _ = stream.close().await;
-        let outcome = outcome.map_err(to_generic_err)?;
+        let outcome = outcome.map_err(|e| pairing_err(&e))?;
 
-        match outcome {
+        match &outcome {
             PairOutcome::InitiatorPending {
                 device_id,
                 host_id,
-                host_static_pub,
-                host_signing_pub,
-                host_rotation_seq,
                 pairing_sas,
                 host_pin_verified,
+                ..
             } => {
-                let host_id_c = host_id.clone();
-                let sas_c = pairing_sas.clone();
-                update_roster_async(
+                let host_pin_verified = *host_pin_verified;
+                let applied = outcome.clone();
+                let host_name = host_id.clone();
+                commit_roster_async(
                     self.store.as_ref(),
                     &self.store_lock,
                     &self.roster,
                     &self.identity,
                     &self.p2p_v2_sync,
                     move |roster| {
-                        if host_pin_verified {
-                            roster
-                                .insert_pinned_host(
-                                    host_id_c.clone(),
-                                    host_id_c,
-                                    host_static_pub,
-                                    Some(host_signing_pub),
-                                    host_rotation_seq,
-                                    Vec::new(),
-                                )
-                                .map(|_| ())
-                        } else {
-                            roster
-                                .record_pending_host(
-                                    host_id_c.clone(),
-                                    host_id_c,
-                                    host_static_pub,
-                                    host_signing_pub,
-                                    host_rotation_seq,
-                                    sas_c,
-                                    Vec::new(),
-                                )
-                                .map(|_| ())
-                        }
-                        .map_err(RuntimeError::from)
+                        roster
+                            .apply_pair_initiator_outcome(&applied, host_name, Vec::new())
+                            .map(|_| ())
+                            .map_err(RuntimeError::from)
                     },
                 )
-                .await?;
+                .await
+                .map_err(|e| pairing_err(&e))?;
                 if host_pin_verified {
                     self.v2_sync_ctx().sync_listeners_async().await;
                 }
@@ -2606,7 +2630,7 @@ impl Endpoint {
                 })
                 .to_string())
             }
-            PairOutcome::Rejected { error } => Err(to_generic_err(error)),
+            PairOutcome::Rejected { error } => Err(pairing_rejected_err(error)),
             PairOutcome::ResponderPending { .. } | PairOutcome::ResponderEnrolled { .. } => {
                 Err(to_generic_err("unexpected responder outcome"))
             }
@@ -2621,54 +2645,72 @@ impl Endpoint {
         let wait = Duration::from_millis(f64_to_timeout_ms(timeout_ms, 5000)?);
         self.sync_roster_from_store().await?;
         self.refresh_m2m_enabled(&lock_roster(&self.roster));
-        let policy = if self.m2m_enabled.load(Ordering::Acquire) {
-            EnrollmentPolicy::enabled_default()
+        let accepted = AtomicBool::new(false);
+        let accepted_ref = &accepted;
+        let res = accept_pair_until(
+            wait,
+            &self.pair_mgr,
+            BurnExit::UnlessEnrolling(&|| self.m2m_enabled.load(Ordering::Acquire)),
+            |left| async move {
+                let (mut stream, guard) = match pair_inbound(self.router.recv_pair(left).await) {
+                    Ok(inbound) => inbound,
+                    Err(end) => return end,
+                };
+                accepted_ref.store(true, Ordering::Release);
+                let path_kind = pairing_path_kind_for_stream(&stream);
+                // The store-backed driver reads the stored roster: commit held revocations first.
+                if let Err(err) = self.sync_roster_from_store().await {
+                    return PairAttempt::Local(RuntimeError::Storage(err.reason.to_string()));
+                }
+                // Read when the stream arrives: anchors can change while the call waits.
+                self.refresh_m2m_enabled(&lock_roster(&self.roster));
+                let policy = if self.m2m_enabled.load(Ordering::Acquire) {
+                    EnrollmentPolicy::enabled_default()
+                } else {
+                    EnrollmentPolicy::default()
+                };
+                let driven = if let Some(ref store) = self.store {
+                    drive_pair_responder_with_store(
+                        &mut stream,
+                        &self.identity,
+                        &self.pair_mgr,
+                        store,
+                        &self.store_lock,
+                        path_kind,
+                        now_unix(),
+                        policy,
+                        Some(self.router.rate_limiter()),
+                        Some(guard),
+                        DEFAULT_PRE_AUTH_TIMEOUT,
+                    )
+                    .await
+                } else {
+                    drive_pair_responder_with_policy_and_store(
+                        &mut stream,
+                        &self.identity,
+                        &self.pair_mgr,
+                        &self.roster,
+                        None,
+                        path_kind,
+                        now_unix(),
+                        policy,
+                        Some(self.router.rate_limiter()),
+                        Some(guard),
+                        DEFAULT_PRE_AUTH_TIMEOUT,
+                    )
+                    .await
+                };
+                stream.classify(driven)
+            },
+        )
+        .await;
+        let synced = if accepted.load(Ordering::Acquire) {
+            self.sync_roster_from_store().await
         } else {
-            EnrollmentPolicy::default()
+            Ok(())
         };
-        let (mut stream, guard) = match self.router.recv_pair(wait).await {
-            Ok(Some(pair)) => pair,
-            Ok(None) => return Err(to_generic_err("listener closed")),
-            Err(()) => return Err(to_generic_err("timed out accepting pair")),
-        };
-
-        let path_kind = pairing_path_kind_for_stream(stream.as_ref());
-        // The store-backed driver reads the stored roster: commit held revocations first.
-        self.sync_roster_from_store().await?;
-        let driven = if let Some(ref store) = self.store {
-            drive_pair_responder_with_store(
-                stream.as_mut(),
-                &self.identity,
-                &self.pair_mgr,
-                store,
-                &self.store_lock,
-                path_kind,
-                now_unix(),
-                policy,
-                Some(self.router.rate_limiter()),
-                Some(guard),
-                DEFAULT_PRE_AUTH_TIMEOUT,
-            )
-            .await
-        } else {
-            drive_pair_responder_with_policy_and_store(
-                stream.as_mut(),
-                &self.identity,
-                &self.pair_mgr,
-                &self.roster,
-                None,
-                path_kind,
-                now_unix(),
-                policy,
-                Some(self.router.rate_limiter()),
-                Some(guard),
-                DEFAULT_PRE_AUTH_TIMEOUT,
-            )
-            .await
-        };
-        let synced = self.sync_roster_from_store().await;
-        let res = driven.map_err(to_generic_err)?;
-        synced?;
+        let res = pair_accept_result(res, "timed out accepting pair")?;
+        synced.map_err(|e| meeting::coded("storage", &e.reason))?;
 
         match res.outcome {
             PairOutcome::ResponderPending {
@@ -2701,7 +2743,7 @@ impl Endpoint {
                 })
                 .to_string())
             }
-            PairOutcome::Rejected { error } => Err(to_generic_err(error)),
+            PairOutcome::Rejected { error } => Err(pairing_rejected_err(&error)),
             PairOutcome::InitiatorPending { .. } | PairOutcome::InitiatorEnrolled { .. } => {
                 Err(to_generic_err("unexpected initiator outcome"))
             }
@@ -2710,14 +2752,25 @@ impl Endpoint {
 
     #[napi]
     pub fn confirm_peer(&self, peer_id: String, sas: Option<String>) -> Result<()> {
-        self.update_roster_sync(|roster| {
+        self.commit_roster_sync(|roster| {
             roster
                 .confirm_peer(&peer_id, sas.as_deref())
                 .map(|_| ())
                 .map_err(RuntimeError::from)
-        })?;
+        })
+        .map_err(|e| pairing_err(&e))?;
         self.v2_sync_ctx().sync_listeners_blocking();
         Ok(())
+    }
+
+    /// The roster as a JSON array ordered by `peer_id`.
+    #[napi]
+    pub async fn peers(&self) -> Result<String> {
+        let access = self.access.clone();
+        tokio::task::spawn_blocking(move || access.load().map(|r| r.peers_json().to_string()))
+            .await
+            .map_err(to_generic_err)?
+            .map_err(rt_err)
     }
 
     #[napi]
@@ -2939,7 +2992,7 @@ impl Endpoint {
                         &endpoint,
                         now_unix(),
                     )
-                    .map_err(to_generic_err)?,
+                    .map_err(|e| pairing_err(&e))?,
                 )
             } else {
                 None
@@ -2949,7 +3002,7 @@ impl Endpoint {
         let mut stream =
             dial_endpoint_v2_with_options(&endpoint, relay_host.as_deref(), &cfg, v2_secret)
                 .await
-                .map_err(to_generic_err)?;
+                .map_err(|e| pairing_err(&e))?;
         let device_name = name.unwrap_or_else(|| "node-machine".to_owned());
         let device_kind = kind.unwrap_or_else(|| "machine".to_owned());
         let res = if let Some(store) = self.store.clone() {
@@ -3006,7 +3059,7 @@ impl Endpoint {
             let _ = stream.close().await;
             res
         };
-        let (res, routes_persisted, route_warnings) = res.map_err(to_generic_err)?;
+        let (res, routes_persisted, route_warnings) = res.map_err(|e| pairing_err(&e))?;
 
         match res.outcome {
             PairOutcome::InitiatorEnrolled {
@@ -3021,7 +3074,7 @@ impl Endpoint {
                     self.sync_roster_from_store().await?;
                 } else {
                     let host_id_c = host_id.clone();
-                    update_roster_async(
+                    commit_roster_async(
                         self.store.as_ref(),
                         &self.store_lock,
                         &self.roster,
@@ -3041,7 +3094,8 @@ impl Endpoint {
                                 .map_err(RuntimeError::from)
                         },
                     )
-                    .await?;
+                    .await
+                    .map_err(|e| pairing_err(&e))?;
                 }
                 self.v2_sync_ctx().sync_listeners_async().await;
                 Ok(serde_json::json!({
@@ -3056,7 +3110,7 @@ impl Endpoint {
                 })
                 .to_string())
             }
-            PairOutcome::Rejected { error } => Err(to_generic_err(error)),
+            PairOutcome::Rejected { error } => Err(pairing_rejected_err(&error)),
             PairOutcome::InitiatorPending { .. } => {
                 Err(to_generic_err("unexpected human pending outcome"))
             }
@@ -3230,6 +3284,8 @@ impl Endpoint {
         kind: Option<String>,
         pinned_host_json: Option<String>,
     ) -> Result<String> {
+        // A mistyped code must not reach a host, where it would count as a guess.
+        PairingCodeKind::from_typed(&code).map_err(|e| meeting::core_err(&e))?;
         let cfg = self.snapshot_transport_cfg();
         self.sync_roster_from_store().await?;
         let roster_snapshot = lock_roster(&self.roster).clone();
@@ -3265,7 +3321,7 @@ impl Endpoint {
                     &endpoint,
                     now_unix(),
                 )
-                .map_err(to_generic_err)?,
+                .map_err(|e| pairing_err(&e))?,
             )
         } else {
             None
@@ -3276,7 +3332,7 @@ impl Endpoint {
         let mut stream =
             dial_endpoint_v2_with_options(&endpoint, relay_host.as_deref(), &cfg, v2_secret)
                 .await
-                .map_err(to_generic_err)?;
+                .map_err(|e| pairing_err(&e))?;
         let pair_res = if let Some(ref store) = self.store {
             drive_v2_pake_pair_initiator_with_store(
                 stream.as_mut(),
@@ -3304,7 +3360,7 @@ impl Endpoint {
             .await
         };
         let _ = stream.close().await;
-        let pair_res = pair_res.map_err(to_generic_err)?;
+        let pair_res = pair_res.map_err(|e| pairing_err(&e))?;
 
         match pair_res.outcome {
             V2PairOutcome::InitiatorPending {
@@ -3330,7 +3386,7 @@ impl Endpoint {
                             h_id.clone(),
                             Vec::new(),
                         )
-                        .map_err(to_generic_err)?;
+                        .map_err(|e| meeting::core_err(&e))?;
                 }
                 if host_pin_verified {
                     self.v2_sync_ctx().sync_listeners_async().await;
@@ -3345,7 +3401,7 @@ impl Endpoint {
                 })
                 .to_string())
             }
-            V2PairOutcome::Rejected { error } => Err(to_generic_err(error)),
+            V2PairOutcome::Rejected { error } => Err(pairing_rejected_err(&error)),
             V2PairOutcome::ResponderPending { .. } => {
                 Err(to_generic_err("unexpected responder outcome"))
             }
@@ -3355,47 +3411,59 @@ impl Endpoint {
     #[napi(js_name = "pairV2Accept")]
     pub async fn pair_v2_accept(&self, timeout_ms: Option<f64>) -> Result<String> {
         let wait = Duration::from_millis(f64_to_timeout_ms(timeout_ms, 5000)?);
-        let (mut stream, guard) = match self.router.recv_v2_pair(wait).await {
-            Ok(Some(pair)) => pair,
-            Ok(None) => return Err(to_generic_err("listener closed")),
-            Err(()) => return Err(to_generic_err("timed out accepting v2 pair")),
-        };
-        let path_kind = pairing_path_kind_for_stream(stream.as_ref());
-        // The store-backed driver reads the stored roster: commit held revocations first.
-        self.sync_roster_from_store().await?;
-        let pair_res = if let Some(ref store) = self.store {
-            drive_v2_pake_pair_responder_with_store(
-                stream.as_mut(),
-                &self.identity,
-                &self.pair_mgr,
-                store,
-                &self.store_lock,
-                path_kind,
-                now_unix(),
-                &self.v2_state,
-                Some(self.router.v2_pair_rate_limiter()),
-                Some(guard),
-                DEFAULT_PRE_AUTH_TIMEOUT,
-            )
-            .await
+        let accepted = AtomicBool::new(false);
+        let accepted_ref = &accepted;
+        let res = accept_pair_until(wait, &self.pair_mgr, BurnExit::Never, |left| async move {
+            let (mut stream, guard) = match pair_inbound(self.router.recv_v2_pair(left).await) {
+                Ok(inbound) => inbound,
+                Err(end) => return end,
+            };
+            accepted_ref.store(true, Ordering::Release);
+            let path_kind = pairing_path_kind_for_stream(&stream);
+            // The store-backed driver reads the stored roster: commit held revocations first.
+            if let Err(err) = self.sync_roster_from_store().await {
+                return PairAttempt::Local(RuntimeError::Storage(err.reason.to_string()));
+            }
+            let driven = if let Some(ref store) = self.store {
+                drive_v2_pake_pair_responder_with_store(
+                    &mut stream,
+                    &self.identity,
+                    &self.pair_mgr,
+                    store,
+                    &self.store_lock,
+                    path_kind,
+                    now_unix(),
+                    &self.v2_state,
+                    Some(self.router.v2_pair_rate_limiter()),
+                    Some(guard),
+                    DEFAULT_PRE_AUTH_TIMEOUT,
+                )
+                .await
+            } else {
+                drive_v2_pake_pair_responder_with_options(
+                    &mut stream,
+                    &self.identity,
+                    &self.pair_mgr,
+                    &self.roster,
+                    path_kind,
+                    now_unix(),
+                    &self.v2_state,
+                    Some(self.router.v2_pair_rate_limiter()),
+                    Some(guard),
+                    DEFAULT_PRE_AUTH_TIMEOUT,
+                )
+                .await
+            };
+            stream.classify(driven)
+        })
+        .await;
+        let synced = if accepted.load(Ordering::Acquire) {
+            self.sync_roster_from_store().await
         } else {
-            drive_v2_pake_pair_responder_with_options(
-                stream.as_mut(),
-                &self.identity,
-                &self.pair_mgr,
-                &self.roster,
-                path_kind,
-                now_unix(),
-                &self.v2_state,
-                Some(self.router.v2_pair_rate_limiter()),
-                Some(guard),
-                DEFAULT_PRE_AUTH_TIMEOUT,
-            )
-            .await
+            Ok(())
         };
-        let synced = self.sync_roster_from_store().await;
-        let pair_res = pair_res.map_err(to_generic_err)?;
-        synced?;
+        let pair_res = pair_accept_result(res, "timed out accepting v2 pair")?;
+        synced.map_err(|e| meeting::coded("storage", &e.reason))?;
 
         match pair_res.outcome {
             V2PairOutcome::ResponderPending {
@@ -3412,7 +3480,7 @@ impl Endpoint {
                 "wire_version": 2,
             })
             .to_string()),
-            V2PairOutcome::Rejected { error } => Err(to_generic_err(error)),
+            V2PairOutcome::Rejected { error } => Err(pairing_rejected_err(&error)),
             V2PairOutcome::InitiatorPending { .. } => {
                 Err(to_generic_err("unexpected initiator outcome"))
             }
@@ -3880,6 +3948,29 @@ impl SessionBackend {
         }
     }
 
+    fn authorize_path_locked(
+        &self,
+        action: &str,
+        path: &str,
+        now_unix: u64,
+        roster: &StdMutex<Roster>,
+    ) -> (
+        std::result::Result<(), CoreError>,
+        tendril_core::grants::AuditEvent,
+    ) {
+        match self {
+            Self::V1(s) => s.authorize_path_locked(action, path, now_unix, roster),
+            Self::V2(s) => s.authorize_path_locked(action, path, now_unix, roster),
+        }
+    }
+
+    fn provider_id(&self) -> ProviderId {
+        match self {
+            Self::V1(s) => s.provider_id(),
+            Self::V2(s) => s.provider_id(),
+        }
+    }
+
     async fn send_rekey(&self) -> std::result::Result<(), RuntimeError> {
         match self {
             Self::V1(s) => s.send_rekey().await,
@@ -4011,6 +4102,21 @@ impl Session {
         self.session
             .peer_device_id()
             .ok_or_else(|| Error::new(Status::GenericFailure, "session peer is not authenticated"))
+    }
+
+    /// The path provider: `local`, `direct`, `overlay`, `p2p`, `relay` or `broker`.
+    #[napi(getter)]
+    pub fn path(&self) -> String {
+        self.session.provider_id().as_str().to_owned()
+    }
+
+    /// Whether the grant of this session covers `action` on `path`.
+    #[napi]
+    pub fn authorize_path(&self, action: String, path: String) -> bool {
+        self.session
+            .authorize_path_locked(&action, &path, now_unix(), &self.roster)
+            .0
+            .is_ok()
     }
 
     #[napi]
