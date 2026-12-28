@@ -151,7 +151,8 @@ The session and pairing accept calls of the C ABI, Python and Node run the hands
 | A P2P connection carries one stream and no datagrams | Dial again for a second stream |
 | A `wt://` listener grants 2 bidirectional and 5 unidirectional streams, those of HTTP/3 included | Use one stream for each session, as the SDKs do |
 | Until a session driver accepts the client, a listener takes at most 64 KiB from it. More waits for the accept | Accept promptly. A `PathStream` that wraps another must forward `peer_authenticated` |
-| An app that reads a `P2pListener` or `WtListener` stream without a session driver stays at 64 KiB | It works, but is slow on long paths. Call `peer_authenticated` once you know the peer |
+| A `wt://` listener keeps at most 256 connections whose peer is not authenticated, 48 of them from one address (IPv6: one /64), and refuses more | Try again after a refusal: `WtDialer` and the web client do not. Sessions of paired devices do not count. Do not open the listener to a public network yet, see [WebTransport on public networks](../usage/cli-demo.md#webtransport-on-public-networks) |
+| An app that reads a `P2pListener` or `WtListener` stream without a session driver stays at 64 KiB, and a `WtListener` goes on counting it | It works, but is slow on long paths. Call `peer_authenticated` once you know the peer |
 
 ## Write limits
 

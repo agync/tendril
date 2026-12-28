@@ -28,3 +28,4 @@ Entries from December 2026.
 - [Drop connection attempts on P2P endpoints that accept no more](27-drop-connection-attempts-on-p2p-endpoints.md)
 - [Limit what a WebTransport peer can make a listener buffer before it is authenticated](27-limit-what-a-webtransport-peer-can.md)
 - [Close a WebTransport connection when its handshake times out or a dial fails](28-close-a-webtransport-connection-when-its.md)
+- [Limit the unauthenticated connections of a WebTransport listener](28-limit-the-unauthenticated-connections-of-a.md)

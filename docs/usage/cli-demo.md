@@ -403,6 +403,22 @@ The `pair` result adds `provider`, `endpoint`, `committed`, `route_check` (`veri
 | A native client after that | Uses its other routes. |
 | A browser that has only `wt://` | Needs a fresh QR. |
 
+### WebTransport on public networks
+
+Do not open `serve --webtransport` to a public network yet. Use it on a LAN or an overlay network, and a relay or P2P route elsewhere. The library below it (`wtransport` 0.7.2) can keep a connection open past our handshake timeout when the listener has not accepted its session by then. It ends when the client goes away. This stays so until `wtransport` has a release that fixes it and Tendril uses that release.
+
+| What | Limit |
+|---|---|
+| Connections whose peer is not authenticated | 256 for the listener, 48 of them for one address (IPv6: one /64) |
+| Memory for these | About 200 KiB each at most, so about 50 MiB |
+| Sessions of paired devices | Not counted. They go on when the listener is full |
+| Other listeners (TCP, P2P, relay) | Not affected. They have their own limits |
+| **Not limited:** how long a stranger can keep the places | A stranger with about 6 addresses can take all 256 and so keep every new `wt://` client out. One IPv6 network larger than a /64 has that many |
+
+When the listener is full, the host logs one warning. Restart the host, or connect over another transport.
+
+Behind a proxy or a container NAT that hides the client addresses, all clients share the 48. Neither `WtDialer` nor the web client tries again after a refusal, so the app has to.
+
 ### Route commands
 
 `tendril route` inspects and edits a paired peer's routes. `route list`, `route set` and `route clear` each print one JSON line with `routes` (`hint` and `source`), `route_meta` (`seq`, `issued_at`, `origin`) and `last_route_set`, the outcome of the last announcement a `dial` received (kept in `route-status.json` in the state directory). `route apply` prints `target`, `applied`, `reason`, `routes` and `route_meta`, without `last_route_set`.
