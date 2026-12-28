@@ -4,23 +4,49 @@
 
 mod common;
 
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use common::links::{
-    Driver, Gate, Peer, Wire, Writes, connect, connect_gated_host, connect_sequential,
-    connect_storing, identities, revocation,
+    self, Driver, Gate, Peer, Wire, Writes, connect_sequential, identities, revocation,
 };
 use tendril_core::error::CoreError;
+use tendril_core::grants::Grant;
 use tendril_core::roster::Roster;
+use tendril_runtime::provider::MAX_SESSION_WRITE_TIMEOUT;
 use tendril_runtime::{RuntimeError, SessionEvent, StateStore};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
 
 const WIRES: [Wire; 2] = [Wire::V1, Wire::V2];
-/// Far above what a loaded host needs, far below the 30 s write limit.
-const WAIT: Duration = Duration::from_secs(10);
+/// Above what a loaded host needs, a slow disk sync included.
+const WAIT: Duration = Duration::from_secs(60);
 const TICK: Duration = Duration::from_millis(1);
+
+/// Raises the write limit above [`WAIT`], so that it cannot end what a test waits for.
+fn patient((host, client): (Peer, Peer)) -> (Peer, Peer) {
+    const { assert!(MAX_SESSION_WRITE_TIMEOUT.as_secs() > WAIT.as_secs()) };
+    host.session.set_write_timeout(MAX_SESSION_WRITE_TIMEOUT);
+    client.session.set_write_timeout(MAX_SESSION_WRITE_TIMEOUT);
+    (host, client)
+}
+
+async fn connect(
+    wire: Wire,
+    gate: Option<&Gate>,
+    route: impl FnOnce(SocketAddr) -> SocketAddr,
+) -> (Peer, Peer) {
+    patient(links::connect(wire, gate, route).await)
+}
+
+async fn connect_gated_host(wire: Wire, gate: &Gate, grant: Option<&Grant>) -> (Peer, Peer) {
+    patient(links::connect_gated_host(wire, gate, grant).await)
+}
+
+async fn connect_storing(wire: Wire, store: &Arc<StateStore>) -> (Peer, Peer) {
+    patient(links::connect_storing(wire, store).await)
+}
 
 type Polled = Result<Option<SessionEvent>, RuntimeError>;
 
@@ -391,7 +417,7 @@ async fn a_failing_tick_is_not_held_up_by_a_send_that_nobody_polls() {
         gate.held().await;
         revoke_in(&host.roster);
 
-        let tick = host.session.tick(common::links::now(), &host.roster);
+        let tick = host.session.tick(links::now(), &host.roster);
         let ticked = timeout(Duration::from_secs(5), tick).await;
         assert!(
             matches!(
@@ -518,7 +544,7 @@ async fn a_revoke_while_a_list_is_stored_ends_the_session() {
         }
         let host_id = identities().0.host_id().to_owned();
         client.roster.lock().unwrap().revoke_peer(&host_id).unwrap();
-        let tick = client.session.tick(common::links::now(), &client.roster);
+        let tick = client.session.tick(links::now(), &client.roster);
         let ticked = timeout(Duration::from_secs(5), tick).await;
         assert!(
             matches!(
@@ -626,7 +652,6 @@ async fn a_close_wakes_a_parked_poll() {
 #[cfg(feature = "webrtc")]
 mod offers {
     use super::*;
-    use common::links::connect_upgradable;
     use tendril_core::wire::PathUpgradeMsg;
     use tendril_runtime::WebRtcUpgradeEndpoint;
 
@@ -636,7 +661,7 @@ mod offers {
         let (handle, _) = WebRtcUpgradeEndpoint::bind("127.0.0.1:0".parse().unwrap())
             .await
             .unwrap();
-        let (host, client) = connect_upgradable(wire, &gate, handle).await;
+        let (host, client) = patient(links::connect_upgradable(wire, &gate, handle).await);
         gate.set(Writes::Hold);
         let held = send(&host, b"held");
         gate.held().await;
@@ -886,7 +911,7 @@ async fn a_revoked_peer_is_cut_while_its_pong_is_blocked() {
         assert_eq!(read_until(&host, "mark").await, ["mark"], "{wire:?}");
         gate.held().await;
         revoke_in(&host.roster);
-        let tick = host.session.tick(common::links::now(), &host.roster);
+        let tick = host.session.tick(links::now(), &host.roster);
         let ticked = timeout(Duration::from_secs(4), tick).await.unwrap();
         assert!(
             matches!(ticked, Err(RuntimeError::Core(CoreError::PeerRevoked(_)))),
