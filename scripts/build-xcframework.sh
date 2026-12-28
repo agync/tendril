@@ -193,6 +193,10 @@ trap 'rm -rf "$stage"' EXIT
 export CARGO_INCREMENTAL=0
 export CARGO_TARGET_DIR="$target_dir"
 export ZERO_AR_DATE=1
+# The platforms of Package.swift. Without them clang marks the C and assembly objects with the
+# version of its SDK as the oldest system they run on.
+export MACOSX_DEPLOYMENT_TARGET=13.0
+export IPHONEOS_DEPLOYMENT_TARGET=16.0
 cargo_home="${CARGO_HOME:-${HOME}/.cargo}"
 export RUSTFLAGS="--remap-path-prefix=${root}=. --remap-path-prefix=${cargo_home}=/cargo -C debuginfo=0"
 
@@ -203,10 +207,20 @@ targets=(
 )
 
 for target in "${targets[@]}"; do
+  case "$target" in
+    *-ios-sim) sdk=iphonesimulator oldest=$IPHONEOS_DEPLOYMENT_TARGET ;;
+    *-ios) sdk=iphoneos oldest=$IPHONEOS_DEPLOYMENT_TARGET ;;
+    *) sdk=macosx oldest=$MACOSX_DEPLOYMENT_TARGET ;;
+  esac
+  # Named, as the default can come from the machine and not from the chosen Xcode.
+  SDKROOT=$(xcrun --sdk "$sdk" --show-sdk-path)
+  export SDKROOT
+  echo "${target}: $(xcodebuild -version | tr '\n' ' ')SDK $(xcrun --sdk "$sdk" --show-sdk-version) ($(xcrun --sdk "$sdk" --show-sdk-build-version)) ${SDKROOT}" >&2
   cargo build --locked --release --target "$target" -p tendril-ffi --lib >&2
   mkdir -p "${stage}/libs/${target}"
   cp "${target_dir}/${target}/release/libtendril_ffi.a" "${stage}/libs/${target}/libtendril_ffi.a"
   strip -S "${stage}/libs/${target}/libtendril_ffi.a" >&2
+  python3 -I scripts/check_min_os.py "${stage}/libs/${target}/libtendril_ffi.a" "$oldest" >&2
 done
 
 cp crates/tendril-ffi/include/tendril.h "${stage}/headers/tendril.h"
