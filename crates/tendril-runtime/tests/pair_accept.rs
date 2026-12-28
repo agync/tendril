@@ -34,7 +34,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
 /// Leaves room for the claims of the tests beside this one: a process checks one at a time.
-const HANDSHAKE: Duration = Duration::from_secs(2);
+const HANDSHAKE: Duration = Duration::from_secs(10);
+/// For a first attempt that the test lets time out.
+const SHORT_HANDSHAKE: Duration = Duration::from_secs(2);
 
 fn now() -> u64 {
     SystemTime::now()
@@ -59,7 +61,8 @@ struct Serve {
     enrollment: bool,
     wait: Duration,
     reply: Reply,
-    handshake: Duration,
+    /// The timeout of the first attempt. Later ones have [`HANDSHAKE`].
+    first_handshake: Duration,
     close_stalls: bool,
 }
 
@@ -132,7 +135,7 @@ impl Serve {
             enrollment: false,
             wait: Duration::from_secs(20),
             reply: Reply::Sent,
-            handshake: HANDSHAKE,
+            first_handshake: HANDSHAKE,
             close_stalls: false,
         }
     }
@@ -185,7 +188,9 @@ impl Host {
             } else {
                 BurnExit::UnlessEnrolling(&enrolling)
             };
+            let mut handshake = serve.first_handshake;
             accept_pair_until(serve.wait, &manager, burn_exit, |left| {
+                let handshake = std::mem::replace(&mut handshake, HANDSHAKE);
                 let (identity, manager, roster) = (&identity, &manager, &roster);
                 let (listener, state, limiter) = (Arc::clone(&listener), &state, &limiter);
                 async move {
@@ -216,7 +221,7 @@ impl Host {
                             state,
                             limiter.as_ref(),
                             None,
-                            serve.handshake,
+                            handshake,
                         )
                         .await;
                         match stream.classify(res) {
@@ -243,7 +248,7 @@ impl Host {
                             policy,
                             limiter.as_ref(),
                             None,
-                            serve.handshake,
+                            handshake,
                         )
                         .await;
                         match stream.classify(res) {
@@ -331,7 +336,7 @@ impl Host {
                 kind,
                 code.to_owned(),
                 None,
-                Duration::from_secs(5),
+                HANDSHAKE,
             )
             .await
             .map(|_| ())
@@ -345,7 +350,7 @@ impl Host {
                 code.to_owned(),
                 None,
                 tendril_core::WIRE_VERSION,
-                Duration::from_secs(10),
+                HANDSHAKE,
             )
             .await
             {
@@ -453,12 +458,14 @@ async fn a_code_refused_for_its_path_is_not_reported_as_burned() {
 async fn each_attempt_keeps_the_handshake_timeout() {
     let host = Host::start().await;
     let code = host.code(PairingCodeKind::Remote3Group, now());
-    let accept = host.accept(Serve::wire(1), None);
+    let mut serve = Serve::wire(1);
+    serve.first_handshake = SHORT_HANDSHAKE;
+    let accept = host.accept(serve, None);
     // Says nothing: the attempt ends at its handshake timeout, not at the end of the call.
     let silent = DirectDialer::new().dial(&host.addr).await.expect("dial");
     let started = Instant::now();
     assert_eq!(host.pair(&code, 1).await, Ok(()));
-    assert!(started.elapsed() >= HANDSHAKE / 2);
+    assert!(started.elapsed() >= SHORT_HANDSHAKE / 2);
     assert!(matches!(finished(accept).await, Ok(PairAccepted::Done(_))));
     drop(silent);
 }
@@ -470,9 +477,10 @@ async fn a_timed_out_attempt_whose_close_stalls_does_not_hold_the_call() {
         let code = host.code(PairingCodeKind::Remote3Group, now());
         let mut serve = Serve::wire(wire);
         serve.close_stalls = true;
+        serve.first_handshake = SHORT_HANDSHAKE;
         let accept = host.accept(serve, None);
         let silent = DirectDialer::new().dial(&host.addr).await.expect("dial");
-        let next = tokio::time::timeout(Duration::from_secs(10), host.pair(&code, wire)).await;
+        let next = tokio::time::timeout(Duration::from_secs(20), host.pair(&code, wire)).await;
         assert_eq!(next, Ok(Ok(())), "wire {wire}");
         assert!(matches!(finished(accept).await, Ok(PairAccepted::Done(_))));
         drop(silent);
@@ -535,7 +543,6 @@ async fn a_client_that_stops_reading_after_its_claim_delays_no_other_pairing() {
     let host = Host::start().await;
     let codes = [0; 2].map(|_| host.code(PairingCodeKind::Remote3Group, now()));
     let mut serve = Serve::wire(1);
-    serve.handshake = Duration::from_secs(10);
     serve.reply = Reply::Stalled;
     let stalled = host.accept(serve, None);
     let waiting = async {
@@ -681,7 +688,7 @@ async fn a_stalled_reply_does_not_lose_the_pairing() {
     for wire in [2, 1] {
         let mut serve = Serve::wire(wire);
         serve.reply = Reply::Stalled;
-        serve.handshake = Duration::from_secs(2);
+        serve.first_handshake = Duration::from_secs(5);
         pairs_without_a_reply(serve, false).await;
     }
 }

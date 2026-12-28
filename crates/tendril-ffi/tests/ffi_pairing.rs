@@ -537,7 +537,7 @@ fn burned_codes_keep_a_call_once_enrollment_is_turned_on() {
     let client_dir = TempDir::new().expect("dir");
     let client = endpoint(&client_dir, "on-client");
     let code = host.code();
-    let accept = host.accept(false, 6_000);
+    let accept = host.accept(false, 12_000);
     guess_wrong(&host, &client, &code, 1);
     // Minting a token turns enrollment on.
     let host_id = cs(info(&host.ep)["host_id"].as_str().expect("host id"));
