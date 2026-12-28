@@ -152,7 +152,7 @@ A host can now [grant on an open session](ffi-and-bindings.md#granting-on-an-ope
 
 **A revoke now ends the open message sessions of the peer.** They used to carry messages until the next key renewal, which is up to about 15 minutes, or until the application closed them.
 
-- **What the revoking side sees.** One `next_event` (`tendril_session_poll_event`) returns `peer_revoked`, and later ones report the end of the session. When a `tick` finds the revoke, that call returns `peer_revoked` and the next poll reports the end. A send fails with `peer_revoked`. Data that had arrived but was not read is dropped.
+- **What the revoking side sees.** One `next_event` (`tendril_session_poll_event`) returns `peer_revoked`, and later ones report the end of the session. When a `tick` finds the revoke, that call returns `peer_revoked` and the next poll reports the end. A send fails with `peer_revoked`. Node and Python raise their general error for a message session, with the text `peer is revoked` and no code of its own. Data that had arrived but was not read is dropped.
 - **What the peer sees.** One `closed` event: `4001` from a host whose refusal notice is live, else `1000`, and `1008` from a client that revoked its host. The text is empty. A `tick` that finds a revoked peer now sends this `CLOSE` too, where it used to cut the link without one.
 - **`tendril serve` closes with the same codes,** no longer with `1000` and the text `peer revoked`. Its own output still says `peer revoked`.
 - **Removing a peer, or setting it back to pending, ends its sessions as well.** An old entry without a signing key that pairs again is pending until it is confirmed, so its open session ends then.

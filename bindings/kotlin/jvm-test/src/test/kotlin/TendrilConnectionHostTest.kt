@@ -210,7 +210,7 @@ class TendrilConnectionHostTest {
             echo(session)
 
             host.endpoint.revokePeer(JSONObject(client.infoJson()).getString("device_id"))
-            // A revoke does not end a live message session, so the host ends it.
+            // The revoke ends the session at its next poll. The host drops it as well.
             host.drop()
             // The application's loop: a session that ended goes to lost() with its refusal. A v1
             // connect still succeeds, and the refusal comes on the session.

@@ -127,6 +127,26 @@ test("a Wire v1 refusal arrives after connect as a closed event and typed errors
   }
 });
 
+test("a revoke stops a host that only sends", async () => {
+  for (const v2 of [false, true]) {
+    const p = await pair(v2);
+    try {
+      const accepting = p.accept();
+      const sess = await p.connect();
+      const hostSess = await accepting;
+      await hostSess.sendData(Buffer.from("before"));
+      assert.equal(JSON.parse(await sess.pollEvent(5000)).event, "data");
+      p.host.revokePeer(p.deviceId);
+      await assert.rejects(hostSess.sendData(Buffer.from("after")), /peer is revoked/);
+      const closed = JSON.parse(await sess.pollEvent(5000));
+      assert.equal(closed.event, "closed");
+      assert.equal(closed.code, 4001);
+    } finally {
+      p.close();
+    }
+  }
+});
+
 test("a plain close carries no refusal", async () => {
   const p = await pair(false);
   try {

@@ -149,6 +149,24 @@ class RefusalTest(unittest.TestCase):
         self.assertIsNotNone(closed)
         self.assertIsNone(closed["refusal"])
 
+    def test_a_revoke_stops_a_host_that_only_sends(self) -> None:
+        for v2 in (False, True):
+            with self.subTest(v2=v2):
+                p = self.pair(v2)
+                accepted: list = []
+                t = p.accept(accepted)
+                sess = p.connect()
+                t.join(timeout=10)
+                host_sess = accepted[0]
+                host_sess.send_data(b"before")
+                self.assertEqual(json.loads(sess.poll_event(5000))["event"], "data")
+                p.host.revoke_peer(p.device_id)
+                with self.assertRaisesRegex(RuntimeError, "peer is revoked"):
+                    host_sess.send_data(b"after")
+                closed = json.loads(sess.poll_event(5000))
+                self.assertEqual(closed["event"], "closed")
+                self.assertEqual(closed["code"], 4001)
+
     def test_silent_revoke_leaves_no_notice(self) -> None:
         p = self.pair(True)
         p.host.revoke_peer(p.device_id, notify=False)

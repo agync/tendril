@@ -525,3 +525,44 @@ fn endpoint_calls_reject_bad_arguments() {
         TENDRIL_ERR_INVALID_ARG
     );
 }
+
+/// A host that only sends, or only polls, stops at a revoke. The client reads the refusal.
+#[test]
+fn a_revoke_ends_an_open_session() {
+    for (wire, host_polls) in [(1, false), (1, true), (2, false), (2, true)] {
+        let what = format!("wire {wire}, host polls {host_polls}");
+        let w = world(wire);
+        let (client, host) = w.connect().unwrap_or_else(|(err, _)| panic!("{err}"));
+        let host = host.expect("host session");
+        assert_eq!(host.send(b"before"), TENDRIL_OK, "{what}: {}", last_err());
+        assert_eq!(client.poll(5_000).1.unwrap()["event"], "data", "{what}");
+
+        if host_polls {
+            let session = host.0 as usize;
+            let poll = thread::spawn(move || {
+                let mut out = ptr::null_mut();
+                let session = session as *mut TendrilSession;
+                let rc = unsafe { tendril_session_poll_event(session, 10_000, &raw mut out) };
+                (rc, last_code(), Instant::now())
+            });
+            thread::sleep(Duration::from_millis(100));
+            assert_eq!(w.host.revoke(&w.client_id), TENDRIL_OK, "{}", last_err());
+            let revoked = Instant::now();
+            let (rc, code, returned) = poll.join().unwrap();
+            assert_ne!(rc, TENDRIL_OK, "{what}");
+            assert_eq!(code, "peer_revoked", "{what}");
+            let waited = returned.saturating_duration_since(revoked);
+            assert!(waited < Duration::from_secs(2), "{what}: {waited:?}");
+        } else {
+            assert_eq!(w.host.revoke(&w.client_id), TENDRIL_OK, "{}", last_err());
+            assert_ne!(host.send(b"after"), TENDRIL_OK, "{what}");
+            assert_eq!(last_code(), "peer_revoked", "{what}");
+        }
+        let (_, next) = client.poll(5_000);
+        let next = next.unwrap_or_else(|| panic!("{what}: {}", last_err()));
+        assert_eq!(next["event"], "closed", "{what}: {next}");
+        assert_eq!(next["code"], 4001, "{what}");
+        assert_eq!(next["refusal"], "revoked", "{what}");
+        assert_eq!(next["reason"], "", "{what}");
+    }
+}

@@ -1480,6 +1480,7 @@ impl TendrilEndpoint {
     /// On failure the session is closed and the error returned: an accept never hands out a
     /// session that skipped its initial route set.
     fn register_route_session(&self, session: &SessionBackend) -> Result<(), String> {
+        session.follow_roster(&self.route_access);
         let (sink, peer_route_seq) = session.route_sink();
         self.register_route_sink(&sink, peer_route_seq, || session.close_now(&self.rt))
     }
@@ -2014,6 +2015,14 @@ impl SessionBackend {
             driver.set_write_timeout(limit);
         }
         Self::V2(Arc::new(driver.into_concurrent()))
+    }
+
+    /// Lets a send notice that the roster of `access` no longer admits the peer.
+    fn follow_roster(&self, access: &RosterAccess) {
+        match self {
+            Self::V1(s) => s.follow_roster(access),
+            Self::V2(s) => s.follow_roster(access),
+        }
     }
 
     /// The announcer's weak write handle and the client's `SessionHello.route_seq`.

@@ -1591,6 +1591,7 @@ impl Endpoint {
     /// fits) stays the announcer's non-fatal outcome.
     fn accepted_session(&self, py: Python<'_>, backend: SessionBackend) -> PyResult<Session> {
         backend.set_write_timeout(self.snapshot_transport_cfg().session_write_timeout);
+        backend.follow_roster(&self.stream_access);
         if let Some(peer_seq) = backend.peer_route_seq() {
             let sink = backend.route_sink();
             let rt = Arc::clone(&self.rt);
@@ -4424,6 +4425,14 @@ impl SessionBackend {
         match self {
             Self::V1(s) => s.peer_route_seq(),
             Self::V2(s) => s.peer_route_seq(),
+        }
+    }
+
+    /// Lets a send notice that the roster of `access` no longer admits the peer.
+    fn follow_roster(&self, access: &RosterAccess) {
+        match self {
+            Self::V1(s) => s.follow_roster(access),
+            Self::V2(s) => s.follow_roster(access),
         }
     }
 
