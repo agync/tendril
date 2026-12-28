@@ -2404,36 +2404,52 @@ impl Roster {
         Ok(())
     }
 
-    /// The `Active`, unrevoked entries pinned to a signing key that the verified `chain` replaces.
-    /// The owner of that key signed the record, so each of them would accept the same chain.
-    fn entries_rotated_by(&self, chain: &[RotationRecord]) -> BTreeSet<String> {
-        let replaced: Vec<HybridSigningPublicKey> = chain
-            .iter()
-            .filter_map(|r| HybridSigningPublicKey::from_b64url(&r.prev_signing_pub).ok())
-            .collect();
-        self.entries
-            .iter()
-            .filter(|(key, e)| {
+    /// The `Active`, unrevoked entries the verified `chain` speaks for: they pin a signing key it
+    /// replaces together with the static key of that time, which the record before gives, or
+    /// `pinned` for the keys the chain was verified from. A record does not prove who owns the new
+    /// signing key, so the signing key alone does not make an entry the same device. For a first
+    /// key the static key of which is unknown here, only an entry that never rotated counts.
+    fn entries_rotated_by(
+        &self,
+        chain: &[RotationRecord],
+        pinned: (&HybridSigningPublicKey, &[u8; 32]),
+    ) -> BTreeSet<String> {
+        let mut linked = BTreeSet::new();
+        let mut before = None;
+        for record in chain {
+            let Ok(signing) = HybridSigningPublicKey::from_b64url(&record.prev_signing_pub) else {
+                break;
+            };
+            let old_static = before.or_else(|| (signing == *pinned.0).then_some(*pinned.1));
+            let of_chain = |key: &str, e: &RosterEntry| match old_static {
+                Some(old) => e.static_pub == old && e.rotation_seq < record.seq,
+                None => e.rotation_seq == 0 && key == device_id(&e.static_pub),
+            };
+            let entries = self.entries.iter().filter(|(key, e)| {
                 e.state == PeerState::Active
-                    && e.signing_pub.as_ref().is_some_and(|k| replaced.contains(k))
+                    && e.signing_pub.as_ref() == Some(&signing)
+                    && of_chain(key, e)
                     && !self.is_manifest_pinned(key)
                     && !self.revokes_entry(e)
-            })
-            .map(|(key, _)| key.clone())
-            .collect()
+            });
+            linked.extend(entries.map(|(key, _)| key.clone()));
+            before = b64url_decode_array::<32>(&record.new_static_pub).ok();
+        }
+        linked
     }
 
     /// Verifies `HostHello.rotation` against `peer_id`'s pinned keys and advances pins on success.
     ///
-    /// Every other `Active` entry whose signing key the verified chain replaces gets the new keys
+    /// Every other `Active` entry that pins keys the verified chain replaces gets the new keys
     /// in the same step, so a two-way pair stays one device and revoking either entry reaches
     /// both. That includes an entry an earlier rotation left behind, also when the chain brings
     /// `peer_id` nothing new. Labels, grants and wire floors stay as they are. Without v2 secrets
     /// of its own the entry of `peer_id` takes over those of another `Active` entry with the old
     /// static key.
     ///
-    /// Fails with [`CoreError::PeerRevoked`], changing nothing, when a new rotation starts from or
-    /// leads to a key that any entry, revocation list or trust anchor here revokes.
+    /// Fails with [`CoreError::PeerRevoked`], changing nothing, when an entry, revocation list or
+    /// trust anchor here revokes the pinned keys or any key the chain adds after them. A revoked
+    /// key from before the pin does not count: the device was paired again since.
     ///
     /// A confirmed trust-root rotation fork immediately transitions the entry to `Revoked` and
     /// clears its grants before returning [`CoreError::RotationForkDetected`].
@@ -2467,17 +2483,27 @@ impl Roster {
             presented_signing,
         ) {
             Ok(new_seq) => {
-                let conflicts = |roster: &Self, key: &str| {
-                    roster.revoked_key_conflict(key, key, presented_static, Some(presented_signing))
-                };
-                let mut linked = self.entries_rotated_by(chain);
+                let mut linked = self.entries_rotated_by(chain, (&pinned_signing, &pinned_static));
                 if new_seq > pinned_seq {
                     linked.insert(peer_id.to_string());
-                    if self.lookup_active_by_static(&pinned_static).is_err()
-                        || linked.iter().any(|key| conflicts(self, key))
-                    {
-                        return Err(CoreError::PeerRevoked(peer_id.to_string()));
-                    }
+                }
+                let mut keys = Vec::new();
+                for record in chain.iter().filter(|r| r.seq > pinned_seq) {
+                    keys.push((
+                        b64url_decode_array(&record.new_static_pub)?,
+                        HybridSigningPublicKey::from_b64url(&record.new_signing_pub)?,
+                    ));
+                }
+                let revoked = |(static_pub, signing_pub): &([u8; 32], HybridSigningPublicKey)| {
+                    linked.iter().any(|key| {
+                        self.revoked_key_conflict(key, key, static_pub, Some(signing_pub))
+                    })
+                };
+                if self.lookup_active_by_static(&pinned_static).is_err() || keys.iter().any(revoked)
+                {
+                    return Err(CoreError::PeerRevoked(peer_id.to_string()));
+                }
+                if new_seq > pinned_seq {
                     let shared = self
                         .entries
                         .values()
@@ -2487,8 +2513,6 @@ impl Roster {
                     if entry.v2_secrets.is_none() {
                         entry.v2_secrets = shared;
                     }
-                } else {
-                    linked.retain(|key| !conflicts(self, key));
                 }
                 for key in &linked {
                     if let Some(entry) = self.entries.get_mut(key) {

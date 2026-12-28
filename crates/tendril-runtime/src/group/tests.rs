@@ -630,6 +630,75 @@ async fn unresolvable_root_crl_closes_warm_links() {
     pool_c.close();
 }
 
+/// A plain member that is paired with this device in both directions rotates its keys and this
+/// device follows it: the group goes on for the other members.
+#[tokio::test]
+async fn a_group_goes_on_after_a_followed_rotation_of_a_member() {
+    for wire in [1, 2] {
+        let root = Node::new(17).await;
+        let mut us = Node::new(18).await;
+        let mut other = Node::new(19).await;
+        let member = Node::new(20).await;
+        let (gid, _, _) = seed(&root, &[&us, &other, &member], wire);
+        let mut rotated = member.identity.as_ref().clone();
+        let signing = rotated.signing_key().public_key().clone();
+        let static_pub = *rotated.static_key().public_bytes();
+        us.store
+            .update_roster(|r| {
+                let (name, kind) = ("m".to_owned(), "cli".to_owned());
+                r.record_pending_pair(static_pub, Some(signing.clone()), name, kind, "s".into())?;
+                r.confirm_peer(&member.id(), Some("s"))?;
+                r.insert_pinned_host(
+                    "studio".into(),
+                    "m".into(),
+                    static_pub,
+                    Some(signing.clone()),
+                    0,
+                    vec![],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let pool_us = us.serve(&gid);
+        let pool_other = other.serve(&gid);
+        let report = pool_us.broadcast(None, b"before").await.unwrap();
+        assert_eq!(
+            report.delivered,
+            vec![other.id()],
+            "wire {wire}: {report:?}"
+        );
+
+        rotated
+            .rotate(
+                StaticKeypair::from_scalar([0xD5; 32]),
+                SigningKeypair::from_seed([0xD6; 32]),
+                current_unix_secs(),
+            )
+            .unwrap();
+        us.store
+            .update_roster(|r| {
+                r.apply_verified_rotation(
+                    "studio",
+                    rotated.rotation_chain(),
+                    rotated.static_key().public_bytes(),
+                    rotated.signing_key().public_key(),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let send = format!("group.send:{gid}");
+        pool_us.authorize_peer(&other.id(), &send).unwrap();
+        let report = pool_us.broadcast(None, b"after").await.unwrap();
+        assert_eq!(
+            report.delivered,
+            vec![other.id()],
+            "wire {wire}: {report:?}"
+        );
+        pool_us.close();
+        pool_other.close();
+    }
+}
+
 /// Counts the responder's transport writes.
 struct CountingStream {
     inner: Box<dyn PathStream>,

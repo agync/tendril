@@ -906,3 +906,282 @@ fn revoking_an_entry_reaches_every_entry_that_shares_a_key_with_it() {
         }
     }
 }
+
+/// A record proves the old signing key, not who owns the new one: a peer can rotate to the public
+/// signing key of another peer, with a static key of its own.
+#[test]
+fn a_rotation_moves_no_entry_that_only_took_over_the_signing_key() {
+    for (wire, own_static) in [(1, 0x32), (2, 0x32), (1, 0x34), (2, 0x34)] {
+        let case = format!("wire {wire}, static key {own_static:#x}");
+        let mut world = World::with_peer(identity(0x32).with_host_id("other"));
+        world.mint();
+        let studio = identity(0x22).with_host_id("studio");
+        pin(&mut world.hosts, &studio);
+        world
+            .hosts
+            .set_peer_v2_secrets("studio", V2PeerSecrets::new(DIALED, [0x55; 32]))
+            .unwrap();
+        let taken = || SigningKeypair::from_seed([0x22 + 0x40; 32]);
+        let paired = EndpointIdentity::from_keys(StaticKeypair::from_scalar([0x36; 32]), taken());
+        pin(&mut world.hosts, &paired.with_host_id("paired"));
+        let mut other = world.peer.clone();
+        other
+            .rotate(StaticKeypair::from_scalar([own_static; 32]), taken(), NOW)
+            .unwrap();
+        world.apply(&other).unwrap();
+
+        let before = world.json();
+        let rotated = rotate(&studio, 0x24);
+        // The second dial brings nothing new and could still join entries.
+        for dial in 1..=2 {
+            world.dial(&rotated, wire).unwrap();
+            let after = world.json();
+            for id in [world.peer.device_id().as_str(), "other", "paired"] {
+                assert_eq!(
+                    after["entries"][id], before["entries"][id],
+                    "{case}, dial {dial}: {id}"
+                );
+            }
+            let key = rotated.static_key().public_bytes();
+            let named = world.hosts.lookup_active_by_static(key).unwrap();
+            assert_eq!(named.device_id, "studio", "{case}, dial {dial}");
+        }
+    }
+}
+
+/// Every key the chain adds after the pinned one counts, not only the last.
+#[test]
+fn a_revoked_key_in_the_middle_of_a_chain_refuses_the_rotation() {
+    for (name, peer) in peers() {
+        let middle = rotate(&peer, 0x24);
+        let rotated = rotate(&middle, 0x26);
+        for case in ["entry", "own list", "entry with the signing key only"] {
+            let mut world = World::with_peer(peer.clone());
+            if case == "own list" {
+                store_crl(&mut world, &middle.device_id());
+            } else {
+                let static_key = match case {
+                    "entry" => *middle.static_key().public_bytes(),
+                    _ => *StaticKeypair::from_scalar([0x33; 32]).public_bytes(),
+                };
+                let signing = middle.signing_key().public_key().clone();
+                let (kind, sas) = ("cli".to_string(), "sas".to_string());
+                let paired = world.hosts.record_pending_pair(
+                    static_key,
+                    Some(signing),
+                    "Peer".into(),
+                    kind,
+                    sas,
+                );
+                let id = paired.unwrap().device_id.clone();
+                world.hosts.confirm_peer(&id, Some("sas")).unwrap();
+                world.hosts.revoke_peer(&id).unwrap();
+            }
+            let before = world.json();
+            let refused = Err(CoreError::PeerRevoked(peer.host_id().to_string()));
+            for wire in [1, 2] {
+                assert_eq!(
+                    world.dial(&rotated, wire),
+                    refused,
+                    "{name}, {case}: {wire}"
+                );
+                assert_eq!(world.json(), before, "{name}, {case}: {wire}");
+            }
+        }
+    }
+}
+
+/// A key the user revoked before the device was paired again does not count against the new pair.
+#[test]
+fn a_device_paired_again_after_its_old_key_was_revoked_can_rotate() {
+    let first = identity(0x22).with_host_id("laptop");
+    let second = rotate(&first, 0x24);
+    let third = rotate(&second, 0x26);
+    for by_list in [false, true] {
+        for wire in [1, 2] {
+            let mut world = World::with_peer(second.clone());
+            if by_list {
+                store_crl(&mut world, &first.device_id());
+            } else {
+                let mut old = World::with_peer(identity(0x22)).json();
+                let mut entry = old["entries"][first.device_id()].take();
+                entry["state"] = "revoked".into();
+                world.hosts = edited(&world.hosts, |json| {
+                    json["entries"][first.device_id()] = entry;
+                });
+            }
+            let revoked = world.json();
+            world.dial(&third, wire).unwrap();
+            for id in [second.device_id().as_str(), "laptop"] {
+                let entry = world.hosts.get(id).unwrap();
+                assert_eq!(&entry.static_pub, third.static_key().public_bytes());
+            }
+            assert_eq!(
+                world.json()["entries"][first.device_id()],
+                revoked["entries"][first.device_id()]
+            );
+            let old = first.static_key().public_bytes();
+            assert!(by_list || world.hosts.lookup_active_by_static(old).is_err());
+        }
+    }
+}
+
+/// An entry with the signing key of the dialed one but another static key.
+#[test]
+fn a_revoked_or_pending_entry_with_the_same_signing_key_does_not_move() {
+    for (state, result) in [
+        ("revoked", Err(CoreError::PeerRevoked("laptop".into()))),
+        ("pending", Ok(())),
+    ] {
+        let mut world = World::new("laptop");
+        let device = world.peer.device_id();
+        world.hosts = edited(&world.hosts, |json| {
+            let mut other = json["entries"][&device].clone();
+            other["static_pub"] =
+                serde_json::to_value(StaticKeypair::from_scalar([0x33; 32]).public_bytes())
+                    .unwrap();
+            other["device_id"] = "sibling".into();
+            other["state"] = state.into();
+            json["entries"]["sibling"] = other;
+        });
+        let before = world.json();
+        for wire in [1, 2] {
+            let mut world = world.copy();
+            let rotated = rotate(&world.peer.clone(), 0x24);
+            assert_eq!(world.dial(&rotated, wire), result, "{state}, wire {wire}");
+            let after = world.json();
+            assert_eq!(after["entries"]["sibling"], before["entries"]["sibling"]);
+            assert_eq!(after == before, state == "revoked", "{state}, wire {wire}");
+        }
+    }
+}
+
+/// A roster an older version split stays as it is once the user revoked either half.
+#[test]
+fn a_split_roster_with_a_revoked_half_is_not_joined() {
+    for (name, peer) in peers() {
+        let rotated = rotate(&peer, 0x24);
+        let (device, label) = (peer.device_id(), peer.host_id());
+        let mut world = World::with_peer(peer.clone());
+        let before = world.hosts.clone();
+        world.apply(&rotated).unwrap();
+        world.hosts = split(&world.hosts, &before, &device);
+        for (half, how, wire) in [
+            (device.as_str(), Revoke::Entry, 1),
+            (device.as_str(), Revoke::Entry, 2),
+            (device.as_str(), Revoke::OwnList, 1),
+            (device.as_str(), Revoke::OwnList, 2),
+            (label, Revoke::Entry, 1),
+            (label, Revoke::Entry, 2),
+            (label, Revoke::OwnList, 1),
+            (label, Revoke::OwnList, 2),
+            (label, Revoke::ReceivedList, 1),
+            (label, Revoke::ReceivedList, 2),
+        ] {
+            let mut world = world.copy();
+            // The floor a session on this wire leaves anyway.
+            world.hosts.set_peer_min_wire_version(label, wire).unwrap();
+            revoke(&mut world, how, half, &rotated);
+            let revoked = world.json();
+            let dialed = world.dial(&rotated, wire);
+            assert_eq!(
+                dialed.is_ok(),
+                half == device,
+                "{name}: {half}, wire {wire}"
+            );
+            assert_eq!(world.json(), revoked, "{name}: {half}, wire {wire}");
+            // Nor by a caller that applies the chain without the checks of a dial.
+            let applied = world.apply(&rotated);
+            assert_eq!(
+                applied.is_ok(),
+                half == device,
+                "{name}: {half}, wire {wire}"
+            );
+            assert_eq!(world.json(), revoked, "{name}: {half}, wire {wire}");
+        }
+    }
+}
+
+#[test]
+fn an_old_or_repeated_chain_changes_nothing() {
+    for (name, first) in peers() {
+        let second = rotate(&first, 0x24);
+        let third = rotate(&second, 0x26);
+        let device = first.device_id();
+        let mut world = World::with_peer(first.clone());
+        let paired = world.hosts.clone();
+        world.apply(&second).unwrap();
+        let at_second = world.hosts.clone();
+        world.apply(&third).unwrap();
+        let seq = third.rotation_seq();
+        let set_seq = |hosts: &Roster, seq: u64| {
+            edited(hosts, |json| {
+                json["entries"][&device]["rotation_seq"] = seq.into();
+            })
+        };
+
+        // The peer entries at the latest key: the same chain again, and the chain of the key before.
+        for ahead in [seq, seq + 5] {
+            let mut hosts = set_seq(&world.hosts, ahead);
+            let before = serde_json::to_value(&hosts).unwrap();
+            assert_eq!(apply(&mut hosts, &third), Ok(seq), "{name}");
+            assert_eq!(serde_json::to_value(&hosts).unwrap(), before, "{name}");
+            assert!(apply(&mut hosts, &second).is_err(), "{name}");
+            assert_eq!(serde_json::to_value(&hosts).unwrap(), before, "{name}");
+        }
+
+        // The other entry is ahead of the dialed one: it keeps its key and number.
+        let mut hosts = split(&at_second, &world.hosts, &device);
+        let ahead = serde_json::to_value(hosts.get(&device).unwrap()).unwrap();
+        assert_eq!(apply(&mut hosts, &second), Ok(seq - 1), "{name}");
+        let after = serde_json::to_value(hosts.get(&device).unwrap()).unwrap();
+        assert_eq!(after, ahead, "{name}");
+
+        // It has the key of the dialed one, or an older one, under a higher number.
+        for (hosts, old) in [(&at_second, &at_second), (&world.hosts, &paired)] {
+            let mut hosts = set_seq(&split(hosts, old, &device), seq + 5);
+            let ahead = serde_json::to_value(hosts.get(&device).unwrap()).unwrap();
+            assert_eq!(apply(&mut hosts, &third), Ok(seq), "{name}");
+            let after = serde_json::to_value(hosts.get(&device).unwrap()).unwrap();
+            assert_eq!(after, ahead, "{name}");
+        }
+    }
+}
+
+/// Once a dial brought the rotation, an open session made with the old key is over.
+#[test]
+fn a_session_with_the_old_key_ends_once_the_rotation_is_known() {
+    for (name, peer) in peers() {
+        for (wire, secret) in DIALS {
+            let mut world = World::with_peer(peer.clone());
+            let grant = world.mint();
+            let session = world.connect(wire, secret, &grant).unwrap();
+            assert!(session.allows(&world), "{name}, wire {wire}");
+            let rotated = rotate(&peer, 0x24);
+            world.dial(&rotated, wire).unwrap();
+            assert!(!session.allows(&world), "{name}, wire {wire}: old key");
+            let session = world
+                .connect_as(&rotated, wire, secret, Some(grant.clone()))
+                .unwrap();
+            assert!(session.allows(&world), "{name}, wire {wire}: new key");
+        }
+    }
+}
+
+/// The grant minted for the peer goes on after a rotation; revoking the grant ends it.
+#[test]
+fn a_revoked_grant_stays_refused_after_a_rotation() {
+    for (wire, secret) in DIALS {
+        let mut world = World::new("laptop");
+        let grant = world.mint();
+        let rotated = rotate(&world.peer.clone(), 0x24);
+        world.dial(&rotated, wire).unwrap();
+        let session = world
+            .connect_as(&rotated, wire, secret, Some(grant.clone()))
+            .unwrap();
+        assert!(session.allows(&world), "wire {wire}");
+        let host = world.host.clone();
+        world.hosts.revoke_nonce(&host, &grant.nonce, NOW).unwrap();
+        assert!(!session.allows(&world), "wire {wire}");
+    }
+}
