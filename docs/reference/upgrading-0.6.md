@@ -106,6 +106,8 @@ For Rust callers of `tendril-runtime`. Nothing changes on the wire until a host 
 - `ConnectOpts` has a new public field, `stream`. Code that writes out every field must set it; `ConnectOpts::new` sets it to `false`.
 - **A host that calls `V2ResponderState::set_accept_streams(true)` cannot serve 0.1.0 clients any more**: they reject its greeting. It is off by default.
 
+New calls, nothing to change for them: `open_stream` on `ConcurrentSession` and `ConcurrentV2Session` returns a `SessionStream` (`AsyncRead + AsyncWrite`, also on a shared reference) with the options of `SessionStreamConfig`. [Quick starts](../usage/quick-start.md#a-byte-stream) shows both sides.
+
 How such sessions behave: [Byte stream sessions](../design/relay-and-runtime.md#byte-stream-sessions).
 
 ## Typed pairing errors in Go, Swift and Kotlin

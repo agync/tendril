@@ -862,6 +862,55 @@ async fn main() -> Result<()> {
 }
 ```
 
+### A byte stream
+
+A session can carry one byte stream in place of messages, for example to forward a TCP connection
+or to send a file. Unlike messages, a stream cannot run ahead of the peer on a slow link. Both sides
+have to ask for it:
+
+- The host calls `set_accept_streams(true)` on its `V2ResponderState` and accepts with
+  `SessionDriver::accept_locked_with_state` or `V2SessionDriver::accept_locked`.
+- The client connects with `ConnectOpts::with_stream(true)`.
+
+Both then open the stream on the split session, which is held in an `Arc`:
+
+```rust
+use std::sync::Arc;
+use std::time::Duration;
+
+use tendril_runtime::{ConcurrentSession, RosterAccess, SessionStreamConfig};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const LINGER: Duration = Duration::from_secs(10);
+
+/// The host answers with what it got. The client's grant must allow `notes.sync`.
+async fn serve(session: Arc<ConcurrentSession>, access: RosterAccess) -> Result<()> {
+    let options = SessionStreamConfig::new().required_cap("notes.sync");
+    let mut stream = session.open_stream(access, options).await?;
+    let mut request = Vec::new();
+    // Ends when the client shuts its side down. A cut connection is an error.
+    stream.read_to_end(&mut request).await?;
+    stream.write_all(&request).await?;
+    stream.close(LINGER).await?;
+    Ok(())
+}
+
+async fn ask(session: Arc<ConcurrentSession>, access: RosterAccess) -> Result<Vec<u8>> {
+    let mut stream = session.open_stream(access, SessionStreamConfig::new()).await?;
+    stream.write_all(b"hello from the client").await?;
+    stream.shutdown().await?;
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await?;
+    // `Ok`: the host has read or discarded everything. The answer above proves that it read it.
+    stream.close(LINGER).await?;
+    Ok(answer)
+}
+```
+
+`access` is the `RosterAccess` of this side: revoking the peer in it, or in its store from another
+process, ends the stream. The limits, the errors and how a stream ends:
+[Byte stream sessions](../design/relay-and-runtime.md#byte-stream-sessions).
+
 ## Kotlin
 
 On Android, add `implementation("dev.agync:tendril-android:0.5.0")` and call the functions of <!-- x-release-please-version -->

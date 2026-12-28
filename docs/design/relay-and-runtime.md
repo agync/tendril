@@ -87,7 +87,7 @@ The route announcer writes to each due session on its own, one write per session
 
 ## Byte stream sessions
 
-A session that negotiated `stream/v1` (`spec/wire-v1.md` Section 5.5) carries one byte stream and no application messages. `is_stream()` tells the two kinds apart, and `send_data` on a stream session fails with `stream_session` before anything is sealed. The runtime negotiates, checks, limits and closes such a session; it has no call yet that opens the stream for reading and writing.
+A session that negotiated `stream/v1` (`spec/wire-v1.md` Section 5.5) carries one byte stream and no application messages. `is_stream()` tells the two kinds apart, and `send_data` on a stream session fails with `stream_session` before anything is sealed. Both sides then call `open_stream` on the split session and get a `SessionStream`, an `AsyncRead + AsyncWrite`. [Quick starts](../usage/quick-start.md#a-byte-stream) has an example.
 
 | Side | How it asks | Without agreement |
 |---|---|---|
@@ -106,7 +106,27 @@ It works the same on every path, P2P included; only `webrtc/v1` is left out ther
 | The host, silently or with a notice time of 0 | 1000 | `stream_reset` |
 | The client, its host | 1008 | `stream_denied` |
 
-A change that edits the roster mutex without `RosterAccess` is seen at the next frame or poll, and one made by another process once this process has loaded it. Bytes that the operating system already took cannot be recalled. One case has no `CLOSE`: a received `REVOCATION` whose own list revokes the peer or this device ends the session at once. The peer then reads `stream_reset` and learns the reason from its next handshake, as after a cut connection.
+An open stream also looks the peer up once a second, so a change that edits the roster mutex without `RosterAccess` ends it within that second. Once a second it also compares the stamp of the store's `roster.json` and loads the roster again when another process has changed it (once for all streams that share a `RosterAccess` or its clones), so such a revoke ends the stream within about 2 s. The disk work runs beside the checks: a slow disk delays no other check, and a store that cannot be read is logged once and tried again. Before `open_stream`, a change made elsewhere is seen only when this process loads it. Bytes that the operating system already took cannot be recalled. One case has no `CLOSE`: a received `REVOCATION` whose own list revokes the peer or this device ends the session at once. The peer then reads `stream_reset` and learns the reason from its next handshake, as after a cut connection.
+
+**The open stream.** One stream for each session, in both directions, over the session's own path.
+
+| Call | What it does |
+|---|---|
+| `open_stream(roster, cfg)` | Checks `cfg` and the capability, then waits for the peer to open its side, 10 s by default. Fails on a session that is lost or closing. A value out of its bounds is refused with `stream_invalid_config`, not adjusted |
+| write | Returns when the bytes are in a local buffer of 256 KiB. They leave as far as the peer has read what came before |
+| `shutdown` | Ends the write side after every accepted byte. Reading goes on |
+| read | Returns 0 only when the peer ended its side. A cut connection is an error. Bytes of a peer that ended its side first stay readable after the session is over, unless the peer is revoked, the capability is lost or `abort` is called before they are read |
+| `close(linger)` | Ends the write side, drops unread input and waits. `Ok` only when the peer has read or discarded everything and ended its side too. It is no proof of delivery: a peer that closes early drops what it has not read, and both sides get `Ok`. After `linger` it fails with `stream_timeout`, also when only the last frames are not written yet |
+| `ended` | Waits for the end and changes nothing: `Ok` when both sides have finished, else the first cause, also for a revoke while nobody reads or writes |
+| `abort`, or a drop without `shutdown` | Ends both directions at once: `RESET` 1, then `CLOSE` 1000. A write in progress gets 100 ms, then the path is cut |
+| drop after `shutdown` | Finishes in the background, for 10 s at most, then it is aborted. The tokio runtime that opened the stream has to live that long |
+| `shutdown` of the session | Ends an open stream as `abort` does, also one that finishes in the background, and every waiting `next_event`. An `open_stream` that still runs fails with `stream_closed`, and the peer is told. A stream that both sides finished still sends its last frames. A session whose stream was never opened tells the peer nothing before it is dropped: use `send_close` |
+
+- **Sharing.** Reads and writes also work on `&SessionStream`, so one task can call `abort`, `close` or `set_required_cap` while another waits in a read. Any number of tasks can wait in `ended`. One reader and one writer at a time: of two calls that wait in the same direction only the later one is woken.
+- **Windows.** The peer sends at most `window` bytes (1 MiB by default) ahead of what the application has read, so a slow link never holds more than that in front of a write. That is why the write limits above do not cut a stream that a message session of the same speed would lose.
+- **Events.** `next_event` goes on beside the stream and returns everything but data: grants, revocation lists, and one `Closed` at the end. It returns none when the connection was cut. A call that already waits keeps waiting across the open. The last 64 events are kept for an application that does not ask.
+- **Capability.** With `required_cap` the grant must allow it when the open starts, when it returns and on a check every second; otherwise both sides read `stream_denied`. `set_required_cap` names it later, for a host that first reads from the stream what the peer wants. `Ok` means that the stream is live and the grant allows exactly that capability. After an error nothing the peer sent can be read any more. Without a capability the grant plays no part.
+- **Keepalive.** The side that accepted the session sends a `PING` every 60 s, and a peer that sends nothing for that interval plus 10 s ends the stream with `stream_timeout`. So a peer that lost its network gives its slot back. The side that dialed sends none by default, to save its battery; it answers the `PING`s. `keepalive(interval)` sets the interval on either side, `without_keepalive()` turns it off. A peer whose process is stopped or asleep for longer than the interval plus 10 s counts as gone for the other side, so an accepting host that wants to outlast that sets a longer interval. A process that was stopped itself does not count that time: it sends a `PING` when it goes on, and a path that is really dead ends the stream one interval plus 10 s later.
 
 ## Meeting host and client (`tendril_runtime::meeting`)
 
