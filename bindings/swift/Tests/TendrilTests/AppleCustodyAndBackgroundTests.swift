@@ -729,8 +729,8 @@ struct AppleCustodyAndBackgroundTests {
     }
     #expect(postThrowDrops.get() == 1)
 
-    // 3A. Without an active TendrilGroup, Rust TendrilSession does not hold Arc<EndpointIdentity>,
-    // so freeing the endpoint invokes drop_ctx once while the live session keeps exchanging data.
+    // 3A. An open session holds the identity, because the host signs grants on it: freeing the
+    // endpoint keeps the signer, and freeing the last session invokes drop_ctx once.
     let hostDropsA = AtomicBox(0)
     let hostBridgeA = CTendrilMlDsa65Bridge(provider: signer) {
       hostDropsA.modify { $0 += 1 }
@@ -835,13 +835,15 @@ struct AppleCustodyAndBackgroundTests {
     #expect(hostDropsA.get() == 0)
 
     tendril_endpoint_free(unwrappedHostPtrA)
-    #expect(hostDropsA.get() == 1)
+    #expect(hostDropsA.get() == 0)
 
     try pairA.cliSess.sendData(Data("after-ep-free-no-group".utf8))
     var evOutA: UnsafeMutablePointer<CChar>?
     #expect(tendril_session_poll_event(pairA.hostSess, 2_000, &evOutA) == TENDRIL_OK.rawValue)
     tendril_string_free(evOutA)
+    #expect(hostDropsA.get() == 0)
     tendril_session_free(pairA.hostSess)
+    #expect(hostDropsA.get() == 1)
     pairA.cliSess.free()
 
     // 3B. With an open TendrilGroup (GroupPool retains Arc<EndpointIdentity>), freeing the

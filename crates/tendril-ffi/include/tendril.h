@@ -135,7 +135,8 @@ TendrilEndpoint *tendril_endpoint_new_sealed(const char *state_dir, const char *
  * "client_only": bool, "power_profile": "standard"|"low_power"}. When mldsa_signer_opt is
  * non-NULL, ownership of mldsa_signer_opt->ctx transfers immediately on entry so drop_ctx(ctx)
  * (if both drop_ctx and ctx are non-NULL) runs once on any failure (NULL return) or when the
- * endpoint and all internal handles drop. */
+ * endpoint and all internal handles drop. An open session or group keeps the signer: free them too
+ * before you expect drop_ctx. */
 TendrilEndpoint *tendril_endpoint_new_sealed_with_options(
     const char *state_dir,
     const char *identity_json_opt,
