@@ -54,17 +54,18 @@ use tendril_runtime::providers::hints::{
 };
 use tendril_runtime::redact::{redact_error, redact_hint, redact_json_error, redact_text};
 use tendril_runtime::{
-    AddressSource, AdvertiseInputs, AdvertiseMode, ApnsPushMode, BrokerDialer, BurnExit,
-    ConcurrentSession, ConcurrentV2Session, DEFAULT_PRE_AUTH_TIMEOUT, DEFAULT_WRITE_TIMEOUT,
-    DirectDialer, DirectListener, GroupEvent, GroupFrameKind, GroupFrameOutcome, GroupHub,
-    GroupPool, GroupPoolConfig, InboundQueue, InboundRouter, InboundSession, LastRouteSet,
-    LocalDialer, LocalReachability, M2mEnrollOptions, MAX_OUTER_FRAME_LEN, MeetingEvent,
-    MeetingHost, MeetingHostOptions, MeetingIssuer, MeetingPairOptions, NetworkSnapshot,
-    OverlayDialer, PairAccepted, PairAttempt, PathDialer, PathListener, PathStream, PowerProfile,
-    PreAuthRateLimiter, RelayClientAuth, RelayDialer, RelayListener, RelayListenerConfig,
-    RelayV2Dialer, RelayV2Listener, RelayV2ListenerConfig, RosterAccess, RouteAnnouncer,
-    RouteSetSink, RuntimeError, ServedListener, SessionDriver, SessionEvent, StateStore,
-    V2ResponderState, V2SessionDriver, WakeAdapterKind, WakeConfigSpec, WakeTag,
+    AcceptPump, AddressSource, AdvertiseInputs, AdvertiseMode, ApnsPushMode, BrokerDialer,
+    BurnExit, ConcurrentSession, ConcurrentV2Session, DEFAULT_PRE_AUTH_TIMEOUT,
+    DEFAULT_WRITE_TIMEOUT, DirectDialer, DirectListener, GroupEvent, GroupFrameKind,
+    GroupFrameOutcome, GroupHub, GroupPool, GroupPoolConfig, HalfOpenGuard, InboundQueue,
+    InboundRouter, InboundSession, LastRouteSet, LocalDialer, LocalReachability, M2mEnrollOptions,
+    MAX_OUTER_FRAME_LEN, MeetingEvent, MeetingHost, MeetingHostOptions, MeetingIssuer,
+    MeetingPairOptions, NetworkSnapshot, OverlayDialer, PairAccepted, PairAttempt, PairDriveResult,
+    PairPump, PairStream, PathDialer, PathListener, PathStream, PowerProfile, PreAuthRateLimiter,
+    PumpNext, RelayClientAuth, RelayDialer, RelayListener, RelayListenerConfig, RelayV2Dialer,
+    RelayV2Listener, RelayV2ListenerConfig, RosterAccess, RouteAnnouncer, RouteSetSink,
+    RoutedInbound, RuntimeError, ServedListener, SessionDriver, SessionEvent, StateStore,
+    V2PairDriveResult, V2ResponderState, V2SessionDriver, WakeAdapterKind, WakeConfigSpec, WakeTag,
     WakeTransportSettings, accept_pair_until, active_v2_mailbox_secrets, build_wake_provider,
     connect_with_wake_policy, deserialize_identity_json_with_signer, dial_endpoint_with_auth,
     drive_m2m_enroll_initiator_with_floor, drive_m2m_enroll_initiator_with_routes,
@@ -72,8 +73,8 @@ use tendril_runtime::{
     drive_v2_pake_pair_initiator_with_timeout, drive_v2_pake_pair_responder_with_options,
     drive_v2_pake_pair_responder_with_store, group_add_member, group_create, group_ingest_manifest,
     group_remove_member, lookup_v2_mailbox_secret_for_pair, lookup_v2_mailbox_secret_for_target,
-    pair_inbound, pairing_path_kind_for_stream, pinned_pairing_floor, recv_routed,
-    serialize_identity_json, verify_epoch_wake_tag_window,
+    pairing_path_kind_for_stream, pinned_pairing_floor, recv_routed, serialize_identity_json,
+    verify_epoch_wake_tag_window,
 };
 #[cfg(feature = "p2p-iroh")]
 use tendril_runtime::{
@@ -85,8 +86,7 @@ use tendril_runtime::{
 use tendril_runtime::{build_wake_provider_with_root_certs, wake_epoch_start_secs};
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::sync::mpsc;
-use tokio::time::{timeout, timeout_at};
+use tokio::time::timeout;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const TENDRIL_OK: i32 = 0;
@@ -1191,8 +1191,10 @@ pub struct TendrilEndpoint {
     self_m2m_enabled: AtomicBool,
     m2m_enabled: AtomicBool,
     group_rt: StdMutex<Option<Arc<GroupRuntime>>>,
-    /// Fired once when the group runtime is installed, so parked accepts switch to its channels.
-    group_ready: tokio::sync::Notify,
+    v1_pairs: PairPump<PairDriveResult>,
+    v2_pairs: PairPump<V2PairDriveResult>,
+    v1_sessions: Arc<AcceptPump<SessionDriver, String>>,
+    v2_sessions: Arc<AcceptPump<V2SessionDriver, String>>,
     /// `/v1/relay` URLs this endpoint registered its identity mailbox on through
     /// `tendril_endpoint_serve_relay`; the group hub never registers a pool there.
     served_v1_relays: StdMutex<Vec<String>>,
@@ -1670,6 +1672,20 @@ impl TendrilEndpoint {
         self.router.spawn_listener(self.rt.handle(), listener);
     }
 
+    /// The state for a handshake that starts now.
+    fn responder(&self) -> Responder {
+        Responder {
+            store: self.store.clone(),
+            store_lock: Arc::clone(&self.store_lock),
+            identity: Arc::clone(&self.identity),
+            roster: Arc::clone(&self.roster),
+            pair_mgr: Arc::clone(&self.pair_mgr),
+            v2_state: Arc::clone(&self.v2_state),
+            held: self.held_revocations(),
+            hub: self.group_runtime().map(|groups| Arc::clone(&groups.hub)),
+        }
+    }
+
     fn group_runtime(&self) -> Option<Arc<GroupRuntime>> {
         self.group_rt
             .lock()
@@ -1749,8 +1765,6 @@ impl TendrilEndpoint {
             let _ = hub.sync();
             let _ = hub.sync_v2();
         }
-        let (v1_tx, v1_rx) = mpsc::channel(GROUP_ORDINARY_QUEUE_CAP);
-        let (v2_tx, v2_rx) = mpsc::channel(GROUP_ORDINARY_QUEUE_CAP);
         let (_, v1_queue) = self.router.split_queues();
         let (_, v2_queue) = self.router.split_v2_queues();
         let handle = self.rt.handle();
@@ -1761,8 +1775,8 @@ impl TendrilEndpoint {
                     self.router.session_rate_limiter().clone(),
                     Arc::clone(&hub),
                     Arc::clone(&self.v2_state),
-                    v1_tx.clone(),
-                    v2_tx.clone(),
+                    Arc::clone(&self.v1_sessions),
+                    Arc::clone(&self.v2_sessions),
                     self.held_revocations(),
                 ))
                 .abort_handle(),
@@ -1772,8 +1786,8 @@ impl TendrilEndpoint {
                     self.router.v2_session_rate_limiter().clone(),
                     Arc::clone(&hub),
                     Arc::clone(&self.v2_state),
-                    v1_tx,
-                    v2_tx,
+                    Arc::clone(&self.v1_sessions),
+                    Arc::clone(&self.v2_sessions),
                     self.held_revocations(),
                 ))
                 .abort_handle(),
@@ -1781,12 +1795,9 @@ impl TendrilEndpoint {
         let runtime = Arc::new(GroupRuntime {
             rt: Arc::clone(&self.rt),
             hub,
-            v1_rx: AsyncMutex::new(v1_rx),
-            v2_rx: AsyncMutex::new(v2_rx),
             pumps,
         });
         *slot = Some(Arc::clone(&runtime));
-        self.group_ready.notify_waiters();
         Ok(runtime)
     }
 }
@@ -1794,19 +1805,17 @@ impl TendrilEndpoint {
 /// Close code sent when an accepted session cannot be registered with the route announcer.
 const ROUTE_REGISTRATION_CLOSE_CODE: u16 = 1011;
 
-const GROUP_ORDINARY_QUEUE_CAP: usize = 16;
 const GROUP_PUMP_WAIT: Duration = Duration::from_secs(3600);
 
 /// Group dispatch state shared by an endpoint once the first group is opened.
 ///
 /// From then on the pumps own the endpoint's inbound session queues: sibling sessions are
-/// installed in their pool by the hub and ordinary paired sessions are handed to
-/// `tendril_session_accept` and `tendril_session_accept_v2` through the channels.
+/// installed in their pool by the hub and ordinary paired sessions are offered to the
+/// endpoint's session pumps, from which `tendril_session_accept` and
+/// `tendril_session_accept_v2` take them.
 struct GroupRuntime {
     rt: Arc<Runtime>,
     hub: Arc<GroupHub>,
-    v1_rx: AsyncMutex<mpsc::Receiver<SessionDriver>>,
-    v2_rx: AsyncMutex<mpsc::Receiver<V2SessionDriver>>,
     pumps: Vec<tokio::task::AbortHandle>,
 }
 
@@ -1827,21 +1836,13 @@ impl Drop for GroupRuntime {
     }
 }
 
-/// Locks `rx` and takes its next item; lock wait and dequeue share one deadline.
-async fn recv_group_queue<T>(
-    rx: &AsyncMutex<mpsc::Receiver<T>>,
-    deadline: tokio::time::Instant,
-) -> Result<Option<T>, tokio::time::error::Elapsed> {
-    timeout_at(deadline, async { rx.lock().await.recv().await }).await
-}
-
 async fn group_inbound_pump(
     queue: InboundQueue,
     limiter: PreAuthRateLimiter,
     hub: Arc<GroupHub>,
     v2_state: Arc<V2ResponderState>,
-    v1_tx: mpsc::Sender<SessionDriver>,
-    v2_tx: mpsc::Sender<V2SessionDriver>,
+    v1_sessions: Arc<AcceptPump<SessionDriver, String>>,
+    v2_sessions: Arc<AcceptPump<V2SessionDriver, String>>,
     held: HeldRevocations,
 ) {
     let mut handshakes = tokio::task::JoinSet::new();
@@ -1852,8 +1853,8 @@ async fn group_inbound_pump(
                 let hub = Arc::clone(&hub);
                 let v2_state = Arc::clone(&v2_state);
                 let limiter = limiter.clone();
-                let v1_tx = v1_tx.clone();
-                let v2_tx = v2_tx.clone();
+                let v1_sessions = Arc::clone(&v1_sessions);
+                let v2_sessions = Arc::clone(&v2_sessions);
                 let held = held.clone();
                 handshakes.spawn(async move {
                     // The hub admits from the stored roster: commit held revocations first,
@@ -1866,10 +1867,10 @@ async fn group_inbound_pump(
                         .await
                     {
                         Ok(InboundSession::OrdinaryV1 { session, .. }) => {
-                            let _ = v1_tx.try_send(session);
+                            v1_sessions.offer(session);
                         }
                         Ok(InboundSession::OrdinaryV2 { session }) => {
-                            let _ = v2_tx.try_send(session);
+                            v2_sessions.offer(session);
                         }
                         Ok(InboundSession::Group { .. }) | Err(_) => {}
                     }
@@ -1878,6 +1879,216 @@ async fn group_inbound_pump(
             Ok(None) => return,
             Err(()) => {}
         }
+    }
+}
+
+/// What one inbound handshake needs. It runs as a task and may be the last to hold these, so it
+/// holds no `Runtime`: one that drops inside a task panics.
+#[derive(Clone)]
+struct Responder {
+    store: Option<Arc<StateStore>>,
+    store_lock: Arc<AsyncMutex<()>>,
+    identity: Arc<EndpointIdentity>,
+    roster: Arc<StdMutex<Roster>>,
+    pair_mgr: Arc<StdMutex<PairingManager>>,
+    v2_state: Arc<V2ResponderState>,
+    held: HeldRevocations,
+    /// Set once groups run: the hub then sorts sibling streams from ordinary ones.
+    hub: Option<Arc<GroupHub>>,
+}
+
+impl Responder {
+    async fn pair_v1(
+        self,
+        mut stream: PairStream,
+        guard: HalfOpenGuard,
+        policy: EnrollmentPolicy,
+        limiter: PreAuthRateLimiter,
+    ) -> PairAttempt<PairDriveResult> {
+        let path_kind = pairing_path_kind_for_stream(&stream);
+        let res = if let Some(store) = &self.store {
+            if let Err(e) = self.held.commit().await {
+                return PairAttempt::Local(RuntimeError::Storage(e));
+            }
+            drive_pair_responder_with_store(
+                &mut stream,
+                &self.identity,
+                &self.pair_mgr,
+                store,
+                &self.store_lock,
+                path_kind,
+                now_unix(),
+                policy,
+                Some(&limiter),
+                Some(guard),
+                DEFAULT_PRE_AUTH_TIMEOUT,
+            )
+            .await
+        } else {
+            drive_pair_responder_with_policy(
+                &mut stream,
+                &self.identity,
+                &self.pair_mgr,
+                &self.roster,
+                path_kind,
+                now_unix(),
+                policy,
+                Some(&limiter),
+                Some(guard),
+                DEFAULT_PRE_AUTH_TIMEOUT,
+            )
+            .await
+        };
+        // The accept call reports a store that fails.
+        let _ = self.held.commit().await;
+        stream.classify(res)
+    }
+
+    async fn pair_v2(
+        self,
+        mut stream: PairStream,
+        guard: HalfOpenGuard,
+        limiter: PreAuthRateLimiter,
+    ) -> PairAttempt<V2PairDriveResult> {
+        let path_kind = pairing_path_kind_for_stream(&stream);
+        let res = if let Some(store) = &self.store {
+            if let Err(e) = self.held.commit().await {
+                return PairAttempt::Local(RuntimeError::Storage(e));
+            }
+            drive_v2_pake_pair_responder_with_store(
+                &mut stream,
+                &self.identity,
+                &self.pair_mgr,
+                store,
+                &self.store_lock,
+                path_kind,
+                now_unix(),
+                &self.v2_state,
+                Some(&limiter),
+                Some(guard),
+                DEFAULT_PRE_AUTH_TIMEOUT,
+            )
+            .await
+        } else {
+            drive_v2_pake_pair_responder_with_options(
+                &mut stream,
+                &self.identity,
+                &self.pair_mgr,
+                &self.roster,
+                path_kind,
+                now_unix(),
+                &self.v2_state,
+                Some(&limiter),
+                Some(guard),
+                DEFAULT_PRE_AUTH_TIMEOUT,
+            )
+            .await
+        };
+        // The accept call reports a store that fails.
+        let _ = self.held.commit().await;
+        stream.classify(res)
+    }
+
+    /// `limiter` guards an ordinary accept and `queue_limiter` one through the group hub.
+    async fn session_v1(
+        self,
+        (stream, guard): RoutedInbound,
+        limiter: PreAuthRateLimiter,
+        queue_limiter: PreAuthRateLimiter,
+    ) -> Option<Result<SessionDriver, String>> {
+        // The accept reads the shared roster, so first commit every revocation only memory
+        // holds. A revocation the handshake adds stays in the shared roster too, and the
+        // commit after the accept persists it.
+        if let Err(e) = self.held.commit().await {
+            return Some(Err(e));
+        }
+        let accepted = if let Some(hub) = &self.hub {
+            let routed = hub
+                .accept(stream, &self.v2_state, Some(&queue_limiter), Some(guard))
+                .await;
+            match routed {
+                Ok(InboundSession::OrdinaryV1 { session, .. }) => Some(Ok(session)),
+                Ok(_) | Err(_) => None,
+            }
+        } else {
+            let accepted = SessionDriver::accept_locked_with_state(
+                stream,
+                &self.identity,
+                &self.roster,
+                now_unix(),
+                &self.v2_state,
+                Some(&limiter),
+                Some(guard),
+                DEFAULT_PRE_AUTH_TIMEOUT,
+                Vec::new(),
+                Some(limiter.refusal_state()),
+            )
+            .await;
+            Some(accepted.map_err(|e| e.to_string()))
+        };
+        // The accept call reports a store that fails.
+        let _ = self.held.commit().await;
+        accepted
+    }
+
+    async fn session_v2(
+        self,
+        (stream, guard): RoutedInbound,
+        limiter: PreAuthRateLimiter,
+    ) -> Option<Result<V2SessionDriver, String>> {
+        if let Err(e) = self.held.commit().await {
+            return Some(Err(e));
+        }
+        let accepted = if let Some(hub) = &self.hub {
+            let routed = hub
+                .accept(stream, &self.v2_state, Some(&limiter), Some(guard))
+                .await;
+            match routed {
+                Ok(InboundSession::OrdinaryV2 { session }) => Some(Ok(session)),
+                Ok(_) | Err(_) => None,
+            }
+        } else {
+            let accepted = if let Some(store) = &self.store {
+                V2SessionDriver::accept_with_store(
+                    stream,
+                    &self.identity,
+                    store,
+                    &self.store_lock,
+                    now_unix(),
+                    &self.v2_state,
+                    Some(&limiter),
+                    Some(guard),
+                    DEFAULT_PRE_AUTH_TIMEOUT,
+                )
+                .await
+            } else {
+                V2SessionDriver::accept_locked(
+                    stream,
+                    &self.identity,
+                    &self.roster,
+                    now_unix(),
+                    &self.v2_state,
+                    Some(&limiter),
+                    Some(guard),
+                    DEFAULT_PRE_AUTH_TIMEOUT,
+                )
+                .await
+            };
+            Some(accepted.map_err(|e| e.to_string()))
+        };
+        // The accept call reports a store that fails.
+        let _ = self.held.commit().await;
+        accepted
+    }
+}
+
+/// The session of an accept call, or its error text and whether a handshake ended with it.
+fn accepted_driver<T>(next: PumpNext<T, String>, timed_out: &str) -> (Result<T, String>, bool) {
+    match next {
+        PumpNext::Ready(driver) => (Ok(driver), true),
+        PumpNext::Failed(err) => (Err(err), true),
+        PumpNext::TimedOut => (Err(timed_out.to_owned()), false),
+        PumpNext::Closed => (Err("listener closed".to_owned()), false),
     }
 }
 
@@ -1923,6 +2134,9 @@ fn build_endpoint_handle(
     ));
     #[cfg(feature = "p2p-iroh")]
     let p2p_v2_roster = Arc::clone(&roster);
+    let router = InboundRouter::new();
+    let (v1_pairs, v1_sessions) = router.split_queues();
+    let (v2_pairs, v2_sessions) = router.split_v2_queues();
     Box::into_raw(Box::new(TendrilEndpoint {
         rt,
         store,
@@ -1930,7 +2144,7 @@ fn build_endpoint_handle(
         identity: Arc::new(identity),
         roster,
         pair_mgr: Arc::new(StdMutex::new(PairingManager::new(PairingConfig::default()))),
-        router: InboundRouter::new(),
+        router,
         v2_state: Arc::new(V2ResponderState::with_config(
             tendril_runtime::V2ResponderConfig {
                 jitter: default_power_profile.v2_jitter(),
@@ -1945,7 +2159,10 @@ fn build_endpoint_handle(
         self_m2m_enabled: AtomicBool::new(false),
         m2m_enabled: AtomicBool::new(has_active_anchor),
         group_rt: StdMutex::new(None),
-        group_ready: tokio::sync::Notify::new(),
+        v1_pairs: PairPump::pairings(v1_pairs),
+        v2_pairs: PairPump::pairings(v2_pairs),
+        v1_sessions: Arc::new(AcceptPump::sessions(v1_sessions)),
+        v2_sessions: Arc::new(AcceptPump::sessions(v2_sessions)),
         served_v1_relays: StdMutex::new(Vec::new()),
         meetings: StdMutex::new(MeetingTable::default()),
         route_access,
@@ -3669,9 +3886,10 @@ pub unsafe extern "C" fn tendril_endpoint_pair_initiate(
 /// Waits up to `timeout_ms` for a pairing to succeed. An attempt the peer spoils (wrong code,
 /// bad frame, hang-up, handshake timeout, rate limit) is logged and the call keeps waiting; an
 /// accepted claim is returned even if the reply cannot be sent. Use one long call: with several,
-/// any of them may take the result. Fails with `pairing_code_burned` once failed guesses left
-/// no live code and M2M enrollment is off, and returns `TENDRIL_WOULD_BLOCK` when the time is
-/// used up.
+/// any of them may take the result. A pairing that finishes after the call returned is the result
+/// of the next one. Fails with `pairing_code_burned` once failed guesses left no live code and M2M
+/// enrollment is off, also when that happened since the last call, and returns
+/// `TENDRIL_WOULD_BLOCK` when the time is used up.
 ///
 /// # Safety
 /// `ep` must be a valid endpoint pointer and `out_json` must be non-null.
@@ -3689,58 +3907,22 @@ pub unsafe extern "C" fn tendril_endpoint_pair_accept(
         let ep = unsafe { &*ep };
         let wait = Duration::from_millis(timeout_ms);
         let accepted = std::cell::Cell::new(false);
-        let accepted_ref = &accepted;
         let res = ep.rt.block_on(accept_pair_until(
             wait,
             &ep.pair_mgr,
             BurnExit::UnlessEnrolling(&|| ep.m2m_enabled.load(Ordering::Acquire)),
-            |left| async move {
-                let (mut stream, guard) = match pair_inbound(ep.router.recv_pair(left).await) {
-                    Ok(inbound) => inbound,
-                    Err(end) => return end,
-                };
-                accepted_ref.set(true);
-                let path_kind = pairing_path_kind_for_stream(&stream);
-                // Read when the stream arrives: anchors can change while the call waits.
-                let policy = if ep.m2m_enabled.load(Ordering::Acquire) {
-                    EnrollmentPolicy::enabled_default()
-                } else {
-                    EnrollmentPolicy::default()
-                };
-                let res = if let Some(ref store) = ep.store {
-                    if let Err(e) = ep.held_revocations().commit().await {
-                        return PairAttempt::Local(RuntimeError::Storage(e));
-                    }
-                    drive_pair_responder_with_store(
-                        &mut stream,
-                        &ep.identity,
-                        &ep.pair_mgr,
-                        store,
-                        &ep.store_lock,
-                        path_kind,
-                        now_unix(),
-                        policy,
-                        Some(ep.router.rate_limiter()),
-                        Some(guard),
-                        DEFAULT_PRE_AUTH_TIMEOUT,
-                    )
-                    .await
-                } else {
-                    drive_pair_responder_with_policy(
-                        &mut stream,
-                        &ep.identity,
-                        &ep.pair_mgr,
-                        &ep.roster,
-                        path_kind,
-                        now_unix(),
-                        policy,
-                        Some(ep.router.rate_limiter()),
-                        Some(guard),
-                        DEFAULT_PRE_AUTH_TIMEOUT,
-                    )
-                    .await
-                };
-                stream.classify(res)
+            |left| {
+                ep.v1_pairs.next_attempt(left, |stream, guard| {
+                    accepted.set(true);
+                    // Read when the stream arrives: anchors can change while the call waits.
+                    let policy = if ep.m2m_enabled.load(Ordering::Acquire) {
+                        EnrollmentPolicy::enabled_default()
+                    } else {
+                        EnrollmentPolicy::default()
+                    };
+                    let limiter = ep.router.rate_limiter().clone();
+                    ep.responder().pair_v1(stream, guard, policy, limiter)
+                })
             },
         ));
         if accepted.get()
@@ -4768,10 +4950,10 @@ pub unsafe extern "C" fn tendril_session_connect(
 
 /// Accepts and authenticates the next inbound session stream within `timeout_ms`.
 ///
-/// Once groups run, `timeout_ms` bounds the whole wait for a group-routed session, including
-/// waiting behind another concurrent accept. A call that was parked on the router when the first
-/// group opened and dequeues a stream at that moment completes that stream's handshake under the
-/// pre-auth timeouts, outside `timeout_ms`.
+/// Peers are answered side by side, so one that stalls delays nobody else. A handshake begun within
+/// `timeout_ms` may finish after it; one still running when the call returns goes on for the next
+/// call. A session that no call takes within 10 s is dropped. Once groups run, their tasks start
+/// the handshakes and `timeout_ms` bounds the whole call.
 ///
 /// # Safety
 /// `ep` must be a valid endpoint pointer.
@@ -4787,82 +4969,19 @@ pub unsafe extern "C" fn tendril_session_accept(
         }
         let ep = unsafe { &*ep };
         let wait = Duration::from_millis(timeout_ms);
-        let accepted = std::cell::Cell::new(false);
-        let res = ep.rt.block_on(async {
-            let deadline = tokio::time::Instant::now() + wait;
-            let mut groups = ep.group_runtime();
-            let (stream, guard) = loop {
-                if let Some(groups) = groups.as_ref() {
-                    // The group pumps own the router queue from here on.
-                    return match recv_group_queue(&groups.v1_rx, deadline).await {
-                        Ok(Some(driver)) => {
-                            accepted.set(true);
-                            Ok(driver)
-                        }
-                        Ok(None) => Err("listener closed".to_owned()),
-                        Err(_) => Err("timed out accepting session".to_owned()),
-                    };
-                }
-                let ready = ep.group_ready.notified();
-                tokio::pin!(ready);
-                ready.as_mut().enable();
-                groups = ep.group_runtime();
-                if groups.is_some() {
-                    continue;
-                }
-                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                let (stream, guard) = tokio::select! {
-                    () = &mut ready => continue,
-                    recv = ep.router.recv_session(left) => match recv {
-                        Ok(Some(pair)) => pair,
-                        Ok(None) => return Err("listener closed".to_owned()),
-                        Err(()) => return Err("timed out accepting session".to_owned()),
-                    },
-                };
-                // A group runtime created while this call was parked now owns group streams.
-                let Some(rt_groups) = ep.group_runtime() else {
-                    break (stream, guard);
-                };
-                ep.held_revocations().commit().await?;
-                match rt_groups
-                    .hub
-                    .accept(
-                        stream,
-                        &ep.v2_state,
-                        Some(ep.router.session_rate_limiter()),
-                        Some(guard),
-                    )
-                    .await
-                {
-                    Ok(InboundSession::OrdinaryV1 { session, .. }) => {
-                        accepted.set(true);
-                        return Ok(session);
-                    }
-                    Ok(_) | Err(_) => groups = Some(rt_groups),
-                }
+        let next = ep.rt.block_on(async {
+            if ep.group_runtime().is_some() {
+                return ep.v1_sessions.finished(wait).await;
+            }
+            let start = |inbound| {
+                let limiter = ep.router.rate_limiter().clone();
+                let queue_limiter = ep.router.session_rate_limiter().clone();
+                ep.responder().session_v1(inbound, limiter, queue_limiter)
             };
-            accepted.set(true);
-
-            // The accept reads the shared roster, so first commit every revocation only memory
-            // holds. A revocation the handshake adds stays in the shared roster too, and the
-            // commit after the accept persists it.
-            ep.held_revocations().commit().await?;
-            SessionDriver::accept_locked_with_state(
-                stream,
-                &ep.identity,
-                &ep.roster,
-                now_unix(),
-                &ep.v2_state,
-                Some(ep.router.rate_limiter()),
-                Some(guard),
-                DEFAULT_PRE_AUTH_TIMEOUT,
-                Vec::new(),
-                Some(ep.router.refusal_state()),
-            )
-            .await
-            .map_err(|e| e.to_string())
+            ep.v1_sessions.next(wait, start).await
         });
-        let synced = if accepted.get() {
+        let (res, accepted) = accepted_driver(next, "timed out accepting session");
+        let synced = if accepted {
             let sync_res = ep.commit_held_revocations();
             #[cfg(feature = "p2p-iroh")]
             ep.stop_unusable_p2p_v2_listeners();
@@ -5769,55 +5888,18 @@ pub unsafe extern "C" fn tendril_endpoint_pair_v2_accept(
         let ep = unsafe { &*ep };
         let wait = Duration::from_millis(timeout_ms);
         let accepted = std::cell::Cell::new(false);
-        let accepted_ref = &accepted;
         let res = ep.rt.block_on(accept_pair_until(
             wait,
             &ep.pair_mgr,
             BurnExit::Never,
-            |left| async move {
-                let (mut stream, guard) = match pair_inbound(ep.router.recv_v2_pair(left).await) {
-                    Ok(inbound) => inbound,
-                    Err(end) => return end,
-                };
-                accepted_ref.set(true);
-                let path_kind = pairing_path_kind_for_stream(&stream);
-                let res = if let Some(ref store) = ep.store {
-                    if let Err(e) = ep.held_revocations().commit().await {
-                        return PairAttempt::Local(RuntimeError::Storage(e));
-                    }
-                    drive_v2_pake_pair_responder_with_store(
-                        &mut stream,
-                        &ep.identity,
-                        &ep.pair_mgr,
-                        store,
-                        &ep.store_lock,
-                        path_kind,
-                        now_unix(),
-                        &ep.v2_state,
-                        Some(ep.router.v2_pair_rate_limiter()),
-                        Some(guard),
-                        DEFAULT_PRE_AUTH_TIMEOUT,
-                    )
-                    .await
-                } else {
-                    drive_v2_pake_pair_responder_with_options(
-                        &mut stream,
-                        &ep.identity,
-                        &ep.pair_mgr,
-                        &ep.roster,
-                        path_kind,
-                        now_unix(),
-                        &ep.v2_state,
-                        Some(ep.router.v2_pair_rate_limiter()),
-                        Some(guard),
-                        DEFAULT_PRE_AUTH_TIMEOUT,
-                    )
-                    .await
-                };
-                stream.classify(res)
+            |left| {
+                ep.v2_pairs.next_attempt(left, |stream, guard| {
+                    accepted.set(true);
+                    let limiter = ep.router.v2_pair_rate_limiter().clone();
+                    ep.responder().pair_v2(stream, guard, limiter)
+                })
             },
         ));
-
         if accepted.get()
             && let Err(e) = ep.commit_held_revocations()
         {
@@ -6505,10 +6587,10 @@ pub unsafe extern "C" fn tendril_session_connect_v2(
 
 /// Accepts and authenticates the next inbound Wire v2 (`0x02`) session stream within `timeout_ms`.
 ///
-/// Once groups run, `timeout_ms` bounds the whole wait for a group-routed session, including
-/// waiting behind another concurrent accept. A call that was parked on the router when the first
-/// group opened and dequeues a stream at that moment completes that stream's handshake under the
-/// pre-auth timeouts, outside `timeout_ms`.
+/// Peers are answered side by side, so one that stalls delays nobody else. A handshake begun within
+/// `timeout_ms` may finish after it; one still running when the call returns goes on for the next
+/// call. A session that no call takes within 10 s is dropped. Once groups run, their tasks start
+/// the handshakes and `timeout_ms` bounds the whole call.
 ///
 /// # Safety
 /// `ep` must be a valid endpoint pointer.
@@ -6524,92 +6606,18 @@ pub unsafe extern "C" fn tendril_session_accept_v2(
         }
         let ep = unsafe { &*ep };
         let wait = Duration::from_millis(timeout_ms);
-        let accepted = std::cell::Cell::new(false);
-        let res = ep.rt.block_on(async {
-            let deadline = tokio::time::Instant::now() + wait;
-            let mut groups = ep.group_runtime();
-            let (stream, guard) = loop {
-                if let Some(groups) = groups.as_ref() {
-                    // The group pumps own the router queue from here on.
-                    return match recv_group_queue(&groups.v2_rx, deadline).await {
-                        Ok(Some(driver)) => {
-                            accepted.set(true);
-                            Ok(driver)
-                        }
-                        Ok(None) => Err("listener closed".to_owned()),
-                        Err(_) => Err("timed out accepting v2 session".to_owned()),
-                    };
-                }
-                let ready = ep.group_ready.notified();
-                tokio::pin!(ready);
-                ready.as_mut().enable();
-                groups = ep.group_runtime();
-                if groups.is_some() {
-                    continue;
-                }
-                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                let (stream, guard) = tokio::select! {
-                    () = &mut ready => continue,
-                    recv = ep.router.recv_v2_session(left) => match recv {
-                        Ok(Some(pair)) => pair,
-                        Ok(None) => return Err("listener closed".to_owned()),
-                        Err(()) => return Err("timed out accepting v2 session".to_owned()),
-                    },
-                };
-                // A group runtime created while this call was parked now owns group streams.
-                let Some(rt_groups) = ep.group_runtime() else {
-                    break (stream, guard);
-                };
-                ep.held_revocations().commit().await?;
-                match rt_groups
-                    .hub
-                    .accept(
-                        stream,
-                        &ep.v2_state,
-                        Some(ep.router.v2_session_rate_limiter()),
-                        Some(guard),
-                    )
-                    .await
-                {
-                    Ok(InboundSession::OrdinaryV2 { session }) => {
-                        accepted.set(true);
-                        return Ok(session);
-                    }
-                    Ok(_) | Err(_) => groups = Some(rt_groups),
-                }
-            };
-            accepted.set(true);
-            if let Some(ref store) = ep.store {
-                ep.held_revocations().commit().await?;
-                V2SessionDriver::accept_with_store(
-                    stream,
-                    &ep.identity,
-                    store,
-                    &ep.store_lock,
-                    now_unix(),
-                    &ep.v2_state,
-                    Some(ep.router.v2_session_rate_limiter()),
-                    Some(guard),
-                    DEFAULT_PRE_AUTH_TIMEOUT,
-                )
-                .await
-            } else {
-                V2SessionDriver::accept_locked(
-                    stream,
-                    &ep.identity,
-                    &ep.roster,
-                    now_unix(),
-                    &ep.v2_state,
-                    Some(ep.router.v2_session_rate_limiter()),
-                    Some(guard),
-                    DEFAULT_PRE_AUTH_TIMEOUT,
-                )
-                .await
+        let next = ep.rt.block_on(async {
+            if ep.group_runtime().is_some() {
+                return ep.v2_sessions.finished(wait).await;
             }
-            .map_err(|e| e.to_string())
+            let start = |inbound| {
+                let limiter = ep.router.v2_session_rate_limiter().clone();
+                ep.responder().session_v2(inbound, limiter)
+            };
+            ep.v2_sessions.next(wait, start).await
         });
-
-        let synced = if accepted.get() {
+        let (res, accepted) = accepted_driver(next, "timed out accepting v2 session");
+        let synced = if accepted {
             let sync_res = ep.commit_held_revocations();
             #[cfg(feature = "p2p-iroh")]
             ep.stop_unusable_p2p_v2_listeners();
@@ -9284,126 +9292,6 @@ mod enroll_route_tests {
             "{routes}"
         );
         assert_eq!(result["routes_reason"], "no_state_dir", "{result}");
-    }
-}
-
-#[cfg(test)]
-mod group_accept_tests {
-    use super::*;
-    use std::time::Duration;
-    use tokio::sync::oneshot;
-    use tokio::time::Instant;
-
-    const HOLD: Duration = Duration::from_secs(10);
-
-    /// Spawns a task that locks `rx`, signals once the guard is held, then keeps it for `hold`.
-    async fn hold_lock<T: Send + 'static>(rx: &Arc<AsyncMutex<mpsc::Receiver<T>>>, hold: Duration) {
-        let (held_tx, held_rx) = oneshot::channel();
-        let rx = Arc::clone(rx);
-        tokio::spawn(async move {
-            let _guard = rx.lock().await;
-            let _ = held_tx.send(());
-            tokio::time::sleep(hold).await;
-        });
-        held_rx.await.unwrap();
-    }
-
-    async fn contended_lock_wait_honours_deadline<T: Send + 'static>() {
-        let (_tx, rx) = mpsc::channel::<T>(1);
-        let rx = Arc::new(AsyncMutex::new(rx));
-        hold_lock(&rx, HOLD).await;
-        let start = Instant::now();
-        let res = recv_group_queue(&rx, start + Duration::from_millis(100)).await;
-        assert!(res.is_err());
-        assert_eq!(Instant::now(), start + Duration::from_millis(100));
-    }
-
-    async fn lock_released_mid_budget_keeps_original_deadline<T: Send + 'static>() {
-        let (_tx, rx) = mpsc::channel::<T>(1);
-        let rx = Arc::new(AsyncMutex::new(rx));
-        hold_lock(&rx, Duration::from_millis(150)).await;
-        let start = Instant::now();
-        let res = recv_group_queue(&rx, start + Duration::from_millis(400)).await;
-        assert!(res.is_err());
-        assert_eq!(Instant::now(), start + Duration::from_millis(400));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn contended_lock_wait_honours_deadline_v1() {
-        contended_lock_wait_honours_deadline::<SessionDriver>().await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn contended_lock_wait_honours_deadline_v2() {
-        contended_lock_wait_honours_deadline::<V2SessionDriver>().await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn lock_released_mid_budget_keeps_original_deadline_v1() {
-        lock_released_mid_budget_keeps_original_deadline::<SessionDriver>().await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn lock_released_mid_budget_keeps_original_deadline_v2() {
-        lock_released_mid_budget_keeps_original_deadline::<V2SessionDriver>().await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn lock_released_mid_budget_delivers_queued_item() {
-        let (tx, rx) = mpsc::channel::<u32>(1);
-        let rx = Arc::new(AsyncMutex::new(rx));
-        tx.send(7).await.unwrap();
-        hold_lock(&rx, Duration::from_millis(150)).await;
-        let start = Instant::now();
-        let res = recv_group_queue(&rx, start + Duration::from_millis(400)).await;
-        assert_eq!(res.unwrap(), Some(7));
-        assert_eq!(Instant::now(), start + Duration::from_millis(150));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn uncontended_zero_budget_still_delivers_queued_item() {
-        let (tx, rx) = mpsc::channel::<u32>(1);
-        let rx = AsyncMutex::new(rx);
-        tx.send(7).await.unwrap();
-        let res = recv_group_queue(&rx, Instant::now()).await;
-        assert_eq!(res.unwrap(), Some(7));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn contended_zero_budget_times_out_immediately() {
-        let (_tx, rx) = mpsc::channel::<u32>(1);
-        let rx = Arc::new(AsyncMutex::new(rx));
-        hold_lock(&rx, HOLD).await;
-        let start = Instant::now();
-        let res = recv_group_queue(&rx, start).await;
-        assert!(res.is_err());
-        assert_eq!(Instant::now(), start);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn cancelled_waiter_does_not_lose_items() {
-        let (tx, rx) = mpsc::channel::<u32>(1);
-        let rx = Arc::new(AsyncMutex::new(rx));
-        hold_lock(&rx, Duration::from_millis(150)).await;
-        let start = Instant::now();
-        assert!(
-            recv_group_queue(&rx, start + Duration::from_millis(100))
-                .await
-                .is_err()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        tx.send(9).await.unwrap();
-        let res = recv_group_queue(&rx, Instant::now() + Duration::from_millis(100)).await;
-        assert_eq!(res.unwrap(), Some(9));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn closed_queue_reports_none() {
-        let (tx, rx) = mpsc::channel::<u32>(1);
-        let rx = AsyncMutex::new(rx);
-        drop(tx);
-        let res = recv_group_queue(&rx, Instant::now() + Duration::from_secs(1)).await;
-        assert_eq!(res.unwrap(), None);
     }
 }
 

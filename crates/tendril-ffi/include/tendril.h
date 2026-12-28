@@ -153,8 +153,8 @@ int32_t tendril_endpoint_close(TendrilEndpoint *ep);
  * shutting down the group hub. Any already-opened sessions remain valid independently.
  * No other call on ep may be running or start. tendril_endpoint_close ends the calls that wait
  * for a peer (tendril_session_accept[_v2], tendril_endpoint_pair[_v2]_accept and
- * tendril_endpoint_meeting_wait); it does not cut short a call that is dialing or in a
- * handshake. Close, wait until every call has returned, then free. */
+ * tendril_endpoint_meeting_wait) and drops the handshakes of the accept calls; it does not cut
+ * short a call that dials. Close, wait until every call has returned, then free. */
 void tendril_endpoint_free(TendrilEndpoint *ep);
 
 int32_t tendril_endpoint_export_identity_json(const TendrilEndpoint *ep, char **out_json);
@@ -198,9 +198,13 @@ int32_t tendril_endpoint_pair_initiate(
 /* Waits up to timeout_ms for a pairing to succeed. An attempt the peer spoils (wrong code, bad
  * frame, hang-up, handshake timeout, rate limit) does not end the call, and an accepted claim is
  * returned even if the reply to the peer cannot be sent. Use one long call: with several at once,
- * any of them may take the result. Returns TENDRIL_WOULD_BLOCK when the time is used up, and
+ * any of them may take the result. Peers are answered side by side; a pairing that finishes after
+ * the call returned is the result of the next one. After tendril_endpoint_close a pairing may be
+ * stored and not returned: read tendril_endpoint_peers.
+ * Returns TENDRIL_WOULD_BLOCK when the time is used up, and
  * TENDRIL_ERR_INTERNAL ("storage") at once when state cannot be stored. Wire v1 only: it fails
- * with pairing_code_burned once failed guesses left no live code and m2m enrollment is off. */
+ * with pairing_code_burned once failed guesses left no live code and m2m enrollment is off;
+ * if that happened between two calls, the next one says so. */
 int32_t tendril_endpoint_pair_accept(
     TendrilEndpoint *ep,
     uint64_t timeout_ms,
@@ -397,6 +401,11 @@ TendrilSession *tendril_session_connect(
     const char *target_host_id,
     const char *grant_json
 );
+/* Returns the next peer whose handshake finishes. Peers are answered side by side, so one that
+ * stalls delays nobody else. A handshake begun within timeout_ms may finish after it, and one still
+ * running when the call returns goes on for the next call. A session that no call takes within 10 s
+ * is dropped. NULL is a failed handshake, a timeout or a closed endpoint. The same holds for
+ * tendril_session_accept_v2. */
 TendrilSession *tendril_session_accept(TendrilEndpoint *ep, uint64_t timeout_ms);
 /* options_json: NULL or {"wire": 1|2, "grant": obj, "skip_held_grant": bool, "endpoint": str,
  * "relay_host": str, "recovery_uri": str, "replace_routes": bool, "route_policy": str,
