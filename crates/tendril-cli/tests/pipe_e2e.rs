@@ -10,9 +10,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tempfile::TempDir;
 use tendril_core::grants::Grant;
+use tendril_core::identity::parse_rfc3339_utc;
+use tendril_relay::{MAX_RELAY_FRAME_LEN, RelayServerMsg};
 use tendril_runtime::providers::hints::{HintDialerConfig, HintDialers};
 use tendril_runtime::{
     ConcurrentSession, ConnectOpts, DEFAULT_PRE_AUTH_TIMEOUT, DirectListener, PathListener,
@@ -20,6 +23,7 @@ use tendril_runtime::{
     V2ResponderState, V2SessionDriver,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_tungstenite::tungstenite::Message;
 
 /// A guard against a hang, never a speed limit.
 const GUARD: Duration = Duration::from_secs(60);
@@ -318,7 +322,12 @@ impl Drop for Pipe {
 impl Pipe {
     fn spawn(command: Command) -> Self {
         let mut pipe = Self::spawn_unread(command);
-        let mut out = pipe.child.stdout.take().expect("stdout");
+        pipe.start_reading();
+        pipe
+    }
+
+    fn start_reading(&mut self) {
+        let mut out = self.child.stdout.take().expect("stdout");
         let (chunks, stdout) = mpsc::channel();
         thread::spawn(move || {
             let mut buf = vec![0; 64 * 1024];
@@ -330,8 +339,7 @@ impl Pipe {
                 }
             }
         });
-        pipe.stdout = Some(stdout);
-        pipe
+        self.stdout = Some(stdout);
     }
 
     /// A `pipe` whose stdout nobody reads.
@@ -365,6 +373,19 @@ impl Pipe {
             self.got.extend(chunk);
         }
         &self.got
+    }
+
+    /// Whether stdout begins with `data`; `false` when it ends before.
+    fn echoes(&mut self, data: &[u8]) -> bool {
+        let stdout = self.stdout.as_ref().expect("stdout is read");
+        while self.got.len() < data.len() {
+            match stdout.recv_timeout(GUARD) {
+                Ok(chunk) => self.got.extend(chunk),
+                Err(RecvTimeoutError::Disconnected) => return false,
+                Err(RecvTimeoutError::Timeout) => panic!("stdout did not end"),
+            }
+        }
+        self.got.starts_with(data)
     }
 
     /// Reads stdout to its end.
@@ -1156,9 +1177,25 @@ fn an_expired_grant_ends_the_transfer() {
     let world = World::paired(false);
     let (addr, ends) = Service::start().echo();
     let host = world.expose(&[("echo", addr)]);
-    let grant = world.mint(&["pipe.open:echo"], 10);
-    let mut pipe = open_echo(&world, &host, &["--grant", &grant, "echo"]);
+    // A loaded machine can need longer than the first grant lives to open the pipe.
+    let (mut pipe, not_after) = [10, 45]
+        .into_iter()
+        .find_map(|ttl| {
+            let grant = world.mint(&["pipe.open:echo"], ttl);
+            let mut pipe =
+                Pipe::spawn(world.pipe_command(&host.endpoint, &["--grant", &grant, "echo"]));
+            pipe.send(b"ping");
+            let end = serde_json::from_str::<Grant>(&grant)
+                .expect("grant")
+                .not_after;
+            let end = parse_rfc3339_utc(&end).expect("not_after");
+            pipe.echoes(b"ping").then_some((pipe, end))
+        })
+        .expect("a pipe that opens within 45 s");
     pipe.finish().expect(3);
+    let ended = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock");
+    let late = ended.saturating_sub(Duration::from_secs(not_after));
+    assert!(late < CUT, "ended {late:?} after the grant expired");
     assert_eq!(ends.recv_timeout(GUARD), Ok(4));
 }
 
@@ -1360,9 +1397,40 @@ fn a_bad_expose_is_refused_at_startup() {
 }
 
 #[test]
+fn a_bad_keepalive_is_refused_at_startup() {
+    let dir = TempDir::new().expect("dir");
+    let expose: &[&str] = &["--expose", "ssh=127.0.0.1:22"];
+    for (expose, secs) in [(expose, "0"), (expose, "3601"), (&[], "60")] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tendril"))
+            .arg("--state-dir")
+            .arg(dir.path())
+            .args(["serve", "--listen", "127.0.0.1:0"])
+            .args(expose)
+            .args(["--expose-keepalive-secs", secs])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn serve");
+        assert_eq!(wait_exit(&mut child), 2, "{expose:?} {secs}");
+    }
+    let longest = ["--expose-keepalive-secs", "3600"];
+    drop(Host::start(dir.path(), &[expose, &longest].concat()));
+}
+
+#[test]
 fn wrong_usage_exits_2() {
     let world = World::paired(false);
     let host = world.serve(&[]);
+    let file = world.client.path().join("a-file");
+    std::fs::write(&file, b"").expect("a file");
+    let state = file.to_str().expect("path");
+    let out = Command::new(env!("CARGO_BIN_EXE_tendril"))
+        .args(["--state-dir", state, "pipe", "--target", HOST_ID, "ssh"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run pipe");
+    assert_eq!(out.status.code(), Some(2), "a state dir that is a file");
     // The control: right usage gets as far as the host.
     world
         .pipe(&host, &["--window-kib", "64", "ssh"], b"")
@@ -1394,4 +1462,318 @@ fn wrong_usage_exits_2() {
     let uninitialized = tendril(empty.path(), &["pipe", "--target", HOST_ID, "ssh"]);
     assert_eq!(uninitialized.status.code(), Some(2));
     assert!(unknown.stdout.is_empty() && uninitialized.stdout.is_empty());
+}
+
+/// The service ends its side and then closes without reading what the client still sends. The
+/// kernel takes the host's write, and the reset comes after it.
+#[test]
+fn an_upload_that_the_service_never_reads_is_an_error() {
+    let world = World::paired(false);
+    let service = Service::start();
+    let host = world.expose(&[("deaf", service.addr)]);
+    let grant = world.mint(&["pipe.open:deaf"], 600);
+    // The rest is sent after the close, or is unread when the service closes. The client's end
+    // of input follows at once, or only when the host has seen the reset.
+    let cases = [(0, true), (0, false), (32 * 1024, true), (32 * 1024, false)];
+    for case @ (unread_at_close, at_once) in cases {
+        let args = ["--grant", &grant, "deaf"];
+        let mut pipe = Pipe::spawn(world.pipe_command(&host.endpoint, &args));
+        pipe.send(b"go");
+        let mut source = service.next_from_host();
+        source.read_exact(&mut [0; 2]).expect("the first bytes");
+        source.write_all(b"done").expect("answer");
+        source.shutdown(Shutdown::Write).expect("end of the answer");
+        assert_eq!(pipe.read_all(), b"done");
+        if unread_at_close == 0 {
+            drop(source);
+            pipe.send(&pattern(8 * 1024, 5));
+        } else {
+            pipe.send(&pattern(unread_at_close, 5));
+            let mut held = vec![0; unread_at_close];
+            let until = Instant::now() + GUARD;
+            while source.peek(&mut held).expect("peek") < unread_at_close {
+                assert!(Instant::now() < until, "the bytes do not arrive");
+                thread::sleep(Duration::from_millis(10));
+            }
+            drop(source);
+        }
+        if at_once {
+            // The client's stream is over once the host has read its end, which can be before
+            // the reset is there. So only the host is sure to know.
+            pipe.stdin = None;
+            let code = pipe.finish().code;
+            assert!(code == 0 || code == 1, "{case:?}: exit {code}");
+        }
+        let closed = host.event("pipe_closed");
+        assert!(closed["error"].is_string(), "{case:?}: {closed}");
+        if !at_once {
+            pipe.finish().expect(1);
+        }
+    }
+}
+
+/// A cut upload must not look complete to the service.
+#[test]
+fn an_abort_resets_the_connection_to_the_service() {
+    let world = World::paired(false);
+    let service = Service::start();
+    let host = world.expose(&[("sink", service.addr)]);
+    let grant = world.mint(&["pipe.open:sink"], 600);
+    let mut pipe = Pipe::spawn(world.pipe_command(&host.endpoint, &["--grant", &grant, "sink"]));
+    pipe.send(b"part");
+    let mut source = service.next_from_host();
+    source.read_exact(&mut [0; 4]).expect("the first part");
+    drop(pipe);
+    match source.read(&mut [0; 16]) {
+        Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset),
+        Ok(n) => panic!("the service reads {n} bytes, not a reset"),
+    }
+}
+
+/// A client that vanishes without a word frees its slot: the host pings the pipe.
+#[cfg(unix)]
+#[test]
+fn a_vanished_client_frees_its_slot() {
+    let world = World::paired(false);
+    let (addr, _ends) = Service::start().echo();
+    let spec = format!("echo={addr}");
+    // The default is too long to wait for.
+    let host = world.serve(&["--expose", &spec, "--expose-keepalive-secs", "1"]);
+    let grant = world.mint(&["pipe.open:echo"], 600);
+    let pipe = open_echo(&world, &host, &["--grant", &grant, "echo"]);
+    let stopped = Command::new("kill")
+        .args(["-STOP", &pipe.child.id().to_string()])
+        .status()
+        .expect("kill");
+    assert!(stopped.success());
+    assert!(host.event("pipe_closed")["error"].is_string());
+}
+
+/// No timer ends a transfer that waits for its reader: the service has answered and closed, the
+/// client's window is full and nothing moves. After the stall the pipe is still there and every byte
+/// arrives. A limit shorter than the stall would show here, and there is meant to be none at all.
+#[test]
+fn a_slow_reader_gets_every_byte() {
+    const STALL: Duration = Duration::from_secs(4);
+    let world = World::paired(false);
+    let service = Service::start();
+    let host = world.expose(&[("feed", service.addr)]);
+    let grant = world.mint(&["pipe.open:feed"], 600);
+    // More than the client's window and stdout hold.
+    let answer = pattern(300 * 1024, 9);
+    let args = ["--window-kib", "64", "--grant", &grant, "feed"];
+    let mut pipe = Pipe::spawn_unread(world.pipe_command(&host.endpoint, &args));
+    pipe.stdin = None;
+    let mut source = service.next_from_host();
+    source.write_all(&answer).expect("answer");
+    source.shutdown(Shutdown::Write).expect("end of the answer");
+    thread::sleep(STALL);
+    assert!(
+        host.events
+            .try_iter()
+            .all(|line| line["event"] != "pipe_closed"),
+        "the host still waits"
+    );
+    pipe.start_reading();
+    let done = pipe.finish().expect(0);
+    assert_eq!(done.stdout.len(), answer.len());
+    assert!(done.stdout == answer, "{}", tail(&done.stderr));
+    assert!(host.event("pipe_closed")["error"].is_null());
+}
+
+/// Runs `pipe` against a relay that refuses the dial with `code`. It asks for admission first when
+/// `pipe` has a ticket.
+/// Returns what `pipe` did and the dial that the relay got.
+fn pipe_to_a_refusing_relay(world: &World, code: &str, args: &[&str]) -> (Done, String) {
+    // The form of a relay endpoint, with the address of the real relay replaced.
+    let relay_runtime = runtime();
+    let relay = relay_runtime.block_on(async {
+        tendril_relay::RelayServer::bind(tendril_relay::RelayConfig::default())
+            .await
+            .expect("bind relay")
+            .spawn()
+    });
+    let url = relay.ws_url();
+    let real = url.split('/').nth(2).expect("authority").to_owned();
+    let host = world.serve(&["--relay", &url, "--relay-host", "localhost"]);
+    let endpoint = host.listening["relay_endpoint"]
+        .as_str()
+        .expect("relay_endpoint")
+        .to_owned();
+
+    let listener = relay_runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .expect("bind the fake relay");
+    let fake = listener.local_addr().expect("addr").to_string();
+    let (dials, dialed) = mpsc::channel();
+    let code = code.to_owned();
+    let auth_required = args
+        .contains(&"--relay-ticket-file")
+        .then(|| vec!["dial".to_owned()]);
+    relay_runtime.spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.expect("accept");
+            // Another program probes new loopback ports.
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                continue;
+            };
+            let challenge = RelayServerMsg::Challenge {
+                nonce: "XV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV0".to_owned(),
+                host: "localhost".to_owned(),
+                max_frame: MAX_RELAY_FRAME_LEN,
+                auth_required: auth_required.clone(),
+                fast_open: None,
+                standby: None,
+            };
+            let text = serde_json::to_string(&challenge).expect("json");
+            ws.send(Message::Text(text.into()))
+                .await
+                .expect("challenge");
+            let Some(Ok(Message::Text(dial))) = ws.next().await else {
+                continue;
+            };
+            let _ = dials.send(dial.to_string());
+            let error = RelayServerMsg::Error { code: code.clone() };
+            let text = serde_json::to_string(&error).expect("json");
+            let _ = ws.send(Message::Text(text.into())).await;
+            // Until the client has closed.
+            while let Some(Ok(_)) = ws.next().await {}
+        }
+    });
+    let endpoint = endpoint.replace(&real, &fake);
+    let mut all = vec!["--relay-host", "localhost"];
+    all.extend(args);
+    let mut pipe = Pipe::spawn(world.pipe_command(&endpoint, &all));
+    pipe.stdin = None;
+    let done = pipe.finish();
+    let dial = dialed.recv_timeout(GUARD).expect("the dial");
+    (done, dial)
+}
+
+#[test]
+fn a_relay_error_reaches_the_terminal_escaped() {
+    let world = World::paired(false);
+    let code = "\u{1b}]0;owned\u{7}\u{9b}2J\r\nforged";
+    let (done, _) = pipe_to_a_refusing_relay(&world, code, &["ssh"]);
+    let done = done.expect(1);
+    assert!(done.stderr.contains("owned"), "{}", tail(&done.stderr));
+    let raw: Vec<char> = done
+        .stderr
+        .chars()
+        .filter(|c| c.is_control() && *c != '\n')
+        .collect();
+    assert!(raw.is_empty(), "{raw:?} in {:?}", tail(&done.stderr));
+    assert!(!done.stderr.lines().any(|line| line.starts_with("forged")));
+}
+
+/// `RUST_LOG=trace` shows what `tendril` does, not what its libraries send.
+#[cfg(unix)]
+#[test]
+fn the_log_of_pipe_holds_no_relay_ticket_and_no_grant() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let world = World::paired(false);
+    let ticket = ok(
+        world.client.path(),
+        &["relay-ticket", "--relay-host", "localhost"],
+    );
+    let secret = json(&ticket)["sig"].as_str().expect("sig").to_owned();
+    let path = world.client.path().join("ticket.json");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .and_then(|mut file| file.write_all(ticket.as_bytes()))
+        .expect("write the ticket");
+    let grant = world.mint(&["pipe.open:ssh"], 600);
+    let signature = json(&grant)["sig"].as_str().expect("sig").to_owned();
+    let path = path.to_str().expect("path");
+    let args = ["--relay-ticket-file", path, "--grant", &grant, "ssh"];
+    let (done, dial) = pipe_to_a_refusing_relay(&world, "no", &args);
+    let done = done.expect(1);
+    assert!(dial.contains(&secret), "the ticket was sent");
+    let hex = |text: &str| -> String { text.bytes().map(|b| format!("{b:02x}")).collect() };
+    for secret in [&secret, &signature] {
+        assert!(
+            !done.stderr.contains(secret.as_str()),
+            "{}",
+            tail(&done.stderr)
+        );
+        assert!(
+            !done.stderr.contains(&hex(secret)),
+            "{}",
+            tail(&done.stderr)
+        );
+    }
+    for line in done.stderr.lines() {
+        let mut words = line.split_whitespace().skip(1);
+        if matches!(words.next(), Some("TRACE" | "DEBUG")) {
+            let target = words.next().unwrap_or_default();
+            assert!(target.starts_with("tendril"), "{line:.200}");
+        }
+    }
+}
+
+#[test]
+fn an_expired_grant_on_the_command_line_is_denied() {
+    let world = World::paired(false);
+    let (addr, _ends) = Service::start().echo();
+    let host = world.expose(&[("echo", addr)]);
+    let grant = world.mint(&["pipe.open:echo"], 1);
+    // The grant has to be expired, which only time does.
+    thread::sleep(Duration::from_millis(2100));
+    let done = world
+        .pipe(&host, &["--grant", &grant, "echo"], b"")
+        .expect(3);
+    assert!(done.stderr.contains("expired"), "{}", tail(&done.stderr));
+}
+
+#[cfg(unix)]
+fn hang_up(pipe: &Pipe) {
+    let sent = Command::new("kill")
+        .args(["-HUP", &pipe.child.id().to_string()])
+        .status()
+        .expect("kill");
+    assert!(sent.success());
+}
+
+/// `ssh` sends `SIGHUP` to its `ProxyCommand` as it exits, and its end of stdin closes. The pipe
+/// then ends as it would have.
+#[cfg(unix)]
+#[test]
+fn a_hang_up_with_stdin_ending_is_a_normal_end() {
+    let world = World::paired(false);
+    let (addr, ends) = Service::start().echo();
+    let host = world.expose(&[("echo", addr)]);
+    let grant = world.mint(&["pipe.open:echo"], 600);
+    let mut pipe = open_echo(&world, &host, &["--grant", &grant, "echo"]);
+    hang_up(&pipe);
+    pipe.send(b"bye");
+    pipe.stdin = None;
+    let done = pipe.finish().expect(0);
+    assert_eq!(done.stdout, b"pingbye");
+    assert!(host.event("pipe_closed")["error"].is_null());
+    assert_eq!(ends.recv_timeout(GUARD), Ok(7));
+}
+
+/// A hang up never turns a stdin that is still open into a clean end.
+#[cfg(unix)]
+#[test]
+fn a_hang_up_with_stdin_open_cuts_the_pipe() {
+    let world = World::paired(false);
+    let service = Service::start();
+    let host = world.expose(&[("sink", service.addr)]);
+    let grant = world.mint(&["pipe.open:sink"], 600);
+    let mut pipe = Pipe::spawn(world.pipe_command(&host.endpoint, &["--grant", &grant, "sink"]));
+    pipe.send(b"part");
+    let mut source = service.next_from_host();
+    source.read_exact(&mut [0; 4]).expect("the first part");
+    hang_up(&pipe);
+    match source.read(&mut [0; 16]) {
+        Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset),
+        Ok(n) => panic!("the service reads {n} bytes, not a reset"),
+    }
+    pipe.finish().expect(1);
+    assert!(host.event("pipe_closed")["error"].is_string());
 }

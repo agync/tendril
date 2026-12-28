@@ -58,8 +58,6 @@ use tendril_runtime::{
     recv_routed,
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::filter::LevelFilter;
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Debug, Parser)]
@@ -396,6 +394,15 @@ enum Command {
         /// needs the capability `pipe.open:NAME`.
         #[arg(long, value_name = "NAME=ADDR", value_parser = pipe::parse_service)]
         expose: Vec<(String, SocketAddr)>,
+        /// How long a vanished client may hold its place among the pipes.
+        #[arg(
+            long,
+            value_name = "SECS",
+            default_value_t = pipe::HOST_KEEPALIVE_SECS,
+            requires = "expose",
+            value_parser = clap::value_parser!(u64).range(1..=3600)
+        )]
+        expose_keepalive_secs: u64,
     },
     /// Connect stdin and stdout to a service that a paired host exposes with `serve --expose`.
     ///
@@ -2906,16 +2913,23 @@ fn load_grant_arg(arg: &str) -> Result<Grant, Box<dyn std::error::Error>> {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    let logs = tracing_subscriber::fmt().with_writer(std::io::stderr);
-    if matches!(cli.cmd, Command::Pipe(_)) {
-        let filter = EnvFilter::builder()
-            .with_default_directive(LevelFilter::INFO.into())
-            .from_env_lossy();
-        logs.with_env_filter(filter).init();
+    let pipe_client = matches!(cli.cmd, Command::Pipe(_));
+    if pipe_client {
+        pipe::init_log();
     } else {
-        logs.init();
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .init();
     }
-    let store = Arc::new(StateStore::open_or_create(&cli.state_dir)?);
+    let store = match StateStore::open_or_create(&cli.state_dir) {
+        Ok(store) => Arc::new(store),
+        // For `pipe` an unusable state directory is wrong usage, as its exit codes say.
+        Err(err) if pipe_client => {
+            eprintln!("tendril pipe: --state-dir: {err}");
+            std::process::exit(2);
+        }
+        Err(err) => return Err(err.into()),
+    };
 
     match cli.cmd {
         Command::Init { host_id } => {
@@ -2987,6 +3001,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             meeting_require_admission,
             write_timeout_ms,
             expose,
+            expose_keepalive_secs,
         } => {
             let services = pipe::services(expose).unwrap_or_else(|err| {
                 eprintln!("error: {err}");
@@ -3035,6 +3050,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         store: Arc::clone(&store),
                         identity: Arc::clone(&identity),
                     },
+                    keepalive: Duration::from_secs(expose_keepalive_secs),
                 })
             });
             let pair_enabled = issue_code.is_some() || allow_enroll;

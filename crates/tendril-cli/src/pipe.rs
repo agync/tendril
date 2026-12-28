@@ -7,13 +7,13 @@ use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use clap::Args;
 use tendril_core::error::CoreError;
-use tendril_core::identity::EndpointIdentity;
+use tendril_core::identity::{EndpointIdentity, parse_rfc3339_utc};
 use tendril_core::roster::Roster;
 use tendril_core::stream::StreamError;
 use tendril_runtime::redact::redact_error;
@@ -22,12 +22,20 @@ use tendril_runtime::{
     PathStream, PreAuthRateLimiter, RefusalState, RosterAccess, RuntimeError, SessionDriver,
     SessionStream, SessionStreamConfig, StateStore, V2ResponderState, V2SessionDriver,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::time::{MissedTickBehavior, interval, timeout};
+use tokio::net::tcp::WriteHalf;
+#[cfg(unix)]
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::time::timeout;
+use tracing::Level;
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::{LevelFilter, filter_fn};
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
 
 use crate::{
-    P2pTransportArgs, RelayAuthArgs, RelayOriginArgs, attempt_failed, build_hint_dialers,
+    P2pTransportArgs, RelayAuthArgs, RelayOriginArgs, build_hint_dialers, candidate_failures_json,
     load_grant_arg, now_unix, print_json_line, resolve_relay_auth, validate_explicit_p2p_args,
     validate_relay_auth_origins,
 };
@@ -49,18 +57,70 @@ const EXIT_UNSUPPORTED: i32 = 5;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long the peer may take to read what is still on the way when a transfer is done.
-const LINGER: Duration = Duration::from_secs(120);
-/// The same for a refusal, which is one byte.
+/// How long the peer may take to read a refusal, which is one byte.
 const REFUSAL_LINGER: Duration = Duration::from_secs(10);
+/// How long the last frames of a stream that is over may take to be written.
+const FLUSH: Duration = Duration::from_secs(30);
 /// The dialing side's `PING` interval, so that a dead path ends the pipe.
 const KEEPALIVE: Duration = Duration::from_secs(30);
-/// How often a transfer asks whether its stream has failed.
-const WATCH: Duration = Duration::from_millis(200);
+/// The host's `PING` interval unless `serve` is told otherwise. Long, so that an `ssh` stopped with
+/// Ctrl-Z and a short sleep of a laptop survive, and a client that vanished still frees its slot.
+pub(crate) const HOST_KEEPALIVE_SECS: u64 = 15 * 60;
 /// How long a failed stream may still deliver what the peer had finished.
 const DELIVER: Duration = Duration::from_secs(10);
+/// How long `pipe` goes on after a `SIGHUP`.
+#[cfg(unix)]
+const HANGUP_GRACE: Duration = Duration::from_secs(3);
+/// Bytes per write to a service.
+const CHUNK: usize = 32 * 1024;
 /// How long the close of a session may take.
 const CLOSE_WAIT: Duration = Duration::from_secs(1);
+
+/// The log of `pipe` goes to stderr, printable. Libraries are heard up to `info` only: below that
+/// they log what they send, a relay ticket included.
+pub(crate) fn init_log() {
+    let level = EnvFilter::builder()
+        .with_default_directive(LevelFilter::INFO.into())
+        .from_env_lossy();
+    tracing_subscriber::fmt()
+        .with_writer(|| Printable)
+        .with_ansi(false)
+        .with_env_filter(level)
+        .finish()
+        .with(filter_fn(|meta| {
+            *meta.level() <= Level::INFO || meta.target().starts_with("tendril")
+        }))
+        .init();
+}
+
+/// Stderr for the log. One event comes as one write, and only its last line feed stays.
+struct Printable;
+
+impl io::Write for Printable {
+    fn write(&mut self, event: &[u8]) -> io::Result<usize> {
+        let text = String::from_utf8_lossy(event);
+        let line = text.strip_suffix('\n').unwrap_or(&text);
+        writeln!(io::stderr(), "{}", printable(line))?;
+        Ok(event.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        io::stderr().flush()
+    }
+}
+
+/// `text` with its control characters written out, so that nothing a peer or a relay says can
+/// steer the terminal.
+fn printable(text: &str) -> String {
+    text.chars().fold(String::new(), |mut out, c| {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+        out
+    })
+}
 
 /// The services of a host by name.
 pub(crate) type Services = BTreeMap<String, SocketAddr>;
@@ -206,10 +266,12 @@ pub(crate) struct Host {
     pub(crate) state: Arc<V2ResponderState>,
     pub(crate) refusal: RefusalState,
     pub(crate) keys: Keys,
+    /// The `PING` interval of every pipe.
+    pub(crate) keepalive: Duration,
 }
 
 impl Host {
-    /// The Wire v1 accept that offers a stream. It tells a refused peer so, as Wire v2 does.
+    /// The Wire v1 accept that offers a stream.
     pub(crate) async fn accept_v1(
         &self,
         stream: Box<dyn PathStream>,
@@ -257,8 +319,9 @@ impl Host {
         access: &RosterAccess,
         peer: &str,
     ) -> Result<(), String> {
+        let cfg = SessionStreamConfig::new().keepalive(self.keepalive);
         let mut stream = session
-            .open_stream(access.clone(), SessionStreamConfig::new())
+            .open_stream(access.clone(), cfg)
             .await
             .map_err(|err| redact_error(&err))?;
         let name = timeout(REQUEST_TIMEOUT, read_name(&mut stream))
@@ -280,26 +343,93 @@ impl Host {
         stream
             .set_required_cap(cap)
             .map_err(|err| redact_error(&err))?;
-        let Ok(Ok(tcp)) = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await else {
+        let Ok(Ok(mut tcp)) = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await else {
             report_refused(peer, "unreachable");
             return refuse(stream, UNREACHABLE).await;
         };
         // An interactive session sends single keys.
         let _ = tcp.set_nodelay(true);
-        stream
-            .write_all(&[ACCEPTED])
-            .await
-            .map_err(|err| err.to_string())?;
-        print_json_line(&serde_json::json!({
-            "event": "pipe_opened",
-            "peer_device_id": peer,
-            "service": service,
-        }));
-        let (from, to) = tcp.into_split();
-        let stream = transfer(stream, from, to)
-            .await
-            .map_err(|err| err.to_string())?;
-        stream.close(LINGER).await.map_err(|err| redact_error(&err))
+        let carried = forward(stream, &mut tcp, peer, service).await;
+        if carried.is_err() {
+            // The service must not take what it got for all of it: a reset, not an end.
+            let _ = tcp.set_zero_linger();
+        }
+        carried
+    }
+}
+
+/// Tells the peer that it is connected, then carries the connection to the service.
+async fn forward(
+    mut stream: SessionStream,
+    tcp: &mut TcpStream,
+    peer: &str,
+    service: &str,
+) -> Result<(), String> {
+    stream
+        .write_all(&[ACCEPTED])
+        .await
+        .map_err(|err| err.to_string())?;
+    print_json_line(&serde_json::json!({
+        "event": "pipe_opened",
+        "peer_device_id": peer,
+        "service": service,
+    }));
+    let (mut from, mut to) = tcp.split();
+    let outbound = async {
+        let mut theirs = &stream;
+        tokio::io::copy(&mut from, &mut theirs).await?;
+        theirs.shutdown().await
+    };
+    transfer(&stream, deliver(&stream, &mut to), outbound)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+/// Writes what the peer sends to the service, then ends that direction. A service that has reset
+/// the connection is an error also when the kernel took every write.
+async fn deliver(mut stream: &SessionStream, to: &mut WriteHalf<'_>) -> io::Result<()> {
+    let mut chunk = vec![0; CHUNK];
+    loop {
+        let n = tokio::select! {
+            read = stream.read(&mut chunk) => read?,
+            err = broken(to.as_ref()) => return Err(err),
+        };
+        if n == 0 {
+            break;
+        }
+        to.write_all(&chunk[..n]).await?;
+        pending_error(to.as_ref())?;
+    }
+    // Tokio takes the `ENOTCONN` of a reset connection for success.
+    to.shutdown().await?;
+    pending_error(to.as_ref())
+}
+
+fn pending_error(tcp: &TcpStream) -> io::Result<()> {
+    tcp.take_error()?.map_or(Ok(()), Err)
+}
+
+/// The error the kernel records on a connection that nobody reads or writes, such as a reset.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+async fn broken(tcp: &TcpStream) -> io::Error {
+    if let Err(err) = tcp.ready(tokio::io::Interest::ERROR).await {
+        return err;
+    }
+    match pending_error(tcp) {
+        Err(err) => err,
+        // A read or a write has taken it, and reports it.
+        Ok(()) => std::future::pending().await,
+    }
+}
+
+/// Elsewhere nothing tells of it, so this asks every second.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+async fn broken(tcp: &TcpStream) -> io::Error {
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if let Err(err) = pending_error(tcp) {
+            return err;
+        }
     }
 }
 
@@ -403,7 +533,7 @@ pub(crate) async fn run(store: Arc<StateStore>, args: PipeArgs) -> i32 {
     match client(store, args).await {
         Ok(()) => 0,
         Err(failure) => {
-            eprintln!("tendril pipe: {}", failure.message);
+            eprintln!("tendril pipe: {}", printable(&failure.message));
             failure.code
         }
     }
@@ -419,6 +549,15 @@ async fn client(store: Arc<StateStore>, args: PipeArgs) -> Result<(), Failure> {
         .map(load_grant_arg)
         .transpose()
         .map_err(|err| Failure::usage(format!("--grant: {err}")))?;
+    // The host would cut the session without a word of why.
+    if let Some(grant) = &grant
+        && parse_rfc3339_utc(&grant.not_after).is_ok_and(|end| now_unix() >= end)
+    {
+        return Err(Failure::new(
+            EXIT_DENIED,
+            "the grant of --grant has expired",
+        ));
+    }
     let relay_auth = resolve_relay_auth(&args.relay_auth).map_err(Failure::usage)?;
     let dialers = build_hint_dialers(
         relay_auth,
@@ -449,8 +588,9 @@ async fn client(store: Arc<StateStore>, args: PipeArgs) -> Result<(), Failure> {
             .map(|found| Session::V1(Arc::new(found.session.into_concurrent())))
     }
     .map_err(|err| {
-        let code = exit_code(&err.error);
-        Failure::new(code, attempt_failed(err))
+        let failures = serde_json::json!(candidate_failures_json(&err.failures));
+        tracing::debug!(%failures, "no route connected");
+        Failure::from(err.error)
     })?;
 
     let ended = carry(&session, access, &args).await;
@@ -493,98 +633,81 @@ async fn carry(session: &Session, access: RosterAccess, args: &PipeArgs) -> Resu
         return Err(failure);
     }
     tracing::debug!(service = %args.name, "pipe open");
-    let stdout = Stdout(tokio::io::stdout());
-    let stream = transfer(stream, tokio::io::stdin(), stdout).await?;
-    Ok(stream.close(LINGER).await?)
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// A stream that the copy and the watch share.
-#[derive(Clone)]
-struct Shared(Arc<Mutex<SessionStream>>);
-
-impl AsyncRead for Shared {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut *lock(&self.0)).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for Shared {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut *lock(&self.0)).poll_write(cx, data)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *lock(&self.0)).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *lock(&self.0)).poll_shutdown(cx)
-    }
-}
-
-/// The error of `stream` once it has one. A copy that waits on its local side only would not
-/// see it.
-async fn failed(mut stream: Shared) -> io::Error {
-    let mut tick = interval(WATCH);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    loop {
-        tick.tick().await;
-        // A flush of a stream moves nothing and reports how the stream is.
-        if let Err(err) = stream.flush().await {
-            return err;
-        }
-    }
-}
-
-/// Copies both ways until `to` has the peer's end and the stream has ours, and hands the stream
-/// back to be closed. On an error the stream is aborted: a local side that breaks must never
-/// look like a clean end to the peer.
-async fn transfer<R, W>(stream: SessionStream, from: R, to: W) -> io::Result<SessionStream>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let shared = Shared(Arc::new(Mutex::new(stream)));
-    if let Err(err) = copy_both(&shared, from, to).await {
-        // A drop would let a stream that is shut down finish as if nothing had happened.
-        lock(&shared.0).abort();
-        return Err(err);
-    }
-    Arc::into_inner(shared.0)
-        .map(|stream| stream.into_inner().unwrap_or_else(PoisonError::into_inner))
-        .ok_or_else(|| io::Error::other("the stream is still in use"))
-}
-
-async fn copy_both<R, W>(shared: &Shared, mut from: R, mut to: W) -> io::Result<()>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let (mut theirs, mut ours) = (shared.clone(), shared.clone());
     let inbound = async {
-        tokio::io::copy(&mut theirs, &mut to).await?;
-        to.shutdown().await
+        let (mut theirs, mut stdout) = (&stream, Stdout(tokio::io::stdout()));
+        tokio::io::copy(&mut theirs, &mut stdout).await?;
+        stdout.shutdown().await
     };
     let outbound = async {
-        tokio::io::copy(&mut from, &mut ours).await?;
-        ours.shutdown().await
+        let (mut stdin, mut theirs) = (tokio::io::stdin(), &stream);
+        tokio::io::copy(&mut stdin, &mut theirs).await?;
+        theirs.shutdown().await
     };
-    let watch = failed(shared.clone());
-    tokio::pin!(inbound, outbound, watch);
-    let (mut received, mut sent) = (false, false);
-    while !(received && sent) {
+    let transfer = transfer(&stream, inbound, outbound);
+    Ok(through_hang_up(&stream, transfer).await?)
+}
+
+/// Runs `transfer`, and after a `SIGHUP` for [`HANGUP_GRACE`] at most. `ssh` sends one to its
+/// `ProxyCommand` as it exits: stdin then ends by itself, and the pipe ends on both sides as it
+/// would have. A stdin that stays open is cut, never ended.
+#[cfg(unix)]
+async fn through_hang_up(
+    stream: &SessionStream,
+    transfer: impl Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    let mut hang_up = signal(SignalKind::hangup())?;
+    tokio::pin!(transfer);
+    tokio::select! {
+        done = &mut transfer => return done,
+        _ = hang_up.recv() => {}
+    }
+    timeout(HANGUP_GRACE, transfer).await.unwrap_or_else(|_| {
+        stream.abort();
+        Err(io::Error::other("hung up while the pipe still ran"))
+    })
+}
+
+#[cfg(not(unix))]
+async fn through_hang_up(
+    _stream: &SessionStream,
+    transfer: impl Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    transfer.await
+}
+
+/// Runs both directions until both are done, then waits until the stream is over. That has no
+/// limit of its own, as the peer may read slowly: the keepalive, a revoke or an expired grant
+/// ends it. On an error the stream is aborted, so that a local side that breaks never looks like a
+/// clean end to the peer.
+async fn transfer(
+    stream: &SessionStream,
+    inbound: impl Future<Output = io::Result<()>>,
+    outbound: impl Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    let carried = carry_both(stream, inbound, outbound).await;
+    if carried.is_err() {
+        // A drop would let a stream that is shut down finish as if nothing had happened.
+        stream.abort();
+        return carried;
+    }
+    // Only its last frames are left to write.
+    stream.close(FLUSH).await.map_err(io::Error::other)
+}
+
+async fn carry_both(
+    stream: &SessionStream,
+    inbound: impl Future<Output = io::Result<()>>,
+    outbound: impl Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    let over = async {
+        stream.ended().await.map_err(|err| match err {
+            RuntimeError::Stream(cause) => io::Error::other(cause),
+            other => io::Error::other(other),
+        })
+    };
+    tokio::pin!(inbound, outbound, over);
+    let (mut received, mut sent, mut ended) = (false, false, false);
+    while !(received && sent && ended) {
         let err = tokio::select! {
             done = &mut inbound, if !received => {
                 // After an error nothing more can be delivered.
@@ -599,10 +722,16 @@ where
                 }
                 Err(err) => err,
             },
-            err = &mut watch => err,
+            done = &mut over, if !ended => match done {
+                Ok(()) => {
+                    ended = true;
+                    continue;
+                }
+                Err(err) => err,
+            },
         };
-        // A failed stream may still hold what the peer had finished. Not for a peer that may
-        // no longer talk, and not after an error of the local side.
+        // A failed stream may still hold what the peer had finished. Not for a peer that may no
+        // longer talk, and not after an error of the local side.
         let at_once = matches!(
             stream_error(&err),
             None | Some(StreamError::Denied | StreamError::PeerRevoked | StreamError::Refused(_))
@@ -664,5 +793,10 @@ mod tests {
         assert_eq!(code(StreamError::Denied), 3);
         assert_eq!(code(StreamError::PeerRevoked), 3);
         assert_eq!(code(StreamError::Unsupported), 5);
+    }
+
+    #[test]
+    fn the_host_pings_every_15_minutes() {
+        assert_eq!(HOST_KEEPALIVE_SECS, 900);
     }
 }
