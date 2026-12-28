@@ -185,6 +185,24 @@ impl Serve {
         }
     }
 
+    /// Runs `send` until `text` arrives in an `event`. A one-shot send can be lost although it
+    /// reports delivery, so it runs again after 5 s without arrival, 3 times in all.
+    fn send_until_arrived(&self, event: &str, text: &str, send: impl Fn()) {
+        let mut seen = Vec::new();
+        for wait in [5, 5, 10].map(Duration::from_secs) {
+            send();
+            let deadline = Instant::now() + wait;
+            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                match self.events.recv_timeout(left) {
+                    Ok(ev) if ev["event"] == event && ev["utf8"] == text => return,
+                    Ok(ev) => seen.push(ev),
+                    Err(_) => break,
+                }
+            }
+        }
+        panic!("timed out waiting for event {event}; seen events: {seen:?}");
+    }
+
     fn stop(mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -414,9 +432,10 @@ fn revoked_device_is_cut_from_a_v1_group() {
     let synced = run_ok(laptop, &["group", "sync", &gid]);
     assert!(synced["delivered"].to_string().contains(&phone_id));
     phone_serve.wait_event("group_rendezvous_ingested");
-    let sent = run_ok(phone, &["group", "broadcast", &gid, "--message", "before"]);
-    assert!(sent["delivered"].to_string().contains(&laptop_id), "{sent}");
-    serve.wait_matching("group_data", |e| e["utf8"] == "before");
+    serve.send_until_arrived("group_data", "before", || {
+        let sent = run_ok(phone, &["group", "broadcast", &gid, "--message", "before"]);
+        assert!(sent["delivered"].to_string().contains(&laptop_id), "{sent}");
+    });
 
     let out = run_ok(laptop, &["revoke", &phone_id]);
     assert_eq!(out["revoked"], phone_id);
@@ -503,20 +522,21 @@ fn revoked_device_is_cut_from_a_v2_group(wire: u8) {
             &["group", "v2", "broadcast", &gid, "--message", message],
         )
     };
-    // The running host picks the group up from the store; retry until it routes the session.
-    let deadline = Instant::now() + EVENT_TIMEOUT;
-    loop {
-        let out = v2(phone, "before");
-        if String::from_utf8_lossy(&out.stdout).contains(&laptop_id)
-            && serde_json::from_slice::<serde_json::Value>(&out.stdout)
-                .is_ok_and(|r| r["delivered"].to_string().contains(&laptop_id))
-        {
-            break;
+    serve.send_until_arrived("group_v2_data", "before", || {
+        // The running host picks the group up from the store; retry until it routes the session.
+        let deadline = Instant::now() + EVENT_TIMEOUT;
+        loop {
+            let out = v2(phone, "before");
+            if String::from_utf8_lossy(&out.stdout).contains(&laptop_id)
+                && serde_json::from_slice::<serde_json::Value>(&out.stdout)
+                    .is_ok_and(|r| r["delivered"].to_string().contains(&laptop_id))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "host never served the group");
+            std::thread::sleep(Duration::from_millis(200));
         }
-        assert!(Instant::now() < deadline, "host never served the group");
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    serve.wait_matching("group_v2_data", |e| e["utf8"] == "before");
+    });
 
     let out = run_ok(laptop, &["revoke", &phone_id]);
     let group = &out["groups"][0];
