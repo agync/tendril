@@ -73,6 +73,20 @@ To avoid `0xdead10cc` termination when iOS suspends an app or extension holding 
 
 For memory-constrained extensions (such as the ~24 MiB Notification Service Extension ceiling), `TendrilEndpointOptions.extensionClientOnly` passes `{"client_only":true,"power_profile":"low_power","runtime_profile":"extension"}` (while `TendrilEndpointOptions.lowPowerHost` selects `.lowPower` for foreground hosts) to `tendril_endpoint_new_sealed_with_options`, activating single-worker compact runtime settings, `StateStore::open_sealed_existing_fast`, `PowerProfile::LowPower`, blocking listener/hosting operations (`serveDirect`, `serveRelay`, `serveRelayV2`, `serveP2p`, `serveP2pV2`, `issuePairingUri`, `refreshRoutes`, `openGroup` with a non-nil `listenAddr`), and suppressing background `RouteAnnouncer` timers. Calling `startPathMonitoring()` (`NWPathMonitor`) calls `setExternalPathMonitor(true)` once started (and `false` on `stopPathMonitoring()`) so the native `60 s` route timer backs off while OS callbacks own interface changes. All Apple dialers and iOS (or `low_power`) listeners also default `p2p_port_mapping` to `false` unless overridden via `configureP2p(portMapping:bindAddrs:ephemeral:)`.
 
+## Stack use on worker threads
+
+A Swift concurrency or GCD worker thread and a `Thread` with default settings have a 512 KiB stack on Apple platforms. A Tendril call runs on the stack of its caller, below the frames of the application.
+
+| Measured on macOS arm64 (2026-12-28) | Stack |
+|---|---|
+| Release library, own test suite on threads of a fixed size | passes with 384 KiB, overflows with 256 KiB |
+| Release library, Swift test suite, highest use of a worker thread | 336 KiB of 512 KiB |
+| Debug library, new identity on a worker thread | **overflows 512 KiB** in ML-DSA-65 key generation (`SIGBUS`) |
+
+- Link the release library, also in a debug build of the application. The released XCFramework is a release build.
+- Do not call Tendril from deep recursion or below large stack frames. When in doubt, call it from a `Thread` whose `stackSize` is 1 MiB or more.
+- Open follow-up: run the heavy key operations on a thread with a larger stack, or lower their stack use.
+
 ## Background and push extension coordinators
 
 All background entry points live in `bindings/swift/Sources/Tendril/AppleBackground.swift` with `Sendable` concurrency isolation and strict platform availability gates:
