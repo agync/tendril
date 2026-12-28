@@ -508,9 +508,10 @@ int32_t tendril_session_close(TendrilSession *sess, uint16_t code, const char *r
  *                             then TENDRIL_EOF.
  *   tendril_session_shutdown  ends the stream as tendril_stream_abort does, also one that finishes
  *                             in the background after its free, and an open that runs; a later open
- *                             fails with stream_closed. The peer keeps a clean end only when
- *                             tendril_stream_close returned TENDRIL_OK before; EOF from a read is
- *                             not enough. Polls return TENDRIL_EOF, without a closed event. When
+ *                             fails with stream_closed. The peer is sure of a clean end only when
+ *                             tendril_stream_close returned TENDRIL_OK before (a stream that both
+ *                             sides had finished keeps it too); EOF from a read is not enough.
+ *                             Polls return TENDRIL_EOF, without a closed event. When
  *                             this side never called tendril_session_open_stream the peer hears
  *                             nothing: it waits for its open timeout or for your
  *                             tendril_session_free. Use tendril_session_close there.
