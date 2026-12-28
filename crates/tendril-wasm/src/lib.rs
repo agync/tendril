@@ -1511,6 +1511,23 @@ fn check_browser_hint(
     }
 }
 
+/// Refuses a dial to `peer_id` when the roster revokes its static key, under any entry and by a
+/// state or a list, as the native connects do. An id with no entry passes: the handshake then
+/// finds no pin for it.
+fn refuse_revoked_key(
+    roster: &Roster,
+    peer_id: &str,
+) -> Result<(), tendril_core::error::CoreError> {
+    use tendril_core::error::CoreError;
+    let Some(entry) = roster.get(peer_id) else {
+        return Ok(());
+    };
+    match roster.lookup_active_by_static(&entry.static_pub) {
+        Err(CoreError::PeerRevoked(_)) => Err(CoreError::PeerRevoked(peer_id.to_owned())),
+        _ => Ok(()),
+    }
+}
+
 /// The complete candidate list for a browser Day-2 connect to `peer_id`.
 fn session_candidates_value(
     roster: &Roster,
@@ -1528,10 +1545,7 @@ fn session_candidates_value(
         PeerState::Revoked => {
             return Err(WasmError::from(CoreError::PeerRevoked(peer_id.to_owned())));
         }
-        PeerState::Active => {}
-    }
-    if roster.crl_revokes_entry(entry) {
-        return Err(WasmError::from(CoreError::PeerRevoked(peer_id.to_owned())));
+        PeerState::Active => refuse_revoked_key(roster, peer_id)?,
     }
     let (_, signing_pub) = entry.require_complete_pin().map_err(WasmError::from)?;
     let wire = opts.wire.unwrap_or(1);
@@ -1796,10 +1810,7 @@ impl WasmRoster {
         match entry.state {
             PeerState::Pending => return Err(CoreError::PeerPending(peer_id.to_owned()).into()),
             PeerState::Revoked => return Err(CoreError::PeerRevoked(peer_id.to_owned()).into()),
-            PeerState::Active if self.inner.crl_revokes_entry(entry) => {
-                return Err(CoreError::PeerRevoked(peer_id.to_owned()).into());
-            }
-            PeerState::Active => {}
+            PeerState::Active => refuse_revoked_key(&self.inner, peer_id)?,
         }
         entry.v2_secrets.as_ref().ok_or_else(|| {
             tendril_core::error::CoreError::NotReady("peer has no v2 secrets").into()
@@ -3118,6 +3129,18 @@ impl WasmSessionClient {
         })
     }
 
+    fn new_with_roster_inner(
+        identity: &WasmIdentity,
+        target_host_id: &str,
+        roster: &WasmRoster,
+        grant_json: Option<&str>,
+        crl_seq: Option<f64>,
+    ) -> Result<Self, WasmError> {
+        refuse_revoked_key(&roster.inner, target_host_id)?;
+        check_peer_allows_wire_v1(&roster.inner, target_host_id)?;
+        Self::new_inner(identity, target_host_id, grant_json, crl_seq)
+    }
+
     fn machine(&self) -> Result<&SessionMachine, WasmError> {
         self.inner
             .as_ref()
@@ -3364,8 +3387,14 @@ impl WasmSessionClient {
         grant_json: Option<String>,
         crl_seq: Option<f64>,
     ) -> Result<WasmSessionClient, JsValue> {
-        check_peer_allows_wire_v1(&roster.inner, target_host_id).map_err(to_js_err)?;
-        Self::new_inner(identity, target_host_id, grant_json.as_deref(), crl_seq).map_err(to_js_err)
+        Self::new_with_roster_inner(
+            identity,
+            target_host_id,
+            roster,
+            grant_json.as_deref(),
+            crl_seq,
+        )
+        .map_err(to_js_err)
     }
 
     #[wasm_bindgen]
@@ -8395,6 +8424,97 @@ mod route_tests {
         roster.revoke_pending_host(&host.device_id()).unwrap();
         assert_eq!(to_json(&roster.pending_hosts_json()), serde_json::json!([]));
         assert!(roster.inner.pin_snapshot(&host.device_id()).is_err());
+    }
+
+    #[test]
+    fn a_connect_refuses_a_key_revoked_under_another_entry() {
+        let cli = wasm_identity(0x41);
+        let dials = |roster: &WasmRoster, peer: &str| {
+            [
+                roster.session_candidates_inner(peer, None).err(),
+                WasmSessionClient::new_with_roster_inner(&cli, peer, roster, None, None).err(),
+                WasmV2SessionInitiator::new_inner(&cli, peer, roster, None, None).err(),
+                roster.peer_v2_secrets(peer).err(),
+            ]
+            .map(|err| err.map(|err| err.code.to_string()))
+        };
+        let code = |code: &str| Some(code.to_string());
+
+        // One key under two ids: the pinned host and its device id.
+        let (mut roster, host) = roster_with_routes();
+        let sibling = host.device_id();
+        roster
+            .inner
+            .record_pending_pair(
+                *host.static_key().public_bytes(),
+                Some(host.signing_key().public_key().clone()),
+                "Host".into(),
+                "cli".into(),
+                "sas".into(),
+            )
+            .unwrap();
+        assert_eq!(dials(&roster, "host-l6a"), [None, None, None, None]);
+        roster.inner.confirm_peer(&sibling, Some("sas")).unwrap();
+        roster
+            .inner
+            .set_peer_v2_secrets(&sibling, secrets())
+            .unwrap();
+        assert_eq!(dials(&roster, "host-l6a"), [None, None, None, None]);
+
+        // Revoked by the state of the other entry alone.
+        let mut json = serde_json::to_value(&roster.inner).unwrap();
+        json["entries"][&sibling]["state"] = "revoked".into();
+        roster.replace_from_json(&json.to_string()).unwrap();
+        assert_eq!(
+            roster.inner.get("host-l6a").unwrap().state,
+            PeerState::Active
+        );
+        let refused = code("peer_revoked");
+        assert_eq!(
+            dials(&roster, "host-l6a"),
+            [refused.clone(), refused.clone(), refused.clone(), refused]
+        );
+
+        // The host paired again under a new key is dialed as before.
+        let again = identity(0x33);
+        roster
+            .inner
+            .insert_pinned_host(
+                "host-again".into(),
+                "Host".into(),
+                *again.static_key().public_bytes(),
+                Some(again.signing_key().public_key().clone()),
+                0,
+                vec!["wss://legacy.example.test/v1/relay".into()],
+            )
+            .unwrap();
+        roster
+            .inner
+            .set_peer_v2_secrets("host-again", secrets())
+            .unwrap();
+        assert_eq!(dials(&roster, "host-again"), [None, None, None, None]);
+
+        // A pending peer is refused, or passed to the handshake, as before.
+        let waiting = identity(0x35);
+        roster
+            .inner
+            .record_pending_pair(
+                *waiting.static_key().public_bytes(),
+                None,
+                "Waiting".into(),
+                "cli".into(),
+                "sas".into(),
+            )
+            .unwrap();
+        roster
+            .inner
+            .set_peer_v2_secrets(&waiting.device_id(), secrets())
+            .unwrap();
+        let pending = code("peer_pending");
+        assert_eq!(
+            dials(&roster, &waiting.device_id()),
+            [pending.clone(), None, pending.clone(), pending]
+        );
     }
 
     #[test]
