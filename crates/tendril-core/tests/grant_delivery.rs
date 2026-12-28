@@ -3,7 +3,9 @@
 
 use tendril_core::crypto::{SigningKeypair, StaticKeypair, b64url_encode};
 use tendril_core::error::CoreError;
-use tendril_core::grants::{Grant, GrantUnsigned, sign_grant, verify_grant_with_chain};
+use tendril_core::grants::{
+    Grant, GrantUnsigned, RevocationList, sign_crl, sign_grant, verify_grant_with_chain,
+};
 use tendril_core::identity::EndpointIdentity;
 use tendril_core::roster::{Roster, V2PeerSecrets};
 use tendril_core::session::{GrantRestore, SessionAction, SessionMachine, SessionPeer};
@@ -121,11 +123,40 @@ enum Link {
     V2(Box<V2SessionInitiator>, Box<V2SessionResponder>),
 }
 
-/// What the client saw in the frames it received.
+/// What one side saw in the frames it received.
 #[derive(Default)]
 struct Received {
     updated: Vec<Grant>,
+    rejected: Vec<&'static str>,
     data: Vec<Vec<u8>>,
+}
+
+impl Received {
+    fn v1(actions: Vec<SessionAction>) -> Self {
+        let mut seen = Self::default();
+        for action in actions {
+            match action {
+                SessionAction::GrantUpdated(g) => seen.updated.push(g),
+                SessionAction::GrantRejected { reason } => seen.rejected.push(reason),
+                SessionAction::AppData(d) => seen.data.push(d),
+                _ => {}
+            }
+        }
+        seen
+    }
+
+    fn v2(actions: Vec<V2SessionAction>) -> Self {
+        let mut seen = Self::default();
+        for action in actions {
+            match action {
+                V2SessionAction::GrantUpdated(g) => seen.updated.push(g),
+                V2SessionAction::GrantRejected { reason } => seen.rejected.push(reason),
+                V2SessionAction::AppData(d) => seen.data.push(d),
+                _ => {}
+            }
+        }
+        seen
+    }
 }
 
 fn v1_bytes(actions: &[SessionAction]) -> Vec<u8> {
@@ -159,6 +190,18 @@ impl Link {
         present: &Present<'_>,
         now: u64,
     ) -> Result<Self, CoreError> {
+        Self::connect_at(wire, world, present, now, now).map(|(link, _)| link)
+    }
+
+    /// Connects with the client's clock at `now` and the host's at `host_now`; also returns
+    /// what the host saw in `msg3`.
+    fn connect_at(
+        wire: u8,
+        world: &mut World,
+        present: &Present<'_>,
+        now: u64,
+        host_now: u64,
+    ) -> Result<(Self, Received), CoreError> {
         let explicit = match present {
             Present::Explicit(grant) => Some((*grant).clone()),
             _ => None,
@@ -171,11 +214,11 @@ impl Link {
             }
             let mut r = SessionMachine::new_responder(&world.host, None)?;
             let m1 = v1_bytes(&i.start()?);
-            let m2 = v1_bytes(&r.feed_bytes(&m1, now, 1, &mut world.hosts)?);
+            let m2 = v1_bytes(&r.feed_bytes(&m1, host_now, 1, &mut world.hosts)?);
             let m3 = v1_bytes(&i.feed_bytes(&m2, now, 2, &mut world.clients)?);
-            r.feed_bytes(&m3, now, 3, &mut world.hosts)?;
+            let seen = Received::v1(r.feed_bytes(&m3, host_now, 3, &mut world.hosts)?);
             assert!(i.is_established() && r.is_established());
-            Ok(Self::V1(Box::new(i), Box::new(r)))
+            Ok((Self::V1(Box::new(i), Box::new(r)), seen))
         } else {
             let mut i = V2SessionInitiator::new(&world.cli, host_id, SECRET, explicit, None)?;
             if let Present::Held(grant) = present {
@@ -183,11 +226,11 @@ impl Link {
             }
             let mut r = V2SessionResponder::new(&world.host)?;
             let m1 = v2_bytes(&i.start(now)?);
-            let m2 = v2_bytes(&r.feed_bytes(&m1, now, 1, &mut world.hosts)?);
+            let m2 = v2_bytes(&r.feed_bytes(&m1, host_now, 1, &mut world.hosts)?);
             let m3 = v2_bytes(&i.feed_bytes(&m2, now, 2, &mut world.clients)?);
-            r.feed_bytes(&m3, now, 3, &mut world.hosts)?;
+            let seen = Received::v2(r.feed_bytes(&m3, host_now, 3, &mut world.hosts)?);
             assert!(i.is_established() && r.is_established());
-            Ok(Self::V2(Box::new(i), Box::new(r)))
+            Ok((Self::V2(Box::new(i), Box::new(r)), seen))
         }
     }
 
@@ -224,28 +267,108 @@ impl Link {
     }
 
     fn client_receives(&mut self, world: &mut World, bytes: &[u8], now: u64) -> Received {
-        let mut seen = Received::default();
+        self.client_feed(world, bytes, now).unwrap()
+    }
+
+    fn client_feed(
+        &mut self,
+        world: &mut World,
+        bytes: &[u8],
+        now: u64,
+    ) -> Result<Received, CoreError> {
+        let roster = &mut world.clients;
         match self {
-            Self::V1(i, _) => {
-                for action in i.feed_bytes(bytes, now, 12, &mut world.clients).unwrap() {
-                    match action {
-                        SessionAction::GrantUpdated(g) => seen.updated.push(g),
-                        SessionAction::AppData(d) => seen.data.push(d),
-                        _ => {}
-                    }
-                }
-            }
-            Self::V2(i, _) => {
-                for action in i.feed_bytes(bytes, now, 12, &mut world.clients).unwrap() {
-                    match action {
-                        V2SessionAction::GrantUpdated(g) => seen.updated.push(g),
-                        V2SessionAction::AppData(d) => seen.data.push(d),
-                        _ => {}
-                    }
-                }
-            }
+            Self::V1(i, _) => i.feed_bytes(bytes, now, 12, roster).map(Received::v1),
+            Self::V2(i, _) => i.feed_bytes(bytes, now, 12, roster).map(Received::v2),
         }
-        seen
+    }
+
+    fn host_feed(
+        &mut self,
+        world: &mut World,
+        bytes: &[u8],
+        now: u64,
+    ) -> Result<Received, CoreError> {
+        let roster = &mut world.hosts;
+        match self {
+            Self::V1(_, r) => r.feed_bytes(bytes, now, 12, roster).map(Received::v1),
+            Self::V2(_, r) => r.feed_bytes(bytes, now, 12, roster).map(Received::v2),
+        }
+    }
+
+    /// The client's periodic check: no action, and at most one rejection to take.
+    fn client_tick(&mut self, world: &World, now: u64) -> Result<Option<&'static str>, CoreError> {
+        let roster = &world.clients;
+        match self {
+            Self::V1(i, _) => assert!(i.tick(now, 12, roster)?.is_empty()),
+            Self::V2(i, _) => assert!(i.tick(now, 12, roster)?.is_empty()),
+        }
+        let reason = match self {
+            Self::V1(i, _) => i.take_rejected_grant(),
+            Self::V2(i, _) => i.take_rejected_grant(),
+        };
+        Ok(reason)
+    }
+
+    fn host_tick(&mut self, world: &World, now: u64) -> Result<Option<&'static str>, CoreError> {
+        let roster = &world.hosts;
+        match self {
+            Self::V1(_, r) => assert!(r.tick(now, 12, roster)?.is_empty()),
+            Self::V2(_, r) => assert!(r.tick(now, 12, roster)?.is_empty()),
+        }
+        let reason = match self {
+            Self::V1(_, r) => r.take_rejected_grant(),
+            Self::V2(_, r) => r.take_rejected_grant(),
+        };
+        Ok(reason)
+    }
+
+    fn client_sends_grant(&mut self, grant: &Grant) -> Vec<u8> {
+        match self {
+            Self::V1(i, _) => v1_bytes(&i.send_grant(grant, 10).unwrap()),
+            Self::V2(i, _) => v2_bytes(&i.seal_grant(grant, 10).unwrap()),
+        }
+    }
+
+    fn client_rekeys(&mut self) -> Vec<u8> {
+        match self {
+            Self::V1(i, _) => v1_bytes(&i.send_rekey(10).unwrap()),
+            Self::V2(i, _) => v2_bytes(&i.seal_rekey(10).unwrap()),
+        }
+    }
+
+    fn host_rekeys(&mut self) -> Vec<u8> {
+        match self {
+            Self::V1(_, r) => v1_bytes(&r.send_rekey(10).unwrap()),
+            Self::V2(_, r) => v2_bytes(&r.seal_rekey(10).unwrap()),
+        }
+    }
+
+    fn client_sends_list(&mut self, list: &RevocationList) -> Vec<u8> {
+        match self {
+            Self::V1(i, _) => v1_bytes(&i.send_revocation(list, 10).unwrap()),
+            Self::V2(i, _) => v2_bytes(&i.seal_revocation(list, 10).unwrap()),
+        }
+    }
+
+    fn host_sends_list(&mut self, list: &RevocationList) -> Vec<u8> {
+        match self {
+            Self::V1(_, r) => v1_bytes(&r.send_revocation(list, 10).unwrap()),
+            Self::V2(_, r) => v2_bytes(&r.seal_revocation(list, 10).unwrap()),
+        }
+    }
+
+    /// Data flows both ways.
+    fn assert_open(&mut self, world: &mut World, now: u64, case: &str) {
+        let down = self.send_data(b"down");
+        let seen = self.client_receives(world, &down, now);
+        assert_eq!(seen.data, vec![b"down".to_vec()], "{case}");
+        let up = match self {
+            Self::V1(i, _) => v1_bytes(&i.send_data(b"up", 11).unwrap()),
+            Self::V2(i, _) => v2_bytes(&i.seal_data(b"up", 11).unwrap()),
+        };
+        let seen = self.host_feed(world, &up, now).unwrap();
+        assert_eq!(seen.data, vec![b"up".to_vec()], "{case}");
     }
 
     fn restore(&mut self, undo: GrantRestore) {
@@ -468,7 +591,7 @@ fn delivery_refuses_a_peer_the_roster_no_longer_admits() {
                 .unsigned();
             list.seq += 1;
             list.revoked_devices.push(id.to_string());
-            let list = tendril_core::grants::sign_crl(list, w.host.signing_key()).unwrap();
+            let list = sign_crl(list, w.host.signing_key()).unwrap();
             w.hosts = edited(&w.hosts, |json| {
                 let issuer = w.host.host_id();
                 json["crls"][issuer] = serde_json::to_value(&list).unwrap();
@@ -676,6 +799,8 @@ fn replacing_a_grant_does_not_revoke_the_earlier_one() {
     link.deliver(&world, &narrow, NOW + 1).unwrap();
     assert!(!link.host_allows(&world, "notes.write", NOW + 1));
 
+    // A v2 connect raises the wire floor of both entries.
+    let (hosts, clients) = (world.hosts.clone(), world.clients.clone());
     for wire in WIRES {
         let link = Link::connect(wire, &mut world, &Present::Explicit(&wide), NOW + 2).unwrap();
         assert!(link.host_allows(&world, "notes.write", NOW + 2));
@@ -696,8 +821,11 @@ fn replacing_a_grant_does_not_revoke_the_earlier_one() {
     );
     assert!(matches!(res, Err(CoreError::GrantDenied(_))));
     for wire in WIRES {
-        let res = Link::connect(wire, &mut world, &Present::Explicit(&wide), NOW + 3);
-        assert!(res.is_err(), "wire {wire}");
+        (world.hosts, world.clients) = (hosts.clone(), clients.clone());
+        world.revoke(&wide.nonce, NOW + 3);
+        let link = Link::connect(wire, &mut world, &Present::Explicit(&wide), NOW + 3).unwrap();
+        assert_eq!(link.host_grant(), None, "wire {wire}");
+        assert!(!link.host_allows(&world, "notes.write", NOW + 3));
     }
 }
 
@@ -1246,5 +1374,532 @@ fn a_restore_token_is_stale_once_the_peer_presents_a_grant() {
         }
         link.restore(undo);
         assert_eq!(link.host_grant(), Some(&grant), "wire {wire}");
+    }
+}
+
+const CAPS: [&str; 5] = [
+    "session.open",
+    "notes.sync",
+    "notes.read",
+    "pair.mint",
+    "shell.run",
+];
+
+fn assert_host_denies_all(link: &Link, world: &World, now: u64, case: &str) {
+    assert_eq!(link.host_grant(), None, "{case}");
+    for cap in CAPS {
+        assert!(!link.host_allows(world, cap, now), "{case}: {cap}");
+    }
+}
+
+/// Changes one field of a good grant and signs it again with the host key.
+fn resigned(world: &World, edit: impl FnOnce(&mut GrantUnsigned)) -> Grant {
+    let mut unsigned = world.clone_mint().unsigned();
+    edit(&mut unsigned);
+    sign_grant(unsigned, world.host.signing_key()).unwrap()
+}
+
+impl World {
+    /// A good grant that leaves no trace on the host's roster.
+    fn clone_mint(&self) -> Grant {
+        let caps = vec!["notes.sync".into(), "notes.read".into()];
+        self.hosts
+            .clone()
+            .mint_grant(
+                &self.host,
+                &self.cli.device_id(),
+                caps,
+                NOW,
+                NOW + HOUR,
+                [8; 16],
+            )
+            .unwrap()
+    }
+
+    /// Lists `nonce` on the host only.
+    fn revoke(&mut self, nonce: &str, now: u64) -> RevocationList {
+        self.hosts.revoke_nonce(&self.host, nonce, now).unwrap()
+    }
+
+    /// A grant of a delegate that both sides know.
+    fn mint_delegated(&mut self) -> (EndpointIdentity, Grant) {
+        let delegate = identity(0x55);
+        admit(&mut self.hosts, &delegate);
+        admit(&mut self.clients, &delegate);
+        let parent = self
+            .hosts
+            .mint_grant(
+                &self.host,
+                &delegate.device_id(),
+                vec!["pair.mint".into(), "notes.sync".into()],
+                NOW,
+                NOW + HOUR,
+                [4; 16],
+            )
+            .unwrap();
+        let child = delegated(self, &delegate, &parent);
+        (delegate, child)
+    }
+}
+
+type Failing = (&'static str, &'static str, fn(&mut World) -> Grant);
+
+/// Every way a presented grant can fail on the host: a name, the reason reported, the grant.
+const FAILING: [Failing; 9] = [
+    ("nonce listed on the host only", "grant_denied", |w| {
+        let grant = w.clone_mint();
+        w.revoke(&grant.nonce, NOW);
+        grant
+    }),
+    ("expired", "grant_denied", |w| {
+        resigned(w, |g| {
+            g.not_before = "2026-11-24T23:00:00Z".into();
+            g.not_after = "2026-11-25T00:00:00Z".into();
+        })
+    }),
+    ("not valid yet", "grant_denied", |w| {
+        resigned(w, |g| g.not_before = "2026-11-25T00:00:31Z".into())
+    }),
+    ("bad signature", "invalid_signature", |w| {
+        let mut grant = w.clone_mint();
+        grant.caps.push("shell.run".into());
+        grant
+    }),
+    ("wrong issuer", "grant_denied", |w| {
+        let other = identity(0x55);
+        let mut unsigned = w.clone_mint().unsigned();
+        unsigned.issuer = other.host_id().to_string();
+        sign_grant(unsigned, other.signing_key()).unwrap()
+    }),
+    ("wrong subject", "grant_denied", |w| {
+        resigned(w, |g| g.subject = identity(0x56).device_id())
+    }),
+    ("delegate revoked", "grant_denied", |w| {
+        let (delegate, grant) = w.mint_delegated();
+        w.hosts.revoke_peer(&delegate.device_id()).unwrap();
+        grant
+    }),
+    ("parent nonce listed", "grant_denied", |w| {
+        let (_, grant) = w.mint_delegated();
+        w.revoke(&grant.delegated_from[0].nonce.clone(), NOW);
+        grant
+    }),
+    ("wider than its parent", "delegation_denied", |w| {
+        let (delegate, grant) = w.mint_delegated();
+        let mut unsigned = grant.unsigned();
+        unsigned.caps.push("shell.run".into());
+        sign_grant(unsigned, delegate.signing_key()).unwrap()
+    }),
+];
+
+#[test]
+fn a_presented_grant_that_fails_counts_as_no_grant() {
+    for wire in WIRES {
+        for (name, reason, make) in FAILING {
+            let case = format!("wire {wire} {name}");
+            let mut world = World::new();
+            let bad = make(&mut world);
+            let (mut link, seen) =
+                Link::connect_at(wire, &mut world, &Present::Explicit(&bad), NOW, NOW)
+                    .unwrap_or_else(|err| panic!("{case}: {err}"));
+            assert_eq!(seen.rejected, [reason], "{case}");
+            assert_host_denies_all(&link, &world, NOW, &case);
+            assert_eq!(link.host_tick(&world, NOW), Ok(None), "{case}: once");
+
+            // The peer can do what it can do without a grant, and a good one works at once.
+            let (mut plain, seen) =
+                Link::connect_at(wire, &mut world, &Present::Nothing, NOW, NOW).unwrap();
+            assert!(seen.rejected.is_empty());
+            for link in [&mut link, &mut plain] {
+                link.assert_open(&mut world, NOW, &case);
+                let good = world.mint(&["notes.sync"], NOW, HOUR);
+                let frame = link.client_sends_grant(&good);
+                let seen = link.host_feed(&mut world, &frame, NOW).unwrap();
+                assert_eq!(seen.updated, [good], "{case}");
+                assert!(link.host_allows(&world, "notes.sync", NOW), "{case}");
+                assert!(!link.host_allows(&world, "shell.run", NOW), "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_failed_grant_over_0x02_leaves_the_earlier_one() {
+    for wire in WIRES {
+        for (name, reason, make) in FAILING {
+            for earlier in [None, Some("notes.write")] {
+                let case = format!("wire {wire} {name} {earlier:?}");
+                let mut world = World::new();
+                let kept = earlier.map(|cap| world.mint(&[cap], NOW, HOUR));
+                let bad = make(&mut world);
+                let present = kept.as_ref().map_or(Present::Nothing, Present::Explicit);
+                let mut link = Link::connect(wire, &mut world, &present, NOW).unwrap();
+
+                let frame = link.client_sends_grant(&bad);
+                let seen = link
+                    .host_feed(&mut world, &frame, NOW)
+                    .unwrap_or_else(|err| panic!("{case}: {err}"));
+                assert_eq!(seen.rejected, [reason], "{case}");
+                assert!(seen.updated.is_empty(), "{case}");
+                assert_eq!(link.host_grant(), kept.as_ref(), "{case}");
+                for cap in CAPS {
+                    assert!(!link.host_allows(&world, cap, NOW), "{case}: {cap}");
+                }
+                assert_eq!(
+                    link.host_allows(&world, "notes.write", NOW),
+                    kept.is_some(),
+                    "{case}"
+                );
+                assert_eq!(link.host_tick(&world, NOW), Ok(None), "{case}");
+                link.assert_open(&mut world, NOW, &case);
+            }
+        }
+    }
+}
+
+/// `not_before` allows 30 s of skew, `not_after` none.
+#[test]
+fn clocks_that_differ_do_not_end_a_session() {
+    let far = 40;
+    for wire in WIRES {
+        // (client clock, host clock, lifetime, side that rejects the grant)
+        for (client, host, ttl, on_host) in [
+            (NOW - far, NOW, HOUR, false),
+            (NOW + far, NOW, 20, false),
+            (NOW, NOW - far, HOUR, true),
+            (NOW, NOW + far, 20, true),
+        ] {
+            let case = format!("wire {wire} client {client} host {host}");
+            let mut world = World::new();
+            let grant = world.mint(&["notes.sync"], NOW, ttl);
+            let present = Present::Explicit(&grant);
+            let (mut link, seen) =
+                Link::connect_at(wire, &mut world, &present, client, host).unwrap();
+            let rejected: &[&str] = if on_host { &["grant_denied"] } else { &[] };
+            assert_eq!(seen.rejected, rejected, "{case}");
+
+            let on_client = (!on_host).then_some("grant_denied");
+            assert_eq!(link.client_tick(&world, client), Ok(on_client), "{case}");
+            assert_eq!(link.client_tick(&world, client), Ok(None), "{case}");
+            assert_eq!(link.host_tick(&world, host), Ok(None), "{case}");
+            assert_eq!(link.client_grant().is_some(), on_host, "{case}");
+            assert_eq!(link.host_grant().is_some(), !on_host, "{case}");
+            assert_eq!(link.host_allows(&world, "notes.sync", host), !on_host);
+            assert_eq!(link.client_allows(&world, "notes.sync", client), on_host);
+            link.assert_open(&mut world, NOW, &case);
+        }
+    }
+}
+
+/// How an open session comes to check its grant again.
+#[derive(Debug, Clone, Copy)]
+enum Recheck {
+    Tick,
+    Rekey,
+}
+
+impl Link {
+    /// Checks the grant on the host or the client and returns the rejections reported.
+    fn recheck(
+        &mut self,
+        world: &mut World,
+        how: Recheck,
+        on_host: bool,
+        now: u64,
+    ) -> Result<Vec<&'static str>, CoreError> {
+        match (how, on_host) {
+            (Recheck::Tick, true) => self.host_tick(world, now).map(|r| r.into_iter().collect()),
+            (Recheck::Tick, false) => self
+                .client_tick(world, now)
+                .map(|r| r.into_iter().collect()),
+            (Recheck::Rekey, true) => {
+                let frame = self.client_rekeys();
+                self.host_feed(world, &frame, now).map(|s| s.rejected)
+            }
+            (Recheck::Rekey, false) => {
+                let frame = self.host_rekeys();
+                self.client_feed(world, &frame, now).map(|s| s.rejected)
+            }
+        }
+    }
+}
+
+#[test]
+fn a_grant_that_expires_on_an_open_session_only_ends_the_grant() {
+    for wire in WIRES {
+        for how in [Recheck::Tick, Recheck::Rekey] {
+            let case = format!("wire {wire} {how:?}");
+            let mut world = World::new();
+            let grant = world.mint(&["notes.sync"], NOW, 100);
+            let present = Present::Explicit(&grant);
+            let mut link = Link::connect(wire, &mut world, &present, NOW).unwrap();
+            let end = NOW + 100;
+            assert!(link.host_allows(&world, "notes.sync", end - 1));
+            assert!(link.client_allows(&world, "notes.sync", end - 1));
+
+            // Denied from the first moment, before any check has run. The record names the grant.
+            assert!(!link.host_allows(&world, "notes.sync", end), "{case}");
+            assert!(!link.client_allows(&world, "notes.sync", end), "{case}");
+            let audit = match &link {
+                Link::V1(_, r) => r.authorize("notes.sync", end, &world.hosts).1,
+                Link::V2(_, r) => r.authorize("notes.sync", end, &world.hosts).1,
+            };
+            assert_eq!(audit.grant_nonce, Some(grant.nonce.clone()), "{case}");
+            assert!(audit.reason.contains("validity window"), "{case}");
+            assert_eq!(link.host_grant(), Some(&grant), "authorize only denies");
+
+            for on_host in [true, false] {
+                assert_eq!(
+                    link.recheck(&mut world, how, on_host, end),
+                    Ok(vec!["grant_denied"]),
+                    "{case} host {on_host}"
+                );
+                assert_eq!(link.recheck(&mut world, how, on_host, end + 1), Ok(vec![]));
+            }
+            assert_eq!(link.client_grant(), None, "{case}");
+            assert!(!link.client_allows(&world, "notes.sync", end), "{case}");
+            assert_host_denies_all(&link, &world, end, &case);
+            link.assert_open(&mut world, end, &case);
+
+            let next = world.mint(&["notes.sync"], end, HOUR);
+            let (frame, _) = link.deliver(&world, &next, end).unwrap();
+            link.client_receives(&mut world, &frame, end);
+            assert!(link.host_allows(&world, "notes.sync", end), "{case}");
+            assert!(link.client_allows(&world, "notes.sync", end), "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_received_list_that_names_the_grant_only_ends_the_grant() {
+    for wire in WIRES {
+        for on_host in [true, false] {
+            let case = format!("wire {wire} host {on_host}");
+            let mut world = World::new();
+            let grant = world.mint(&["notes.sync"], NOW, HOUR);
+            let present = Present::Explicit(&grant);
+            let mut link = Link::connect(wire, &mut world, &present, NOW).unwrap();
+            let before = world.hosts.clone();
+            let list = world.revoke(&grant.nonce, NOW);
+            let seen = if on_host {
+                world.hosts = before;
+                let frame = link.client_sends_list(&list);
+                link.host_feed(&mut world, &frame, NOW)
+            } else {
+                let frame = link.host_sends_list(&list);
+                link.client_feed(&mut world, &frame, NOW)
+            };
+            assert_eq!(seen.unwrap().rejected, ["grant_denied"], "{case}");
+            let grant = if on_host {
+                link.host_grant()
+            } else {
+                link.client_grant()
+            };
+            assert_eq!(grant, None, "{case}");
+            link.assert_open(&mut world, NOW, &case);
+        }
+    }
+}
+
+#[test]
+fn a_delegate_revoked_while_the_session_is_open_only_ends_the_grant() {
+    for wire in WIRES {
+        for how in [Recheck::Tick, Recheck::Rekey] {
+            let case = format!("wire {wire} {how:?}");
+            let mut world = World::new();
+            let (delegate, grant) = world.mint_delegated();
+            let present = Present::Explicit(&grant);
+            let mut link = Link::connect(wire, &mut world, &present, NOW).unwrap();
+            assert!(link.host_allows(&world, "notes.sync", NOW));
+            world.hosts.revoke_peer(&delegate.device_id()).unwrap();
+            assert!(!link.host_allows(&world, "notes.sync", NOW), "{case}");
+            assert_eq!(
+                link.recheck(&mut world, how, true, NOW),
+                Ok(vec!["grant_denied"]),
+                "{case}"
+            );
+            assert_host_denies_all(&link, &world, NOW, &case);
+            link.assert_open(&mut world, NOW, &case);
+        }
+    }
+}
+
+/// A list signed by `signer` that names `ids`, stored without marking any entry.
+fn with_list(roster: &Roster, signer: &EndpointIdentity, ids: &[&str]) -> Roster {
+    let mut list = Roster::new()
+        .revoke_nonce(signer, "unrelated", NOW)
+        .unwrap()
+        .unsigned();
+    list.revoked_devices = ids.iter().map(ToString::to_string).collect();
+    let list = sign_crl(list, signer.signing_key()).unwrap();
+    edited(roster, |json| {
+        json["crls"][signer.host_id()] = serde_json::to_value(&list).unwrap();
+    })
+}
+
+#[test]
+fn a_refused_peer_stays_refused_whatever_its_grant() {
+    type Change = fn(&mut World, &str);
+    let changes: [(&str, Change); 4] = [
+        ("revoked", |w, id| w.hosts.revoke_peer(id).unwrap()),
+        ("listed", |w, id| {
+            w.hosts = with_list(&w.hosts, &w.host, &[id]);
+        }),
+        ("pending", |w, id| {
+            w.hosts = edited(&w.hosts, |json| {
+                json["entries"][id]["state"] = "pending".into();
+            });
+        }),
+        ("removed", |w, id| {
+            w.hosts = edited(&w.hosts, |json| {
+                json["entries"].as_object_mut().unwrap().remove(id);
+            });
+        }),
+    ];
+    let later = NOW + 200;
+    for wire in WIRES {
+        for (name, change) in changes {
+            let mut errors = Vec::new();
+            for ttl in [None, Some(HOUR), Some(100)] {
+                let case = format!("wire {wire} {name} {ttl:?}");
+                let mut world = World::new();
+                let id = world.cli.device_id();
+                let grant = ttl.map(|ttl| world.mint(&["notes.sync"], NOW, ttl));
+                let present = grant.as_ref().map_or(Present::Nothing, Present::Explicit);
+                let mut links = [Recheck::Tick, Recheck::Rekey]
+                    .map(|how| (how, Link::connect(wire, &mut world, &present, NOW).unwrap()));
+                let mut dropped = Link::connect(wire, &mut world, &present, NOW).unwrap();
+                dropped.host_tick(&world, later).unwrap();
+                change(&mut world, &id);
+
+                for (how, link) in &mut links {
+                    assert!(!link.host_allows(&world, "notes.sync", later), "{case}");
+                    let err = link.recheck(&mut world, *how, true, later).unwrap_err();
+                    errors.push((format!("{case} {how:?}"), err));
+                    let frame = link.client_rekeys();
+                    assert!(link.host_feed(&mut world, &frame, later).is_err(), "{case}");
+                }
+                // Also once the check has dropped the grant.
+                let err = dropped.host_tick(&world, later).unwrap_err();
+                errors.push((format!("{case} dropped"), err));
+                let res = Link::connect(wire, &mut world, &present, later);
+                assert!(res.is_err(), "{case} connect");
+            }
+            let expected = errors[0].1.clone();
+            for (case, err) in errors {
+                assert_eq!(err, expected, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_client_leaves_a_revoked_host_whatever_its_grant() {
+    type Change = fn(&mut World);
+    let changes: [(&str, Change); 5] = [
+        ("revoked", |w| {
+            w.clients.revoke_peer(w.host.host_id()).unwrap();
+        }),
+        ("own device listed", |w| {
+            w.clients = with_list(&w.clients, &w.host, &[&w.cli.device_id()]);
+        }),
+        ("listed by its id", |w| {
+            w.clients = with_list(&w.clients, &w.cli, &[w.host.host_id()]);
+        }),
+        ("anchor", |w| {
+            let host_id = w.host.host_id().to_string();
+            w.clients = edited(&w.clients, |json| {
+                let signing_pub = json["entries"][&host_id]["signing_pub"].clone();
+                json["trust_anchors"]["anchor"] = serde_json::json!({
+                    "anchor_id": "anchor",
+                    "signing_pub": signing_pub,
+                    "state": "revoked",
+                });
+            });
+        }),
+        ("static key", |w| {
+            let host_id = w.host.host_id().to_string();
+            w.clients = edited(&w.clients, |json| {
+                let mut other = json["entries"][&host_id].clone();
+                other["signing_pub"] = serde_json::Value::Null;
+                other["device_id"] = "sibling".into();
+                other["state"] = "revoked".into();
+                json["entries"]["sibling"] = other;
+            });
+        }),
+    ];
+    for wire in WIRES {
+        for (name, change) in changes {
+            for ttl in [None, Some(HOUR), Some(100)] {
+                for how in [Recheck::Tick, Recheck::Rekey] {
+                    let case = format!("wire {wire} {name} {ttl:?} {how:?}");
+                    let mut world = World::new();
+                    world.host = world.host.with_host_id("laptop-host");
+                    world.clients = Roster::new();
+                    pin(&mut world.clients, &world.host);
+                    world
+                        .clients
+                        .set_peer_v2_secrets("laptop-host", V2PeerSecrets::new(SECRET, [0x77; 32]))
+                        .unwrap();
+                    let grant = ttl.map(|ttl| world.mint(&["notes.sync"], NOW, ttl));
+                    let present = grant.as_ref().map_or(Present::Nothing, Present::Explicit);
+                    let mut link = Link::connect(wire, &mut world, &present, NOW).unwrap();
+                    change(&mut world);
+                    assert!(!link.client_allows(&world, "notes.sync", NOW + 200));
+                    let err = link.recheck(&mut world, how, false, NOW + 200).unwrap_err();
+                    assert!(matches!(err, CoreError::PeerRevoked(_)), "{case}: {err}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_host_that_lists_itself_ends_its_sessions_whatever_the_grant() {
+    for wire in WIRES {
+        for label in [None, Some("laptop-host")] {
+            for granted in [false, true] {
+                let case = format!("wire {wire} {label:?} grant {granted}");
+                let mut world = World::new();
+                if let Some(label) = label {
+                    world.host = world.host.with_host_id(label);
+                    pin(&mut world.clients, &world.host);
+                }
+                let grant = granted.then(|| world.mint(&["notes.sync"], NOW, HOUR));
+                let present = grant.as_ref().map_or(Present::Nothing, Present::Explicit);
+                let mut link = Link::connect(wire, &mut world, &present, NOW).unwrap();
+                let id = world.host.host_id().to_string();
+                world.hosts = with_list(&world.hosts, &world.host, &[&id]);
+                let err = link.host_tick(&world, NOW).unwrap_err();
+                assert!(matches!(err, CoreError::PeerRevoked(_)), "{case}: {err}");
+            }
+        }
+    }
+}
+
+#[test]
+fn undoing_a_delivery_never_brings_a_dropped_grant_back() {
+    for wire in WIRES {
+        let mut world = World::new();
+        let old = world.mint(&["notes.read"], NOW, HOUR);
+        let short = world.mint(&["notes.sync"], NOW, 100);
+        let mut link = Link::connect(wire, &mut world, &Present::Nothing, NOW).unwrap();
+        link.deliver(&world, &old, NOW).unwrap();
+        let (_, undo) = link.deliver(&world, &short, NOW).unwrap();
+        let later = NOW + 100;
+        assert_eq!(link.host_tick(&world, later), Ok(Some("grant_denied")));
+        link.restore(undo);
+        assert_host_denies_all(&link, &world, later, &format!("wire {wire}"));
+
+        // An earlier grant that lapsed during the write is gone at the next check.
+        let brief = world.mint(&["notes.sync"], later, 100);
+        let next = world.mint(&["notes.sync"], later + 1, HOUR);
+        link.deliver(&world, &brief, later).unwrap();
+        let (_, undo) = link.deliver(&world, &next, later + 1).unwrap();
+        link.restore(undo);
+        let end = later + 100;
+        assert!(!link.host_allows(&world, "notes.sync", end));
+        assert_eq!(link.host_tick(&world, end), Ok(Some("grant_denied")));
+        assert_eq!(link.host_grant(), None, "wire {wire}");
     }
 }

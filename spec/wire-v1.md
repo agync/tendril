@@ -138,7 +138,7 @@ For human pairing, confirming the peer (`pair.confirm`) and minting capabilities
    | Resolution of `s` | Action |
    |---|---|
    | effective floor above `1` (any state) | fail closed (`VersionDowngrade`) and drop; **0 bytes** written after `msg2` (`spec/wire-v2.md` Section 1.1) |
-   | `active` | continue the session |
+   | `active` | continue the session. A presented `grant` that fails its check counts as no grant (`spec/grants-v1.md` Section 5.1) |
    | revoked; a live notice as defined above; the refusal limiter allows (Section 5.4.2); the listener is refusal-enabled (Section 5.4.3) | enter transport mode, send one `0x07 CLOSE` with code `4001 peer_revoked`, then run the refusal close sequence (Section 5.4.4) |
    | `pending`; no matching `pending` entry is manifest-pinned; pending notices enabled (`spec/pairing-v1.md` Section 5.1); the refusal limiter allows; the listener is refusal-enabled | enter transport mode, send one `0x07 CLOSE` with code `4004 peer_pending`, then run the refusal close sequence |
    | revoked or `pending` with no live notice or pending notices off, a manifest-pinned entry, rate-limited, or on a listener that is not refusal-enabled | drop; 0 bytes written after `msg2` |
@@ -217,7 +217,7 @@ An endpoint that sends from more than one task MUST write frames in the order in
 ### 5.1 Noise Rekey Mechanics
 
 - A sender initiates rekeying by encrypting and sending an empty `0x04 REKEY` frame under the current outgoing cipher state, and MUST immediately call `rekey_outgoing()` afterwards so the next sent frame uses the rotated key.
-- A receiver decrypts `0x04 REKEY` under the current incoming cipher state, MUST assert its payload is empty, MUST immediately call `rekey_incoming()`, and MUST re-check active session grants against the latest `RevocationList`.
+- A receiver decrypts `0x04 REKEY` under the current incoming cipher state, MUST assert its payload is empty, MUST immediately call `rekey_incoming()`, and MUST re-check the peer and the active session grant against the latest `RevocationList`. A grant that fails is dropped and the session continues (`spec/grants-v1.md` Section 5.1).
 - Peers SHOULD initiate `0x04 REKEY` automatically every `1_048_576` (`2^20`) sent frames or every `15` minutes of session lifetime, whichever occurs first.
 
 ### 5.2 Route Set Announcement (`0x0C ROUTE_SET`)
@@ -428,7 +428,7 @@ A close that arrives before the stream is done ends it. The first cause stays.
 
 | Direction | Meaning | Receiver rule |
 |---|---|---|
-| Initiator to responder | The initiator presents a grant | The responder verifies it for the initiator (`spec/grants-v1.md` Section 5); only a grant that verifies becomes active |
+| Initiator to responder | The initiator presents a grant | The responder verifies it for the initiator (`spec/grants-v1.md` Section 5); only a grant that verifies becomes active. One that parses but does not verify is ignored: the previous grant stays and the session continues |
 | Responder to initiator | The host delivers a grant | The initiator verifies it with its own `device_id` as the subject and the host as the root issuer. A grant that verifies becomes active and is reported to the application. One that parses but does not verify is ignored: the previous grant stays, nothing is reported as updated and the session continues |
 
 A payload that is not a `Grant` in JSON closes the session in either direction.
@@ -437,4 +437,6 @@ A responder that delivers a grant MUST make the checks of `spec/grants-v1.md` Se
 
 Replacing the active grant does not revoke the earlier one (`spec/grants-v1.md` Section 6.3).
 
-An initiator built before this section closes the session on a delivered grant that does not verify for it, for example when its clock is more than 30 s behind the host's.
+A grant that was active and no longer verifies is dropped, on either side, and the session continues (`spec/grants-v1.md` Section 5.1).
+
+An initiator built before this section closes the session on a delivered grant that does not verify for it, for example when its clock is more than 30 s behind the host's. A responder built before `spec/grants-v1.md` Section 5.1 does so on a presented one.

@@ -111,7 +111,9 @@ impl SessionPeer<'_> {
             PeerState::Pending => Err(CoreError::PeerPending(host_id.to_string())),
             PeerState::Revoked => Err(CoreError::PeerRevoked(host_id.to_string())),
             PeerState::Active => {
-                if roster.active_entry_revoked(entry) {
+                if roster.active_entry_revoked(entry)
+                    || roster.host_revoked_elsewhere(host_id, entry)
+                {
                     return Err(CoreError::PeerRevoked(host_id.to_string()));
                 }
                 entry.require_complete_pin()?;
@@ -302,6 +304,11 @@ pub enum SessionAction {
     },
     AppData(Vec<u8>),
     GrantUpdated(Grant),
+    /// A grant failed its check and counts as no grant; the session goes on. `reason` is
+    /// [`CoreError::code`].
+    GrantRejected {
+        reason: &'static str,
+    },
     RevocationUpdated {
         issuer: String,
         seq: u64,
@@ -707,6 +714,8 @@ pub struct SessionMachine {
     /// `initial_grant` came from storage, so it is checked again before the hello is built.
     grant_is_held: bool,
     ignored_grant: IgnoredGrant,
+    /// Why a check dropped the active grant, until it is reported.
+    rejected_grant: Option<&'static str>,
     /// Marks the latest grant delivery, for [`GrantRestore`].
     latest_delivery: Arc<()>,
     initial_crl_seq: Option<u64>,
@@ -772,6 +781,7 @@ impl SessionMachine {
             initial_grant: initial_grant.clone(),
             grant_is_held: false,
             ignored_grant: IgnoredGrant::default(),
+            rejected_grant: None,
             latest_delivery: Arc::default(),
             initial_crl_seq: crl_seq,
             initial_groups: None,
@@ -858,6 +868,7 @@ impl SessionMachine {
             initial_grant: None,
             grant_is_held: false,
             ignored_grant: IgnoredGrant::default(),
+            rejected_grant: None,
             latest_delivery: Arc::default(),
             initial_crl_seq: None,
             initial_groups: None,
@@ -1611,6 +1622,11 @@ impl SessionMachine {
         self.ignored_grant.take()
     }
 
+    /// Why [`Self::tick`] dropped the active grant ([`CoreError::code`]), once per dropped grant.
+    pub const fn take_rejected_grant(&mut self) -> Option<&'static str> {
+        self.rejected_grant.take()
+    }
+
     /// The initiator rule for `0x02`: a grant that does not verify is ignored and the previous
     /// one stays.
     fn receive_delivered_grant(
@@ -1720,8 +1736,9 @@ impl SessionMachine {
         ])
     }
 
-    /// Advances virtual timers: fails closed if the peer/grant became invalid or triggers `0x04 REKEY`
-    /// when `REKEY_MAX_AGE_MS` elapses.
+    /// Advances virtual timers: fails closed if the peer is no longer admitted, drops a grant that
+    /// no longer verifies ([`Self::take_rejected_grant`]), or triggers `0x04 REKEY` when
+    /// `REKEY_MAX_AGE_MS` elapses.
     pub fn tick(
         &mut self,
         now_unix: u64,
@@ -1731,7 +1748,7 @@ impl SessionMachine {
         if !self.is_established() || self.pending_close.is_some() {
             return Ok(Vec::new());
         }
-        if let Err(err) = self.verify_peer_and_active_grant(now_unix, roster) {
+        if let Err(err) = self.recheck_authority(now_unix, roster) {
             self.phase = SessionPhase::Closed;
             self.stream.session_failed(&err);
             return Err(err);
@@ -2128,16 +2145,19 @@ impl SessionMachine {
                     return Ok(());
                 }
 
-                if let Some(ref grant) = hello.grant {
-                    verify_grant_with_chain(
-                        grant,
+                let mut rejected = None;
+                if let Some(grant) = hello.grant {
+                    match verify_grant_with_chain(
+                        &grant,
                         &canonical_peer_id,
                         &self.local_host_id,
                         now_unix,
                         crl,
                         |issuer| self.lookup_issuer_key(roster, issuer),
-                    )?;
-                    self.active_grant = Some(grant.clone());
+                    ) {
+                        Ok(()) => self.active_grant = Some(grant),
+                        Err(err) => rejected = Some(err.code()),
+                    }
                 }
 
                 let final_hash = *hs.get_handshake_hash();
@@ -2175,6 +2195,7 @@ impl SessionMachine {
                     peer_static_pub: peer_static,
                     final_handshake_hash: final_hash,
                 });
+                actions.extend(rejected.map(|reason| SessionAction::GrantRejected { reason }));
                 Ok(())
             }
             SessionPhase::Transport(mut tx) => {
@@ -2209,17 +2230,24 @@ impl SessionMachine {
                             .map_err(|err| CoreError::Json(err.to_string()))?;
                         let root_id = self.authoritative_root_id()?.to_string();
                         let subject = self.incoming_grant_subject()?.to_string();
-                        verify_grant_with_chain(
+                        let verdict = verify_grant_with_chain(
                             &grant,
                             &subject,
                             &root_id,
                             now_unix,
                             roster.crl(&root_id),
                             |issuer| self.lookup_issuer_key(roster, issuer),
-                        )?;
-                        self.active_grant = Some(grant.clone());
-                        self.latest_delivery = Arc::default();
-                        actions.push(SessionAction::GrantUpdated(grant));
+                        );
+                        match verdict {
+                            Ok(()) => {
+                                self.active_grant = Some(grant.clone());
+                                self.latest_delivery = Arc::default();
+                                actions.push(SessionAction::GrantUpdated(grant));
+                            }
+                            Err(err) => {
+                                actions.push(SessionAction::GrantRejected { reason: err.code() });
+                            }
+                        }
                     }
                     InnerFrameType::Revocation => {
                         let crl: RevocationList = serde_json::from_slice(payload)
@@ -2234,7 +2262,11 @@ impl SessionMachine {
                             issuer: root_id,
                             seq,
                         });
-                        self.verify_peer_and_active_grant(now_unix, roster)?;
+                        self.recheck_authority(now_unix, roster)?;
+                        actions.extend(
+                            self.take_rejected_grant()
+                                .map(|reason| SessionAction::GrantRejected { reason }),
+                        );
                     }
                     InnerFrameType::GroupManifest => {
                         let manifest = GroupManifest::from_wire_bytes(payload)?;
@@ -2263,7 +2295,11 @@ impl SessionMachine {
                         if let SessionPhase::Transport(ref mut tx_mut) = self.phase {
                             tx_mut.rekey_incoming()?;
                         }
-                        self.verify_peer_and_active_grant(now_unix, roster)?;
+                        self.recheck_authority(now_unix, roster)?;
+                        actions.extend(
+                            self.take_rejected_grant()
+                                .map(|reason| SessionAction::GrantRejected { reason }),
+                        );
                         actions.push(SessionAction::Rekeyed {
                             direction: RekeyDirection::Incoming,
                         });
@@ -2330,18 +2366,16 @@ impl SessionMachine {
         }
     }
 
-    fn verify_peer_and_active_grant(
-        &mut self,
-        now_unix: u64,
-        roster: &Roster,
-    ) -> Result<(), CoreError> {
+    /// Fails when the peer is no longer admitted. A grant that no longer verifies is dropped and
+    /// left for [`Self::take_rejected_grant`]; the session goes on without it.
+    fn recheck_authority(&mut self, now_unix: u64, roster: &Roster) -> Result<(), CoreError> {
         self.ensure_peer_active_in_roster(roster)?;
         let root_id = self.authoritative_root_id()?.to_string();
         let crl = roster.crl(&root_id);
         let local_revoked = crl.is_some_and(|list| {
             list.revoked_devices
                 .iter()
-                .any(|d| d == &self.local_device_id)
+                .any(|d| *d == self.local_device_id || *d == root_id)
         });
         if local_revoked
             || self
@@ -2356,10 +2390,16 @@ impl SessionMachine {
             ));
         }
         if let Some(ref grant) = self.active_grant {
-            let subject = self.incoming_grant_subject()?.to_string();
-            verify_grant_with_chain(grant, &subject, &root_id, now_unix, crl, |issuer| {
-                self.lookup_issuer_key(roster, issuer)
-            })?;
+            let subject = self.incoming_grant_subject()?;
+            let verdict =
+                verify_grant_with_chain(grant, subject, &root_id, now_unix, crl, |issuer| {
+                    self.lookup_issuer_key(roster, issuer)
+                });
+            if let Err(err) = verdict {
+                self.active_grant = None;
+                self.latest_delivery = Arc::default();
+                self.rejected_grant = Some(err.code());
+            }
         }
         Ok(())
     }

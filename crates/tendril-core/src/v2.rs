@@ -2576,6 +2576,11 @@ pub enum V2SessionAction {
     },
     AppData(Vec<u8>),
     GrantUpdated(Grant),
+    /// A grant failed its check and counts as no grant; the session goes on. `reason` is
+    /// [`CoreError::code`].
+    GrantRejected {
+        reason: &'static str,
+    },
     RevocationUpdated {
         issuer: String,
         seq: u64,
@@ -2646,6 +2651,8 @@ pub struct V2SessionInitiator {
     /// `initial_grant` came from storage, so it is checked again before the hello is built.
     grant_is_held: bool,
     ignored_grant: IgnoredGrant,
+    /// Why a check dropped the active grant, until it is reported.
+    rejected_grant: Option<&'static str>,
     initial_crl_seq: Option<u64>,
     initial_groups: Option<Vec<GroupSeq>>,
     active_grant: Option<Grant>,
@@ -2707,6 +2714,7 @@ impl V2SessionInitiator {
             initial_grant: initial_grant.clone(),
             grant_is_held: false,
             ignored_grant: IgnoredGrant::default(),
+            rejected_grant: None,
             initial_crl_seq: crl_seq,
             initial_groups: None,
             active_grant: initial_grant,
@@ -3436,7 +3444,11 @@ impl V2SessionInitiator {
                         issuer: root_id,
                         seq,
                     });
-                    self.verify_peer_and_active_grant(now_unix, roster)?;
+                    self.recheck_authority(now_unix, roster)?;
+                    actions.extend(
+                        self.take_rejected_grant()
+                            .map(|reason| V2SessionAction::GrantRejected { reason }),
+                    );
                 }
                 InnerFrameType::GroupManifest => {
                     let manifest = GroupManifest::from_wire_bytes(&payload)?;
@@ -3459,7 +3471,11 @@ impl V2SessionInitiator {
                     }
                 }
                 InnerFrameType::Rekey => {
-                    self.verify_peer_and_active_grant(now_unix, roster)?;
+                    self.recheck_authority(now_unix, roster)?;
+                    actions.extend(
+                        self.take_rejected_grant()
+                            .map(|reason| V2SessionAction::GrantRejected { reason }),
+                    );
                     actions.push(V2SessionAction::Rekeyed {
                         direction: RekeyDirection::Incoming,
                     });
@@ -3521,11 +3537,7 @@ impl V2SessionInitiator {
         Ok(())
     }
 
-    fn verify_peer_and_active_grant(
-        &self,
-        now_unix: u64,
-        roster: &Roster,
-    ) -> Result<(), CoreError> {
+    fn check_peer(&self, roster: &Roster) -> Result<(), CoreError> {
         SessionPeer::Host(&self.target_host_id).check_active(roster)?;
         let crl = roster.crl(&self.target_host_id);
         let local_revoked = crl.is_some_and(|list| {
@@ -3536,15 +3548,25 @@ impl V2SessionInitiator {
         if local_revoked {
             return Err(CoreError::PeerRevoked(self.local_device_id.clone()));
         }
-        if let Some(ref grant) = self.active_grant {
-            verify_grant_with_chain(
+        Ok(())
+    }
+
+    /// Fails when the peer is no longer admitted. A grant that no longer verifies is dropped and
+    /// left for [`Self::take_rejected_grant`]; the session goes on without it.
+    fn recheck_authority(&mut self, now_unix: u64, roster: &Roster) -> Result<(), CoreError> {
+        self.check_peer(roster)?;
+        if let Some(ref grant) = self.active_grant
+            && let Err(err) = verify_grant_with_chain(
                 grant,
                 &self.local_device_id,
                 &self.target_host_id,
                 now_unix,
-                crl,
+                roster.crl(&self.target_host_id),
                 |issuer| roster.lookup_active_signing_key(issuer),
-            )?;
+            )
+        {
+            self.active_grant = None;
+            self.rejected_grant = Some(err.code());
         }
         Ok(())
     }
@@ -3597,7 +3619,7 @@ impl V2SessionInitiator {
         if !self.is_established() {
             return deny(CoreError::NotReady("v2 session not established"));
         }
-        if let Err(err) = self.verify_peer_and_active_grant(now_unix, roster) {
+        if let Err(err) = self.check_peer(roster) {
             return deny(err);
         }
         let crl = roster.crl(&self.target_host_id);
@@ -3651,6 +3673,12 @@ impl V2SessionInitiator {
     /// [`crate::session::SessionMachine::take_ignored_grant`] reports it.
     pub fn take_ignored_grant(&mut self) -> Option<CoreError> {
         self.ignored_grant.take()
+    }
+
+    /// Why [`Self::tick`] dropped the active grant, as
+    /// [`crate::session::SessionMachine::take_rejected_grant`] reports it.
+    pub const fn take_rejected_grant(&mut self) -> Option<&'static str> {
+        self.rejected_grant.take()
     }
 
     /// Seals a `0x02 GRANT` update frame.
@@ -3777,7 +3805,8 @@ impl V2SessionInitiator {
         self.jitter.next_ping_delay_ms()
     }
 
-    /// Advances virtual timers: fails closed if the peer or active grant became invalid.
+    /// Advances virtual timers: fails closed if the peer is no longer admitted, and drops a grant
+    /// that no longer verifies ([`Self::take_rejected_grant`]).
     pub fn tick(
         &mut self,
         now_unix: u64,
@@ -3787,7 +3816,7 @@ impl V2SessionInitiator {
         if !self.is_established() || self.pending_close().is_some() {
             return Ok(Vec::new());
         }
-        if let Err(err) = self.verify_peer_and_active_grant(now_unix, roster) {
+        if let Err(err) = self.recheck_authority(now_unix, roster) {
             self.phase = V2InitPhase::Closed;
             self.stream.session_failed(&err);
             return Err(err);
@@ -3967,6 +3996,8 @@ pub struct V2SessionResponder {
     active_grant: Option<Grant>,
     /// Marks the latest grant delivery, for [`GrantRestore`].
     latest_delivery: Arc<()>,
+    /// Why a check dropped the active grant, until it is reported.
+    rejected_grant: Option<&'static str>,
     exported_secrets: Option<V2PeerSecrets>,
     matched_rendezvous_secret: Option<Zeroizing<[u8; 32]>>,
     group_v2_candidates: Vec<V2GroupMsg1Candidate>,
@@ -4031,6 +4062,7 @@ impl V2SessionResponder {
             peer_route_seq: None,
             active_grant: None,
             latest_delivery: Arc::default(),
+            rejected_grant: None,
             exported_secrets: None,
             matched_rendezvous_secret: None,
             group_v2_candidates: Vec::new(),
@@ -4847,16 +4879,19 @@ impl V2SessionResponder {
                     )?);
                     return Ok(());
                 }
-                if let Some(ref grant) = hello.grant {
-                    verify_grant_with_chain(
-                        grant,
+                let mut rejected = None;
+                if let Some(grant) = hello.grant {
+                    match verify_grant_with_chain(
+                        &grant,
                         &canonical_peer_id,
                         &self.local_host_id,
                         now_unix,
                         crl,
                         |issuer| self.lookup_issuer_key(roster, issuer),
-                    )?;
-                    self.active_grant = Some(grant.clone());
+                    ) {
+                        Ok(()) => self.active_grant = Some(grant),
+                        Err(err) => rejected = Some(err.code()),
+                    }
                 }
                 if hello.groups_v2.is_none() {
                     roster.set_peer_min_wire_version(&canonical_peer_id, WIRE_VERSION_V2)?;
@@ -4909,6 +4944,7 @@ impl V2SessionResponder {
                     peer_static_pub: peer_static,
                     final_handshake_hash: final_hash,
                 });
+                actions.extend(rejected.map(|reason| V2SessionAction::GrantRejected { reason }));
                 Ok(())
             }
             V2RespPhase::Transport(mut sealed) => {
@@ -4965,17 +5001,24 @@ impl V2SessionResponder {
                         .as_deref()
                         .ok_or(CoreError::NotReady("missing peer device_id"))?
                         .to_string();
-                    verify_grant_with_chain(
+                    let verdict = verify_grant_with_chain(
                         &grant,
                         &subject,
                         &root_id,
                         now_unix,
                         roster.crl(&root_id),
                         |issuer| self.lookup_issuer_key(roster, issuer),
-                    )?;
-                    self.active_grant = Some(grant.clone());
-                    self.latest_delivery = Arc::default();
-                    actions.push(V2SessionAction::GrantUpdated(grant));
+                    );
+                    match verdict {
+                        Ok(()) => {
+                            self.active_grant = Some(grant.clone());
+                            self.latest_delivery = Arc::default();
+                            actions.push(V2SessionAction::GrantUpdated(grant));
+                        }
+                        Err(err) => {
+                            actions.push(V2SessionAction::GrantRejected { reason: err.code() });
+                        }
+                    }
                 }
                 InnerFrameType::Revocation => {
                     let crl: RevocationList = serde_json::from_slice(&payload)
@@ -4988,7 +5031,11 @@ impl V2SessionResponder {
                         issuer: root_id,
                         seq,
                     });
-                    self.verify_peer_and_active_grant(now_unix, roster)?;
+                    self.recheck_authority(now_unix, roster)?;
+                    actions.extend(
+                        self.take_rejected_grant()
+                            .map(|reason| V2SessionAction::GrantRejected { reason }),
+                    );
                 }
                 InnerFrameType::GroupManifest => {
                     let manifest = GroupManifest::from_wire_bytes(&payload)?;
@@ -5011,7 +5058,11 @@ impl V2SessionResponder {
                     }
                 }
                 InnerFrameType::Rekey => {
-                    self.verify_peer_and_active_grant(now_unix, roster)?;
+                    self.recheck_authority(now_unix, roster)?;
+                    actions.extend(
+                        self.take_rejected_grant()
+                            .map(|reason| V2SessionAction::GrantRejected { reason }),
+                    );
                     actions.push(V2SessionAction::Rekeyed {
                         direction: RekeyDirection::Incoming,
                     });
@@ -5081,32 +5132,41 @@ impl V2SessionResponder {
         }
     }
 
-    fn verify_peer_and_active_grant(
-        &self,
-        now_unix: u64,
-        roster: &Roster,
-    ) -> Result<(), CoreError> {
+    fn check_peer(&self, roster: &Roster) -> Result<(), CoreError> {
         let peer_static = self
             .peer_static_pub
             .ok_or(CoreError::NotReady("peer static missing"))?;
         let peer_entry = roster.lookup_active_by_static(&peer_static)?;
-        let crl = roster.crl(&self.local_host_id);
         let peer_id = self
             .peer_device_id
             .as_deref()
             .ok_or(CoreError::NotReady("peer device_id missing"))?;
-        if roster.crl_revokes_entry(peer_entry) || roster.crl_revokes_id(peer_id) {
+        let local_revoked = roster
+            .crl(&self.local_host_id)
+            .is_some_and(|list| list.revoked_devices.contains(&self.local_host_id));
+        if local_revoked || roster.crl_revokes_entry(peer_entry) || roster.crl_revokes_id(peer_id) {
             return Err(CoreError::PeerRevoked(peer_id.to_string()));
         }
-        if let Some(ref grant) = self.active_grant {
-            verify_grant_with_chain(
+        Ok(())
+    }
+
+    /// Fails when the peer is no longer admitted. A grant that no longer verifies is dropped and
+    /// left for [`Self::take_rejected_grant`]; the session goes on without it.
+    fn recheck_authority(&mut self, now_unix: u64, roster: &Roster) -> Result<(), CoreError> {
+        self.check_peer(roster)?;
+        if let Some(ref grant) = self.active_grant
+            && let Err(err) = verify_grant_with_chain(
                 grant,
-                peer_id,
+                self.peer_device_id.as_deref().unwrap_or_default(),
                 &self.local_host_id,
                 now_unix,
-                crl,
+                roster.crl(&self.local_host_id),
                 |issuer| self.lookup_issuer_key(roster, issuer),
-            )?;
+            )
+        {
+            self.active_grant = None;
+            self.latest_delivery = Arc::default();
+            self.rejected_grant = Some(err.code());
         }
         Ok(())
     }
@@ -5160,7 +5220,7 @@ impl V2SessionResponder {
         if !self.is_established() {
             return deny(CoreError::NotReady("v2 session not established"));
         }
-        if let Err(err) = self.verify_peer_and_active_grant(now_unix, roster) {
+        if let Err(err) = self.check_peer(roster) {
             return deny(err);
         }
         let crl = roster.crl(&self.local_host_id);
@@ -5231,6 +5291,12 @@ impl V2SessionResponder {
     /// Puts back the grant that was active before a delivery whose frame was not written.
     pub fn restore_grant(&mut self, restore: GrantRestore) {
         restore.undo(&mut self.active_grant, &self.latest_delivery);
+    }
+
+    /// Why [`Self::tick`] dropped the active grant, as
+    /// [`crate::session::SessionMachine::take_rejected_grant`] reports it.
+    pub const fn take_rejected_grant(&mut self) -> Option<&'static str> {
+        self.rejected_grant.take()
     }
 
     /// Seals a `0x02 GRANT` update frame.
@@ -5373,7 +5439,8 @@ impl V2SessionResponder {
         self.jitter.next_ping_delay_ms()
     }
 
-    /// Advances virtual timers: fails closed if the peer or active grant became invalid.
+    /// Advances virtual timers: fails closed if the peer is no longer admitted, and drops a grant
+    /// that no longer verifies ([`Self::take_rejected_grant`]).
     pub fn tick(
         &mut self,
         now_unix: u64,
@@ -5383,7 +5450,7 @@ impl V2SessionResponder {
         if !self.is_established() || self.pending_close().is_some() {
             return Ok(Vec::new());
         }
-        if let Err(err) = self.verify_peer_and_active_grant(now_unix, roster) {
+        if let Err(err) = self.recheck_authority(now_unix, roster) {
             self.phase = V2RespPhase::Closed;
             self.stream.session_failed(&err);
             return Err(err);

@@ -1800,7 +1800,7 @@ fn initiator_v2_grant_revocation_post_rekey_crl_and_roster_rollback_and_pairing_
     assert_eq!(init.active_grant(), Some(&grant));
 
     // Trigger outgoing Rekey on resp via tick() at 2_000_000 ms, apply CRL on cli_roster,
-    // and assert initiator's post-Rekey CRL check fails closed on the revoked grant nonce!
+    // and assert initiator's post-Rekey CRL check drops the grant with the revoked nonce.
     let rekey_to_init =
         collect_v2_session_bytes(resp.tick(now_unix, 2_000_000, &host_roster).unwrap());
     assert!(!rekey_to_init.is_empty());
@@ -1821,10 +1821,15 @@ fn initiator_v2_grant_revocation_post_rekey_crl_and_roster_rollback_and_pairing_
         .ingest_crl(crl, host.host_id(), host.signing_key().public_key())
         .unwrap();
 
-    assert!(matches!(
-        init.feed_bytes(&rekey_to_init, now_unix, 2_000_001, &mut cli_roster),
-        Err(CoreError::GrantDenied(_))
-    ));
+    let init_actions = init
+        .feed_bytes(&rekey_to_init, now_unix, 2_000_001, &mut cli_roster)
+        .unwrap();
+    assert!(init_actions.contains(&V2SessionAction::GrantRejected {
+        reason: "grant_denied"
+    }));
+    assert_eq!(init.active_grant(), None);
+    let (res, _) = init.authorize("fs.read:/docs/a", now_unix, &cli_roster);
+    assert!(matches!(res, Err(CoreError::GrantDenied(_))));
 
     // Also test initiator-side Revocation frame handling AND responder-side post-Rekey CRL check.
     let (mut h_r2, mut c_r2) = setup_rosters_v2(&host, &cli, &secrets, WIRE_VERSION_V2);

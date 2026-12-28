@@ -2414,6 +2414,23 @@ impl Roster {
         self.crl_revokes_entry(entry) || self.revoked_signing_sibling(entry)
     }
 
+    /// `true` when a list names the host id of `entry`, a `Revoked` entry holds its static key, or
+    /// a revoked trust anchor shares its signing identity. A `Revoked` entry that only has the
+    /// same label does not count: a peer picks its label.
+    pub(crate) fn host_revoked_elsewhere(&self, host_id: &str, entry: &RosterEntry) -> bool {
+        self.crl_revokes_id(host_id)
+            || self
+                .entries
+                .values()
+                .any(|e| e.state == PeerState::Revoked && e.static_pub == entry.static_pub)
+            || entry.signing_pub.as_ref().is_some_and(|sig| {
+                self.trust_anchors.values().any(|a| {
+                    a.state == AnchorState::Revoked
+                        && signing_keys_share_identity(&a.signing_pub, sig)
+                })
+            })
+    }
+
     /// Resolves `static_pub` across every entry holding it (`spec/wire-v1.md` Section 3.3).
     ///
     /// Revoked wins: any matching `Revoked` entry, or a matching `Active` entry that a stored

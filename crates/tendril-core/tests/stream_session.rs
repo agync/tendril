@@ -2092,3 +2092,64 @@ fn a_revoked_host_can_only_be_paired_again_with_new_keys() {
         assert_session_goes_on(open, &format!("{wire:?} paired again"));
     }
 }
+
+/// A stream that needs a capability is ended by the check of that capability.
+#[test]
+fn a_stream_goes_on_when_only_the_grant_fails() {
+    for wire in WIRES {
+        for host_side in [true, false] {
+            let mut s = establish(wire, STREAM, STREAM);
+            let grant = s
+                .host_roster
+                .mint_grant(
+                    &host(),
+                    &client().device_id(),
+                    vec!["sessions.read".into()],
+                    NOW - 100,
+                    NOW + 1,
+                    [7; 16],
+                )
+                .unwrap();
+            let frame = match s.host {
+                Machine::V1(ref mut m) => {
+                    Out::from(m.deliver_grant(&grant, NOW, MS, &s.host_roster).unwrap().0)
+                }
+                Machine::Resp(ref mut m) => {
+                    Out::from(m.deliver_grant(&grant, NOW, MS, &s.host_roster).unwrap().0)
+                }
+                Machine::Init(_) => unreachable!(),
+            };
+            s.client.feed(&frame.wire, &mut s.client_roster).unwrap();
+            let open = if host_side {
+                send_open(&mut s.client, &s.client_roster)
+            } else {
+                send_open(&mut s.host, &s.host_roster)
+            };
+            let (m, roster) = if host_side {
+                (&mut s.host, &mut s.host_roster)
+            } else {
+                (&mut s.client, &mut s.client_roster)
+            };
+            assert_eq!(authorize(m, roster), Ok(()), "{wire:?} {host_side}");
+            each!(&mut *m, m => m.tick(NOW + 1, MS, roster).map(drop)).unwrap();
+            assert_eq!(
+                each!(&mut *m, m => m.take_rejected_grant()),
+                Some("grant_denied")
+            );
+            m.feed(&open, roster).unwrap();
+            assert_eq!(m.pending_close(), None, "{wire:?} {host_side}");
+            assert_eq!(m.attach_code(), "ok", "{wire:?} {host_side}");
+        }
+    }
+}
+
+#[test]
+fn a_grant_frame_that_does_not_parse_still_ends_the_session() {
+    for wire in WIRES {
+        let (mut host, mut raw, mut roster) = stream_host(wire);
+        let bad = raw.seal(InnerFrameType::Grant, b"{}");
+        let err = host.feed(&bad, &mut roster).unwrap_err();
+        assert!(matches!(err, CoreError::Json(_)), "{wire:?}: {err}");
+        assert!(!host.is_established(), "{wire:?}");
+    }
+}

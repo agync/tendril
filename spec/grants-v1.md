@@ -148,6 +148,24 @@ Every grant check (at session connect, on `0x04 REKEY`, and on `authorize(reques
 7. If `delegated_from` is present, verify delegation subset rules (Section 3) against the immediate parent and recursively evaluate that parent link starting from step 1.
 8. Match `requested_cap` against `grant.caps` (denying by default if unmatched) and emit a structured `AuditEvent { ts, subject, cap, grant_nonce, allow, reason }`.
 
+### 5.1 A Failed Grant Counts as No Grant
+
+A session grant that fails steps 1 to 7, for any reason, never adds access and never removes access the peer has without it. The session goes on:
+
+| Moment | Effect of the failure |
+|---|---|
+| A responder checks `SessionHello.grant` | The session opens with no active grant |
+| A side receives `0x02 GRANT` | The frame is ignored. The grant that was active before stays |
+| A side checks its active grant again: periodically, on `0x04 REKEY` and on `0x03 REVOCATION` | The session has no active grant from then on |
+| `authorize(requested_cap)` | Denied, also before the next periodic check |
+
+- The peer itself is checked first, and that check does not depend on a grant: a peer that is missing, `pending` or revoked, or that the local list or roster revokes by id or key, is refused or closed with or without a grant (`spec/wire-v1.md` Section 3.3).
+- A payload that is not a `Grant` in JSON still fails the hello or closes the session.
+- An implementation MUST NOT expose a grant that failed a check as the session's active grant. It SHOULD report each failure of the first three rows to the application with a reason code and without the content of the grant; an initiator MAY report only the first `0x02 GRANT` it ignored.
+- Nothing is sent to the peer. Close code `4002` stays reserved.
+
+A responder built before this section fails the handshake or closes the session instead.
+
 ---
 
 ## 6. Delivery and Storage
@@ -191,7 +209,7 @@ When the second check fails, `SessionHello` carries no grant and the client has 
 
 A failed check does not delete the held grant. Neither does a lost connection: it is not authenticated, so it says nothing about the grant.
 
-A host can still end a session over a held grant that passes these checks, for example when it revoked the nonce and the client has not received that list, or when the clocks differ. The client cannot tell this from a network failure. An implementation that presents held grants MUST let the application connect without the held grant. That connect leaves it stored, and the next delivery replaces it.
+A held grant that passes these checks can still fail on the host, for example when the host revoked its nonce and the client has not received that list, or when the clocks differ. The session then opens without a grant (Section 5.1), and the host can deliver a new one. A host built before Section 5.1 ends the session instead, and the client cannot tell this from a network failure. An implementation that presents held grants MUST let the application connect without the held grant. That connect leaves it stored, and the next delivery replaces it.
 
 ### 6.3 Lifecycle
 

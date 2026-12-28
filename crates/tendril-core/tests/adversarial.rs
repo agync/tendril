@@ -584,7 +584,7 @@ fn full_pair_confirm_mint_data_rekey_rotate_delegate_revoke_close_lifecycle() {
             .is_ok()
     );
 
-    // Send signed CRL revoking the delegated nonce -> responder enforces revocation immediately.
+    // Send signed CRL revoking the delegated nonce -> responder drops the grant immediately.
     let crl = sign_crl(
         RevocationListUnsigned {
             v: 1,
@@ -605,9 +605,21 @@ fn full_pair_confirm_mint_data_rekey_rotate_delegate_revoke_close_lifecycle() {
         NOW_UNIX + 1003,
         1_000_200,
         8,
-    );
-    assert!(matches!(rev_res, Err(CoreError::GrantDenied(_))));
-    assert!(s_resp3.is_closed());
+    )
+    .unwrap();
+    assert!(matches!(
+        &rev_res[..],
+        [
+            SessionAction::RevocationUpdated { .. },
+            SessionAction::GrantRejected {
+                reason: "grant_denied"
+            }
+        ]
+    ));
+    assert_eq!(s_resp3.active_grant(), None);
+    let (res, _) = s_resp3.authorize("fs.read:/photos/2026/b.jpg", NOW_UNIX + 1003, &host_roster);
+    assert!(matches!(res, Err(CoreError::GrantDenied(_))));
+    assert!(s_resp3.is_established());
 }
 
 #[test]
@@ -1090,7 +1102,7 @@ fn adversarial_grants_crl_and_rotation_forks() {
         )
         .unwrap();
 
-    // 1. Widened delegated grant delivered via 0x02 GRANT is rejected and closes session.
+    // 1. Widened delegated grant delivered via 0x02 GRANT is rejected and never becomes active.
     let parent_grant = host_roster
         .mint_grant(
             &host_id,
@@ -1132,13 +1144,17 @@ fn adversarial_grants_crl_and_rotation_forks() {
     )
     .unwrap();
     let w_wire = collect_session_writes(&s_i.send_grant(&widened_grant, 100).unwrap());
-    assert!(matches!(
+    assert_eq!(
         relay_session_bytes(&w_wire, &mut s_r, &mut host_roster, NOW_UNIX, 100, 16),
-        Err(CoreError::DelegationDenied(_))
-    ));
-    assert!(s_r.is_closed());
+        Ok(vec![SessionAction::GrantRejected {
+            reason: "delegation_denied"
+        }])
+    );
+    assert_eq!(s_r.active_grant(), None);
+    let (res, _) = s_r.authorize("fs.read:/photos/a.jpg", NOW_UNIX, &host_roster);
+    assert!(matches!(res, Err(CoreError::GrantDenied(_))));
 
-    // 2. Forged self-signed non-root grant delivered over 0x02 GRANT fails closed.
+    // 2. Forged self-signed non-root grant delivered over 0x02 GRANT never becomes active.
     let forged = sign_grant(
         GrantUnsigned {
             v: 1,
@@ -1169,12 +1185,17 @@ fn adversarial_grants_crl_and_rotation_forks() {
     )
     .unwrap();
     let f_wire = collect_session_writes(&s_i2.send_grant(&forged, 100).unwrap());
-    assert!(matches!(
+    assert_eq!(
         relay_session_bytes(&f_wire, &mut s_r2, &mut host_roster, NOW_UNIX, 100, 16),
-        Err(CoreError::GrantDenied(_))
-    ));
+        Ok(vec![SessionAction::GrantRejected {
+            reason: "grant_denied"
+        }])
+    );
+    assert_eq!(s_r2.active_grant(), None);
+    let (res, _) = s_r2.authorize("fs.read:/photos/a.jpg", NOW_UNIX, &host_roster);
+    assert!(matches!(res, Err(CoreError::GrantDenied(_))));
 
-    // 3. Grant expiring at GRANT_NA is valid at GRANT_NA - 1, and fails closed upon 0x04 REKEY at GRANT_NA.
+    // 3. Grant expiring at GRANT_NA is valid at GRANT_NA - 1, and dropped upon 0x04 REKEY at GRANT_NA.
     let short_grant = host_roster
         .mint_grant(
             &host_id,
@@ -1200,11 +1221,14 @@ fn adversarial_grants_crl_and_rotation_forks() {
     )
     .unwrap();
     let rekey_wire = collect_session_writes(&s_i3.send_rekey(1_000).unwrap());
-    assert!(matches!(
-        relay_session_bytes(&rekey_wire, &mut s_r3, &mut host_roster, GRANT_NA, 1_000, 8),
-        Err(CoreError::GrantDenied(_))
-    ));
-    assert!(s_r3.is_closed());
+    let rekey_acts =
+        relay_session_bytes(&rekey_wire, &mut s_r3, &mut host_roster, GRANT_NA, 1_000, 8).unwrap();
+    assert!(rekey_acts.contains(&SessionAction::GrantRejected {
+        reason: "grant_denied"
+    }));
+    assert_eq!(s_r3.active_grant(), None);
+    let (res, _) = s_r3.authorize("fs.read:/docs/a", GRANT_NA, &host_roster);
+    assert!(matches!(res, Err(CoreError::GrantDenied(_))));
 
     // 4. Stale CRL sequence rollback is rejected cleanly (CrlStaleSeq).
     let crl1 = sign_crl(
