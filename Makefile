@@ -15,7 +15,7 @@ ANDROID_RUST_TARGETS := aarch64-linux-android x86_64-linux-android
 override MSG := $(value MSG)
 export MSG
 
-.PHONY: help setup build test rust/lint lint lint/staged fmt fmt/check check clean vectors/check bindings/go bindings/python bindings/node bindings/wasm bindings/wasm-p2p bindings/web bindings/jni bindings/jni-lib bindings/android bindings/check examples/python examples/python-ext examples/node examples/node-addon examples/go examples/rust examples/kotlin examples/swift examples/android examples/web examples/cross examples/drift examples/check relay/cloudflare docs/check docs/build docs/serve docs/log site site/serve site/check site/brand site/clean hooks/require hooks/update
+.PHONY: help setup build test rust/lint lint lint/staged fmt fmt/check check clean vectors/check bindings/go bindings/python bindings/node bindings/wasm bindings/wasm-p2p bindings/web bindings/jni bindings/jni-lib bindings/android bindings/check examples/python examples/python-ext examples/node examples/node-addon examples/http-fixture examples/go examples/rust examples/kotlin examples/swift examples/android examples/web examples/cross examples/pipe examples/drift examples/check relay/cloudflare docs/check docs/build docs/serve docs/log site site/serve site/check site/brand site/clean hooks/require hooks/update
 
 ##@ Bootstrap
 
@@ -183,13 +183,20 @@ examples/node-addon:
 	@mkdir -p examples/node/node_modules/@tendril-sdk
 	@ln -sfn ../../../../bindings/node examples/node/node_modules/@tendril-sdk/node
 
-examples/node: examples/node-addon ## Run the Node quick start, host against client
+# The Go host that the Node and Kotlin HTTP samples are tested against.
+examples/http-fixture:
+	cargo build -p tendril-ffi --lib
+	cd examples/go && go build -o ../../target/examples-go/http-fixture ./http/fixture
+
+examples/node: examples/node-addon examples/http-fixture ## Run the Node quick start and HTTP client
 	$(PAIR) uri node examples/node/host.mjs -- node examples/node/client.mjs
 	$(PAIR) code node examples/node/host.mjs -- node examples/node/client.mjs
+	node --test examples/node/http-client.test.mjs
 
-examples/go: ## Run the Go quick start, also built from a release-layout archive
+examples/go: ## Run the Go quick start and HTTP sample, and a release-layout build
 	cargo build -p tendril-ffi --lib
 	cd examples/go && go vet ./... && go build -o ../../target/examples-go/ ./host ./client
+	cd examples/go && go test -race -count=1 ./http/
 	$(PAIR) uri target/examples-go/host -- target/examples-go/client
 	$(PAIR) code target/examples-go/host -- target/examples-go/client
 	sh examples/go/check-fetch-ffi.sh
@@ -202,14 +209,15 @@ examples/rust: ## Run the Rust quick start, host against client
 	$(PAIR) uri target/debug/quickstart-host -- target/debug/quickstart-client
 	$(PAIR) code target/debug/quickstart-host -- target/debug/quickstart-client
 
-examples/kotlin: ## Run the Kotlin quick start on the JVM (skipped without Gradle)
+examples/kotlin: ## Run the Kotlin quick start and HTTP client on the JVM (skipped without Gradle)
 ifeq ($(GRADLE),)
 	@printf 'examples/kotlin: SKIPPED, no gradle on PATH or under ~/.gradle/wrapper\n' >&2
 else
-	$(MAKE) --no-print-directory bindings/jni-lib
+	$(MAKE) --no-print-directory bindings/jni-lib examples/http-fixture
 	JAVA_HOME="$(EXAMPLES_JDK)" "$(GRADLE)" -p examples/kotlin --quiet --no-daemon installDist
 	$(PAIR) uri $(KOTLIN_RUN) HostKt -- $(KOTLIN_RUN) ClientKt
 	$(PAIR) code $(KOTLIN_RUN) HostKt -- $(KOTLIN_RUN) ClientKt
+	$(KOTLIN_RUN) HttpCheckKt target/examples-go/http-fixture
 endif
 
 examples/swift: ## Run the Swift quick start, host against client (macOS)
@@ -234,10 +242,19 @@ examples/cross: examples/python-ext ## Run Python against Go, each as host and a
 	PYTHONPATH=bindings/python $(PAIR) uri python3 examples/python/host.py -- target/examples-go/client
 	PYTHONPATH=bindings/python $(PAIR) code target/examples-go/host -- python3 examples/python/client.py
 
+examples/pipe: ## Run curl against an app through `tendril pipe` (skipped without ncat)
+ifeq ($(shell command -v ncat),)
+	@printf 'examples/pipe: SKIPPED, no ncat on PATH\n' >&2
+	@test -z "$$CI" || { printf 'examples/pipe: a skip fails in CI\n' >&2; exit 1; }
+else
+	cargo build -p tendril-cli --bin tendril
+	PATH="$(CURDIR)/target/debug:$$PATH" python3 examples/pipe/check.py
+endif
+
 examples/drift: ## Check that the quick start page matches the example files
 	python3 examples/sync-docs.py --check
 
-examples/check: examples/drift examples/python examples/node examples/go examples/rust examples/kotlin examples/web examples/cross ## Run every quick start that builds on this host
+examples/check: examples/drift examples/python examples/node examples/go examples/rust examples/kotlin examples/web examples/cross examples/pipe ## Run every sample that builds on this host
 
 ##@ Docs
 

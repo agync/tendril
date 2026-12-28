@@ -10,7 +10,7 @@ val binding = "../../bindings/kotlin/src/main"
 sourceSets {
   main {
     java.srcDir("$binding/java")
-    kotlin.srcDirs("$binding/kotlin", "src/shared", "src/jvm")
+    kotlin.srcDirs("$binding/kotlin", "src/shared", "src/jvm", "src/http")
   }
 }
 
@@ -30,6 +30,8 @@ kotlin.compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.J
 
 dependencies {
   implementation("org.json:json:20250517")
+  // For the HTTP sample in src/http only: Tendril does not depend on it.
+  implementation("com.squareup.okhttp3:okhttp:5.5.1")
 }
 
 application {
