@@ -1,5 +1,6 @@
 """Types of the package. Methods that return `str` return JSON unless said otherwise."""
 
+import io
 from typing import Any, TypedDict, final
 
 class P2pTransportConfig(TypedDict, total=False):
@@ -164,6 +165,90 @@ class Session:
         """
     def rekey(self) -> None: ...
     def close(self, code: int = 1000, reason: str = "normal") -> None: ...
+    @property
+    def is_stream(self) -> bool:
+        """`True` for a session that carries a byte stream: `send_data` then fails with the
+        code `stream_session`."""
+    def open_stream(
+        self,
+        *,
+        window: int | None = None,
+        max_send_window: int | None = None,
+        required_cap: str | None = None,
+        keepalive: float | None = None,
+        timeout: float = 10.0,
+    ) -> "Stream":
+        """Opens the byte stream of a stream session, once. The peer must open it too.
+
+        `window` (64 KiB to 16 MiB, 1 MiB) is how many bytes the peer may send ahead of your
+        reads, `max_send_window` how many you send ahead of the peer's. With `required_cap`
+        the grant of the session must allow it, now and on every 1 s check. `keepalive` is a
+        PING interval in seconds (1 to 3600): `None` is the default, 60 s on an accepted
+        session and none on a dialed one, and 0 turns it off. `timeout` (1 to 60 s) is how
+        long this call waits.
+
+        Raises `RuntimeError` with `code` `stream_not_negotiated`, `stream_already_open`,
+        `stream_invalid_config`, `stream_open_timeout`, `stream_denied` and so on, or
+        `RefusedError`.
+        """
+
+class Stream(io.RawIOBase):
+    """The byte stream of a session, from `Session.open_stream`.
+
+    As any raw file, `read` and `readinto` return what is there and `write` returns how many
+    bytes it took, which can be fewer than given. Wrap it in `io.BufferedReader` or
+    `io.BufferedRWPair` for the usual file calls. One thread can read while another writes,
+    closes or aborts. A wait releases the GIL and Ctrl-C ends it.
+
+    A timeout or Ctrl-C loses no byte in `read`, `readinto`, `readline` and `write`, except for
+    a signal between the native return and the next bytecode, the window of every Python socket.
+    A buffered wrapper drops what it had gathered in a call that one of them ends, as over a
+    socket, and dropping an `io.BufferedReader` or `io.TextIOWrapper` over the stream calls
+    `close()`, which can wait for the linger.
+
+    Dropping the stream itself does not wait: it is aborted, or after `shutdown_write` it
+    finishes in the background for up to 10 s. That finish needs a living `Endpoint` or
+    `Session`: use `with` or `close()` to be sure. A `with` block that raises aborts the stream,
+    so half a message never looks complete to the peer.
+
+    A call that fails raises an `OSError` subclass with `code`: `PermissionError`
+    (`peer_revoked`, `stream_denied`, `refused_*`), `ConnectionResetError` (`stream_reset`),
+    `BrokenPipeError` (`stream_closed`), `TimeoutError` (`stream_timeout`) and so on. A
+    `TimeoutError` without a `code` is the limit of `settimeout`: the stream goes on.
+    """
+
+    @property
+    def peer_id(self) -> str: ...
+    def readable(self) -> bool: ...
+    def writable(self) -> bool: ...
+    def settimeout(self, timeout: float | None) -> None:
+        """Seconds that one read or write waits before `TimeoutError`; `None` waits for ever.
+
+        Raises `ValueError` for a negative, NaN, infinite or too large value."""
+    def readinto(self, buffer: Any) -> int:
+        """Reads into `buffer`; 0 means that the peer ended its side."""
+    def readall(self) -> bytes: ...
+    def readline(self, size: int | None = -1) -> bytes: ...
+    def write(self, data: Any) -> int:
+        """Takes bytes of `data` into the send buffer and returns how many, at least one.
+
+        Returning says nothing about delivery."""
+    def writelines(self, lines: Any) -> None: ...
+    def shutdown_write(self) -> None:
+        """Ends the write side. Every accepted byte still leaves, and reading goes on."""
+    def close(self, linger: float = 10.0) -> None:
+        """Ends the write side, drops unread input and waits for the peer, `linger` s at most.
+
+        `linger` is 0 to 120; any other value raises `ValueError` with `code`
+        `stream_invalid_config` and leaves the stream open. Success means that the peer has read or discarded everything and has ended its side too.
+        It does not prove that the peer read the bytes. After `linger` the stream is aborted and
+        this raises `TimeoutError` (`stream_timeout`); a stream that failed before raises its
+        cause.
+        """
+    def abort(self) -> None:
+        """Ends the stream at once in both directions. Never blocks."""
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        """`close()`, or `abort()` when the block raised."""
 
 @final
 class Group:
@@ -290,8 +375,11 @@ class Endpoint:
     def configure_transports_json(self, transport_config_json: str) -> None:
         """Replaces the transport configuration. `session_write_timeout_ms` (1000 to 120000,
         default 30000) is how long one write on a session may wait before the session's write
-        side ends; it applies to sessions connected or accepted after the call. Pass every key
-        you use each time: a key left out returns to its default."""
+        side ends; it applies to sessions connected or accepted after the call. With
+        `accept_streams` `true` this host accepts stream sessions, at most `max_streams` at once
+        (1 to 4096, 64) and `max_streams_per_peer` of one peer (1 to `max_streams`, 8); a
+        client over a limit reads `stream_busy` and the accept raises `capacity_exceeded`. Pass
+        every key you use each time: a key left out returns to its default."""
     def mint_relay_ticket(
         self,
         relay_host: str,
@@ -414,6 +502,7 @@ class Endpoint:
         relay_host: str | None = None,
         *,
         skip_held_grant: bool = False,
+        stream: bool = False,
     ) -> Session:
         """Opens a session. `endpoint` `None` uses the stored routes of the host.
 
@@ -422,6 +511,9 @@ class Endpoint:
         `skip_held_grant` leaves it out of this connect and keeps it stored. Set it when a host
         ends every session over that grant (the connect succeeds and the session then ends
         before any event), for example a 0.5 host that revoked it.
+
+        `stream` asks for a byte stream in place of messages (`Session.open_stream`). A host
+        that does not accept streams fails the connect with the code `stream_unsupported`.
         """
     def connect_v2(
         self,
@@ -431,6 +523,7 @@ class Endpoint:
         relay_host: str | None = None,
         *,
         skip_held_grant: bool = False,
+        stream: bool = False,
     ) -> Session:
         """`connect` over Wire v2."""
     def connect_with_options(
@@ -439,9 +532,10 @@ class Endpoint:
         options_json: str,
         *,
         skip_held_grant: bool = False,
+        stream: bool = False,
     ) -> Session:
-        """`connect` with every option in one JSON object. The key `skip_held_grant` in it is
-        the same as the keyword."""
+        """`connect` with every option in one JSON object. The keys `skip_held_grant` and
+        `stream` in it are the same as the keywords."""
     def accept_session(self, timeout_ms: int = 5000) -> Session: ...
     def accept_v2(self, timeout_ms: int = 5000) -> Session: ...
     def close(self) -> None: ...

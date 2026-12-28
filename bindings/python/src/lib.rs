@@ -3,6 +3,7 @@
 mod group_v2;
 mod meeting;
 mod route_set;
+mod stream;
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -63,16 +64,17 @@ use tendril_runtime::{
     P2pDialer, P2pListener, P2pOptions, P2pRelayAuth, P2pRelayMode, P2pV2RosterSync, PairAccepted,
     PairAttempt, PathDialer, PathListener, PathStream, PowerProfile, RelayClientAuth, RelayDialer,
     RelayListener, RelayListenerConfig, RelayV2Dialer, RelayV2Listener, RelayV2ListenerConfig,
-    RuntimeError, SessionDriver, SessionEvent, StateStore, V2ResponderState, V2SessionDriver,
-    WakeAdapterKind, WakeConfigSpec, WakeTag, WakeTransportSettings, accept_pair_until,
-    active_v2_mailbox_secrets, build_wake_provider, connect_with_wake_policy,
-    default_p2p_dialer_port_mapping, default_p2p_listener_port_mapping, dial_endpoint_with_auth,
-    drive_m2m_enroll_initiator_with_floor, drive_m2m_enroll_initiator_with_routes,
-    drive_pair_initiator_with_store, drive_pair_responder_with_policy_and_store,
-    drive_pair_responder_with_store, drive_v2_pake_pair_initiator_with_store,
-    drive_v2_pake_pair_initiator_with_timeout, drive_v2_pake_pair_responder_with_options,
-    drive_v2_pake_pair_responder_with_store, group_add_member as rt_group_add_member,
-    group_create as rt_group_create, group_ingest_manifest as rt_group_ingest_manifest,
+    RuntimeError, SessionDriver, SessionEvent, SessionStream, SessionStreamConfig, StateStore,
+    V2ResponderState, V2SessionDriver, WakeAdapterKind, WakeConfigSpec, WakeTag,
+    WakeTransportSettings, accept_pair_until, active_v2_mailbox_secrets, build_wake_provider,
+    connect_with_wake_policy, default_p2p_dialer_port_mapping, default_p2p_listener_port_mapping,
+    dial_endpoint_with_auth, drive_m2m_enroll_initiator_with_floor,
+    drive_m2m_enroll_initiator_with_routes, drive_pair_initiator_with_store,
+    drive_pair_responder_with_policy_and_store, drive_pair_responder_with_store,
+    drive_v2_pake_pair_initiator_with_store, drive_v2_pake_pair_initiator_with_timeout,
+    drive_v2_pake_pair_responder_with_options, drive_v2_pake_pair_responder_with_store,
+    group_add_member as rt_group_add_member, group_create as rt_group_create,
+    group_ingest_manifest as rt_group_ingest_manifest,
     group_remove_member as rt_group_remove_member, handle_session_group_frame,
     lookup_v2_mailbox_secret_for_pair, lookup_v2_mailbox_secret_for_target, pair_inbound,
     pairing_path_kind_for_stream, parse_p2p_relay_mode, parse_p2p_relay_modes,
@@ -182,9 +184,18 @@ fn session_err(err: &RuntimeError) -> PyErr {
 
 /// [`session_err`] with `msg` as the text, typed by the refusal of `err`.
 fn session_err_msg(err: &RuntimeError, msg: &str) -> PyErr {
-    match err.refusal() {
-        Some(reason) => refused_err(reason, msg),
-        None => PyRuntimeError::new_err(redact_text(msg)),
+    match (err.refusal(), err) {
+        (Some(reason), _) => refused_err(reason, msg),
+        (None, RuntimeError::Stream(_)) => stream::coded_err(err, msg),
+        (None, _) => PyRuntimeError::new_err(redact_text(msg)),
+    }
+}
+
+/// The error of a failed accept. A stream session over a limit has the code `capacity_exceeded`.
+fn accept_err(err: RuntimeError) -> PyErr {
+    match err {
+        RuntimeError::CapacityExceeded(_) => stream::coded_err(&err, &redact_error(&err)),
+        other => py_err(other),
     }
 }
 
@@ -259,12 +270,9 @@ fn commit_roster_blocking<T>(
     p2p_v2_sync: &P2pV2RosterSync,
     f: impl FnOnce(&mut Roster) -> Result<T, RuntimeError>,
 ) -> Result<T, RuntimeError> {
-    let res = if let Some(store) = store {
-        let _guard = store_lock.blocking_lock();
-        session_access(Some(store), roster, identity).update(f)
-    } else {
-        let mut guard = lock_roster(roster);
-        f(&mut guard)
+    let res = {
+        let _guard = store.map(|_| store_lock.blocking_lock());
+        session_access(store, roster, identity).update(f)
     };
     p2p_v2_sync.stop_unusable_with(|| usable_v2_mailbox_map(&lock_roster(roster)));
     res
@@ -443,6 +451,12 @@ struct TransportConfigInput {
     power_profile: Option<PowerProfile>,
     #[zeroize(skip)]
     session_write_timeout_ms: Option<u64>,
+    #[zeroize(skip)]
+    accept_streams: Option<bool>,
+    #[zeroize(skip)]
+    max_streams: Option<u64>,
+    #[zeroize(skip)]
+    max_streams_per_peer: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -466,6 +480,28 @@ struct EndpointTransportConfig {
     sign_routes: bool,
     power_profile: PowerProfile,
     session_write_timeout: Duration,
+    accept_streams: bool,
+    /// Accepted stream sessions at once: in total, and of one peer.
+    stream_limits: (usize, usize),
+}
+
+/// The defaults of the runtime.
+const MAX_STREAMS: u64 = 64;
+const MAX_STREAMS_PER_PEER: u64 = 8;
+
+/// `max_streams` (1 to 4096) and `max_streams_per_peer` (1 to `max_streams`).
+fn stream_limits(total: Option<u64>, per_peer: Option<u64>) -> PyResult<(usize, usize)> {
+    let total = total.unwrap_or(MAX_STREAMS);
+    if !(1..=4096).contains(&total) {
+        return Err(PyValueError::new_err("max_streams must be 1 to 4096"));
+    }
+    let per_peer = per_peer.unwrap_or_else(|| MAX_STREAMS_PER_PEER.min(total));
+    if !(1..=total).contains(&per_peer) {
+        return Err(PyValueError::new_err(
+            "max_streams_per_peer must be 1 to max_streams",
+        ));
+    }
+    Ok((usize::try_from(total)?, usize::try_from(per_peer)?))
 }
 
 impl Default for EndpointTransportConfig {
@@ -488,6 +524,8 @@ impl Default for EndpointTransportConfig {
             sign_routes: true,
             power_profile: PowerProfile::platform_default(),
             session_write_timeout: DEFAULT_SESSION_WRITE_TIMEOUT,
+            accept_streams: false,
+            stream_limits: (MAX_STREAMS as usize, MAX_STREAMS_PER_PEER as usize),
         }
     }
 }
@@ -693,6 +731,8 @@ impl EndpointTransportConfig {
             sign_routes: input.sign_routes.unwrap_or(true),
             power_profile,
             session_write_timeout,
+            accept_streams: input.accept_streams.unwrap_or(false),
+            stream_limits: stream_limits(input.max_streams, input.max_streams_per_peer)?,
         })
     }
 
@@ -1072,6 +1112,7 @@ struct ConnectArgs {
     relay_host: Option<String>,
     idle_timeout: Option<Duration>,
     skip_held_grant: bool,
+    stream: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -1086,6 +1127,7 @@ struct ConnectOptionsInput {
     route_policy: Option<String>,
     relay_host: Option<String>,
     idle_timeout_ms: Option<u64>,
+    stream: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1185,10 +1227,7 @@ async fn policy_connect(
 /// never dialed and each candidate's failure. `committed` means the pairing code may be spent.
 fn attempt_err(err: AttemptError) -> PyErr {
     let msg = attempt_message(&err);
-    match err.error.refusal() {
-        Some(reason) => refused_err(reason, &msg),
-        None => py_err(msg),
-    }
+    session_err_msg(&err.error, &msg)
 }
 
 /// The text of [`attempt_err`] without its typing, for callers that have no refusal to report.
@@ -1505,6 +1544,8 @@ struct Endpoint {
     /// announcer. With a state directory it keeps its own in-memory copy, so a driver write never
     /// replaces the roster live sessions share; `sync_roster_blocking` reloads that one.
     access: RosterAccess,
+    /// Over `roster`, shared by all open streams so that they load the store once.
+    stream_access: RosterAccess,
     announce: Arc<AnnouncerSlot>,
     p2p_v2_sync: Arc<P2pV2RosterSync>,
     meetings: MeetingState,
@@ -1536,6 +1577,7 @@ impl Endpoint {
             roster: Arc::clone(&self.roster),
             p2p_v2_sync: Arc::clone(&self.p2p_v2_sync),
             access: self.access.clone(),
+            stream_access: self.stream_access.clone(),
             session: Arc::new(backend),
         }
     }
@@ -1649,7 +1691,8 @@ impl Endpoint {
             .with_power_profile(cfg.power_profile)
             .with_idle_timeout(args.idle_timeout)
             .with_write_timeout(cfg.session_write_timeout)
-            .with_skip_held_grant(args.skip_held_grant);
+            .with_skip_held_grant(args.skip_held_grant)
+            .with_stream(args.stream);
         opts.grant = args.grant;
         opts.recovery_uri = args.recovery_uri;
         opts.replace_routes = args.replace_routes;
@@ -1898,7 +1941,9 @@ impl Endpoint {
                 external_monitor: AtomicBool::new(false),
             });
             let p2p_v2_roster = Arc::clone(&roster);
+            let stream_access = session_access(store.as_ref(), &roster, &identity);
             Ok(Self {
+                stream_access,
                 rt,
                 store,
                 store_lock: Arc::new(AsyncMutex::new(())),
@@ -2398,6 +2443,9 @@ impl Endpoint {
             .map_err(|e| json_err("transport_config_json", &e))?;
         let parsed = EndpointTransportConfig::from_input(input)?;
         self.v2_state.set_jitter(parsed.power_profile.v2_jitter());
+        self.v2_state.set_accept_streams(parsed.accept_streams);
+        let (total, per_peer) = parsed.stream_limits;
+        self.v2_state.set_stream_limits(total, per_peer);
         *self
             .transport_cfg
             .lock()
@@ -3745,7 +3793,8 @@ impl Endpoint {
     /// Wire v1 Day-2 connect. An empty or `None` `endpoint` dials the stored routes of the target.
     /// A non-empty one is normalized and dialed alone. Without `grant_json` the grant kept from
     /// the host is presented, unless `skip_held_grant`.
-    #[pyo3(signature = (endpoint, target_host_id, grant_json=None, relay_host=None, *, skip_held_grant=false))]
+    #[pyo3(signature = (endpoint, target_host_id, grant_json=None, relay_host=None, *, skip_held_grant=false, stream=false))]
+    #[allow(clippy::too_many_arguments)]
     fn connect(
         &self,
         py: Python<'_>,
@@ -3754,6 +3803,7 @@ impl Endpoint {
         grant_json: Option<&str>,
         relay_host: Option<&str>,
         skip_held_grant: bool,
+        stream: bool,
     ) -> PyResult<Session> {
         let args = ConnectArgs {
             wire: 1,
@@ -3761,6 +3811,7 @@ impl Endpoint {
             grant: parse_grant(grant_json)?,
             relay_host: relay_host.map(ToOwned::to_owned),
             skip_held_grant,
+            stream,
             ..ConnectArgs::default()
         };
         self.connect_policy(py, target_host_id, args)
@@ -3768,7 +3819,8 @@ impl Endpoint {
 
     /// Wire v2 Day-2 connect; `endpoint` as in [`Self::connect`]. A configured wake target with an
     /// explicit endpoint wakes the host first, then connects through the same policy path.
-    #[pyo3(signature = (endpoint, target_host_id, grant_json=None, relay_host=None, *, skip_held_grant=false))]
+    #[pyo3(signature = (endpoint, target_host_id, grant_json=None, relay_host=None, *, skip_held_grant=false, stream=false))]
+    #[allow(clippy::too_many_arguments)]
     fn connect_v2(
         &self,
         py: Python<'_>,
@@ -3777,6 +3829,7 @@ impl Endpoint {
         grant_json: Option<&str>,
         relay_host: Option<&str>,
         skip_held_grant: bool,
+        stream: bool,
     ) -> PyResult<Session> {
         let endpoint = endpoint.filter(|e| !e.is_empty());
         let args = ConnectArgs {
@@ -3785,6 +3838,7 @@ impl Endpoint {
             grant: parse_grant(grant_json)?,
             relay_host: relay_host.map(ToOwned::to_owned),
             skip_held_grant,
+            stream,
             ..ConnectArgs::default()
         };
         self.connect_policy(py, target_host_id, args)
@@ -3794,13 +3848,14 @@ impl Endpoint {
     /// `grant` (object), `skip_held_grant`, `endpoint`, `recovery_uri`, `replace_routes`,
     /// `route_policy` and `relay_host` (the expected relay challenge host of an explicit relay
     /// endpoint). The keyword `skip_held_grant` is the same as that key.
-    #[pyo3(signature = (target_host_id, options_json, *, skip_held_grant=false))]
+    #[pyo3(signature = (target_host_id, options_json, *, skip_held_grant=false, stream=false))]
     fn connect_with_options(
         &self,
         py: Python<'_>,
         target_host_id: &str,
         options_json: &str,
         skip_held_grant: bool,
+        stream: bool,
     ) -> PyResult<Session> {
         let opts: ConnectOptionsInput = parse_options(Some(options_json), "options_json")?;
         let wire = opts.wire.unwrap_or(1);
@@ -3824,6 +3879,7 @@ impl Endpoint {
             relay_host: opts.relay_host,
             idle_timeout: opts.idle_timeout_ms.map(Duration::from_millis),
             skip_held_grant: skip_held_grant || opts.skip_held_grant.unwrap_or(false),
+            stream: stream || opts.stream.unwrap_or(false),
         };
         self.connect_policy(py, target_host_id, args)
     }
@@ -4103,6 +4159,7 @@ impl Endpoint {
         let store = self.store.clone();
         let store_lock = Arc::clone(&self.store_lock);
         let p2p_v2_sync = Arc::clone(&self.p2p_v2_sync);
+        let v2_state = Arc::clone(&self.v2_state);
         let wait = Duration::from_millis(timeout_ms);
 
         let driver = py.detach(move || {
@@ -4121,17 +4178,21 @@ impl Endpoint {
                 )
                 .await
                 .map_err(py_err)?;
-                let accepted = SessionDriver::accept_locked(
+                // The one v1 accept that can offer a stream; it refuses as `accept_locked` does.
+                let accepted = SessionDriver::accept_locked_with_state(
                     stream,
                     &identity,
                     &roster,
                     now_unix(),
+                    &v2_state,
                     Some(router.rate_limiter()),
                     Some(guard),
                     DEFAULT_PRE_AUTH_TIMEOUT,
+                    Vec::new(),
+                    Some(router.rate_limiter().refusal_state()),
                 )
                 .await
-                .map_err(py_err);
+                .map_err(accept_err);
                 let persisted = sync_roster_async(
                     store.as_ref(),
                     &store_lock,
@@ -4211,7 +4272,7 @@ impl Endpoint {
                     )
                     .await
                 }
-                .map_err(py_err)
+                .map_err(accept_err)
             });
             let synced = sync_roster_blocking(
                 store.as_ref(),
@@ -4380,6 +4441,24 @@ impl SessionBackend {
         }
     }
 
+    fn is_stream(&self) -> bool {
+        match self {
+            Self::V1(s) => s.is_stream(),
+            Self::V2(s) => s.is_stream(),
+        }
+    }
+
+    async fn open_stream(
+        &self,
+        access: RosterAccess,
+        cfg: SessionStreamConfig,
+    ) -> Result<SessionStream, RuntimeError> {
+        match self {
+            Self::V1(s) => s.open_stream(access, cfg).await,
+            Self::V2(s) => s.open_stream(access, cfg).await,
+        }
+    }
+
     async fn send_data(&self, payload: &[u8]) -> Result<(), RuntimeError> {
         match self {
             Self::V1(s) => s.send_data(payload).await,
@@ -4466,6 +4545,8 @@ struct Session {
     roster: Arc<StdMutex<Roster>>,
     p2p_v2_sync: Arc<P2pV2RosterSync>,
     access: RosterAccess,
+    /// The roster of the live sessions, for the checks of an open stream.
+    stream_access: RosterAccess,
     session: Arc<SessionBackend>,
     /// `true` for a session this endpoint dialed: only an initiator maps a refusal close.
     initiator: bool,
@@ -4499,6 +4580,42 @@ impl Session {
                 .0
                 .is_ok()
         })
+    }
+
+    /// `True` for a session that carries a byte stream and no messages.
+    #[getter]
+    fn is_stream(&self) -> bool {
+        self.session.is_stream()
+    }
+
+    /// Opens the byte stream of a stream session, once; the peer must open it too. `keepalive`
+    /// and `timeout` are in seconds.
+    #[pyo3(signature = (*, window=None, max_send_window=None, required_cap=None, keepalive=None, timeout=10.0))]
+    fn open_stream<'py>(
+        &self,
+        py: Python<'py>,
+        window: Option<Bound<'py, PyAny>>,
+        max_send_window: Option<Bound<'py, PyAny>>,
+        required_cap: Option<String>,
+        keepalive: Option<Bound<'py, PyAny>>,
+        timeout: f64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let coded = |err: RuntimeError| stream::coded_err(&err, &redact_error(&err));
+        let cfg = stream::config(
+            window.as_ref(),
+            max_send_window.as_ref(),
+            required_cap,
+            keepalive.as_ref(),
+            timeout,
+        )
+        .map_err(coded)?;
+        let sess = Arc::clone(&self.session);
+        let access = self.stream_access.clone();
+        let opened = meeting::block_interruptible(py, &self.rt, async move {
+            sess.open_stream(access, cfg).await.map_err(coded)
+        })?;
+        let native = stream::NativeStream::new(opened, Arc::clone(&self.rt));
+        py.import("tendril")?.getattr("Stream")?.call1((native,))
     }
 
     fn send_data(&self, py: Python<'_>, payload: &[u8]) -> PyResult<()> {
@@ -4937,6 +5054,7 @@ fn _tendril(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(group_v2::group_v2_assemble_crl, m)?)?;
     m.add_class::<Endpoint>()?;
     m.add_class::<Session>()?;
+    m.add_class::<stream::NativeStream>()?;
     m.add_class::<Group>()?;
     m.add_class::<group_v2::GroupV2>()?;
     m.add("RefusedError", m.py().get_type::<RefusedError>())?;

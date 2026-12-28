@@ -187,6 +187,33 @@ except tendril.PairingError as err:
 
 One write on a session waits up to 30 s for the path to take it, then the session's write side ends and later sends fail. Set another limit, from 1000 to 120000 ms, with `configure_transports_json('{"session_write_timeout_ms": 60000}')`. It applies to sessions connected or accepted after the call, and a value outside the range raises `ValueError`. The call replaces the whole transport configuration: pass every key you use in it (relay credentials, `route_policy`, `sign_routes`, ...), and without this key the limit is 30 s again.
 
+## Byte streams
+
+A session carries messages, or one byte stream with flow control in place of them. The host turns streams on, the client asks for one at connect, and both sides open it:
+
+```python
+# Host
+host.configure_transports_json('{"accept_streams": true}')
+session = host.accept_session()
+if session.is_stream:
+    with session.open_stream() as stream:
+        stream.writelines([stream.read()])  # echo until the client ends its side
+
+# Client
+session = client.connect(addr, "laptop", stream=True)
+stream = session.open_stream()
+stream.writelines([b"hello"])
+stream.shutdown_write()
+print(stream.read())
+stream.close()
+```
+
+`tendril.Stream` is a raw binary file (`io.RawIOBase`): `write` returns how many bytes it took, which can be fewer than given. Use `writelines`, a loop, or `io.BufferedRWPair(stream, stream)`. `settimeout(seconds)` bounds each read and write. A timeout or Ctrl-C loses no byte in `read`, `readinto`, `readline` and `write`, except for a signal between the native return and the next bytecode, the window of every Python socket. A buffered wrapper drops what it had gathered in a call that one of them ends, as over a socket, so read the raw stream when you set a timeout.
+
+Use `with` or `close()`: a `with` block that raises aborts the stream, so half a message never looks complete. A stream that is only dropped after `shutdown_write()` finishes in the background while an `Endpoint` or `Session` lives, and no longer. Dropping an `io.BufferedReader` or `io.TextIOWrapper` over a stream calls `close()`, which can wait for the linger.
+
+`close(linger=10.0)` (120 at most) succeeds when the peer has read or discarded everything and has ended its side too. It does not prove that the peer read the bytes. `abort()` ends both directions at once. A failed stream call raises an `OSError` subclass with a `code` (`stream_reset`, `peer_revoked`, ...), and after a revoke the stream gives no more bytes of the peer. A buffered wrapper still holds what it had read ahead. All options and codes: [byte streams in Python and Node](https://github.com/agync/tendril/blob/main/docs/reference/ffi-and-bindings.md#byte-streams-in-python-and-node).
+
 ## Refusals
 
 A host that knows this device and refuses it says so, instead of timing out. A refused `connect_v2` raises `tendril.RefusedError`, a `RuntimeError` with `reason` (`"revoked"`, `"pending"` or `"other"`), `close_code` and `code` (`refused_revoked`, `refused_pending`, `refused`):

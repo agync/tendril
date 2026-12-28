@@ -44,7 +44,7 @@ pyo3::create_exception!(
 );
 
 /// How long one blocking slice runs before the interpreter is asked for pending signals.
-const SIGNAL_POLL: Duration = Duration::from_millis(100);
+pub(crate) const SIGNAL_POLL: Duration = Duration::from_millis(100);
 
 fn coded(code: &str, message: impl AsRef<str>) -> PyErr {
     let err = MeetingError::new_err(redact_text(message.as_ref()));
@@ -66,7 +66,7 @@ fn runtime_err(err: &RuntimeError) -> PyErr {
 /// Drives `fut` on `rt` with the GIL released, asking the interpreter for pending signals every
 /// [`SIGNAL_POLL`]. A signal that raises (`KeyboardInterrupt`) drops `fut` inside the runtime
 /// context, which is what releases the work it started.
-fn block_interruptible<T: Send>(
+pub(crate) fn block_interruptible<T: Send>(
     py: Python<'_>,
     rt: &Runtime,
     fut: impl Future<Output = PyResult<T>> + Send,

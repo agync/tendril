@@ -75,7 +75,9 @@ class StubTest(unittest.TestCase):
                 )
                 for member, node in members.items():
                     value = vars(cls).get(member)
-                    if member == "__init__" or inspect.isgetsetdescriptor(value):
+                    if member == "__init__" or isinstance(value, property):
+                        continue
+                    if inspect.isgetsetdescriptor(value):
                         continue
                     with self.subTest(member=f"{name}.{member}"):
                         self.assertEqual(

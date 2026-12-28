@@ -1,5 +1,6 @@
 """Python bindings for Tendril private device-to-device links."""
 
+from tendril._stream import Stream
 from tendril._tendril import (
     Endpoint,
     Group,
@@ -35,6 +36,7 @@ __all__ = [
     "PairingError",
     "RefusedError",
     "Session",
+    "Stream",
     "compute_code_mac",
     "device_id",
     "fingerprint_device",
