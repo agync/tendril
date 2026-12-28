@@ -190,6 +190,30 @@ try {
 
 One write on a session waits up to 30 s for the path to take it, then the session's write side ends and later sends reject. Set another limit, from 1000 to 120000 ms, with `configureTransportsJson(JSON.stringify({ sessionWriteTimeoutMs: 60000 }))`. It applies to sessions connected or accepted after the call, and a value outside the range throws. The call replaces the whole transport configuration: pass every key you use in it (relay credentials, `routePolicy`, `signRoutes`, ...), and without this key the limit is 30 s again.
 
+## Byte streams
+
+A session carries messages, or one byte stream with flow control in place of them. The host turns streams on, the client asks for one at connect, and both sides open it as a `stream.Duplex`:
+
+```js
+// Host
+host.configureTransportsJson('{"accept_streams": true}');
+const session = await host.acceptSession();
+if (session.isStream) {
+  const stream = await session.openStream();
+  stream.on("error", (err) => console.error(err.code));
+  stream.pipe(stream); // echo until the client ends its side
+}
+
+// Client
+const dialed = await client.connectWithOptions("laptop", JSON.stringify({ endpoint: address, stream: true }));
+const stream = await dialed.openStream();
+stream.on("error", (err) => console.error(err.code));
+stream.on("data", (chunk) => process.stdout.write(chunk));
+stream.end("hello");
+```
+
+`write` returns `false` when the peer does not read, so `pipe` and `pipeline` hold little memory. `end()` ends one direction, `destroy()` aborts both. After both sides ended, `close` waits until the peer has read or discarded everything, 120 s at most; then the stream is aborted with `stream_timeout`, and a second `destroy()` ends the wait at once. `await stream.closeStream()` ends your side, drops unread input and waits for the same, 10 s at most (`closeStream(ms)`, up to 120000). Success does not prove that the peer read the bytes. A broken stream emits `error` with a `code` (`stream_reset`, `peer_revoked`, ...), so listen for it. After a revoke no byte can be read while the stream is open; at most 64 KiB already in the Duplex of a stream that had finished cleanly stays readable. All options and codes: [byte streams in Python and Node](https://github.com/agync/tendril/blob/main/docs/reference/ffi-and-bindings.md#byte-streams-in-python-and-node).
+
 ## Refusals
 
 A host that knows this device and refuses it says so, instead of timing out. A refused `connectV2` rejects with an `Error` whose `code` is `refused_revoked`, `refused_pending` or `refused` and whose `closeCode` is the wire close code:

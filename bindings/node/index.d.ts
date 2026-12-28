@@ -1,3 +1,5 @@
+import type { Duplex } from "node:stream";
+
 export function deviceId(staticPub: Buffer): string;
 export function fingerprintHost(staticPub: Buffer): string;
 export function fingerprintDevice(staticPub: Buffer): string;
@@ -25,6 +27,49 @@ export function verifyWakeTag(
   wakeTagB64: string,
   nowUnixSecs: number
 ): boolean;
+
+/** Options of `Session.openStream`. An unknown name is refused. */
+export interface StreamOptions {
+  /** How many bytes the peer may send ahead of your reads: 64 KiB to 16 MiB, 1 MiB by default. */
+  window?: number | null;
+  /** How many bytes you send ahead of the peer's reads, at most: 64 KiB to 16 MiB. */
+  maxSendWindow?: number | null;
+  /** The grant of the session must allow this capability, now and on every 1 s check. */
+  requiredCap?: string | null;
+  /**
+   * PING interval, 1000 to 3600000. Absent is the default, 60 s on an accepted session and none
+   * on a dialed one; 0 turns it off.
+   */
+  keepaliveMs?: number | null;
+  /** How long `openStream` waits for the peer: 1000 to 60000, 10000 by default. */
+  timeoutMs?: number | null;
+}
+
+/**
+ * The byte stream of a stream session: a `Duplex` with `allowHalfOpen`.
+ *
+ * `write` returns `false` when the peer does not read, and no more than the window and a send
+ * buffer of 256 KiB is held. `end()` ends the write side; `destroy()` aborts the stream in both
+ * directions. After both sides ended, `close` waits until the peer has read or discarded
+ * everything, 120 s at most; then the stream is aborted with `stream_timeout`. A second
+ * `destroy()` ends that wait at once. A stream that breaks emits `error` with `code`
+ * `stream_reset`, `stream_timeout`, `stream_denied`, `peer_revoked`, `refused_*` and so on, so
+ * listen for it. After a revoke no byte can be read while the stream is open; at most 64 KiB
+ * already in the Duplex of a stream that had finished cleanly stays readable (more only after a
+ * `read(size)` with a larger `size`, which makes Node buffer that much).
+ */
+export interface TendrilStream extends Duplex {
+  /** The authenticated peer: its device id, or its host id on the side that dialed. */
+  readonly peerId: string;
+  /**
+   * Ends the write side, drops unread input and resolves when the peer has read or discarded
+   * everything and has ended its side too, `lingerMs` (10000, from 0 to 120000) at most. It
+   * rejects otherwise and the stream is destroyed. A `lingerMs` out of bounds rejects with
+   * `code` `stream_invalid_config` and leaves the stream open. Success does not prove that the
+   * peer read the bytes.
+   */
+  closeStream(lingerMs?: number): Promise<void>;
+}
 
 /**
  * Decodes a `0x0C ROUTE_SET` payload and verifies its hybrid signature against the 1984-byte
@@ -305,7 +350,11 @@ export class Endpoint {
    * camelCase `powerProfile`), `session_write_timeout_ms` (number from 1000 to 120000, default
    * 30000, camelCase `sessionWriteTimeoutMs`: how long one write on a session may wait before
    * the session's write side ends; applies to sessions connected or accepted after this call),
-   * and `wake_retry_max_delay_ms` (number, camelCase `wakeRetryMaxDelayMs`). The call replaces
+   * and `wake_retry_max_delay_ms` (number, camelCase `wakeRetryMaxDelayMs`). `accept_streams`
+   * (boolean, camelCase `acceptStreams`) lets this host accept stream sessions, at most
+   * `max_streams` at once (1 to 4096, 64) and `max_streams_per_peer` of one peer (1 to
+   * `max_streams`, 8): a client over a limit reads `stream_busy` and the accept rejects with
+   * `capacity_exceeded`. The call replaces
    * the whole configuration: pass every key you use each time, because a key left out returns to
    * its default (the write limit to 30 s, relay credentials to none). A changed advertise set is published off the calling thread, and the
    * next `issuePairingUri` or `refreshRoutes` waits for that publish; a publish error is not an
@@ -376,6 +425,9 @@ export class Endpoint {
    * `skip_held_grant`) leaves it out of this connect and keeps it stored. Set it when a host
    * ends every session over that grant (the connect resolves and the session then ends before
    * any event), for example a 0.5 host that revoked it.
+   *
+   * `"stream": true` asks for a byte stream in place of messages (`Session.openStream`). A host
+   * that does not accept streams rejects the connect with `code` `stream_unsupported`.
    */
   connectWithOptions(targetHostId: string, optionsJson: string): Promise<Session>;
   /**
@@ -531,6 +583,18 @@ export class GroupV2 {
 export class Session {
   private constructor();
   readonly peerId: string;
+  /**
+   * `true` for a session that carries a byte stream: `sendData` then rejects with `code`
+   * `stream_session`.
+   */
+  readonly isStream: boolean;
+  /**
+   * Opens the byte stream of a stream session, once. The peer must open it too.
+   *
+   * Rejects with `code` `stream_not_negotiated`, `stream_already_open`,
+   * `stream_invalid_config`, `stream_open_timeout`, `stream_denied` and so on.
+   */
+  openStream(options?: StreamOptions | null): Promise<TendrilStream>;
   /**
    * The path provider: `local`, `direct`, `overlay`, `p2p`, `relay` or `broker`; more values may
    * be added. It names the provider, not the network: `p2p` may still pass through a relay. A

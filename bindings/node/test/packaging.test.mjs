@@ -220,7 +220,7 @@ test(
 
 test("ESM named imports cover every public export", async () => {
   // Cancellation plumbing of the loader, left out of index.d.ts on purpose.
-  const internal = ["cancelCall", "registerCancel", "releaseCancel"];
+  const internal = ["NativeStream", "cancelCall", "registerCancel", "releaseCancel"];
   const esm = await import("../index.js");
   const named = Object.keys(esm).filter((name) => name !== "default" && name !== "module.exports");
   const exported = Object.keys(createRequire(import.meta.url)("../index.js"));

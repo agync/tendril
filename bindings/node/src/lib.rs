@@ -3,6 +3,7 @@
 pub mod group_v2;
 pub mod meeting;
 pub mod route_set;
+pub mod stream;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -64,16 +65,17 @@ use tendril_runtime::{
     P2pDialer, P2pListener, P2pOptions, P2pRelayAuth, P2pRelayMode, P2pV2RosterSync, PairAccepted,
     PairAttempt, PathDialer, PathListener, PathStream, PowerProfile, RelayClientAuth, RelayDialer,
     RelayListener, RelayListenerConfig, RelayV2Dialer, RelayV2Listener, RelayV2ListenerConfig,
-    RuntimeError, SessionDriver, SessionEvent, StateStore, V2ResponderState, V2SessionDriver,
-    WakeAdapterKind, WakeConfigSpec, WakeTag, WakeTransportSettings, accept_pair_until,
-    active_v2_mailbox_secrets, build_wake_provider, connect_with_wake_policy,
-    default_p2p_dialer_port_mapping, default_p2p_listener_port_mapping, dial_endpoint_with_auth,
-    drive_m2m_enroll_initiator_with_floor, drive_m2m_enroll_initiator_with_routes,
-    drive_pair_initiator_with_store, drive_pair_responder_with_policy_and_store,
-    drive_pair_responder_with_store, drive_v2_pake_pair_initiator_with_store,
-    drive_v2_pake_pair_initiator_with_timeout, drive_v2_pake_pair_responder_with_options,
-    drive_v2_pake_pair_responder_with_store, group_add_member as rt_group_add_member,
-    group_create as rt_group_create, group_ingest_manifest as rt_group_ingest_manifest,
+    RuntimeError, SessionDriver, SessionEvent, SessionStream, SessionStreamConfig, StateStore,
+    V2ResponderState, V2SessionDriver, WakeAdapterKind, WakeConfigSpec, WakeTag,
+    WakeTransportSettings, accept_pair_until, active_v2_mailbox_secrets, build_wake_provider,
+    connect_with_wake_policy, default_p2p_dialer_port_mapping, default_p2p_listener_port_mapping,
+    dial_endpoint_with_auth, drive_m2m_enroll_initiator_with_floor,
+    drive_m2m_enroll_initiator_with_routes, drive_pair_initiator_with_store,
+    drive_pair_responder_with_policy_and_store, drive_pair_responder_with_store,
+    drive_v2_pake_pair_initiator_with_store, drive_v2_pake_pair_initiator_with_timeout,
+    drive_v2_pake_pair_responder_with_options, drive_v2_pake_pair_responder_with_store,
+    group_add_member as rt_group_add_member, group_create as rt_group_create,
+    group_ingest_manifest as rt_group_ingest_manifest,
     group_remove_member as rt_group_remove_member, handle_session_group_frame,
     lookup_v2_mailbox_secret_for_pair, lookup_v2_mailbox_secret_for_target, pair_inbound,
     pairing_path_kind_for_stream, parse_p2p_relay_mode, parse_p2p_relay_modes,
@@ -203,8 +205,7 @@ where
             .map_err(|e| RuntimeError::Storage(e.to_string()))
             .and_then(|res| res)
     } else {
-        let mut guard = lock_roster(roster);
-        f(&mut guard)
+        session_access(None, roster, identity).update(f)
     };
     p2p_v2_sync.stop_unusable_with(|| usable_v2_mailbox_map(&lock_roster(roster)));
     res
@@ -312,7 +313,16 @@ fn session_err(err: &RuntimeError, msg: String) -> Error {
                 redact_text(&msg)
             ),
         ),
+        None if matches!(err, RuntimeError::Stream(_)) => meeting::coded(err.code(), msg),
         None => to_generic_err(msg),
+    }
+}
+
+/// The error of a failed accept. A stream session over a limit has the code `capacity_exceeded`.
+fn accept_err(err: RuntimeError) -> Error {
+    match err {
+        RuntimeError::CapacityExceeded(_) => meeting::runtime_err(&err),
+        other => to_generic_err(other),
     }
 }
 
@@ -469,6 +479,15 @@ struct TransportConfigInput {
     #[zeroize(skip)]
     #[serde(alias = "sessionWriteTimeoutMs")]
     session_write_timeout_ms: Option<u64>,
+    #[zeroize(skip)]
+    #[serde(alias = "acceptStreams")]
+    accept_streams: Option<bool>,
+    #[zeroize(skip)]
+    #[serde(alias = "maxStreams")]
+    max_streams: Option<u64>,
+    #[zeroize(skip)]
+    #[serde(alias = "maxStreamsPerPeer")]
+    max_streams_per_peer: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -492,6 +511,29 @@ struct EndpointTransportConfig {
     sign_routes: bool,
     power_profile: PowerProfile,
     session_write_timeout: Duration,
+    accept_streams: bool,
+    /// Accepted stream sessions at once: in total, and of one peer.
+    stream_limits: (usize, usize),
+}
+
+/// The defaults of the runtime.
+const MAX_STREAMS: u64 = 64;
+const MAX_STREAMS_PER_PEER: u64 = 8;
+
+/// `max_streams` (1 to 4096) and `max_streams_per_peer` (1 to `max_streams`).
+fn stream_limits(total: Option<u64>, per_peer: Option<u64>) -> Result<(usize, usize)> {
+    let total = total.unwrap_or(MAX_STREAMS);
+    if !(1..=4096).contains(&total) {
+        return Err(to_invalid_arg("max_streams must be 1 to 4096"));
+    }
+    let per_peer = per_peer.unwrap_or_else(|| MAX_STREAMS_PER_PEER.min(total));
+    if !(1..=total).contains(&per_peer) {
+        return Err(to_invalid_arg(
+            "max_streams_per_peer must be 1 to max_streams",
+        ));
+    }
+    let count = |n: u64| usize::try_from(n).map_err(to_invalid_arg);
+    Ok((count(total)?, count(per_peer)?))
 }
 
 impl Default for EndpointTransportConfig {
@@ -514,6 +556,8 @@ impl Default for EndpointTransportConfig {
             sign_routes: true,
             power_profile: PowerProfile::platform_default(),
             session_write_timeout: DEFAULT_SESSION_WRITE_TIMEOUT,
+            accept_streams: false,
+            stream_limits: (MAX_STREAMS as usize, MAX_STREAMS_PER_PEER as usize),
         }
     }
 }
@@ -716,6 +760,8 @@ impl EndpointTransportConfig {
             sign_routes: input.sign_routes.unwrap_or(true),
             power_profile,
             session_write_timeout,
+            accept_streams: input.accept_streams.unwrap_or(false),
+            stream_limits: stream_limits(input.max_streams, input.max_streams_per_peer)?,
         })
     }
 
@@ -1116,6 +1162,7 @@ struct ConnectArgs {
     relay_host: Option<String>,
     idle_timeout: Option<Duration>,
     skip_held_grant: bool,
+    stream: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -1136,6 +1183,7 @@ struct ConnectOptionsInput {
     relay_host: Option<String>,
     #[serde(alias = "idleTimeoutMs")]
     idle_timeout_ms: Option<u64>,
+    stream: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1607,6 +1655,8 @@ pub struct Endpoint {
     /// announcer. With a state directory it keeps its own in-memory copy, so a driver write never
     /// replaces the roster live sessions share; `sync_roster_from_store` reloads that one.
     access: RosterAccess,
+    /// Over `roster`, shared by all open streams so that they load the store once.
+    stream_access: RosterAccess,
     announce: Arc<AnnouncerSlot>,
     p2p_v2_sync: Arc<P2pV2RosterSync>,
     meetings: MeetingState,
@@ -1631,12 +1681,10 @@ impl Endpoint {
         &self,
         f: impl FnOnce(&mut Roster) -> std::result::Result<T, RuntimeError>,
     ) -> std::result::Result<T, RuntimeError> {
-        let res = if let Some(store) = &self.store {
-            let _guard = self.store_lock.blocking_lock();
-            session_access(Some(store), &self.roster, &self.identity).update(f)
-        } else {
-            let mut guard = lock_roster(&self.roster);
-            f(&mut guard)
+        let res = {
+            let store = self.store.as_ref();
+            let _guard = store.map(|_| self.store_lock.blocking_lock());
+            session_access(store, &self.roster, &self.identity).update(f)
         };
         self.stop_unusable_p2p_v2_listeners();
         res
@@ -1666,6 +1714,7 @@ impl Endpoint {
             roster: Arc::clone(&self.roster),
             p2p_v2_sync: Arc::clone(&self.p2p_v2_sync),
             access: self.access.clone(),
+            stream_access: self.stream_access.clone(),
             session: Arc::new(backend),
         }
     }
@@ -1783,7 +1832,8 @@ impl Endpoint {
             .with_power_profile(cfg.power_profile)
             .with_idle_timeout(args.idle_timeout)
             .with_write_timeout(cfg.session_write_timeout)
-            .with_skip_held_grant(args.skip_held_grant);
+            .with_skip_held_grant(args.skip_held_grant)
+            .with_stream(args.stream);
         opts.grant = args.grant;
         opts.recovery_uri = args.recovery_uri;
         opts.replace_routes = args.replace_routes;
@@ -2000,7 +2050,9 @@ impl Endpoint {
             pending_publishes: StdMutex::new(Vec::new()),
         });
         let p2p_v2_roster = Arc::clone(&roster);
+        let stream_access = session_access(store.as_ref(), &roster, &identity);
         Ok(Self {
+            stream_access,
             store,
             store_lock: Arc::new(AsyncMutex::new(())),
             identity,
@@ -3183,18 +3235,22 @@ impl Endpoint {
         };
 
         self.sync_roster_from_store().await?;
-        let accepted = SessionDriver::accept_locked(
+        // The one v1 accept that can offer a stream; it refuses as `accept_locked` does.
+        let accepted = SessionDriver::accept_locked_with_state(
             stream,
             &self.identity,
             &self.roster,
             now_unix(),
+            &self.v2_state,
             Some(self.router.rate_limiter()),
             Some(guard),
             DEFAULT_PRE_AUTH_TIMEOUT,
+            Vec::new(),
+            Some(self.router.rate_limiter().refusal_state()),
         )
         .await;
         let persisted = self.sync_roster_from_store().await;
-        let driver = accepted.map_err(to_generic_err)?;
+        let driver = accepted.map_err(accept_err)?;
         persisted?;
 
         self.accepted_session(SessionBackend::V1(Arc::new(driver.into_concurrent())))
@@ -3207,6 +3263,9 @@ impl Endpoint {
             .map_err(|e| json_err("transport_config_json", &e))?;
         let parsed = EndpointTransportConfig::from_input(input)?;
         self.v2_state.set_jitter(parsed.power_profile.v2_jitter());
+        self.v2_state.set_accept_streams(parsed.accept_streams);
+        let (total, per_peer) = parsed.stream_limits;
+        self.v2_state.set_stream_limits(total, per_peer);
         *self
             .transport_cfg
             .lock()
@@ -3546,7 +3605,7 @@ impl Endpoint {
     /// Day-2 connect with every option in one JSON object: `wire` (`1` or `2`),
     /// `grant` (object), `skipHeldGrant`, `endpoint`, `recovery_uri`, `replace_routes`,
     /// `route_policy` and `relay_host` (the expected relay challenge host of an explicit relay
-    /// endpoint).
+    /// endpoint). `stream` asks for a byte stream in place of messages.
     #[napi]
     pub async fn connect_with_options(
         &self,
@@ -3575,6 +3634,7 @@ impl Endpoint {
             relay_host: opts.relay_host,
             idle_timeout: opts.idle_timeout_ms.map(Duration::from_millis),
             skip_held_grant: opts.skip_held_grant.unwrap_or(false),
+            stream: opts.stream.unwrap_or(false),
         };
         self.connect_policy(&target_host_id, args).await
     }
@@ -3847,7 +3907,7 @@ impl Endpoint {
             }
             Err(e) => {
                 let _ = self.sync_roster_from_store().await;
-                Err(to_generic_err(e))
+                Err(accept_err(e))
             }
         }
     }
@@ -3959,6 +4019,24 @@ impl SessionBackend {
         }
     }
 
+    fn is_stream(&self) -> bool {
+        match self {
+            Self::V1(s) => s.is_stream(),
+            Self::V2(s) => s.is_stream(),
+        }
+    }
+
+    async fn open_stream(
+        &self,
+        access: RosterAccess,
+        cfg: SessionStreamConfig,
+    ) -> std::result::Result<SessionStream, RuntimeError> {
+        match self {
+            Self::V1(s) => s.open_stream(access, cfg).await,
+            Self::V2(s) => s.open_stream(access, cfg).await,
+        }
+    }
+
     async fn send_data(&self, payload: &[u8]) -> std::result::Result<(), RuntimeError> {
         match self {
             Self::V1(s) => s.send_data(payload).await,
@@ -4050,6 +4128,8 @@ pub struct Session {
     roster: Arc<StdMutex<Roster>>,
     p2p_v2_sync: Arc<P2pV2RosterSync>,
     access: RosterAccess,
+    /// The roster of the live sessions, for the checks of an open stream.
+    stream_access: RosterAccess,
     session: Arc<SessionBackend>,
     /// `true` for a session this endpoint dialed: only an initiator maps a refusal close.
     initiator: bool,
@@ -4191,6 +4271,26 @@ impl Session {
             .await
             .map_err(|e| grant_err(&e))?;
         serde_json::to_string(&grant).map_err(to_generic_err)
+    }
+
+    /// `true` for a session that carries a byte stream and no messages.
+    #[napi(getter)]
+    pub fn is_stream(&self) -> bool {
+        self.session.is_stream()
+    }
+
+    /// Opens the byte stream of a stream session. `index.js` wraps it in a `Duplex`.
+    #[napi]
+    pub async fn open_stream(
+        &self,
+        options: Option<stream::StreamOptions>,
+    ) -> Result<stream::NativeStream> {
+        let cfg = stream::config(options)?;
+        self.session
+            .open_stream(self.stream_access.clone(), cfg)
+            .await
+            .map(stream::NativeStream::new)
+            .map_err(|e| stream::stream_err(&e))
     }
 
     #[napi]
