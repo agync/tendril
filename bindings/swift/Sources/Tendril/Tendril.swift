@@ -43,6 +43,13 @@ public enum TendrilError: Error, Equatable, Sendable {
   /// reached the client: grant again on the next session. A call on a freed session is `closed`,
   /// the case without a code, and a dialed session or bad JSON is `ffi`.
   case grant(code: String, message: String)
+  /// A byte stream call failed with a stable core code: `stream_unsupported`,
+  /// `stream_not_negotiated`, `stream_already_open`, `stream_session` (also `sendData` on a session
+  /// that carries a stream), `stream_invalid_config`, `stream_open_timeout`, `stream_denied`,
+  /// `stream_busy`, `stream_reset`, `stream_timeout`, `stream_closed`, `stream_protocol` or
+  /// `peer_revoked`; more may be added. A new connection can help after `stream_open_timeout`,
+  /// `stream_busy` (wait first), `stream_reset` and `stream_timeout`. A refusal is `refused`.
+  case stream(code: String, message: String)
 }
 
 /// Why a host refused this device. Read the app guidance on each case.
@@ -332,6 +339,9 @@ internal func ffiError(_ code: Int32, fallback: String) -> TendrilError {
   let stableCode = lastFfiErrorCode()
   if let refusal = TendrilRefusal(code: stableCode) {
     return .refused(refusal)
+  }
+  if stableCode.hasPrefix("stream_") {
+    return .stream(code: stableCode, message: msg)
   }
   return .ffi(code: code, message: msg.isEmpty ? fallback : msg)
 }
@@ -2171,6 +2181,10 @@ public final class TendrilEndpoint: @unchecked Sendable {
   ///
   /// A `nil` `grantJson` presents the grant kept from the host. `skipHeldGrant` leaves it out and
   /// stored: set it when a host ends every session right after the connect.
+  ///
+  /// `stream` asks for a session with one byte stream and no messages: see
+  /// `TendrilSession.openStream`. A host that does not accept streams makes the connect throw
+  /// `.stream` with the code `stream_unsupported`.
   public func connectWithOptions(
     targetHostId: String,
     wire: Int = 1,
@@ -2181,7 +2195,8 @@ public final class TendrilEndpoint: @unchecked Sendable {
     routePolicy: String? = nil,
     relayHost: String? = nil,
     idleTimeoutMs: UInt64? = nil,
-    skipHeldGrant: Bool = false
+    skipHeldGrant: Bool = false,
+    stream: Bool = false
   ) throws -> TendrilSession {
     var fields: [String: Any?] = [
       "wire": wire, "endpoint": endpoint, "recovery_uri": recoveryUri,
@@ -2196,6 +2211,9 @@ public final class TendrilEndpoint: @unchecked Sendable {
     }
     if skipHeldGrant {
       fields["skip_held_grant"] = true
+    }
+    if stream {
+      fields["stream"] = true
     }
     let options = try transportOptionsJSON(fields)
     return try withExpiringStateActivityIfNeeded(allowExpireClose: true) {
@@ -2368,6 +2386,24 @@ public final class TendrilEndpoint: @unchecked Sendable {
     try mergeTransportConfig([
       "power_profile": powerProfile?.rawValue,
       "wake_retry_max_delay_ms": wakeRetryMaxDelayMs,
+    ])
+  }
+
+  /// Sets which byte stream sessions this host accepts, keeping every other key of the last full
+  /// transport configuration sent; a `nil` keeps the current value. `acceptStreams` (default
+  /// `false`) lets accepts take stream sessions from the clients that ask for one; a host with it
+  /// on cannot serve 0.1.0 clients. `maxStreams` (1 to 4096, default 64) limits the stream
+  /// sessions open at once and `maxStreamsPerPeer` (1 to `maxStreams`, default 8) those of one
+  /// peer: a client over a limit reads `stream_busy` and the accept fails.
+  public func configureStreams(
+    acceptStreams: Bool? = nil,
+    maxStreams: UInt32? = nil,
+    maxStreamsPerPeer: UInt32? = nil
+  ) throws {
+    try mergeTransportConfig([
+      "accept_streams": acceptStreams,
+      "max_streams": maxStreams,
+      "max_streams_per_peer": maxStreamsPerPeer,
     ])
   }
 
@@ -2735,6 +2771,41 @@ public final class TendrilSession: @unchecked Sendable {
       }
       guard rc == TENDRIL_OK.rawValue else {
         throw ffiError(rc, fallback: "tendril_session_send_data failed")
+      }
+    }
+  }
+
+  /// Whether the session carries a byte stream in place of messages: the client connected with
+  /// `stream: true` and the host accepts streams (`TendrilEndpoint.configureStreams`).
+  public func isStream() throws -> Bool {
+    try withHandle { h in
+      let rc = tendril_session_is_stream(h)
+      guard rc >= 0 else {
+        throw ffiError(rc, fallback: "tendril_session_is_stream failed")
+      }
+      return rc == 1
+    }
+  }
+
+  /// Opens the byte stream of a stream session, once, on both sides. It blocks until the peer has
+  /// opened its side too, at most `timeoutMs` (1000 to 60000); `free()` from another thread ends
+  /// the wait. Close the stream before the session: `free()` ends an open stream as
+  /// `TendrilByteStream.abort` does.
+  public func openStream(
+    options: TendrilStreamOptions = TendrilStreamOptions(),
+    timeoutMs: UInt64 = 10_000
+  ) throws -> TendrilByteStream {
+    let json = try options.json()
+    return try withExpiringStateActivityIfNeeded(allowExpireClose: true) {
+      try self.withHandle { h in
+        var out: OpaquePointer?
+        let rc = try withOptionalValidatedCString(json, name: "options") { cOpts in
+          tendril_session_open_stream(h, cOpts, timeoutMs, &out)
+        }
+        guard rc == TENDRIL_OK.rawValue, let out else {
+          throw streamError(rc, fallback: "tendril_session_open_stream failed")
+        }
+        return TendrilByteStream(handle: out, session: self)
       }
     }
   }
