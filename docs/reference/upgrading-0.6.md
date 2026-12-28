@@ -85,6 +85,51 @@ A host can now [grant on an open session](ffi-and-bindings.md#granting-on-an-ope
 | A peer paired in both directions, one of them under a custom host id, is reported to the host by its device id (`dev_...`), in session events and as the grant subject | Mint grants and keep allowlists under the device id. A grant minted for the host id no longer authorizes that peer |
 | A dialed Wire v2 session ends when the host shares its signing identity with a revoked entry of the client's roster, as a Wire v1 session does | Expect `peer_revoked`; pair the host again if it should work |
 
+## Revocation lists and revoked devices
+
+| Change | What to do |
+|---|---|
+| A revocation list that a paired host sends covers that host, this device on that host, and grants rooted there. It no longer revokes your other peers | Run `tendril revoke` on each device that must refuse a peer. Peers that are already revoked stay revoked |
+| A device revoked here is blocked in every group on this device, v1 and v2 | `tendril revoke` lists those groups in `groups`. Leave one with the new `tendril group forget` |
+| A peer whose signing key is that of a revoked trust anchor is refused with `peer_revoked`, on connect and on accept | Expect the refusal; pair the device again with a new identity if it should work |
+| The list of a paired host with the same id as a trust anchor is ignored. Tokens of an anchor added after that host's list was stored are refused | Use another id for the anchor |
+| 0.5 does not know the scope of a stored list, and drops it when it saves the roster | Do not go back to 0.5 with the same state directory |
+
+## Groups
+
+| Change | What to do |
+|---|---|
+| New commands: `tendril group renew`, `tendril group v2 renew` and `tendril group v2 pending-proposal` | [Renew a group](../design/groups.md#renewal) before it expires |
+| `GroupPoolV2::open`, `GroupHub::sync_v2` and `tendril serve` succeed for an expired v2 group and fetch its renewal from a member. `accept` still refuses until then | Read `expires_at` instead of relying on the error |
+| A v2 pool drops incoming frames while the roster or group file cannot be read | Watch the log for the read error |
+| A signature over a group counter that jumps too far ahead is refused | Nothing for groups changed with these tools |
+| `SigningGuardV2` has a new public field, `pending_body` | Add it to a struct literal that names every field |
+| 0.5 cannot load group state while a root change is unfinished | Finish the change before you go back |
+
+## Relays and network
+
+| Change | What to do |
+|---|---|
+| A v1 `RelayListener` registers again after a lost connection. `accept` returns `Closed` only after a final refusal or a takeover | To supervise it yourself, use `RelayListenerConfig::without_reconnect`. A struct literal needs the new field `reconnect` |
+| `tendril serve` keeps running when a relay is away, and names the route in `pending_endpoints` of the `listening` line. That line can come up to 10 s later. `serve --meeting` still exits | Do not take a running process as proof that every relay is reached |
+| A relay ticket is sent only to the relay it names | Mint one ticket for each relay |
+| P2P attempts no longer count in `active_half_open()` | Do not read P2P load from it |
+| On Fly, Render and Railway a relay applies its per-client limits to the address in the platform's header | For raw TCP there, set `TENDRIL_RELAY_CLIENT_IP_HEADER=none`. `RelayConfig` has the new public field `client_ip_header` |
+| The Cloudflare relay refuses blank admission settings and closes a stream whose reader falls too far behind | Remove a blank setting, or give it a value |
+| A host name with both permitted and blocked addresses connects to the permitted ones | Nothing |
+| The text of `HostKeyUnverified` names the clocks as a possible cause | Match on `host_key_unverified`, not on the text |
+| `--pairing-out` works with `serve --meeting` | Nothing |
+| Web `pair` and `pairV2` check `pinnedHost` against the pairing URI | Expect `invalid_pairing_uri` when they differ |
+
+## P2P and WebTransport connections
+
+| Change | What to do |
+|---|---|
+| A P2P connection carries one stream and no datagrams | Dial again for a second stream |
+| A `wt://` listener grants 2 bidirectional and 5 unidirectional streams, those of HTTP/3 included | Use one stream for each session, as the SDKs do |
+| Until a session driver accepts the client, a listener takes at most 64 KiB from it. More waits for the accept | Accept promptly. A `PathStream` that wraps another must forward `peer_authenticated` |
+| An app that reads a `P2pListener` or `WtListener` stream without a session driver stays at 64 KiB | It works, but is slow on long paths. Call `peer_authenticated` once you know the peer |
+
 ## Write limits
 
 - **Session writes wait up to 30 s, not 1 s.** The limit covers one write on an established session, so slow links no longer drop large transfers. A closed connection still fails at once, but a send to a peer that stopped reading can now block for 30 s. Set `1..=120 s` with `ConnectOpts::with_write_timeout`, `set_write_timeout` on a session or session driver, or `--write-timeout-ms` on `tendril serve` and `tendril dial`. The C ABI and the Go, Kotlin and Swift bindings take `session_write_timeout_ms` in the transport configuration and refuse a value outside the range. Kotlin callers of `configureRoutes` compiled against the old AAR must be recompiled. Out-of-range library values are clamped. Handshake and pairing writes keep 1 s, group pools keep their own `write_timeout`, and a sequential session driver built without `ConnectOpts` keeps 1 s until `set_write_timeout` or `into_concurrent`. At 30 s a link needs about 0.7 Mbit/s; a slower one needs a higher limit.
