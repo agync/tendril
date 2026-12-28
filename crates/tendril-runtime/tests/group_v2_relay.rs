@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tempfile::TempDir;
 use tendril_core::crypto::{SigningKeypair, StaticKeypair, b64url_encode};
+use tendril_core::error::CoreError;
 use tendril_core::group::{V2GroupSecrets, derive_group_mailbox_secret, derive_pair_bootstrap};
 use tendril_core::group_v2::{
     EpochBatch, GenesisAnchor, GenesisRoot, GroupManifestV2, GroupManifestV2Unsigned,
@@ -27,10 +28,10 @@ use tendril_relay::RelayConfig;
 use tendril_runtime::{
     DirectDialer, DirectListener, EmbeddedRelay, GroupHub, GroupPoolConfig, GroupPoolV2,
     GroupV2Event, InboundSession, PathDialer, PathListener, PowerProfile, RelayClientAuth,
-    RelayV2Dialer, RelayV2Listener, RuntimeError, StateStore, TendrilStreamConfig, V2GroupV2Init,
-    V2ResponderConfig, V2ResponderState, V2SessionDriver, group_v2_ingest_epoch_batch,
-    group_v2_ingest_manifest, group_v2_install_edge_secrets, group_v2_install_secrets,
-    group_v2_register_pinned_genesis,
+    RelayV2Dialer, RelayV2Listener, RuntimeError, StateStore, TendrilStream, TendrilStreamConfig,
+    V2GroupV2Init, V2ResponderConfig, V2ResponderState, V2SessionDriver,
+    group_v2_ingest_epoch_batch, group_v2_ingest_manifest, group_v2_install_edge_secrets,
+    group_v2_install_secrets, group_v2_register_pinned_genesis,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -2885,4 +2886,207 @@ async fn tendril_stream_uses_session_padding_when_hub_responder_has_smaller_buck
     drop(op_stream);
     pool_op.close();
     hub.close();
+}
+
+/// A stream from `root` to `mesh` in which `mesh` has read [`FIRST`] and nothing has ended.
+struct OpenStream {
+    _relay: EmbeddedRelay,
+    root: Node,
+    mesh: Node,
+    gid: String,
+    manifest: GroupManifestV2,
+    pool_root: GroupPoolV2,
+    pool_mesh: GroupPoolV2,
+    sender: TendrilStream,
+    reader: TendrilStream,
+}
+
+const FIRST: &[u8] = b"first part";
+const RV: [u8; 32] = [0xD8; 32];
+
+impl OpenStream {
+    /// Each side holds the same manifest version. The one of `mesh` ends late, and nobody can
+    /// dial `mesh`, so only what `root` does can end the stream.
+    async fn new(root_expires_at: u64) -> Self {
+        let relay = start_relay().await;
+        let url = relay.ws_v2_url();
+        let (root, mesh) = (Node::new(130), Node::new(131));
+        let (_, gid, _) = build_genesis(&root, vec![], RV, now() + 3600);
+        let manifest = |expires_at| {
+            let members = vec![
+                root.member(&gid, GroupMemberMode::Root, vec![url.clone()]),
+                mesh.member(&gid, GroupMemberMode::Mesh, vec![]),
+            ];
+            build_genesis(&root, members, RV, expires_at)
+        };
+        let (gh, _, of_root) = manifest(root_expires_at);
+        let (_, _, of_mesh) = manifest(now() + 3600);
+        seed_member(&root, &gh, &of_root, Some((RV, 1)), None);
+        seed_member(&mesh, &gh, &of_mesh, Some((RV, 1)), None);
+
+        let pool_root = open(&root, &gid, relay_only());
+        let pool_mesh = open(&mesh, &gid, GroupPoolConfig::new(vec![]));
+        let mut inbound = pool_root
+            .inbound_streams(TendrilStreamConfig::new())
+            .unwrap();
+        Prober::new(&url)
+            .wait_registered(hub_mb(&RV, 1, &root.id()))
+            .await;
+        let mut reader = pool_mesh.open_stream(&root.id(), None).await.unwrap();
+        let mut sender = tokio::time::timeout(Duration::from_secs(5), inbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        sender.write_all(FIRST).await.unwrap();
+        sender.flush().await.unwrap();
+        let mut got = [0u8; FIRST.len()];
+        reader.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, FIRST);
+        Self {
+            _relay: relay,
+            root,
+            mesh,
+            gid,
+            manifest: of_root,
+            pool_root,
+            pool_mesh,
+            sender,
+            reader,
+        }
+    }
+
+    /// Reads to the end. The own pool of the reader must have seen no reason to end the stream.
+    async fn read_rest(&mut self) -> std::io::Result<Vec<u8>> {
+        let mut rest = Vec::new();
+        let read =
+            tokio::time::timeout(Duration::from_secs(12), self.reader.read_to_end(&mut rest))
+                .await
+                .expect("the reader did not see the end");
+        let pins = self.pool_mesh.verified_member_pins().unwrap();
+        assert!(pins.iter().any(|pin| pin.device_id == self.root.id()));
+        read.map(|_| rest)
+    }
+
+    async fn assert_reads_reset(mut self) {
+        let err = self
+            .read_rest()
+            .await
+            .expect_err("a cut-off stream looked complete");
+        assert_eq!(err.kind(), ErrorKind::ConnectionReset);
+        self.pool_mesh.close();
+        self.pool_root.close();
+    }
+}
+
+#[tokio::test]
+async fn tendril_stream_reads_reset_when_the_manifest_of_the_peer_expires() {
+    let stream = OpenStream::new(now() + 6).await;
+    stream.assert_reads_reset().await;
+}
+
+#[tokio::test]
+async fn tendril_stream_reads_reset_when_the_peer_revokes_the_reader() {
+    let stream = OpenStream::new(now() + 3600).await;
+    let crl = build_crl(&stream.manifest, &stream.root, 1, vec![stream.mesh.id()]);
+    stream.pool_root.ingest_crl_v2(&crl).await.unwrap();
+    stream.assert_reads_reset().await;
+}
+
+#[tokio::test]
+async fn tendril_stream_reads_reset_when_the_peer_closes_its_pool() {
+    let stream = OpenStream::new(now() + 3600).await;
+    stream.pool_root.close();
+    stream.assert_reads_reset().await;
+}
+
+#[tokio::test]
+async fn tendril_stream_reads_reset_when_the_peer_replaces_the_link() {
+    let stream = OpenStream::new(now() + 3600).await;
+    // The same device dials again, so the root drops the link it had.
+    let again = open(&stream.mesh, &stream.gid, GroupPoolConfig::new(vec![]));
+    send_retry(&again, &stream.root.id(), b"second link").await;
+    stream.assert_reads_reset().await;
+    again.close();
+}
+
+#[tokio::test]
+async fn tendril_stream_reads_reset_when_the_peer_closes_before_all_data_is_sent() {
+    use tokio::io::AsyncWrite;
+
+    let mut stream = OpenStream::new(now() + 3600).await;
+    // Nothing here yields to the writer task, so the link closes with the data still queued.
+    stream.sender.write_all(b"second part").await.unwrap();
+    std::future::poll_fn(|cx| {
+        let polled = std::pin::Pin::new(&mut stream.sender).poll_shutdown(cx);
+        assert!(polled.is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    stream.pool_root.disconnect_all();
+    stream.assert_reads_reset().await;
+}
+
+/// The host does not serve the group any more, but still knows the device as an ordinary peer.
+#[tokio::test]
+async fn tendril_stream_reads_reset_when_the_hub_refuses_the_session() {
+    let relay = start_relay().await;
+    let url = relay.ws_v2_url();
+    let (root, op) = (Node::new(132), Node::new(133));
+    let (_, gid, _) = build_genesis(&root, vec![], RV, now() + 3600);
+    let members = vec![root.member(&gid, GroupMemberMode::Root, vec![url.clone()])];
+    let (gh, _, m1) = build_genesis(&root, members, RV, now() + 3600);
+    let grant = build_grant(
+        &m1,
+        &root,
+        &op,
+        GroupMemberMode::Operator,
+        [0xA5; 16],
+        now() + 600,
+    );
+    seed_grant_peer(&op, &gh, &m1, &root, &grant, None);
+    let ordinary = V2PeerSecrets::new([0x7C; 32], [0x7D; 32]);
+    pair_v2_roster(&root, &op, &ordinary);
+
+    let hub = GroupHub::new(
+        root.store.clone(),
+        Arc::clone(&root.identity),
+        relay_only(),
+        None,
+    );
+    let mailbox = *ordinary.mailbox_secret();
+    let mut listener = RelayV2Listener::bind(url.clone(), None, mailbox, Duration::from_secs(5))
+        .await
+        .unwrap();
+    Prober::new(&url).wait_registered(mailbox).await;
+    let refused = tokio::spawn(async move {
+        let state = V2ResponderState::new();
+        while let Ok(stream) = listener.accept().await {
+            if let Err(RuntimeError::Core(err)) = hub.accept(stream, &state, None, None).await {
+                return err;
+            }
+        }
+        panic!("the listener ended before the session came");
+    });
+
+    let pool_op = open(&op, &gid, GroupPoolConfig::new(vec![]));
+    let mut stream = pool_op.open_stream(&root.id(), None).await.unwrap();
+    let mut got = Vec::new();
+    let err = tokio::time::timeout(Duration::from_secs(12), stream.read_to_end(&mut got))
+        .await
+        .expect("the reader did not see the end")
+        .expect_err("a refused stream looked complete");
+    assert_eq!(err.kind(), ErrorKind::ConnectionReset);
+    assert!(matches!(refused.await.unwrap(), CoreError::GroupNotFound(g) if g == gid));
+    pool_op.close();
+}
+
+#[tokio::test]
+async fn finished_tendril_stream_reads_clean_eof_when_the_peer_then_closes_its_pool() {
+    let mut stream = OpenStream::new(now() + 3600).await;
+    let rest = vec![0x5A; 200 * 1024];
+    stream.sender.write_all(&rest).await.unwrap();
+    stream.sender.shutdown().await.unwrap();
+    stream.pool_root.close();
+    assert_eq!(stream.read_rest().await.unwrap(), rest);
+    stream.pool_mesh.close();
 }

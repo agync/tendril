@@ -195,6 +195,7 @@ For Rust callers:
 ## Group links
 
 - **A group link that this device dialed stays up when the other side renews its key.** It used to end at the first renewal that arrived, after about 15 minutes in use, and was dialed again. Nothing to do.
+- A group stream that is cut off is now reported as an error; in 0.5 it could look like a normal end. A 0.5 device that closes the link can still look like a normal end to a 0.6 reader, so upgrade both sides.
 
 ## Byte stream sessions
 

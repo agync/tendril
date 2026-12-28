@@ -38,3 +38,4 @@ Entries from December 2026.
 - [Limit the unauthenticated connections of a WebTransport listener](28-limit-the-unauthenticated-connections-of-a.md)
 - [Say that forged source addresses can fill a WebTransport listener](28-say-that-forged-source-addresses-can.md)
 - [Completed the upgrade notes for 0.6: relay caps, burned pairing codes, web host pins and lapsed group members.](28-completed-the-upgrade-notes-for-0.md)
+- [A group stream that is cut off now reads as an error](28-a-group-stream-that-is-cut.md)

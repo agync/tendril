@@ -732,13 +732,14 @@ impl Accepted {
         }
     }
 
+    /// Not 1000: the peer may have a group stream on the session, and 1000 ends that cleanly.
     fn close(self) {
         let io = self.io;
         tokio::spawn(async move {
             let _ = timeout(CLOSE_GRACE, async {
                 match io {
-                    AcceptedIo::V1(mut s) => s.send_close(1000, "group session refused").await,
-                    AcceptedIo::V2(mut s) => s.send_close(1000, "group session refused").await,
+                    AcceptedIo::V1(mut s) => s.send_close(1001, "group session refused").await,
+                    AcceptedIo::V2(mut s) => s.send_close(1001, "group session refused").await,
                 }
             })
             .await;

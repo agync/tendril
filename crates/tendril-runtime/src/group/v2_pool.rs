@@ -449,7 +449,8 @@ impl LinkV2 {
         };
         let link = Arc::clone(self);
         rt.spawn(async move {
-            let _ = timeout(CLOSE_GRACE, link.io.send_close(1000, "group v2 closed")).await;
+            // Not 1000: the peer reads that as the end of a finished stream.
+            let _ = timeout(CLOSE_GRACE, link.io.send_close(1001, "group v2 closed")).await;
         });
     }
 
