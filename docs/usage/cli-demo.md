@@ -90,6 +90,69 @@ tendril --state-dir ./cli-state dial --target my-host --endpoint 127.0.0.1:PORT 
 tendril --state-dir ./host-state revoke <client_device_id>
 ```
 
+## Run ssh through Tendril
+
+`tendril pipe` connects stdin and stdout to a TCP service that a paired host offers, so `ssh` can
+use it as its `ProxyCommand`. Only a device whose grant holds `pipe.open:ssh` reaches the service.
+Pair and confirm the two endpoints first, as in
+[Endpoint lifecycle with `tendril`](#endpoint-lifecycle-with-tendril).
+
+**Host side**
+
+```bash
+# Offer the local sshd under the name "ssh" (repeat --expose for more services)
+tendril --state-dir /path/to/host-state serve --listen 0.0.0.0:7000 --expose ssh=127.0.0.1:22
+
+# Allow one device to open it, for a day; send the printed JSON to that device
+tendril --state-dir /path/to/host-state mint <client_device_id> --cap pipe.open:ssh --ttl-secs 86400
+```
+
+**Client side**
+
+```bash
+# Keep the JSON in a file that only you can read
+(umask 077 && cat > /path/to/ssh.grant)
+
+ssh -o ProxyCommand='tendril --state-dir /path/to/cli-state pipe --target my-host \
+  --endpoint HOST:7000 --grant @/path/to/ssh.grant ssh' user@my-host
+```
+
+- `--grant` is not needed once the client keeps a grant from this host; `pipe` then presents it by
+  itself.
+- Without `--endpoint`, `pipe` races the stored routes, as `dial` does. It takes the same
+  `--wire-v2`, relay and P2P options.
+- `--window-kib` (64 to 16384) and `--write-timeout-ms` tune a slow or a long link.
+- `ssh` still authenticates the user and the server as usual. Tendril decides who may reach the port.
+
+**The service name** is `[a-z0-9][a-z0-9-]{0,31}`. **The address** is a loopback IP address and a
+port: a host name, `0.0.0.0`, `[::]`, port 0 and a name given twice are refused at startup. Without
+`--expose`, `serve` offers no streams.
+
+**Exit codes of `pipe`**
+
+| Code | Meaning |
+|---|---|
+| 0 | Both directions ended |
+| 1 | The connection was lost or reset, or the host has no free stream (8 for one device) |
+| 2 | Wrong usage |
+| 3 | Denied: no grant for the name, an unknown name, a revoked or an expired grant |
+| 4 | The grant is good, but the host cannot reach the service |
+| 5 | The host offers no streams: it runs without `--expose`, or is older than 0.6 |
+
+**While a pipe runs**
+
+- A revoke or an expired grant ends it within about 2 s and closes the TCP connection.
+- Each direction ends on its own. `pipe` ends when both have.
+- A local side that breaks (the service, stdin or stdout) resets the stream. The other side never
+  takes that for a clean end.
+- `pipe` sends a `PING` every 30 s, so a dead path ends it.
+- stdout carries only the bytes of the service. Logs and errors go to stderr; `RUST_LOG` sets their
+  level.
+
+On the wire the client sends `0x01`, the length of the name and the name. The host answers `0x00`
+(connected), `0x01` (denied) or `0x02` (service unreachable), and the bytes of the connection
+follow. A denied request and an unknown name get the same answer, and open no connection.
+
 ## Pairing from a typed meeting code
 
 A meeting needs no URI and no endpoint: the host registers short-lived mailboxes on a relay that accepts delegated meeting tickets (`tendril-relay --delegated-meeting-tickets`, with the host's key in `--allow-mailbox`), and the client dials them with only the typed code and the relay URL.

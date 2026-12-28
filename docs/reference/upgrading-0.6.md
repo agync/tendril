@@ -136,6 +136,16 @@ Nothing changes until a host sets `accept_streams` in the transport configuratio
 - A host with `accept_streams` cannot serve 0.1.0 clients any more, as in Rust.
 - Without a state directory, `revoke_peer` and the other roster changes now reach an open stream at once, not at its next 1 s check.
 
+## `serve --expose` and `tendril pipe`
+
+New: `tendril serve --expose NAME=ADDR` offers a loopback TCP service, and `tendril pipe` reaches it,
+for `ssh` for example. See [Run ssh through Tendril](../usage/cli-demo.md#run-ssh-through-tendril).
+
+Without `--expose`, `serve` behaves as before. With it:
+
+- **0.1.0 clients are not served any more**, because the host offers byte streams.
+- A Wire v1 peer that is refused or pending is told so, as on Wire v2.
+
 ## Typed pairing errors in Go, Swift and Kotlin
 
 The pair, enroll and confirm calls now raise a typed error when the failure has a stable code. A failure without a code is raised as before. The new session grant call has its own typed error, and Swift `TendrilError` gains `grant(code:message:)` for it: **breaking** for an exhaustive `switch`.
