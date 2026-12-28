@@ -114,6 +114,7 @@ The pair, enroll and confirm calls now raise a typed error when the failure has 
 | Change | What to do |
 |---|---|
 | A `connect`, `connectV2` or `connectWithOptions` with no grant presents the one kept from the host (Go: an empty `grantJSON`) | Nothing, unless the host drops every session: then set `SkipHeldGrant` or `skipHeldGrant` on a connect with options |
+| An open session keeps an external ML-DSA-65 signer, because a host signs grants on it | `drop_ctx` (Swift: the release of your provider) comes after the last session is freed, no longer with the endpoint alone. Free the sessions too |
 | Kotlin `connectWithOptions` has a new last parameter, `skipHeldGrant` | **Breaking** for code compiled against the old AAR: compile it again. Source that names its arguments needs no change |
 
 ## Python, Node and web bindings

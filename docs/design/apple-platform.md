@@ -49,7 +49,7 @@ sequenceDiagram
     Rust-->>Swift: "drop_ctx(ctx) invoked once, returns NULL"
   else "Endpoint live, then freed"
     Rust->>Swift: "cSign(ctx, msg, context, out_sig) on worker threads"
-    Note over Rust: "TendrilGroup Pool retains Arc<EndpointIdentity>; sessions do not"
+    Note over Rust: "An open session or group retains Arc<EndpointIdentity>"
     Rust-->>Swift: "drop_ctx(ctx) invoked once on final Arc drop"
   end
 ```
