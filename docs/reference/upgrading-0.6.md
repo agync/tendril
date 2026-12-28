@@ -99,13 +99,22 @@ A host can now [grant on an open session](ffi-and-bindings.md#granting-on-an-ope
 
 ## Typed pairing errors in Go, Swift and Kotlin
 
-The pair, enroll and confirm calls now raise a typed error when the failure has a stable code. A failure without a code is raised as before.
+The pair, enroll and confirm calls now raise a typed error when the failure has a stable code. A failure without a code is raised as before. The new session grant call has its own typed error, and Swift `TendrilError` gains `grant(code:message:)` for it: **breaking** for an exhaustive `switch`.
 
 | Binding | Change | What to do |
 |---|---|---|
 | Go | These calls return `*PairingError`, and its text starts with `tendril: pairing (<code>)` instead of `tendril ffi error` | Match with `errors.As` and `Code`, not the text |
 | Swift | `TendrilError` gains `pairing(code:message:)` | **Breaking:** add the case to an exhaustive `switch`. A `catch` of `.ffi` around these calls no longer matches a coded failure |
 | Kotlin | These calls throw `TendrilPairingException`, a subclass of `IllegalStateException` | Existing catches keep working. Use `code` to tell failures apart |
+
+## Grants on an open session in Go, Swift and Kotlin
+
+`Session.Grant`, `TendrilSession.grant` (Kotlin and Swift) deliver a grant on an accepted session, and the client keeps it ([per language](ffi-and-bindings.md#per-language-grant-surface)).
+
+| Change | What to do |
+|---|---|
+| A `connect`, `connectV2` or `connectWithOptions` with no grant presents the one kept from the host (Go: an empty `grantJSON`) | Nothing, unless the host drops every session: then set `SkipHeldGrant` or `skipHeldGrant` on a connect with options |
+| Kotlin `connectWithOptions` has a new last parameter, `skipHeldGrant` | **Breaking** for code compiled against the old AAR: compile it again. Source that names its arguments needs no change |
 
 ## Python, Node and web bindings
 

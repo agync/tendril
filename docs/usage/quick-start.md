@@ -1,7 +1,7 @@
 ---
 type: Guide
 title: Quick starts
-description: Both halves of a paired session in Python, Node, Go, Rust, Kotlin, Swift and the browser, pairing by QR or typed code, with the grant hand-over, send and receive.
+description: Both halves of a paired session in Python, Node, Go, Rust, Kotlin, Swift and the browser, pairing by QR or typed code, with a grant on the open session, send and receive.
 status: stable
 tags: [usage, pairing, grants, quickstart]
 ---
@@ -22,26 +22,33 @@ sequenceDiagram
   Note over H: Prints a URI (QR), an address and a typed code
   C->>H: Pair from the URI, or from the address and code
   Note over C,H: Both show the same check string (SAS)
-  H->>H: confirm_peer, mint_grant
-  C->>H: Session 1, no grant
-  H->>C: The grant, as data
-  C->>H: Session 2, presenting the grant
+  H->>H: confirm_peer
+  C->>H: Open a session
+  H->>H: authorize("notes.sync") is false
+  H->>C: grant(notes.sync), on the open session
   Note over H: authorize("notes.sync") is true
+  Note over C: Keeps the grant
   C->>H: hello from the client
   H->>C: hello from the host
+  C->>H: Later sessions present the kept grant
 ```
 
 | Rule | Why it matters |
 |---|---|
 | `confirm_peer` comes after the two check strings match | It is what stops a device in the middle |
-| A minted grant stays on the host until you deliver it | `authorize` is false until the client reconnects presenting the grant |
-| Check that the first session comes from the device you just paired | The grant names that device, and no other should receive it |
+| The host grants in its accept loop: check, and grant if the check fails | Nobody copies a grant by hand, and an expired one is replaced on the next connect |
+| Choose the capabilities by the peer id | One fixed set for every admitted peer gives each paired device the same access |
 | Only the host's `authorize` is a gate | On a client it only says what this client may ask for. Never use it to decide what the host may do |
-| Keep the grant on the client and present it on every connect | A session holds no capability without it |
+| The client keeps the grant and presents it on later connects, which name none | Nothing to store in your app. A session holds no capability without a grant |
+| Replacing a grant does not revoke the earlier one | The client can present it until it expires or its nonce is revoked: use short lifetimes |
 | After a URI, the client is done confirming and connects without an address | The URI pins the host key and carries signed routes |
 | After a typed code, the client confirms with `host_id` and connects with an address | `device_id` is the client's own id, and a typed code stores no route |
 
-The grant hand-over is marked in every sample between `grant hand-over: begin` and `end`.
+The grant step is marked in every sample between `grant hand-over: begin` and `end`. The samples
+serve one session: a real host runs that step in its accept loop. A client that must connect without
+the grant it keeps sets the skip option of its connect
+([per language](../reference/ffi-and-bindings.md#per-language-grant-surface)). To hand a grant over
+by other means, mint it with `mint_grant`.
 
 ## Running two machines
 
@@ -56,7 +63,7 @@ for example `192.168.1.20:7000`. A code and a URI expire after 15 minutes and wo
 | One message holds at most 65,499 bytes, on either wire version | [Split larger payloads](layering-sync-engines.md#2-frame-or-chunk-sync-messages-within-data-limits) in your own protocol |
 | An M2M enrollment token is too large for a QR code, because it carries a hybrid signature | To pair by something short, use a [typed meeting code](seamless-pairing.md#pairing-with-a-typed-code), which needs a relay |
 | A browser cannot listen or dial TCP | It is always the client, through a relay ([private relay hosting](relay-hosting.md)) |
-| Grants expire. The samples use one hour | The host mints and delivers a new one. An expired grant currently ends the connection attempt, so connect without it to receive the next |
+| Grants expire. The samples use one hour | The client leaves an expired one out and the host grants again. A session ends when its grant expires |
 | The state directory holds the device's private key | Do not commit or share it |
 
 ## Getting the files
@@ -442,29 +449,26 @@ func main() {
 	fmt.Println("CONFIRMED")
 
 	// grant hand-over: begin
-	// Minting a grant does not send it. Send it over a first session, which holds no
-	// capability. The client keeps it and reconnects presenting it.
-	grant, err := host.MintGrant(request.DeviceID, []string{"notes.sync"}, 3600)
-	check(err)
-	first, err := host.AcceptSession(waitMs)
-	check(err)
-	defer first.Close()
-	peer, err := first.PeerID()
-	check(err)
-	if peer != request.DeviceID {
-		log.Fatal("another device connected before the one just paired")
-	}
-	check(first.SendData([]byte(grant)))
-	nextData(first) // returns when the client closes
-	// grant hand-over: end
-
+	// Grant on the open session: the client keeps the grant and presents it on later connects.
+	// Your policy chooses the capabilities by the peer id. Here: the device just paired.
+	policy := map[string][]string{request.DeviceID: {"notes.sync"}}
 	session, err := host.AcceptSession(waitMs)
 	check(err)
 	defer session.Close()
+	peer, err := session.PeerID()
+	check(err)
 	allowed, err := session.Authorize("notes.sync")
 	check(err)
+	if caps := policy[peer]; caps != nil && !allowed {
+		_, err = session.Grant(caps, 3600)
+		check(err)
+	}
+	// grant hand-over: end
+
+	allowed, err = session.Authorize("notes.sync")
+	check(err)
 	if !allowed {
-		log.Fatal("the client presented no valid grant")
+		log.Fatal("this device may not sync notes")
 	}
 	fmt.Println("authorize(notes.sync): true")
 	fmt.Println("received:", string(nextData(session)))
@@ -550,16 +554,12 @@ func main() {
 	}
 
 	// grant hand-over: begin
-	first, err := client.Connect(address, "", hostID, "")
-	check(err)
-	grant := nextData(first)
-	check(first.CloseSession(1000, "normal"))
-	first.Close()
-	// grant hand-over: end
-
-	session, err := client.Connect(address, "", hostID, string(grant))
+	// Name no grant: the host grants on the session, and the client keeps the grant.
+	session, err := client.Connect(address, "", hostID, "")
 	check(err)
 	defer session.Close()
+	// grant hand-over: end
+
 	check(session.SendData([]byte("hello from the client")))
 	fmt.Println("received:", string(nextData(session)))
 	check(session.CloseSession(1000, "normal"))
@@ -958,22 +958,14 @@ fun talk(client: TendrilEndpoint, paired: Paired): String {
   if (paired.address != null) client.confirmPeer(paired.hostId, paired.sas)
 
   // grant hand-over: begin
-  val grant =
-    client.connect(endpoint = paired.address, targetHostId = paired.hostId).use { first ->
-      val received = checkNotNull(nextData(first)) { "no grant" }.decodeToString()
-      first.closeSession()
-      received
-    }
-  // grant hand-over: end
-
-  client
-    .connect(endpoint = paired.address, targetHostId = paired.hostId, grantJson = grant)
-    .use { session ->
-      session.sendData("hello from the client".toByteArray())
-      val reply = checkNotNull(nextData(session)) { "no reply" }.decodeToString()
-      session.closeSession()
-      return reply
-    }
+  // Name no grant: the host grants on the session, and the client keeps the grant.
+  client.connect(endpoint = paired.address, targetHostId = paired.hostId).use { session ->
+    // grant hand-over: end
+    session.sendData("hello from the client".toByteArray())
+    val reply = checkNotNull(nextData(session)) { "no reply" }.decodeToString()
+    session.closeSession()
+    return reply
+  }
 }
 ```
 
@@ -1034,18 +1026,15 @@ fun main() {
     println("CONFIRMED")
 
     // grant hand-over: begin
-    // Minting a grant does not send it. Send it over a first session, which holds no
-    // capability. The client keeps it and reconnects presenting it.
-    val grant = host.mintGrant(device, """["notes.sync"]""", ttlSecs = 3600)
-    host.acceptSession(WAIT_MS).use { first ->
-      check(first.peerId() == device) { "another device connected before the one just paired" }
-      first.sendData(grant.toByteArray())
-      nextData(first) // returns null when the client closes
-    }
-    // grant hand-over: end
-
+    // Grant on the open session: the client keeps the grant and presents it on later connects.
+    // Your policy chooses the capabilities by the peer id. Here: the device just paired.
+    val policy = mapOf(device to """["notes.sync"]""")
     host.acceptSession(WAIT_MS).use { session ->
-      check(session.authorize("notes.sync")) { "the client presented no valid grant" }
+      val caps = policy[session.peerId()]
+      if (caps != null && !session.authorize("notes.sync")) session.grant(caps, ttlSecs = 3600)
+      // grant hand-over: end
+
+      check(session.authorize("notes.sync")) { "this device may not sync notes" }
       println("authorize(notes.sync): true")
       println("received: ${nextData(session)?.decodeToString()}")
       session.sendData("hello from the host".toByteArray())
@@ -1156,17 +1145,16 @@ try host.confirmPeer(peerId: device, sas: sas)
 print("CONFIRMED")
 
 // grant hand-over: begin
-// Minting a grant does not send it. Send it over a first session, which holds no
-// capability. The client keeps it and reconnects presenting it.
-let grant = try host.mintGrant(peerId: device, capsJson: #"["notes.sync"]"#, ttlSecs: 3600)
-let first = try host.acceptSession(timeoutMs: waitMs)
-guard try first.peerId() == device else { fatalError("another device connected first") }
-try first.sendData(Data(grant.utf8))
-_ = try nextData(first)  // returns nil when the client closes
+// Grant on the open session: the client keeps the grant and presents it on later connects.
+// Your policy chooses the capabilities by the peer id. Here: the device just paired.
+let policy = [device: #"["notes.sync"]"#]
+let session = try host.acceptSession(timeoutMs: waitMs)
+if let caps = policy[try session.peerId()], try !session.authorize("notes.sync") {
+  _ = try session.grant(capsJson: caps, ttlSecs: 3600)
+}
 // grant hand-over: end
 
-let session = try host.acceptSession(timeoutMs: waitMs)
-guard try session.authorize("notes.sync") else { fatalError("no valid grant presented") }
+guard try session.authorize("notes.sync") else { fatalError("this device may not sync notes") }
 print("authorize(notes.sync): true")
 let message = try nextData(session) ?? Data()
 print("received:", String(decoding: message, as: UTF8.self))
@@ -1205,12 +1193,10 @@ if address != nil {
 }
 
 // grant hand-over: begin
-let first = try client.connect(endpoint: address, targetHostId: hostId)
-let grant = String(decoding: try nextData(first) ?? Data(), as: UTF8.self)
-try first.close()
+// Name no grant: the host grants on the session, and the client keeps the grant.
+let session = try client.connect(endpoint: address, targetHostId: hostId)
 // grant hand-over: end
 
-let session = try client.connect(endpoint: address, targetHostId: hostId, grantJson: grant)
 try session.sendData(Data("hello from the client".utf8))
 let reply = try nextData(session) ?? Data()
 print("received:", String(decoding: reply, as: UTF8.self))

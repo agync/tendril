@@ -45,8 +45,8 @@ Examples on `main` can be ahead of the latest release: check out the tag of the 
 installed (`git checkout v<version>`). Releases after 0.5.0 carry them; with 0.5.0, stay on `main`.
 
 Both sides print a check string. Answer `y` on the host, then on the client, when they match. The
-client then receives its grant, reconnects with it, and the two exchange a message. The state
-directory each side creates holds its private key: do not commit or share it.
+host then grants on the open session, the client keeps the grant, and the two exchange a message.
+The state directory each side creates holds its private key: do not commit or share it.
 
 ```mermaid
 sequenceDiagram
@@ -54,10 +54,11 @@ sequenceDiagram
   participant H as Host
   C->>H: Pair from the URI or a typed code
   Note over C,H: Compare the check string
-  H->>C: Grant, sent as data over a first session
-  C->>H: Reconnect presenting the grant
+  C->>H: Open a session
+  H->>C: Grant, chosen by the peer id
   Note over H: authorize("notes.sync") is true
   C->>H: Send and receive
+  C->>H: Later sessions present the kept grant
 ```
 
 The same pair in Python, Node, Go, Rust, Kotlin, Swift and the browser is in the

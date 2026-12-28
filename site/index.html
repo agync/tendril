@@ -503,15 +503,15 @@ code = host.issue_code(&quot;lan&quot;)                     # show as text or a 
 
 req = json.loads(host.pair_accept(5000))
 host.confirm_peer(req[&quot;device_id&quot;], req[&quot;sas&quot;])   # after a person compares the check string
-grant = host.mint_grant(req[&quot;device_id&quot;], [&quot;notes.sync&quot;], ttl_secs=3600)
+policy = {req[&quot;device_id&quot;]: [&quot;notes.sync&quot;]}       # capabilities by peer id
 
-# grant hand-over: begin (the grant has to reach the client)
-first = host.accept_session(5000)                 # holds no capability
-assert first.peer_id == req[&quot;device_id&quot;]          # the device you just paired
-first.send_data(grant.encode())
+# grant hand-over: begin (on the open session; the client keeps the grant)
+session = host.accept_session(5000)
+caps = policy.get(session.peer_id)
+if caps and not session.authorize(&quot;notes.sync&quot;):
+    session.grant(caps, ttl_secs=3600)
 # grant hand-over: end
 
-session = host.accept_session(5000)               # the client reconnects with the grant
 session.authorize(&quot;notes.sync&quot;)                   # True</code></pre>
 </div>
 <div class="code-panel" role="tabpanel" id="panel-typescript" aria-labelledby="tab-typescript" data-lang="typescript">
@@ -528,15 +528,14 @@ const code = host.issueCode(&quot;lan&quot;); // show as text or a QR
 
 const req = JSON.parse(await host.pairAccept(5000));
 host.confirmPeer(req.device_id, req.sas); // after a person compares the check string
-const grant = host.mintGrant(req.device_id, [&quot;notes.sync&quot;], 3600);
+const policy = new Map([[req.device_id, [&quot;notes.sync&quot;]]]); // capabilities by peer id
 
-// grant hand-over: begin (the grant has to reach the client)
-const first = await host.acceptSession(5000); // holds no capability
-if (first.peerId !== req.device_id) throw new Error(&quot;not the paired device&quot;);
-await first.sendData(Buffer.from(grant));
+// grant hand-over: begin (on the open session; the client keeps the grant)
+const session = await host.acceptSession(5000);
+const caps = policy.get(session.peerId);
+if (caps && !session.authorize(&quot;notes.sync&quot;)) await session.grant(caps, 3600);
 // grant hand-over: end
 
-const session = await host.acceptSession(5000); // the client reconnects with the grant
 session.authorize(&quot;notes.sync&quot;); // true</code></pre>
 </div>
 <div class="code-panel" role="tabpanel" id="panel-go" aria-labelledby="tab-go" data-lang="go">
@@ -554,18 +553,20 @@ req, err := host.PairAccept(5000)
 if err != nil { return err }
 // after a person compares the check string
 if err := host.ConfirmPeer(req.DeviceID, req.SAS); err != nil { return err }
-grant, err := host.MintGrant(req.DeviceID, []string{&quot;notes.sync&quot;}, 3600)
-if err != nil { return err }
+policy := map[string][]string{req.DeviceID: {&quot;notes.sync&quot;}} // capabilities by peer id
 
-// grant hand-over: begin (the grant has to reach the client)
-first, err := host.AcceptSession(5000) // holds no capability
+// grant hand-over: begin (on the open session; the client keeps the grant)
+sess, err := host.AcceptSession(5000)
 if err != nil { return err }
-if peer, err := first.PeerID(); err != nil || peer != req.DeviceID { return errors.New(&quot;not the paired device&quot;) }
-if err := first.SendData([]byte(grant)); err != nil { return err }
+peer, err := sess.PeerID()
+if err != nil { return err }
+allowed, err := sess.Authorize(&quot;notes.sync&quot;)
+if err != nil { return err }
+if caps := policy[peer]; caps != nil && !allowed {
+    if _, err := sess.Grant(caps, 3600); err != nil { return err }
+}
 // grant hand-over: end
 
-sess, err := host.AcceptSession(5000) // the client reconnects with the grant
-if err != nil { return err }
 ok, err := sess.Authorize(&quot;notes.sync&quot;) // true</code></pre>
 </div>
 <div class="code-panel" role="tabpanel" id="panel-swift" aria-labelledby="tab-swift" data-lang="swift">
@@ -585,16 +586,15 @@ let json = Data(try host.pairAccept(timeoutMs: 5000).utf8)
 let req = try JSONSerialization.jsonObject(with: json) as! [String: Any]
 let device = req[&quot;device_id&quot;] as! String
 try host.confirmPeer(peerId: device, sas: req[&quot;sas&quot;] as? String) // after a person compares the check string
-let grant = try host.mintGrant(peerId: device, capsJson: #&quot;[&quot;notes.sync&quot;]&quot;#, ttlSecs: 3600)
+let policy = [device: #&quot;[&quot;notes.sync&quot;]&quot;#] // capabilities by peer id
 
-// grant hand-over: begin (the grant has to reach the client)
-let first = try host.acceptSession(timeoutMs: 5000) // holds no capability
-let peer = try first.peerId()
-precondition(peer == device) // the device you just paired
-try first.sendData(Data(grant.utf8))
+// grant hand-over: begin (on the open session; the client keeps the grant)
+let session = try host.acceptSession(timeoutMs: 5000)
+if let caps = policy[try session.peerId()], try !session.authorize(&quot;notes.sync&quot;) {
+  _ = try session.grant(capsJson: caps, ttlSecs: 3600)
+}
 // grant hand-over: end
 
-let session = try host.acceptSession(timeoutMs: 5000) // the client reconnects with the grant
 let ok = try session.authorize(&quot;notes.sync&quot;) // true</code></pre>
 </div>
 <div class="code-panel" role="tabpanel" id="panel-kotlin" aria-labelledby="tab-kotlin" data-lang="kotlin">
@@ -613,15 +613,14 @@ val code = host.issueCode(&quot;lan&quot;) // show as text or a QR
 val req = JSONObject(host.pairAccept(5000))
 val device = req.getString(&quot;device_id&quot;)
 host.confirmPeer(device, req.getString(&quot;sas&quot;)) // after a person compares the check string
-val grant = host.mintGrant(device, &quot;&quot;&quot;[&quot;notes.sync&quot;]&quot;&quot;&quot;, 3600)
+val policy = mapOf(device to &quot;&quot;&quot;[&quot;notes.sync&quot;]&quot;&quot;&quot;) // capabilities by peer id
 
-// grant hand-over: begin (the grant has to reach the client)
-val first = host.acceptSession(5000) // holds no capability
-check(first.peerId() == device) // the device you just paired
-first.sendData(grant.toByteArray())
+// grant hand-over: begin (on the open session; the client keeps the grant)
+val session = host.acceptSession(5000)
+val caps = policy[session.peerId()]
+if (caps != null && !session.authorize(&quot;notes.sync&quot;)) session.grant(caps, 3600)
 // grant hand-over: end
 
-val session = host.acceptSession(5000) // the client reconnects with the grant
 session.authorize(&quot;notes.sync&quot;) // true</code></pre>
 </div>
 <div class="code-panel" role="tabpanel" id="panel-rust" aria-labelledby="tab-rust" data-lang="rust">
@@ -645,13 +644,14 @@ let PairOutcome::ResponderPending { device_id, pairing_sas, .. } = res.outcome e
 
 // after a person compares the check string
 roster.lock().unwrap().confirm_peer(&amp;device_id, Some(&amp;pairing_sas))?;
-let grant = roster.lock().unwrap().mint_grant(&amp;identity, &amp;device_id,
-    vec![&quot;notes.sync&quot;.into()], now(), now() + 3600, random_bytes::&lt;16&gt;()?)?;
 store.save_roster(&amp;roster.lock().unwrap())?;
 
-// grant hand-over: the grant is still only on the host. Send it to the client
-// as data over a first session, after checking that the session is from device_id.
-// It presents the grant when it reconnects.</code></pre>
+// grant hand-over: begin (on the open session; the client keeps the grant)
+// `session` is the accepted ConcurrentSession and `access` a RosterAccess: see examples/rust.
+if session.peer_device_id().as_deref() == Some(device_id.as_str()) {
+    session.grant(&amp;access, &amp;identity, vec![&quot;notes.sync&quot;.into()], 3600).await?;
+}
+// grant hand-over: end</code></pre>
 </div>
 <div class="code-panel" role="tabpanel" id="panel-cli" aria-labelledby="tab-cli" data-lang="cli">
 <div class="install"><code><span class="c-p" aria-hidden="true">$ </span>cargo install tendril-cli</code><button type="button" class="copy" data-copy="cargo install tendril-cli">Copy</button></div>
