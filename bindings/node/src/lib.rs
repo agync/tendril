@@ -2979,7 +2979,9 @@ impl Endpoint {
             },
         )
         .await;
-        let synced = if accepted.load(Ordering::Acquire) {
+        // A pairing from the handshake of an earlier call counts as well.
+        let finished = matches!(res, Ok(PairAccepted::Done(_)));
+        let synced = if finished || accepted.load(Ordering::Acquire) {
             self.sync_roster_from_store().await
         } else {
             Ok(())
@@ -3688,7 +3690,9 @@ impl Endpoint {
             })
         })
         .await;
-        let synced = if accepted.load(Ordering::Acquire) {
+        // A pairing from the handshake of an earlier call counts as well.
+        let finished = matches!(res, Ok(PairAccepted::Done(_)));
+        let synced = if finished || accepted.load(Ordering::Acquire) {
             self.sync_roster_from_store().await
         } else {
             Ok(())

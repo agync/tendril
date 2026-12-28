@@ -2,9 +2,10 @@
 //! else.
 
 use std::ffi::{CStr, CString, c_char};
-use std::io::Write;
-use std::net::TcpStream;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::ptr;
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,10 +14,12 @@ use tempfile::TempDir;
 use tendril_ffi::{
     TENDRIL_OK, TendrilEndpoint, TendrilSession, tendril_endpoint_close,
     tendril_endpoint_confirm_peer, tendril_endpoint_free, tendril_endpoint_info_json,
-    tendril_endpoint_issue_pairing_uri, tendril_endpoint_new, tendril_endpoint_pair_accept,
-    tendril_endpoint_pair_uri, tendril_endpoint_pair_v2_accept, tendril_endpoint_pair_v2_uri,
-    tendril_endpoint_peer_routes, tendril_endpoint_revoke_peer, tendril_endpoint_serve_direct,
-    tendril_last_error, tendril_session_accept, tendril_session_accept_v2, tendril_session_connect,
+    tendril_endpoint_issue_code, tendril_endpoint_issue_pairing_uri, tendril_endpoint_new,
+    tendril_endpoint_pair_accept, tendril_endpoint_pair_initiate, tendril_endpoint_pair_uri,
+    tendril_endpoint_pair_v2_accept, tendril_endpoint_pair_v2_initiate,
+    tendril_endpoint_pair_v2_uri, tendril_endpoint_peer_routes, tendril_endpoint_revoke_peer,
+    tendril_endpoint_serve_direct, tendril_last_error, tendril_last_error_code,
+    tendril_session_accept, tendril_session_accept_v2, tendril_session_connect,
     tendril_session_connect_v2, tendril_session_free, tendril_session_peer_id,
     tendril_session_poll_event, tendril_session_send_data, tendril_string_free,
 };
@@ -52,6 +55,15 @@ fn last_error() -> String {
         .to_owned()
 }
 
+fn last_code() -> String {
+    let mut buf = [0 as c_char; 64];
+    unsafe { tendril_last_error_code(buf.as_mut_ptr(), buf.len()) };
+    unsafe { CStr::from_ptr(buf.as_ptr()) }
+        .to_str()
+        .expect("utf8")
+        .to_owned()
+}
+
 /// Runs a call that writes one JSON string.
 fn json(call: impl FnOnce(*mut *mut c_char) -> i32) -> Result<Value, String> {
     let mut out = ptr::null_mut();
@@ -63,7 +75,7 @@ fn json(call: impl FnOnce(*mut *mut c_char) -> i32) -> Result<Value, String> {
 
 struct Ep {
     ptr: *mut TendrilEndpoint,
-    _dir: TempDir,
+    dir: TempDir,
 }
 
 unsafe impl Sync for Ep {}
@@ -81,7 +93,7 @@ impl Ep {
         let name = cs(name);
         let ptr = unsafe { tendril_endpoint_new(path.as_ptr(), name.as_ptr()) };
         assert!(!ptr.is_null(), "{}", last_error());
-        Self { ptr, _dir: dir }
+        Self { ptr, dir }
     }
 
     fn close(&self) {
@@ -132,6 +144,19 @@ impl Ep {
                 ptr::null(),
                 out,
             )
+        })
+    }
+
+    fn pair_code(&self, wire: u8, addr: &str, code: &str) -> Result<Value, String> {
+        let (addr, code, name) = (cs(addr), cs(code), cs("client"));
+        let (addr, code, name) = (addr.as_ptr(), code.as_ptr(), name.as_ptr());
+        let none = ptr::null();
+        json(|out| unsafe {
+            if wire == 2 {
+                tendril_endpoint_pair_v2_initiate(self.ptr, addr, none, code, name, name, none, out)
+            } else {
+                tendril_endpoint_pair_initiate(self.ptr, addr, none, code, name, name, out)
+            }
         })
     }
 
@@ -210,6 +235,14 @@ impl Host {
         }
     }
 
+    fn code(&self) -> String {
+        let mut out = ptr::null_mut();
+        let kind = cs("lan");
+        let rc = unsafe { tendril_endpoint_issue_code(self.ep.ptr, kind.as_ptr(), &raw mut out) };
+        assert_eq!(rc, TENDRIL_OK, "{}", last_error());
+        take(out)
+    }
+
     fn uri(&self) -> String {
         json(|out| unsafe { tendril_endpoint_issue_pairing_uri(self.ep.ptr, ptr::null(), out) })
             .expect("uri")["uri"]
@@ -261,6 +294,43 @@ impl Host {
         thread::sleep(Duration::from_millis(300));
         peers
     }
+}
+
+/// A TCP hop to `addr` for one client. It reports when the client answers the host's first reply,
+/// and holds that answer until it is told to go on.
+fn claim_gate(addr: &str) -> (String, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let target = addr.strip_prefix("direct:").unwrap_or(addr).to_owned();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let via = listener.local_addr().expect("addr").to_string();
+    let (holds, held) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    thread::spawn(move || {
+        let (mut client, _) = listener.accept().expect("client");
+        let mut host = TcpStream::connect(target).expect("host");
+        let (mut from_host, mut to_client) =
+            (host.try_clone().unwrap(), client.try_clone().unwrap());
+        let (replied, reply) = mpsc::channel();
+        thread::spawn(move || {
+            let mut buf = [0; 65536];
+            while let Ok(n @ 1..) = from_host.read(&mut buf) {
+                let _ = replied.send(());
+                let _ = to_client.write_all(&buf[..n]);
+            }
+            let _ = to_client.shutdown(Shutdown::Both);
+        });
+        let mut buf = [0; 65536];
+        let mut open = false;
+        while let Ok(n @ 1..) = client.read(&mut buf) {
+            if !open && reply.try_recv().is_ok() {
+                let _ = holds.send(());
+                let _ = released.recv();
+                open = true;
+            }
+            let _ = host.write_all(&buf[..n]);
+        }
+        let _ = host.shutdown(Shutdown::Both);
+    });
+    (via, held, release)
 }
 
 fn a_stalled_peer_does_not_delay_a_session(wire: u8) {
@@ -439,4 +509,35 @@ fn a_peer_revoked_while_its_v1_session_waits_gets_nothing() {
 #[test]
 fn a_peer_revoked_while_its_v2_session_waits_gets_nothing() {
     a_peer_revoked_while_its_session_waits(2);
+}
+
+/// The pairing of a handshake that an earlier call began is stored; the store then fails.
+#[test]
+fn a_store_that_fails_is_reported_for_an_earlier_handshake() {
+    for wire in [1, 2] {
+        let host = Host::new();
+        let (via, held, release) = claim_gate(&host.addr);
+        let clients = [Ep::new("later-client"), Ep::new("later-client")];
+        let codes = [host.code(), host.code()];
+        thread::scope(|s| {
+            let first = s.spawn(|| host.ep.pair_accept(wire, 20_000));
+            let later = s.spawn(|| clients[0].pair_code(wire, &via, &codes[0]));
+            held.recv_timeout(Duration::from_secs(10)).expect("held");
+            // The call returns with this pairing; the held one finishes after it.
+            clients[1]
+                .pair_code(wire, &host.addr, &codes[1])
+                .expect("pairs");
+            first.join().unwrap().expect("accepts");
+            release.send(()).unwrap();
+            later.join().unwrap().expect("pairs later");
+        });
+
+        let roster = host.ep.dir.path().join("roster.json");
+        std::fs::write(roster, "not a roster").expect("write");
+        let err = host
+            .ep
+            .pair_accept(wire, 5_000)
+            .expect_err("the store fails");
+        assert_eq!(last_code(), "storage", "wire {wire}: {err}");
+    }
 }

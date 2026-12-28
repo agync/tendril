@@ -392,6 +392,35 @@ class RevokedWhileWaitingTest(PeersTestCase):
         self.check(2)
 
 
+class LaterCallTest(PeersTestCase):
+    def test_a_store_that_fails_is_reported_for_an_earlier_handshake(self) -> None:
+        # Over Wire v2 only: a Wire v1 call reads the store before it waits.
+        state_dir = self.state_dir()
+        host = self.endpoint(state_dir, "later-host")
+        addr = host.serve_direct("127.0.0.1:0")
+        gate = ClaimGate(addr)
+        self.addCleanup(gate.listener.close)
+        self.addCleanup(gate.release.set)
+
+        def initiate(target: str, code: str) -> None:
+            self.endpoint(None, None).pair_v2_initiate(target, code)
+
+        accept = Accept(host.pair_v2_accept)
+        held = threading.Thread(target=initiate, args=(gate.addr, host.issue_code("lan")))
+        held.start()
+        self.assertTrue(gate.held.acquire(timeout=10))
+        # The call returns with this pairing; the held one finishes after it.
+        initiate(addr, host.issue_code("lan"))
+        accept.done()
+        gate.release.set()
+        held.join(timeout=30)
+        self.assertEqual(len(json.loads(host.peers())), 2)
+
+        with open(os.path.join(state_dir, "roster.json"), "w", encoding="utf-8") as file:
+            file.write("not a roster")
+        self.assert_code("storage", host.pair_v2_accept, 5000)
+
+
 class BurnedCodeTest(PeersTestCase):
     def test_codes_burned_between_two_calls_are_reported_by_the_next(self) -> None:
         host = self.endpoint(self.state_dir(), "burn-host")

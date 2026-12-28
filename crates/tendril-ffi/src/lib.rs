@@ -3925,7 +3925,8 @@ pub unsafe extern "C" fn tendril_endpoint_pair_accept(
                 })
             },
         ));
-        if accepted.get()
+        // A pairing from the handshake of an earlier call counts as well.
+        if (accepted.get() || matches!(res, Ok(PairAccepted::Done(_))))
             && let Err(e) = ep.commit_held_revocations()
         {
             return fail_accept_sync(res.err(), e);
@@ -5900,7 +5901,8 @@ pub unsafe extern "C" fn tendril_endpoint_pair_v2_accept(
                 })
             },
         ));
-        if accepted.get()
+        // A pairing from the handshake of an earlier call counts as well.
+        if (accepted.get() || matches!(res, Ok(PairAccepted::Done(_))))
             && let Err(e) = ep.commit_held_revocations()
         {
             return fail_accept_sync(res.err(), e);

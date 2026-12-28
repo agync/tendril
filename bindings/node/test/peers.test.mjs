@@ -401,6 +401,58 @@ for (const wire of [1, 2]) {
   });
 }
 
+/** A TCP hop to a host that holds back what the client sends after the host's first reply. */
+async function claimGate(t, addr) {
+  const [host, port] = addr.replace(/^direct:/, "").split(":");
+  let holds;
+  let release;
+  const held = new Promise((resolve) => (holds = resolve));
+  const released = new Promise((resolve) => (release = resolve));
+  const server = net.createServer((client) => {
+    const target = net.connect(Number(port), host);
+    let replied = false;
+    client.on("data", async (data) => {
+      if (replied) {
+        holds();
+        await released;
+      }
+      target.write(data);
+    });
+    target.on("data", (data) => {
+      replied = true;
+      client.write(data);
+    });
+    for (const [a, b] of [[client, target], [target, client]]) {
+      a.on("error", () => {});
+      a.on("close", () => b.destroy());
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  return { addr: `127.0.0.1:${server.address().port}`, held, release };
+}
+
+// Over Wire v2 only: a Wire v1 call reads the store before it waits.
+test("a store that fails is reported for an earlier handshake", async (t) => {
+  const s = scope(t);
+  const hostDir = s.stateDir();
+  const host = s.endpoint(hostDir, "later-host");
+  const addr = await host.serveDirect("127.0.0.1:0");
+  const gate = await claimGate(t, addr);
+  const initiate = (target) => s.endpoint(null, null).pairV2Initiate(target, host.issueCode("lan"));
+  const first = host.pairV2Accept(10000);
+  const later = initiate(gate.addr);
+  await gate.held;
+  // The call returns with this pairing; the held one finishes after it.
+  await Promise.all([first, initiate(addr)]);
+  gate.release();
+  await later;
+  assert.equal(JSON.parse(await host.peers()).length, 2);
+
+  fs.writeFileSync(path.join(hostDir, "roster.json"), "not a roster");
+  await assert.rejects(host.pairV2Accept(5000), { code: "storage" });
+});
+
 /** Opens connections that send only the first bytes of a handshake. */
 async function stall(t, addr, wire, pairing) {
   const [host, port] = addr.replace(/^direct:/, "").split(":");

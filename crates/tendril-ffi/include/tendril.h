@@ -199,8 +199,9 @@ int32_t tendril_endpoint_pair_initiate(
  * frame, hang-up, handshake timeout, rate limit) does not end the call, and an accepted claim is
  * returned even if the reply to the peer cannot be sent. Use one long call: with several at once,
  * any of them may take the result. Peers are answered side by side; a pairing that finishes after
- * the call returned is the result of the next one. After tendril_endpoint_close a pairing may be
- * stored and not returned: read tendril_endpoint_peers.
+ * the call returned is the result of the next one. A claim that is being checked when
+ * tendril_endpoint_close is called is still decided, possibly after the close has returned. Its
+ * pairing is then stored and not returned: read tendril_endpoint_peers.
  * Returns TENDRIL_WOULD_BLOCK when the time is used up, and
  * TENDRIL_ERR_INTERNAL ("storage") at once when state cannot be stored. Wire v1 only: it fails
  * with pairing_code_burned once failed guesses left no live code and m2m enrollment is off;

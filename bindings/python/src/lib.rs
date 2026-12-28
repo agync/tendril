@@ -3126,7 +3126,8 @@ impl Endpoint {
                     })
                 },
             ));
-            let synced = if accepted.get() {
+            // A pairing from the handshake of an earlier call counts as well.
+            let synced = if accepted.get() || matches!(res, Ok(PairAccepted::Done(_))) {
                 commit_held_blocking(
                     store.as_ref(),
                     store_lock,
@@ -3873,7 +3874,8 @@ impl Endpoint {
                     })
                 },
             ));
-            let synced = if accepted.get() {
+            // A pairing from the handshake of an earlier call counts as well.
+            let synced = if accepted.get() || matches!(res, Ok(PairAccepted::Done(_))) {
                 commit_held_blocking(
                     responder.store.as_ref(),
                     &responder.store_lock,
