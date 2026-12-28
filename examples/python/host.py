@@ -43,19 +43,17 @@ host.confirm_peer(request["device_id"], request["sas"])
 print("CONFIRMED", flush=True)
 
 # grant hand-over: begin
-# Minting a grant does not send it. Send it over a first session, which holds no
-# capability. The client keeps it and reconnects presenting it.
-grant = host.mint_grant(request["device_id"], ["notes.sync"], ttl_secs=3600)
-first = host.accept_session(WAIT_MS)
-if first.peer_id != request["device_id"]:
-    raise SystemExit("another device connected before the one just paired")
-first.send_data(grant.encode())
-next_data(first)  # returns None when the client closes
+# Grant on the open session: the client keeps the grant and presents it on later connects.
+# Your policy chooses the capabilities by the peer id. Here: the device just paired.
+policy = {request["device_id"]: ["notes.sync"]}
+session = host.accept_session(WAIT_MS)
+caps = policy.get(session.peer_id)
+if caps and not session.authorize("notes.sync"):
+    session.grant(caps, ttl_secs=3600)
 # grant hand-over: end
 
-session = host.accept_session(WAIT_MS)
 if not session.authorize("notes.sync"):
-    raise SystemExit("the client presented no valid grant")
+    raise SystemExit("this device may not sync notes")
 print("authorize(notes.sync): true")
 print("received:", next_data(session).decode())
 session.send_data(b"hello from the host")

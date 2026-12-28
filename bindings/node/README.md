@@ -37,9 +37,7 @@ Two programs, one for each device. `node host.mjs` prints a pairing URI, an addr
 Run `node client.mjs 'tendril://pair?...'` on the other device, or
 `node client.mjs <address> <code>`. Both print a check string: compare them before you answer.
 
-A minted grant stays on the host until your application delivers it. The samples send it over a
-first session, which holds no capability, and the client reconnects presenting it. `authorize` is
-false until then. The state directory holds the private key: do not commit or share it. One
+The host grants on the open session and the client keeps the grant ([Grants](#grants)). The state directory holds the private key: do not commit or share it. One
 message holds [at most 65,499 bytes](https://github.com/agync/tendril/blob/main/docs/usage/layering-sync-engines.md#2-frame-or-chunk-sync-messages-within-data-limits).
 
 `host.mjs`:
@@ -82,19 +80,15 @@ host.confirmPeer(request.device_id, request.sas);
 console.log("CONFIRMED");
 
 // grant hand-over: begin
-// Minting a grant does not send it. Send it over a first session, which holds no
-// capability. The client keeps it and reconnects presenting it.
-const grant = host.mintGrant(request.device_id, ["notes.sync"], 3600);
-const first = await host.acceptSession(WAIT_MS);
-if (first.peerId !== request.device_id) {
-  throw new Error("another device connected before the one just paired");
-}
-await first.sendData(Buffer.from(grant));
-await nextData(first); // resolves null when the client closes
+// Grant on the open session: the client keeps the grant and presents it on later connects.
+// Your policy chooses the capabilities by the peer id. Here: the device just paired.
+const policy = new Map([[request.device_id, ["notes.sync"]]]);
+const session = await host.acceptSession(WAIT_MS);
+const caps = policy.get(session.peerId);
+if (caps && !session.authorize("notes.sync")) await session.grant(caps, 3600);
 // grant hand-over: end
 
-const session = await host.acceptSession(WAIT_MS);
-if (!session.authorize("notes.sync")) throw new Error("no valid grant presented");
+if (!session.authorize("notes.sync")) throw new Error("this device may not sync notes");
 console.log("authorize(notes.sync): true");
 console.log("received:", (await nextData(session)).toString());
 await session.sendData(Buffer.from("hello from the host"));
@@ -140,12 +134,9 @@ const hostId = paired.host_id;
 if (address) client.confirmPeer(hostId, paired.sas); // host_id, not device_id
 
 // grant hand-over: begin
-const first = await client.connect(address, hostId);
-const grant = (await nextData(first)).toString();
-await first.close();
+// Name no grant: the host grants on the session, and the client keeps the grant.
+const session = await client.connect(address, hostId);
 // grant hand-over: end
-
-const session = await client.connect(address, hostId, grant);
 await session.sendData(Buffer.from("hello from the client"));
 console.log("received:", (await nextData(session)).toString());
 await session.close();
@@ -153,6 +144,27 @@ process.exit(0);
 ```
 
 More languages, and what each step does: [quick starts](https://github.com/agync/tendril/blob/main/docs/usage/quick-start.md).
+
+## Grants
+
+A host grants on an accepted session. The client keeps the grant and presents it on later connects by itself, so nothing is copied by hand. The host loop, with the capabilities chosen by the peer id:
+
+```js
+const capsByPeer = new Map([["<device id>", ["notes.sync"]]]); // your policy
+
+const session = await host.acceptSession();
+const caps = capsByPeer.get(session.peerId);
+if (caps && !session.authorize("notes.sync")) await session.grant(caps, 86400);
+```
+
+- Only the host's `authorize` is a gate. A client's answers from a grant the other side signed: it is no decision for the host.
+- A new grant replaces the grant of the session but revokes nothing. Use short lifetimes. To take access away, change the policy, then revoke the peer.
+- A session ends when its grant expires.
+- `grant` rejects with an `err.code` (`peer_revoked`, `invalid_capability`, ...). After `closed`, `timeout` or `io` the grant may be saved and not delivered: grant again on the next session. `peer_not_found` also means a peer known only as a host under a custom host id: pair it as a device.
+- `skipHeldGrant: true` in the options of `connectWithOptions` leaves the kept grant out and keeps it stored. Set it when a host ends every session over that grant.
+- `mintGrant` is for a grant handed over by other means, such as a file, a QR code or a client that is not connected. The client passes it as `grantJson`.
+
+All rules: [granting on an open session](https://github.com/agync/tendril/blob/main/docs/reference/ffi-and-bindings.md#granting-on-an-open-session).
 
 ## Peers, paths and pairing codes
 

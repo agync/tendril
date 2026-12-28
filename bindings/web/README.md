@@ -12,8 +12,8 @@ npm install @tendril-sdk/web
 
 A browser is always the client. It reaches the host through a relay, so start the host with one:
 see the [browser quick start](https://github.com/agync/tendril/blob/main/docs/usage/quick-start.md#browser). Compare the check string
-that both sides print before you confirm. A minted grant stays on the host until your application
-delivers it, so the sample receives it over a first session and reconnects presenting it.
+that both sides print before you confirm. The host grants on the open session and the client keeps
+the grant ([Grants](#grants)).
 
 <!-- include: examples/web/client.js -->
 ```js
@@ -44,12 +44,9 @@ export async function quickstart(pairingUri, confirm, log) {
   const targetHostId = paired.host_id;
 
   // grant hand-over: begin
-  const first = await client.connect({ targetHostId });
-  const grantJson = await nextData(first);
-  await first.close();
+  // Name no grant: the host grants on the session, and the client keeps the grant.
+  const session = await client.connect({ targetHostId });
   // grant hand-over: end
-
-  const session = await client.connect({ targetHostId, grantJson });
   await session.sendData("hello from the client");
   log(`received: ${await nextData(session)}`);
   await session.close();
@@ -100,6 +97,18 @@ const paired = await client.pairMeeting({
 ```
 
 The relay URL and code are checked before any Argon2id or dial. The PAKE Argon2id passes run on the calling thread, like `pairV2`; only the mailbox derivation uses a Web Worker, and it falls back to the calling thread if the Worker cannot be created (for example under a CSP) or fails without a core error code, and the Worker is terminated when the `signal` aborts or the deadline passes. Timeouts have code `timeout` and an early stream close `transport_closed`. The result is an unconfirmed claim whose `confirmPeer` needs the SAS, and no route is saved. Options match `pairV2`: `expectedHost`, `name`, `kind`, `relayAuthTicket`, `relayAuthSecret`, `relayAuthOrigins`, `allowInsecureWs`, `timeoutMs` and `signal`. A failure is a `TendrilAttemptError` with a stable `code` (`pairing_code_invalid`, `invalid_pairing_uri`, `meeting_not_found`, ...). `meetingMailboxPub(code, relayHost, epoch)` and `meetingMailboxPubForUrl(code, relayUrl, epoch)` are diagnostic helpers that return the mailbox public key and nothing secret, in a Web Worker when the page has one.
+
+## Grants
+
+A browser is always the client, so it never grants. The host grants on the open session, and the client keeps the grant in its roster and presents it on every later connect that passes no `grantJson`, over any route and after a WebRTC upgrade. The session reports `{ event: "grant_updated", grant }`.
+
+- A kept grant survives a reload only when the roster does: pass `onPersistRosterBytes`, as in [Keeping the identity](#keeping-the-identity). A failed write is logged and the session goes on.
+- `session.authorize` says what this client may ask of the host. It is no decision for the host.
+- A new grant replaces the kept one but revokes nothing, so hosts should use short lifetimes.
+- `connect({ targetHostId, skipHeldGrant: true })` leaves the kept grant out and keeps it stored. Set it when a host ends every session over that grant: the connect resolves and the session then ends before any event.
+- `grantJson` is for a grant handed over by other means, such as a QR code.
+
+All rules: [granting on an open session](https://github.com/agync/tendril/blob/main/docs/reference/ffi-and-bindings.md#granting-on-an-open-session).
 
 ## Peers, paths and pairing codes
 

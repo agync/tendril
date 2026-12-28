@@ -39,12 +39,9 @@ if address:
     client.confirm_peer(host_id, paired["sas"])  # host_id, not device_id
 
 # grant hand-over: begin
-first = client.connect(address, host_id)
-grant = next_data(first).decode()
-first.close()
+# Name no grant: the host grants on the session, and the client keeps the grant.
+session = client.connect(address, host_id)
 # grant hand-over: end
-
-session = client.connect(address, host_id, grant)
 session.send_data(b"hello from the client")
 print("received:", next_data(session).decode())
 session.close()

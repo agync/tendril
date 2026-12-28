@@ -8,8 +8,7 @@ use tendril_core::roster::Roster;
 use tendril_quickstart::{Result, confirm, next_data};
 use tendril_runtime::providers::hints::{HintDialerConfig, HintDialers};
 use tendril_runtime::{
-    ConcurrentSession, ConnectOpts, PairPolicyOptions, RosterAccess, SessionDriver,
-    drive_pair_initiator_with_policy,
+    ConnectOpts, PairPolicyOptions, RosterAccess, SessionDriver, drive_pair_initiator_with_policy,
 };
 
 #[tokio::main]
@@ -52,27 +51,14 @@ async fn main() -> Result<()> {
         })?;
     }
 
-    let connect = async |grant: Option<&[u8]>| -> Result<ConcurrentSession> {
-        let mut options = ConnectOpts::new(Arc::clone(&dialers));
-        options.operator_endpoint.clone_from(&address);
-        options.grant = grant.map(serde_json::from_slice).transpose()?;
-        let connected = SessionDriver::connect_with_policy_and_store(
-            Arc::clone(&identity),
-            &host_id,
-            &access,
-            options,
-        )
-        .await?;
-        Ok(connected.session.into_concurrent())
-    };
-
     // grant hand-over: begin
-    let first = connect(None).await?;
-    let grant = next_data(&first, &roster).await?.ok_or("no grant")?;
-    first.send_close(1000, "normal").await?;
+    // Name no grant: the host grants on the session, and the client keeps the grant.
+    let mut options = ConnectOpts::new(dialers);
+    options.operator_endpoint = address;
+    let connected =
+        SessionDriver::connect_with_policy_and_store(identity, &host_id, &access, options).await?;
+    let session = connected.session.into_concurrent();
     // grant hand-over: end
-
-    let session = connect(Some(&grant)).await?;
     session.send_data(b"hello from the client").await?;
     let data = next_data(&session, &roster).await?.ok_or("no reply")?;
     println!("received: {}", String::from_utf8_lossy(&data));

@@ -34,19 +34,15 @@ host.confirmPeer(request.device_id, request.sas);
 console.log("CONFIRMED");
 
 // grant hand-over: begin
-// Minting a grant does not send it. Send it over a first session, which holds no
-// capability. The client keeps it and reconnects presenting it.
-const grant = host.mintGrant(request.device_id, ["notes.sync"], 3600);
-const first = await host.acceptSession(WAIT_MS);
-if (first.peerId !== request.device_id) {
-  throw new Error("another device connected before the one just paired");
-}
-await first.sendData(Buffer.from(grant));
-await nextData(first); // resolves null when the client closes
+// Grant on the open session: the client keeps the grant and presents it on later connects.
+// Your policy chooses the capabilities by the peer id. Here: the device just paired.
+const policy = new Map([[request.device_id, ["notes.sync"]]]);
+const session = await host.acceptSession(WAIT_MS);
+const caps = policy.get(session.peerId);
+if (caps && !session.authorize("notes.sync")) await session.grant(caps, 3600);
 // grant hand-over: end
 
-const session = await host.acceptSession(WAIT_MS);
-if (!session.authorize("notes.sync")) throw new Error("no valid grant presented");
+if (!session.authorize("notes.sync")) throw new Error("this device may not sync notes");
 console.log("authorize(notes.sync): true");
 console.log("received:", (await nextData(session)).toString());
 await session.sendData(Buffer.from("hello from the host"));

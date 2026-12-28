@@ -18,9 +18,7 @@ Two programs, one for each device. `python host.py` prints a pairing URI, an add
 Run `python client.py 'tendril://pair?...'` on the other device, or
 `python client.py <address> <code>`. Both print a check string: compare them before you answer.
 
-A minted grant stays on the host until your application delivers it. The samples send it over a
-first session, which holds no capability, and the client reconnects presenting it. `authorize` is
-false until then. The state directory holds the private key: do not commit or share it. One
+The host grants on the open session and the client keeps the grant ([Grants](#grants)). The state directory holds the private key: do not commit or share it. One
 message holds [at most 65,499 bytes](https://github.com/agync/tendril/blob/main/docs/usage/layering-sync-engines.md#2-frame-or-chunk-sync-messages-within-data-limits).
 
 `host.py`:
@@ -72,19 +70,17 @@ host.confirm_peer(request["device_id"], request["sas"])
 print("CONFIRMED", flush=True)
 
 # grant hand-over: begin
-# Minting a grant does not send it. Send it over a first session, which holds no
-# capability. The client keeps it and reconnects presenting it.
-grant = host.mint_grant(request["device_id"], ["notes.sync"], ttl_secs=3600)
-first = host.accept_session(WAIT_MS)
-if first.peer_id != request["device_id"]:
-    raise SystemExit("another device connected before the one just paired")
-first.send_data(grant.encode())
-next_data(first)  # returns None when the client closes
+# Grant on the open session: the client keeps the grant and presents it on later connects.
+# Your policy chooses the capabilities by the peer id. Here: the device just paired.
+policy = {request["device_id"]: ["notes.sync"]}
+session = host.accept_session(WAIT_MS)
+caps = policy.get(session.peer_id)
+if caps and not session.authorize("notes.sync"):
+    session.grant(caps, ttl_secs=3600)
 # grant hand-over: end
 
-session = host.accept_session(WAIT_MS)
 if not session.authorize("notes.sync"):
-    raise SystemExit("the client presented no valid grant")
+    raise SystemExit("this device may not sync notes")
 print("authorize(notes.sync): true")
 print("received:", next_data(session).decode())
 session.send_data(b"hello from the host")
@@ -136,18 +132,37 @@ if address:
     client.confirm_peer(host_id, paired["sas"])  # host_id, not device_id
 
 # grant hand-over: begin
-first = client.connect(address, host_id)
-grant = next_data(first).decode()
-first.close()
+# Name no grant: the host grants on the session, and the client keeps the grant.
+session = client.connect(address, host_id)
 # grant hand-over: end
-
-session = client.connect(address, host_id, grant)
 session.send_data(b"hello from the client")
 print("received:", next_data(session).decode())
 session.close()
 ```
 
 More languages, and what each step does: [quick starts](https://github.com/agync/tendril/blob/main/docs/usage/quick-start.md).
+
+## Grants
+
+A host grants on an accepted session. The client keeps the grant and presents it on later connects by itself, so nothing is copied by hand. The host loop, with the capabilities chosen by the peer id:
+
+```python
+caps_by_peer = {"<device id>": ["notes.sync"]}  # your policy
+
+session = host.accept_session()
+caps = caps_by_peer.get(session.peer_id)
+if caps and not session.authorize("notes.sync"):
+    session.grant(caps, ttl_secs=86400)
+```
+
+- Only the host's `authorize` is a gate. A client's answers from a grant the other side signed: it is no decision for the host.
+- A new grant replaces the grant of the session but revokes nothing. Use short lifetimes. To take access away, change the policy, then revoke the peer.
+- A session ends when its grant expires.
+- `grant` raises `RuntimeError` with a `code` (`peer_revoked`, `invalid_capability`, ...). After `closed`, `timeout` or `io` the grant may be saved and not delivered: grant again on the next session. `peer_not_found` also means a peer known only as a host under a custom host id: pair it as a device.
+- `skip_held_grant=True` on a connect leaves the kept grant out and keeps it stored. Set it when a host ends every session over that grant.
+- `mint_grant` is for a grant handed over by other means, such as a file, a QR code or a client that is not connected. The client passes it as `grant_json`.
+
+All rules: [granting on an open session](https://github.com/agync/tendril/blob/main/docs/reference/ffi-and-bindings.md#granting-on-an-open-session).
 
 ## Peers, paths and pairing codes
 

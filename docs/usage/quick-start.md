@@ -143,19 +143,17 @@ host.confirm_peer(request["device_id"], request["sas"])
 print("CONFIRMED", flush=True)
 
 # grant hand-over: begin
-# Minting a grant does not send it. Send it over a first session, which holds no
-# capability. The client keeps it and reconnects presenting it.
-grant = host.mint_grant(request["device_id"], ["notes.sync"], ttl_secs=3600)
-first = host.accept_session(WAIT_MS)
-if first.peer_id != request["device_id"]:
-    raise SystemExit("another device connected before the one just paired")
-first.send_data(grant.encode())
-next_data(first)  # returns None when the client closes
+# Grant on the open session: the client keeps the grant and presents it on later connects.
+# Your policy chooses the capabilities by the peer id. Here: the device just paired.
+policy = {request["device_id"]: ["notes.sync"]}
+session = host.accept_session(WAIT_MS)
+caps = policy.get(session.peer_id)
+if caps and not session.authorize("notes.sync"):
+    session.grant(caps, ttl_secs=3600)
 # grant hand-over: end
 
-session = host.accept_session(WAIT_MS)
 if not session.authorize("notes.sync"):
-    raise SystemExit("the client presented no valid grant")
+    raise SystemExit("this device may not sync notes")
 print("authorize(notes.sync): true")
 print("received:", next_data(session).decode())
 session.send_data(b"hello from the host")
@@ -207,12 +205,9 @@ if address:
     client.confirm_peer(host_id, paired["sas"])  # host_id, not device_id
 
 # grant hand-over: begin
-first = client.connect(address, host_id)
-grant = next_data(first).decode()
-first.close()
+# Name no grant: the host grants on the session, and the client keeps the grant.
+session = client.connect(address, host_id)
 # grant hand-over: end
-
-session = client.connect(address, host_id, grant)
 session.send_data(b"hello from the client")
 print("received:", next_data(session).decode())
 session.close()
@@ -278,19 +273,15 @@ host.confirmPeer(request.device_id, request.sas);
 console.log("CONFIRMED");
 
 // grant hand-over: begin
-// Minting a grant does not send it. Send it over a first session, which holds no
-// capability. The client keeps it and reconnects presenting it.
-const grant = host.mintGrant(request.device_id, ["notes.sync"], 3600);
-const first = await host.acceptSession(WAIT_MS);
-if (first.peerId !== request.device_id) {
-  throw new Error("another device connected before the one just paired");
-}
-await first.sendData(Buffer.from(grant));
-await nextData(first); // resolves null when the client closes
+// Grant on the open session: the client keeps the grant and presents it on later connects.
+// Your policy chooses the capabilities by the peer id. Here: the device just paired.
+const policy = new Map([[request.device_id, ["notes.sync"]]]);
+const session = await host.acceptSession(WAIT_MS);
+const caps = policy.get(session.peerId);
+if (caps && !session.authorize("notes.sync")) await session.grant(caps, 3600);
 // grant hand-over: end
 
-const session = await host.acceptSession(WAIT_MS);
-if (!session.authorize("notes.sync")) throw new Error("no valid grant presented");
+if (!session.authorize("notes.sync")) throw new Error("this device may not sync notes");
 console.log("authorize(notes.sync): true");
 console.log("received:", (await nextData(session)).toString());
 await session.sendData(Buffer.from("hello from the host"));
@@ -336,12 +327,9 @@ const hostId = paired.host_id;
 if (address) client.confirmPeer(hostId, paired.sas); // host_id, not device_id
 
 // grant hand-over: begin
-const first = await client.connect(address, hostId);
-const grant = (await nextData(first)).toString();
-await first.close();
+// Name no grant: the host grants on the session, and the client keeps the grant.
+const session = await client.connect(address, hostId);
 // grant hand-over: end
-
-const session = await client.connect(address, hostId, grant);
 await session.sendData(Buffer.from("hello from the client"));
 console.log("received:", (await nextData(session)).toString());
 await session.close();
@@ -657,9 +645,9 @@ pub async fn next_data(
 //!
 //! The identity and roster live in memory here. `StateStore` persists both.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use tendril_core::crypto::random_bytes;
 use tendril_core::identity::EndpointIdentity;
 use tendril_core::pairing::{
     IssueOptions, PairOutcome, PairingCodeKind, PairingConfig, PairingManager,
@@ -708,12 +696,13 @@ async fn main() -> Result<()> {
     let router = InboundRouter::new();
     router.spawn_listener(&tokio::runtime::Handle::current(), Box::new(listener));
 
+    let access = RosterAccess::new(None, Arc::clone(&roster)).with_local_signer(
+        identity.host_id(),
+        identity.signing_key().public_key().clone(),
+    );
     let announcer = RouteAnnouncer::new(
         identity.clone(),
-        RosterAccess::new(None, Arc::clone(&roster)).with_local_signer(
-            identity.host_id(),
-            identity.signing_key().public_key().clone(),
-        ),
+        access.clone(),
         AdvertiseInputs {
             mode: AdvertiseMode::Auto,
             served_endpoints: vec![address.clone()],
@@ -773,25 +762,23 @@ async fn main() -> Result<()> {
     println!("CONFIRMED");
 
     // grant hand-over: begin
-    // Minting a grant does not send it. Send it over a first session, which holds no
-    // capability. The client keeps it and reconnects presenting it.
-    let grant = roster.lock().map_err(|_| "poisoned")?.mint_grant(
-        &identity,
-        &device_id,
-        vec!["notes.sync".into()],
-        now(),
-        now() + 3600,
-        random_bytes::<16>()?,
-    )?;
-    let first = accept(&router, &identity, &roster).await?;
-    if first.peer_device_id().as_deref() != Some(device_id.as_str()) {
-        return Err("another device connected before the one just paired".into());
+    // Grant on the open session: the client keeps the grant and presents it on later connects.
+    // Your policy chooses the capabilities by the peer id. Here: the device just paired.
+    let policy = HashMap::from([(device_id, vec!["notes.sync".to_owned()])]);
+    let session = accept(&router, &identity, &roster).await?;
+    let caps = session.peer_device_id().and_then(|peer| policy.get(&peer));
+    if let Some(caps) = caps
+        && session
+            .authorize_locked("notes.sync", now(), &roster)
+            .0
+            .is_err()
+    {
+        session
+            .grant(&access, &identity, caps.clone(), 3600)
+            .await?;
     }
-    first.send_data(&serde_json::to_vec(&grant)?).await?;
-    next_data(&first, &roster).await?; // returns when the client closes
     // grant hand-over: end
 
-    let session = accept(&router, &identity, &roster).await?;
     session.authorize_locked("notes.sync", now(), &roster).0?;
     println!("authorize(notes.sync): true");
     let data = next_data(&session, &roster).await?.ok_or("no message")?;
@@ -816,8 +803,7 @@ use tendril_core::roster::Roster;
 use tendril_quickstart::{Result, confirm, next_data};
 use tendril_runtime::providers::hints::{HintDialerConfig, HintDialers};
 use tendril_runtime::{
-    ConcurrentSession, ConnectOpts, PairPolicyOptions, RosterAccess, SessionDriver,
-    drive_pair_initiator_with_policy,
+    ConnectOpts, PairPolicyOptions, RosterAccess, SessionDriver, drive_pair_initiator_with_policy,
 };
 
 #[tokio::main]
@@ -860,27 +846,14 @@ async fn main() -> Result<()> {
         })?;
     }
 
-    let connect = async |grant: Option<&[u8]>| -> Result<ConcurrentSession> {
-        let mut options = ConnectOpts::new(Arc::clone(&dialers));
-        options.operator_endpoint.clone_from(&address);
-        options.grant = grant.map(serde_json::from_slice).transpose()?;
-        let connected = SessionDriver::connect_with_policy_and_store(
-            Arc::clone(&identity),
-            &host_id,
-            &access,
-            options,
-        )
-        .await?;
-        Ok(connected.session.into_concurrent())
-    };
-
     // grant hand-over: begin
-    let first = connect(None).await?;
-    let grant = next_data(&first, &roster).await?.ok_or("no grant")?;
-    first.send_close(1000, "normal").await?;
+    // Name no grant: the host grants on the session, and the client keeps the grant.
+    let mut options = ConnectOpts::new(dialers);
+    options.operator_endpoint = address;
+    let connected =
+        SessionDriver::connect_with_policy_and_store(identity, &host_id, &access, options).await?;
+    let session = connected.session.into_concurrent();
     // grant hand-over: end
-
-    let session = connect(Some(&grant)).await?;
     session.send_data(b"hello from the client").await?;
     let data = next_data(&session, &roster).await?.ok_or("no reply")?;
     println!("received: {}", String::from_utf8_lossy(&data));
@@ -1262,12 +1235,9 @@ export async function quickstart(pairingUri, confirm, log) {
   const targetHostId = paired.host_id;
 
   // grant hand-over: begin
-  const first = await client.connect({ targetHostId });
-  const grantJson = await nextData(first);
-  await first.close();
+  // Name no grant: the host grants on the session, and the client keeps the grant.
+  const session = await client.connect({ targetHostId });
   // grant hand-over: end
-
-  const session = await client.connect({ targetHostId, grantJson });
   await session.sendData("hello from the client");
   log(`received: ${await nextData(session)}`);
   await session.close();

@@ -2,9 +2,9 @@
 //!
 //! The identity and roster live in memory here. `StateStore` persists both.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use tendril_core::crypto::random_bytes;
 use tendril_core::identity::EndpointIdentity;
 use tendril_core::pairing::{
     IssueOptions, PairOutcome, PairingCodeKind, PairingConfig, PairingManager,
@@ -53,12 +53,13 @@ async fn main() -> Result<()> {
     let router = InboundRouter::new();
     router.spawn_listener(&tokio::runtime::Handle::current(), Box::new(listener));
 
+    let access = RosterAccess::new(None, Arc::clone(&roster)).with_local_signer(
+        identity.host_id(),
+        identity.signing_key().public_key().clone(),
+    );
     let announcer = RouteAnnouncer::new(
         identity.clone(),
-        RosterAccess::new(None, Arc::clone(&roster)).with_local_signer(
-            identity.host_id(),
-            identity.signing_key().public_key().clone(),
-        ),
+        access.clone(),
         AdvertiseInputs {
             mode: AdvertiseMode::Auto,
             served_endpoints: vec![address.clone()],
@@ -118,25 +119,23 @@ async fn main() -> Result<()> {
     println!("CONFIRMED");
 
     // grant hand-over: begin
-    // Minting a grant does not send it. Send it over a first session, which holds no
-    // capability. The client keeps it and reconnects presenting it.
-    let grant = roster.lock().map_err(|_| "poisoned")?.mint_grant(
-        &identity,
-        &device_id,
-        vec!["notes.sync".into()],
-        now(),
-        now() + 3600,
-        random_bytes::<16>()?,
-    )?;
-    let first = accept(&router, &identity, &roster).await?;
-    if first.peer_device_id().as_deref() != Some(device_id.as_str()) {
-        return Err("another device connected before the one just paired".into());
+    // Grant on the open session: the client keeps the grant and presents it on later connects.
+    // Your policy chooses the capabilities by the peer id. Here: the device just paired.
+    let policy = HashMap::from([(device_id, vec!["notes.sync".to_owned()])]);
+    let session = accept(&router, &identity, &roster).await?;
+    let caps = session.peer_device_id().and_then(|peer| policy.get(&peer));
+    if let Some(caps) = caps
+        && session
+            .authorize_locked("notes.sync", now(), &roster)
+            .0
+            .is_err()
+    {
+        session
+            .grant(&access, &identity, caps.clone(), 3600)
+            .await?;
     }
-    first.send_data(&serde_json::to_vec(&grant)?).await?;
-    next_data(&first, &roster).await?; // returns when the client closes
     // grant hand-over: end
 
-    let session = accept(&router, &identity, &roster).await?;
     session.authorize_locked("notes.sync", now(), &roster).0?;
     println!("authorize(notes.sync): true");
     let data = next_data(&session, &roster).await?.ok_or("no message")?;

@@ -32,12 +32,9 @@ const hostId = paired.host_id;
 if (address) client.confirmPeer(hostId, paired.sas); // host_id, not device_id
 
 // grant hand-over: begin
-const first = await client.connect(address, hostId);
-const grant = (await nextData(first)).toString();
-await first.close();
+// Name no grant: the host grants on the session, and the client keeps the grant.
+const session = await client.connect(address, hostId);
 // grant hand-over: end
-
-const session = await client.connect(address, hostId, grant);
 await session.sendData(Buffer.from("hello from the client"));
 console.log("received:", (await nextData(session)).toString());
 await session.close();

@@ -25,12 +25,9 @@ export async function quickstart(pairingUri, confirm, log) {
   const targetHostId = paired.host_id;
 
   // grant hand-over: begin
-  const first = await client.connect({ targetHostId });
-  const grantJson = await nextData(first);
-  await first.close();
+  // Name no grant: the host grants on the session, and the client keeps the grant.
+  const session = await client.connect({ targetHostId });
   // grant hand-over: end
-
-  const session = await client.connect({ targetHostId, grantJson });
   await session.sendData("hello from the client");
   log(`received: ${await nextData(session)}`);
   await session.close();
