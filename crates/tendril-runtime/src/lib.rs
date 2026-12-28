@@ -12,6 +12,7 @@ pub mod group;
 mod held_grant;
 pub mod meeting;
 pub mod pair_accept;
+mod peer_check;
 pub mod power;
 pub mod provider;
 pub mod providers;

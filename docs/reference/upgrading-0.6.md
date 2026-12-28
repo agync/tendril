@@ -148,6 +148,21 @@ A host can now [grant on an open session](ffi-and-bindings.md#granting-on-an-ope
 - **Two events moved.** A WebRTC offer event arrives before the answer is sent, and a `PONG` can leave after data that is sent right after its `PING` was read. A `PONG` still owed may be dropped when the application closes the session right after an event.
 - **`send_close` and `tick` return within about 4 s.** They no longer wait for a blocked send whose future is not polled: beside one they return after about 2 s. The link stays open until that future is polled or dropped.
 
+## Revoking a peer with an open session
+
+**A revoke now ends the open message sessions of the peer.** They used to carry messages until the next key renewal, which is up to about 15 minutes, or until the application closed them.
+
+- **What the revoking side sees.** One `next_event` (`tendril_session_poll_event`) returns `peer_revoked`, and later ones report the end of the session. When a `tick` finds the revoke, that call returns `peer_revoked` and the next poll reports the end. A send fails with `peer_revoked`. Data that had arrived but was not read is dropped.
+- **What the peer sees.** One `closed` event: `4001` from a host whose refusal notice is live, else `1000`, and `1008` from a client that revoked its host. The text is empty. A `tick` that finds a revoked peer now sends this `CLOSE` too, where it used to cut the link without one.
+- **Removing a peer, or setting it back to pending, ends its sessions as well.** An old entry without a signing key that pairs again is pending until it is confirmed, so its open session ends then.
+- **Grants do not matter here.** An expired, revoked or replaced grant never ends a session.
+
+For Rust callers:
+
+- **Poll with a roster that holds the peer.** A session polled with an empty or unrelated roster now ends at the first poll, not at the first key renewal. A session that a group secret admitted may be polled with a roster that does not know the peer.
+- **Call `follow_roster(&access)`** on a split session that only sends, so that its sends notice a revoke. `set_route_ingest` includes it.
+- **Change the roster through `RosterAccess`.** A change through your own mutex counts at the next received frame or `tick`.
+
 ## Group links
 
 - **A group link that this device dialed stays up when the other side renews its key.** It used to end at the first renewal that arrived, after about 15 minutes in use, and was dialed again. Nothing to do.

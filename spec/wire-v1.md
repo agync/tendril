@@ -411,6 +411,8 @@ A side checks the roster for its peer on every received stream frame and before 
 
 The refusal limiter (Section 5.4.2) does not apply: the peer was admitted, and this close is sent at most once per session.
 
+A session without a stream SHOULD follow the same rule, with the same codes, for its `0x01 DATA` and every other frame. The roster need not know a peer that a group secret admitted; such a session ends when an entry of the roster revokes the peer, and otherwise by the rules of its group.
+
 #### 5.5.7 Received Close Codes
 
 A close that arrives before the stream is done ends it. The first cause stays.

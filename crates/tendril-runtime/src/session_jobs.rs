@@ -34,13 +34,14 @@ use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, Notify, wa
 use tokio::task::JoinHandle;
 use tokio::time::{Instant as TokioInstant, timeout};
 
-use crate::announce::{RosterAccess, roster_changes};
+use crate::announce::{RosterAccess, admission_changes, note_admission_change, roster_changes};
 use crate::driver::{
     IngestSlot, SessionEvent, clone_runtime_error, current_unix_secs, is_application_event,
     limit_ms, rejected_event, sleep_until_some, write_failed_event, write_protocol_chunks,
 };
 use crate::error::RuntimeError;
 use crate::held_grant::HeldGrants;
+use crate::peer_check::PeerCheck;
 use crate::power::IdleActivity;
 use crate::provider::{DEFAULT_WRITE_TIMEOUT, PathReader, PathWriter};
 #[cfg(feature = "webrtc")]
@@ -229,13 +230,10 @@ pub(crate) trait SessionCore: Send + 'static {
         roster: &Roster,
     ) -> Result<Batch, CoreError>;
 
-    /// Checks the peer of a stream session, never its grant. When `roster` no longer admits it,
-    /// this ends the stream and records the close, as [`Self::seal_stream_frame`] does.
-    ///
-    /// Call it before a feed and before [`Self::check_authority`]: a core that finds out there
-    /// ends without a CLOSE.
-    fn check_stream_peer(&mut self, now_unix: u64, roster: &Roster) -> Result<(), CoreError> {
-        if !self.is_stream() || self.is_closed() || self.close_is_pending() {
+    /// Checks the peer, never its grant. When `roster` no longer admits it, this ends an open
+    /// stream and records the close, as [`Self::seal_stream_frame`] does.
+    fn check_admitted(&mut self, now_unix: u64, roster: &Roster) -> Result<(), CoreError> {
+        if self.is_closed() || self.close_is_pending() {
             return Ok(());
         }
         let peer = self.peer()?;
@@ -289,8 +287,13 @@ pub(crate) fn seal_stream_reset(
     (records.collect(), close)
 }
 
+/// Drops what a peer sent before it was no longer admitted.
+pub(crate) fn drop_queued_data(events: &mut VecDeque<SessionEvent>) {
+    events.retain(|event| !matches!(event, SessionEvent::AppData(_)));
+}
+
 /// Resolves when an in-memory roster has changed; never without a receiver.
-async fn changed(rosters: &mut Option<watch::Receiver<u64>>) {
+pub(crate) async fn changed<T>(rosters: &mut Option<watch::Receiver<T>>) {
     if let Some(rosters) = rosters
         && rosters.changed().await.is_ok()
     {
@@ -388,6 +391,7 @@ pub(crate) struct Shared<C: SessionCore> {
     pub(crate) held: HeldGrants,
     /// The failed peer check of a tick.
     unauthorized: OnceLock<CoreError>,
+    pub(crate) peer: PeerCheck,
     is_stream: bool,
     /// The slot of an accepted stream session, freed when the session ends.
     stream_permit: Mutex<Option<StreamPermit>>,
@@ -409,6 +413,7 @@ pub(crate) struct SplitFrom<C> {
     pub(crate) drain_until: Option<TokioInstant>,
     pub(crate) started_at: Instant,
     pub(crate) held: HeldGrants,
+    pub(crate) peer: PeerCheck,
     pub(crate) stream_permit: Option<StreamPermit>,
 }
 
@@ -431,6 +436,7 @@ impl<C: SessionCore> Shared<C> {
             undo: Mutex::new(None),
             held: from.held,
             unauthorized: OnceLock::new(),
+            peer: from.peer,
             attached: Attached::default(),
             rekeyed_ms: AtomicU64::new(0),
             started_at: from.started_at,
@@ -560,7 +566,8 @@ impl<C: SessionCore> Shared<C> {
     }
 
     /// Seals and writes one batch under the writer lock. `authority` runs in between; its error
-    /// leaves the session untouched.
+    /// leaves the session untouched. A peer that the followed roster no longer admits gets its
+    /// CLOSE in place of the batch.
     pub(crate) async fn write(
         self: &Arc<Self>,
         authority: impl FnOnce() -> Result<(), RuntimeError>,
@@ -582,7 +589,9 @@ impl<C: SessionCore> Shared<C> {
         authority()?;
         let batch = {
             let mut core = lock(&self.core);
-            seal(&mut core, self.elapsed_ms())
+            self.peer
+                .check_send(&mut *core)
+                .and_then(|()| seal(&mut core, self.elapsed_ms()))
                 .map_err(|err| (self.wrap(&core, err), core.is_closed()))
         };
         let batch = match batch {
@@ -726,7 +735,7 @@ impl<C: SessionCore> Shared<C> {
         roster: &Mutex<Roster>,
         cap: Option<&str>,
     ) -> Result<(), StreamError> {
-        if self.check_stream_peer(now_unix, roster).is_err() {
+        if self.check_peer(now_unix, roster).is_err() {
             let cause = self.attached.cell().and_then(|cell| cell.error());
             return Err(cause.unwrap_or(StreamError::PeerRevoked));
         }
@@ -804,17 +813,18 @@ impl<C: SessionCore> Shared<C> {
         read.after.settle(self, &mut stop).await;
     }
 
-    /// Checks the peer of a stream session without a frame to send, for a roster change. Waits
-    /// for no write. On failure the returned job sends the CLOSE; so does one for a CLOSE that
-    /// was recorded before.
-    fn check_stream_peer(
+    /// Checks the peer without a frame to send or feed, for a roster change. Waits for no write.
+    /// On failure the returned job sends the CLOSE; so does one for a CLOSE that was recorded
+    /// before.
+    fn check_peer(
         self: &Arc<Self>,
         now_unix: u64,
         roster: &Mutex<Roster>,
     ) -> Result<(), Option<CloseWait>> {
         let ends = {
             let mut core = lock(&self.core);
-            core.check_stream_peer(now_unix, &lock(roster)).is_err() || core.close_is_pending()
+            let checked = self.peer.check(&mut *core, || now_unix, &lock(roster));
+            checked.is_err() || core.close_is_pending()
         };
         if ends {
             self.drain_stream();
@@ -1168,7 +1178,7 @@ impl<C: SessionCore> Shared<C> {
             let mut core = lock(&self.core);
             let now_ms = self.elapsed_ms();
             let checked = roster.with(|roster| {
-                core.check_stream_peer(now_unix, roster)?;
+                self.peer.check(&mut *core, || now_unix, roster)?;
                 if core.close_is_pending() {
                     return Ok(None);
                 }
@@ -1181,6 +1191,10 @@ impl<C: SessionCore> Shared<C> {
                     .transpose()
             });
             self.push_events(rejected_event(core.take_rejected_grant()));
+            if checked.is_err() {
+                // This call reports it, so the poll sees a plain end.
+                self.peer.take_refused();
+            }
             checked
         };
         match checked {
@@ -1295,7 +1309,18 @@ impl<C: SessionCore> Shared<C> {
                 () = stopped(&mut stop, Stop::Shutdown) => return Ok(None),
                 () = self.held.settle(over) => {}
             }
-            let event = lock(&self.pending_events).pop_front();
+            if !self.is_stream && read.admissions.has_changed().unwrap_or(false) {
+                read.admissions.mark_unchanged();
+                if let Err(close) = self.check_peer(now_fn(), roster) {
+                    read.after = After::next(close, Some(None));
+                    continue;
+                }
+            }
+            let event = {
+                let mut events = lock(&self.pending_events);
+                self.peer.withhold(&mut events);
+                events.pop_front()
+            };
             if let Some(event) = event {
                 self.delivers(&event, ctx);
                 return Ok(Some(event));
@@ -1306,7 +1331,7 @@ impl<C: SessionCore> Shared<C> {
                     self.finish_lost_write();
                     continue;
                 }
-                return end.map_or(Ok(None), Err);
+                return end.map_or_else(|| self.ended(), Err);
             }
             if lock(&self.core).is_closed() {
                 if let Some(close) = self.running_close(false) {
@@ -1315,13 +1340,13 @@ impl<C: SessionCore> Shared<C> {
                 }
                 // The close can have queued its event since the last look.
                 if lock(&self.pending_events).is_empty() {
-                    return Ok(None);
+                    return self.ended();
                 }
                 continue;
             }
 
             if std::mem::take(&mut check_peer)
-                && let Err(close) = self.check_stream_peer(now_fn(), roster)
+                && let Err(close) = self.check_peer(now_fn(), roster)
             {
                 read.after = After::next(close, Some(None));
                 continue;
@@ -1346,6 +1371,10 @@ impl<C: SessionCore> Shared<C> {
                     () = &mut notified => continue,
                     () = changed(&mut rosters) => {
                         check_peer = true;
+                        continue;
+                    }
+                    Ok(()) = read.admissions.changed(), if !self.is_stream => {
+                        read.admissions.mark_changed();
                         continue;
                     }
                     () = sleep_until_some(idle) => {
@@ -1407,6 +1436,14 @@ impl<C: SessionCore> Shared<C> {
         }
     }
 
+    /// The end of the event stream: why the peer is no longer admitted, once, else a plain end.
+    fn ended(&self) -> Result<Option<SessionEvent>, RuntimeError> {
+        match self.peer.take_refused() {
+            Some(err) => Err(lock(&self.core).runtime_error(err)),
+            None => Ok(None),
+        }
+    }
+
     fn next_input(
         &self,
         read: &mut ReadHalf<C>,
@@ -1446,14 +1483,21 @@ impl<C: SessionCore> Shared<C> {
         roster: &Mutex<Roster>,
     ) {
         let now_ms = self.elapsed_ms();
+        let mut changed_peers = false;
         let (fed, wake) = {
             let mut core = lock(&self.core);
             if core.is_closed() {
                 return;
             }
             let mut roster = lock(roster);
-            let fed = match core.check_stream_peer(now_unix, &roster) {
-                Ok(()) => core.feed(input, &read.recv_buf, now_unix, now_ms, &mut roster),
+            let fed = match self.peer.check(&mut *core, || now_unix, &roster) {
+                Ok(()) => {
+                    let before = roster.revision();
+                    let fed = core.feed(input, &read.recv_buf, now_unix, now_ms, &mut roster);
+                    // A received list can revoke the peers of other sessions.
+                    changed_peers = roster.revision() != before;
+                    fed
+                }
                 Err(_) => Fed::default(),
             };
             // No CLOSE of ours may come between this error and the end.
@@ -1463,6 +1507,9 @@ impl<C: SessionCore> Shared<C> {
             drop(roster);
             (fed, self.drain_fed(&mut core))
         };
+        if changed_peers {
+            note_admission_change();
+        }
         if let Some((wake, cell)) = wake.zip(self.attached.cell()) {
             wake.run(cell);
         }
@@ -1558,15 +1605,16 @@ pub(crate) struct ReadHalf<C: SessionCore> {
     last_look: Option<TokioInstant>,
     /// What polls have received since.
     late_bytes: usize,
+    /// For a message session: marked as changed until a poll has checked the peer.
+    admissions: watch::Receiver<()>,
 }
 
 impl<C: SessionCore> ReadHalf<C> {
-    pub(crate) const fn new(
-        reader: Box<dyn PathReader>,
-        framing: C::Framing,
-        recv_buf: Vec<u8>,
-    ) -> Self {
+    pub(crate) fn new(reader: Box<dyn PathReader>, framing: C::Framing, recv_buf: Vec<u8>) -> Self {
+        let mut admissions = admission_changes();
+        admissions.mark_changed();
         Self {
+            admissions,
             reader,
             framing,
             recv_buf,

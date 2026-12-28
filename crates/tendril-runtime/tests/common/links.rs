@@ -234,6 +234,13 @@ impl Session {
         }
     }
 
+    pub fn follow_roster(&self, access: &RosterAccess) {
+        match self {
+            Self::V1(s) => s.follow_roster(access),
+            Self::V2(s) => s.follow_roster(access),
+        }
+    }
+
     pub async fn next(&self, roster: &Mutex<Roster>) -> Result<Option<SessionEvent>, RuntimeError> {
         match self {
             Self::V1(s) => s.next_event_locked_now(roster).await,
@@ -664,6 +671,24 @@ impl Driver {
         }
     }
 
+    pub fn set_route_ingest(&mut self, access: &RosterAccess) {
+        let policy = RoutePolicy::AllSigned;
+        match self {
+            Self::V1(d) => d.set_route_ingest(access.clone(), policy),
+            Self::V2(d) => d.set_route_ingest(access.clone(), policy),
+        }
+    }
+
+    pub async fn next_locked(
+        &mut self,
+        roster: &Mutex<Roster>,
+    ) -> Result<Option<SessionEvent>, RuntimeError> {
+        match self {
+            Self::V1(d) => d.next_event_locked_now(roster).await,
+            Self::V2(d) => d.next_event_locked_now(roster).await,
+        }
+    }
+
     pub fn active_grant(&self) -> Option<&Grant> {
         match self {
             Self::V1(d) => d.active_grant(),
@@ -839,6 +864,8 @@ pub struct StateHost {
     pub caps: Vec<String>,
     /// Controls the writes of the sessions it accepts from now on.
     pub gate: Option<Gate>,
+    /// Whether it tells a known peer why it is refused. A group listener does not.
+    pub refuses: bool,
 }
 
 impl StateHost {
@@ -862,6 +889,7 @@ impl StateHost {
             state,
             caps,
             gate: None,
+            refuses: true,
         };
         (host, RosterAccess::memory(client))
     }
@@ -874,6 +902,7 @@ impl StateHost {
         let host_id = identities().0;
         let limit = tendril_runtime::DEFAULT_PRE_AUTH_TIMEOUT;
         let (roster, state) = (self.access.roster(), &self.state);
+        let refusal = self.refuses.then(|| state.refusal_state());
         let stream = match &self.gate {
             Some(gate) => Box::new(GatedStream {
                 inner: stream,
@@ -892,11 +921,11 @@ impl StateHost {
                 None,
                 limit,
                 self.caps.clone(),
-                Some(state.refusal_state()),
+                refusal,
             )
             .await
             .map(|d| Driver::V1(Box::new(d))),
-            Wire::V2 => V2SessionDriver::accept_locked(
+            Wire::V2 => V2SessionDriver::accept_locked_with_refusal(
                 stream,
                 &host_id,
                 roster,
@@ -905,6 +934,7 @@ impl StateHost {
                 None,
                 None,
                 limit,
+                refusal,
             )
             .await
             .map(|d| Driver::V2(Box::new(d))),

@@ -1100,6 +1100,30 @@ async fn inactive_peer_is_skipped_before_sealing() {
     );
 }
 
+/// The roster can stop admitting the peer after the announcer looked. The accept that waits for
+/// this write goes on, and the session is not written to again.
+#[tokio::test]
+async fn a_session_that_finds_its_peer_revoked_does_not_fail_registration() {
+    let ann = announcer(host_store(), &["192.168.1.94:9100"]);
+    ann.publish(T0).unwrap();
+    let id = client().device_id();
+    let sink = failing(id.clone(), || {
+        CoreError::PeerRevoked("peer".to_owned()).into()
+    });
+    ann.on_session_established(&sink, Some(0), T0)
+        .await
+        .unwrap();
+    let inactive = AnnounceEvent::PeerInactive {
+        peer_id: id,
+        seq: 1,
+    };
+    assert_eq!(ann.take_events(), vec![inactive]);
+    set_endpoints(&ann, &["192.168.1.95:9100"]);
+    ann.publish(T0 + SEC).unwrap();
+    ann.flush(T0 + 60 * SEC).await;
+    assert!(ann.take_events().is_empty());
+}
+
 #[tokio::test]
 async fn dropped_sessions_are_forgotten() {
     let ann = announcer(host_store(), &["192.168.1.92:9100"]);

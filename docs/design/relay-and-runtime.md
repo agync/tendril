@@ -83,6 +83,18 @@ A session that has not been split writes its answers inside the poll, so a dropp
 
 A tick checks the peer and the grant first. An expired or revoked grant is dropped and the session goes on. A revoked peer ends the session even while a write is blocked, and the blocked write is aborted after `1 s`, also when the caller drops the tick first. A tick of a split session waits for no write: a due rekey goes out in a task with the session limit, a busy writer leaves it to the next frame, and each later tick checks the peer and the grant again and aborts the rekey when the peer fails. A write that a tick started reports its failure through `next_event`.
 
+**Revocation of an open session.** A message session looks its peer up when the peers that the roster admits have changed: before anything received is handled, on each tick, before an event that waits is returned, and before a frame is sealed. The grant is not part of it. When the peer is no longer admitted, one `CLOSE` with empty text goes out with the code of the [table for streams](#byte-stream-sessions), data that waits for a poll is dropped, one `next_event` returns the reason (such as `peer_revoked`) and later ones return `None`. A `tick` that finds it returns the reason instead.
+
+| How the roster changed | When the session sees it |
+|---|---|
+| `RosterAccess`, or a revocation list that another session received | At once in a waiting poll; before the next frame of a send |
+| The application edits the roster through its own mutex, or polls with another roster | At the next received frame or tick |
+| Another process changes the store | When this process loads the roster again |
+
+A send has no roster at hand. It looks only after `follow_roster(&access)`, which the C ABI, Node and Python call for each session they accept and `set_route_ingest` calls for a dialed one. Without it a host that only sends is stopped at its next poll or tick.
+
+`Roster::revision()` tells whether anything that decides who is admitted may have changed, so a check normally compares two numbers. Pairing, revoking, removing a peer, a new key, a stored revocation list and a trust anchor move it. A grant, a route, a name, the last use of a peer and a plain reload through `RosterAccess` do not, and wake no session. A Wire v2 session that a group secret admitted ends only when the roster holds its peer as revoked, as the roster need not know that peer.
+
 The route announcer writes to each due session on its own, one write per session at a time, and sends only the newest set after a slow one, so a stalled peer delays no other. It checks that the peer is still `Active` under the session's writer lock, right before it seals. Its events arrive in the order the writes end, not the order the sessions registered.
 
 ## Byte stream sessions

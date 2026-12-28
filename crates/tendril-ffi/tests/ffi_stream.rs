@@ -1078,7 +1078,7 @@ fn a_revoke_ends_a_blocked_read_and_hides_unread_bytes() {
 /// Another endpoint on the same state directory stands for another process.
 /// Not a stream: what the manual says about the messages of a revoked peer.
 #[test]
-fn a_revoke_leaves_a_message_session_until_the_next_rekey() {
+fn a_revoke_ends_a_message_session() {
     for wire in WIRES {
         let world = World::new(wire);
         let (host, client) = world.sessions(false);
@@ -1094,14 +1094,12 @@ fn a_revoke_leaves_a_message_session_until_the_next_rekey() {
         assert_eq!(allowed(), 1);
         world.host.revoke(&world.client_id);
         assert_eq!(allowed(), 0);
-        for (from, to) in [(&client, &host), (&host, &client)] {
-            assert_eq!(from.send(b"a message"), is(TENDRIL_OK, ""));
-            to.event_named("data");
-        }
-        assert_eq!(unsafe { tendril_session_rekey(client.0) }, TENDRIL_OK);
+        // Its CLOSE may already be there.
+        let _ = client.send(b"a message");
         let ended = host.event();
         assert!(ended.is_err(), "{ended:?}");
         assert_ne!(host.send(b"a message").0, TENDRIL_OK);
+        assert_eq!(client.event_named("closed")["code"], 4001);
     }
 }
 

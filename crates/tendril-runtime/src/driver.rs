@@ -45,9 +45,13 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant as TokioInstant, timeout, timeout_at};
 
-use crate::announce::{RosterAccess, RouteSetLimiter, RouteSetSink, ingest_route_sets, unix_ms};
+use crate::announce::{
+    RosterAccess, RouteSetLimiter, RouteSetSink, admission_changes, ingest_route_sets,
+    note_admission_change, unix_ms,
+};
 use crate::error::{RelayOffline, RuntimeError};
 use crate::held_grant::{HeldGrants, Offer, warn_ignored};
+use crate::peer_check::PeerCheck;
 use crate::power::{IdleActivity, PowerProfile};
 use crate::provider::{
     DEFAULT_SESSION_WRITE_TIMEOUT, DEFAULT_WRITE_TIMEOUT, MAX_OUTER_FRAME_LEN, PathDialer,
@@ -65,7 +69,7 @@ use crate::providers::hints::{
 use crate::providers::webrtc::WebRtcUpgradeHandle;
 use crate::rate_limit::{HalfOpenGuard, PreAuthRateLimiter, RefusalState};
 use crate::session_jobs::{
-    Batch, Fed, PollContext, ReadHalf, RosterView, SessionCore, Shared, SplitFrom, Stop,
+    Batch, Fed, PollContext, ReadHalf, RosterView, SessionCore, Shared, SplitFrom, Stop, changed,
     seal_stream_reset,
 };
 use crate::session_stream::{self, Opener, SessionStream, SessionStreamConfig};
@@ -1706,6 +1710,7 @@ pub struct SessionDriver {
     started_at: Instant,
     _half_open: Option<HalfOpenGuard>,
     route_ingest: IngestSlot,
+    peer: PeerCheck,
     held: HeldGrants,
     activity: IdleActivity,
     /// `true` for a session this side dialed: only an initiator maps a refusal close code.
@@ -2053,6 +2058,7 @@ impl SessionDriver {
             started_at: Instant::now(),
             _half_open: None,
             route_ingest: IngestSlot::default(),
+            peer: PeerCheck::default(),
             held: HeldGrants::dialed(local_identity),
             activity: IdleActivity::default(),
             initiator: true,
@@ -2316,6 +2322,7 @@ impl SessionDriver {
             started_at: Instant::now(),
             _half_open: half_open,
             route_ingest: IngestSlot::default(),
+            peer: PeerCheck::default(),
             held: HeldGrants::default(),
             activity: IdleActivity::default(),
             initiator: false,
@@ -2435,7 +2442,7 @@ impl SessionDriver {
         if self.is_stream() {
             return Err(StreamError::StreamSession.into());
         }
-        self.check_write_side()?;
+        self.ready_to_seal().await?;
         let now_ms = self.elapsed_ms();
         let actions = self
             .machine
@@ -2448,7 +2455,7 @@ impl SessionDriver {
 
     /// Sends encrypted `0x02 GRANT`.
     pub async fn send_grant(&mut self, grant: &Grant) -> Result<(), RuntimeError> {
-        self.check_write_side()?;
+        self.ready_to_seal().await?;
         let now_ms = self.elapsed_ms();
         let actions = self
             .machine
@@ -2461,7 +2468,7 @@ impl SessionDriver {
 
     /// Sends encrypted `0x03 REVOCATION`.
     pub async fn send_revocation(&mut self, crl: &RevocationList) -> Result<(), RuntimeError> {
-        self.check_write_side()?;
+        self.ready_to_seal().await?;
         let now_ms = self.elapsed_ms();
         let actions = self
             .machine
@@ -2477,7 +2484,7 @@ impl SessionDriver {
         &mut self,
         manifest: &GroupManifest,
     ) -> Result<(), RuntimeError> {
-        self.check_write_side()?;
+        self.ready_to_seal().await?;
         let now_ms = self.elapsed_ms();
         let actions = self
             .machine
@@ -2494,7 +2501,7 @@ impl SessionDriver {
         secrets: &V2GroupSecrets,
         group_id: &str,
     ) -> Result<(), RuntimeError> {
-        self.check_write_side()?;
+        self.ready_to_seal().await?;
         let frame = secrets.to_rendezvous_frame(group_id)?;
         let now_ms = self.elapsed_ms();
         let actions = self
@@ -2548,7 +2555,7 @@ impl SessionDriver {
         payload: &[u8],
         authority: impl FnOnce() -> Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
-        self.check_write_side()?;
+        self.ready_to_seal().await?;
         authority()?;
         let now_ms = self.elapsed_ms();
         let actions = self
@@ -2566,7 +2573,7 @@ impl SessionDriver {
         frame: &GroupEdgeBootstrapFrame,
         authority: impl FnOnce() -> Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
-        self.check_write_side()?;
+        self.ready_to_seal().await?;
         authority()?;
         let now_ms = self.elapsed_ms();
         let actions = self
@@ -2590,7 +2597,7 @@ impl SessionDriver {
 
     /// Sends encrypted `0x04 REKEY`.
     pub async fn send_rekey(&mut self) -> Result<(), RuntimeError> {
-        self.check_write_side()?;
+        self.ready_to_seal().await?;
         let now_ms = self.elapsed_ms();
         let actions = self
             .machine
@@ -2601,7 +2608,7 @@ impl SessionDriver {
 
     /// Sends encrypted `0x05 PING`.
     pub async fn send_ping(&mut self, cookie: u64) -> Result<(), RuntimeError> {
-        self.check_write_side()?;
+        self.ready_to_seal().await?;
         let now_ms = self.elapsed_ms();
         let actions = self
             .machine
@@ -2634,7 +2641,8 @@ impl SessionDriver {
     /// Checks the peer and the grant against `roster` and sends a due rekey. A grant that no
     /// longer verifies is dropped with [`SessionEvent::GrantRejected`].
     pub async fn tick(&mut self, now_unix: u64, roster: &Roster) -> Result<(), RuntimeError> {
-        if let Err(err) = self.machine.check_stream_peer(now_unix, roster) {
+        if let Err(err) = self.peer.check(&mut self.machine, || now_unix, roster) {
+            self.peer.take_refused();
             let _ = self.write_pending_close().await;
             return Err(err.into());
         }
@@ -2712,7 +2720,7 @@ impl SessionDriver {
 
     /// Sends encrypted `0x0D PATH_UPGRADE` signaling after enforcing role, cap, and `upgrade_id` rules.
     pub async fn send_path_upgrade(&mut self, msg: &PathUpgradeMsg) -> Result<(), RuntimeError> {
-        self.check_write_side()?;
+        self.ready_to_seal().await?;
         let now_ms = self.elapsed_ms();
         let actions = self
             .machine
@@ -2791,6 +2799,7 @@ impl SessionDriver {
                 drain_until: self.drain_until,
                 started_at: self.started_at,
                 held: self.held,
+                peer: self.peer,
                 stream_permit: self.stream_permit,
             })),
             reader: Arc::new(AsyncMutex::new(ReadHalf::new(reader, (), self.recv_buf))),
@@ -2903,16 +2912,25 @@ impl SessionDriver {
     where
         F: FnMut(&mut Roster) -> Result<bool, RuntimeError>,
     {
+        // Subscribed before the first check, so no change is missed. A borrowed roster cannot
+        // change while the poll holds it.
+        let mut admissions =
+            matches!(&roster, RosterRef::Locked(_) if !self.is_stream()).then(admission_changes);
         loop {
             if !self.pending_events.is_empty() {
                 self.refresh_then_tick(&mut refresh, &mut roster, false)
                     .await?;
+            }
+            if !self.is_stream() {
+                // A refusal has recorded its CLOSE, which goes out below.
+                let _ = roster.read(|r| self.peer.check(&mut self.machine, &mut now_fn, r));
             }
             self.write_pending_close().await?;
             if self.machine.is_closed() {
                 self.session_ended();
             }
             self.held.settle(self.machine.is_closed()).await;
+            self.peer.withhold(&mut self.pending_events);
             if let Some(ev) = self.pending_events.pop_front() {
                 if is_application_event(&ev) {
                     self.activity.touch();
@@ -2930,7 +2948,10 @@ impl SessionDriver {
                 return Ok(Some(ev));
             }
             if self.machine.is_closed() {
-                return Ok(None);
+                return match self.peer.take_refused() {
+                    Some(err) => Err(self.core_error(err)),
+                    None => Ok(None),
+                };
             }
             if self.write_failed {
                 // Nothing may be sealed any more.
@@ -2977,6 +2998,7 @@ impl SessionDriver {
                     }
                     Ok(received) => received,
                 },
+                () = changed(&mut admissions) => continue,
                 () = sleep_until_some(poll) => {
                     self.refresh_then_tick(&mut refresh, &mut roster, true)
                         .await?;
@@ -2986,7 +3008,7 @@ impl SessionDriver {
             self.refresh_then_tick(&mut refresh, &mut roster, false)
                 .await?;
             let now_unix = now_fn();
-            let admitted = roster.read(|r| self.machine.check_stream_peer(now_unix, r));
+            let admitted = roster.read(|r| self.peer.check(&mut self.machine, || now_unix, r));
             if admitted.is_err() {
                 continue;
             }
@@ -3093,8 +3115,14 @@ impl SessionDriver {
             }
             RosterRef::Locked(m) => {
                 let mut guard = m.lock().expect("roster mutex poisoned");
+                let before = guard.revision();
                 let res = feed(machine, &mut guard);
                 let crls = fed_crls(res.as_deref().ok(), peer.as_deref(), &guard);
+                let changed_peers = guard.revision() != before;
+                drop(guard);
+                if changed_peers {
+                    note_admission_change();
+                }
                 (res, crls)
             }
         };
@@ -3133,10 +3161,15 @@ impl SessionDriver {
         self.stream.set_write_timeout(limit);
     }
 
-    /// Nothing may be sealed after a lost write.
-    const fn check_write_side(&self) -> Result<(), RuntimeError> {
+    /// Nothing may be sealed after a lost write, or for a peer that the followed roster no longer
+    /// admits: that one gets its CLOSE.
+    async fn ready_to_seal(&mut self) -> Result<(), RuntimeError> {
         if self.write_failed {
             return Err(RuntimeError::Closed);
+        }
+        if let Err(err) = self.peer.check_send(&mut self.machine) {
+            let _ = self.write_pending_close().await;
+            return Err(self.core_error(err));
         }
         Ok(())
     }
@@ -3248,7 +3281,8 @@ impl SessionDriver {
     /// the session sent `SessionHello.route_seq`; they never reach the event stream.
     ///
     /// The session also keeps the grants its host delivers in `access`
-    /// ([`Roster::held_grant`]), as one from [`Self::connect_with_policy_and_store`] does.
+    /// ([`Roster::held_grant`]), as one from [`Self::connect_with_policy_and_store`] does, and
+    /// refuses to send once the roster of `access` no longer admits the host.
     pub fn set_route_ingest(&mut self, access: RosterAccess, policy: RoutePolicy) {
         let peer = self
             .machine
@@ -3256,6 +3290,7 @@ impl SessionDriver {
             .map(ToOwned::to_owned)
             .unwrap_or_default();
         self.held.keep_in(access.clone(), peer.clone());
+        self.peer.follow(access.roster());
         self.route_ingest
             .set(RouteIngest::new(access, peer, policy));
     }
@@ -3268,7 +3303,7 @@ impl SessionDriver {
 
     /// Sends one `0x0C ROUTE_SET` payload (responder, to a client that sent `route_seq`).
     pub async fn send_route_set(&mut self, payload: &[u8]) -> Result<(), RuntimeError> {
-        self.check_write_side()?;
+        self.ready_to_seal().await?;
         let now_ms = self.elapsed_ms();
         let actions = self
             .machine
@@ -3812,11 +3847,21 @@ impl ConcurrentSession {
             .peer_route_seq()
     }
 
+    /// Names the roster that decides whether a send still goes out, for a session this side
+    /// accepted: pass the one the session is polled with. Once it no longer admits the peer, the
+    /// next `send_*` call fails and the peer gets its CLOSE, also when nothing polls the session.
+    ///
+    /// The first call counts. A session from a policy connect follows its roster already.
+    pub fn follow_roster(&self, access: &RosterAccess) {
+        self.shared.peer.follow(access.roster());
+    }
+
     /// Routes received `0x0C` route sets to the client ingest; see
     /// [`SessionDriver::set_route_ingest`].
     pub fn set_route_ingest(&self, access: RosterAccess, policy: RoutePolicy) {
         let peer = self.peer_device_id().unwrap_or_default();
         self.shared.held.keep_in(access.clone(), peer.clone());
+        self.shared.peer.follow(access.roster());
         self.route_ingest
             .set(RouteIngest::new(access, peer, policy));
     }
@@ -5599,6 +5644,7 @@ impl SessionDriver {
             started_at: Instant::now(),
             _half_open: None,
             route_ingest: IngestSlot::default(),
+            peer: PeerCheck::default(),
             held: HeldGrants::dialed(identity),
             activity: IdleActivity::default(),
             initiator: true,

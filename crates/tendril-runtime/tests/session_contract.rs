@@ -553,7 +553,11 @@ async fn a_revoke_while_a_list_is_stored_ends_the_session() {
             ),
             "{wire:?}: {ticked:?}"
         );
-        assert_eq!(read_to_end(&host).await.len(), 1, "{wire:?}");
+        assert_eq!(
+            read_to_end(&host).await,
+            ["closed 1008 ", "end"],
+            "{wire:?}"
+        );
         drop_20_polls(&client).await;
 
         drop(locked);

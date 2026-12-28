@@ -36,7 +36,7 @@
 //! slot while it holds its machine or roster mutex.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -109,6 +109,41 @@ pub(crate) fn roster_changes() -> watch::Receiver<u64> {
 
 fn note_roster_change() {
     ROSTER_CHANGES.send_modify(|changes| *changes = changes.wrapping_add(1));
+}
+
+/// Counts the changes of who the in-memory rosters of this process admit
+/// ([`Roster::revision`]). A new grant, route or secret and a roster that is only read again are
+/// none, so they wake no session.
+static ADMISSION_CHANGES: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::Sender::new(()));
+
+/// The same count for a send, which only compares it.
+static ADMISSION_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Wakes when a roster of this process admits other peers than before, as [`roster_changes`] does
+/// for every change.
+pub(crate) fn admission_changes() -> watch::Receiver<()> {
+    ADMISSION_CHANGES.subscribe()
+}
+
+pub(crate) fn admission_count() -> u64 {
+    ADMISSION_COUNT.load(Ordering::Acquire)
+}
+
+/// Call it after the change is visible in the roster.
+pub(crate) fn note_admission_change() {
+    ADMISSION_COUNT.fetch_add(1, Ordering::Release);
+    ADMISSION_CHANGES.send_replace(());
+}
+
+/// Puts `next` in place of `roster` and tells the open sessions.
+fn replace_roster(mut roster: MutexGuard<'_, Roster>, mut next: Roster) {
+    let same_peers = next.adopt_revision(&roster);
+    *roster = next;
+    drop(roster);
+    if !same_peers {
+        note_admission_change();
+    }
+    note_roster_change();
 }
 
 type CachedLocalRoutes = Option<(Option<RosterStamp>, Option<LocalRouteState>)>;
@@ -193,12 +228,10 @@ impl RosterAccess {
     /// Publishes `committed`, stored under `stamp`, as the in-memory roster, after folding in
     /// what the in-memory copy learned meanwhile. Called inside the roster file lock.
     fn publish(&self, mut committed: Roster, stamp: Option<RosterStamp>) {
-        let mut guard = lock(&self.roster);
+        let guard = lock(&self.roster);
         committed.absorb_held_revocations(&guard, self.local_signer());
-        *guard = committed;
-        drop(guard);
         *lock(&self.stored.published) = Some(stamp);
-        note_roster_change();
+        replace_roster(guard, committed);
     }
 
     /// A store-backed handle seeded with the store's current roster.
@@ -309,12 +342,10 @@ impl RosterAccess {
                 Ok(out)
             }),
             None => {
-                let mut guard = lock(&self.roster);
+                let guard = lock(&self.roster);
                 let mut working = guard.clone();
                 let out = f(&mut working)?;
-                *guard = working;
-                drop(guard);
-                note_roster_change();
+                replace_roster(guard, working);
                 Ok(out)
             }
         }
@@ -340,13 +371,11 @@ impl RosterAccess {
                 Ok(out)
             }),
             None => {
-                let mut guard = lock(&self.roster);
+                let guard = lock(&self.roster);
                 let mut working = guard.clone();
                 let (out, changed) = f(&mut working)?;
                 if changed {
-                    *guard = working;
-                    drop(guard);
-                    note_roster_change();
+                    replace_roster(guard, working);
                 }
                 Ok(out)
             }
@@ -1145,6 +1174,15 @@ impl RouteAnnouncer {
         let mut failed = None;
         let event = match res {
             Ok(false) => {
+                self.record_inactive(d);
+                return Ok(());
+            }
+            // The session found it right before the seal and has ended. An accept that waits for
+            // this write still returns the session, whose first poll or send says why.
+            Err(RuntimeError::Core(
+                CoreError::PeerRevoked(_) | CoreError::PeerPending(_) | CoreError::PeerNotFound(_),
+            )) => {
+                lock(&self.state).sessions.retain(|s| s.id != d.id);
                 self.record_inactive(d);
                 return Ok(());
             }

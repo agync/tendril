@@ -50,7 +50,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant as TokioInstant, timeout, timeout_at};
 use zeroize::Zeroizing;
 
-use crate::announce::{RosterAccess, RouteSetSink};
+use crate::announce::{RosterAccess, RouteSetSink, admission_changes, note_admission_change};
 use crate::driver::{
     AttemptError, CandidateError, CandidateFailure, ConnectOpts, ConnectPlan, ConnectResult,
     DEFAULT_PRE_AUTH_TIMEOUT, IngestSlot, PairPolicyOptions, PairPolicyResult, PairingPlan,
@@ -63,6 +63,7 @@ use crate::driver::{
 };
 use crate::error::RuntimeError;
 use crate::held_grant::{HeldGrants, Offer, warn_ignored};
+use crate::peer_check::PeerCheck;
 use crate::power::IdleActivity;
 use crate::provider::{
     DEFAULT_SESSION_WRITE_TIMEOUT, DEFAULT_WRITE_TIMEOUT, MAX_OUTER_FRAME_LEN, PathDialer,
@@ -75,7 +76,7 @@ use crate::providers::webrtc::WebRtcUpgradeHandle;
 use crate::rate_limit::{HalfOpenGuard, PreAuthRateLimiter, RefusalState};
 use crate::session_jobs::{
     Batch, Fed, IngestedCrl, PollContext, ReadHalf, RosterView, SessionCore, Shared, SplitFrom,
-    Stop, persist_ingested_crl, seal_stream_reset,
+    Stop, changed, persist_ingested_crl, seal_stream_reset,
 };
 use crate::session_stream::{self, Opener, SessionStream, SessionStreamConfig};
 use crate::store::StateStore;
@@ -2597,6 +2598,7 @@ pub struct V2SessionDriver {
     _half_open: Option<HalfOpenGuard>,
     verified_recovery: Option<Box<VerifiedRouteStatement>>,
     route_ingest: IngestSlot,
+    peer: PeerCheck,
     held: HeldGrants,
     activity: IdleActivity,
     /// Set by [`Self::set_write_timeout`]; `None` keeps the short default.
@@ -2649,6 +2651,15 @@ async fn persist_failed_connect_revocation(
 enum V2RosterRef<'a> {
     Direct(&'a mut Roster),
     Locked(&'a Mutex<Roster>),
+}
+
+impl V2RosterRef<'_> {
+    fn read<R>(&self, f: impl FnOnce(&Roster) -> R) -> R {
+        match self {
+            Self::Direct(roster) => f(roster),
+            Self::Locked(m) => f(&m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)),
+        }
+    }
 }
 
 impl V2SessionDriver {
@@ -3247,6 +3258,7 @@ impl V2SessionDriver {
             _half_open: None,
             verified_recovery,
             route_ingest: IngestSlot::default(),
+            peer: PeerCheck::default(),
             held: HeldGrants::dialed(local_identity),
             activity: IdleActivity::default(),
             write_timeout: None,
@@ -3844,6 +3856,7 @@ impl V2SessionDriver {
             _half_open: half_open,
             verified_recovery: None,
             route_ingest: IngestSlot::default(),
+            peer: PeerCheck::admitted_by_group(matched_via_group_v2),
             held: HeldGrants::default(),
             activity: IdleActivity::default(),
             write_timeout: None,
@@ -4003,7 +4016,7 @@ impl V2SessionDriver {
         if self.is_stream() {
             return Err(StreamError::StreamSession.into());
         }
-        self.check_write_side()?;
+        self.ready_to_seal().await?;
         let now_ms = self.elapsed_ms();
         let (writes, rekeyed) = self
             .core
@@ -4024,7 +4037,7 @@ impl V2SessionDriver {
         &mut self,
         manifest: &GroupManifest,
     ) -> Result<(), RuntimeError> {
-        self.check_write_side()?;
+        self.ready_to_seal().await?;
         let json = manifest.to_wire_bytes()?;
         let now_ms = self.elapsed_ms();
         let (writes, rekeyed) = self
@@ -4047,7 +4060,7 @@ impl V2SessionDriver {
         secrets: &V2GroupSecrets,
         group_id: &str,
     ) -> Result<(), RuntimeError> {
-        self.check_write_side()?;
+        self.ready_to_seal().await?;
         let frame = secrets.to_rendezvous_frame(group_id)?;
         let now_ms = self.elapsed_ms();
         let (writes, rekeyed) = self
@@ -4072,7 +4085,7 @@ impl V2SessionDriver {
 
     /// Sends encrypted, bucket-padded `0x02 GRANT`.
     pub async fn send_grant(&mut self, grant: &Grant) -> Result<(), RuntimeError> {
-        self.check_write_side()?;
+        self.ready_to_seal().await?;
         let json = Zeroizing::new(
             serde_json::to_vec(grant).map_err(|err| CoreError::Json(err.to_string()))?,
         );
@@ -4093,7 +4106,7 @@ impl V2SessionDriver {
 
     /// Sends encrypted, bucket-padded `0x03 REVOCATION`.
     pub async fn send_revocation(&mut self, crl: &RevocationList) -> Result<(), RuntimeError> {
-        self.check_write_side()?;
+        self.ready_to_seal().await?;
         let json = Zeroizing::new(
             serde_json::to_vec(crl).map_err(|err| CoreError::Json(err.to_string()))?,
         );
@@ -4114,7 +4127,7 @@ impl V2SessionDriver {
 
     /// Sends encrypted `0x04 REKEY` and rotates the outgoing cipher key + jittered thresholds.
     pub async fn send_rekey(&mut self) -> Result<(), RuntimeError> {
-        self.check_write_side()?;
+        self.ready_to_seal().await?;
         let now_ms = self.elapsed_ms();
         let wire = self
             .core
@@ -4129,7 +4142,7 @@ impl V2SessionDriver {
 
     /// Sends encrypted, bucket-padded `0x05 PING`.
     pub async fn send_ping(&mut self, cookie: u64) -> Result<(), RuntimeError> {
-        self.check_write_side()?;
+        self.ready_to_seal().await?;
         let now_ms = self.elapsed_ms();
         let (writes, rekeyed) = self
             .core
@@ -4146,7 +4159,7 @@ impl V2SessionDriver {
 
     /// Sends a pure `0x08 PADDING` cover frame sized to `bucket`.
     pub async fn send_dummy_cover(&mut self, bucket: usize) -> Result<(), RuntimeError> {
-        self.check_write_side()?;
+        self.ready_to_seal().await?;
         let now_ms = self.elapsed_ms();
         let (writes, rekeyed) = self
             .core
@@ -4175,10 +4188,15 @@ impl V2SessionDriver {
         Ok(())
     }
 
-    /// Nothing may be sealed after a lost write.
-    const fn check_write_side(&self) -> Result<(), RuntimeError> {
+    /// Nothing may be sealed after a lost write, or for a peer that the followed roster no longer
+    /// admits: that one gets its CLOSE.
+    async fn ready_to_seal(&mut self) -> Result<(), RuntimeError> {
         if self.core.write_failed {
             return Err(RuntimeError::Closed);
+        }
+        if let Err(err) = self.peer.check_send(&mut self.core) {
+            let _ = self.write_pending_close().await;
+            return Err(self.core.rt_err(err));
         }
         Ok(())
     }
@@ -4208,7 +4226,8 @@ impl V2SessionDriver {
     /// Checks the peer and the grant against `roster` and sends a due rekey. A grant that no
     /// longer verifies is dropped with [`SessionEvent::GrantRejected`].
     pub async fn tick(&mut self, now_unix: u64, roster: &Roster) -> Result<(), RuntimeError> {
-        if let Err(err) = self.core.check_stream_peer(now_unix, roster) {
+        if let Err(err) = self.peer.check(&mut self.core, || now_unix, roster) {
+            self.peer.take_refused();
             let _ = self.write_pending_close().await;
             return Err(err.into());
         }
@@ -4369,7 +4388,7 @@ impl V2SessionDriver {
         payload: &[u8],
         authority: impl FnOnce() -> Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
-        self.check_write_side()?;
+        self.ready_to_seal().await?;
         authority()?;
         let now_ms = self.elapsed_ms();
         let (writes, rekeyed) = self
@@ -4392,7 +4411,7 @@ impl V2SessionDriver {
         frame: &GroupEdgeBootstrapFrame,
         authority: impl FnOnce() -> Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
-        self.check_write_side()?;
+        self.ready_to_seal().await?;
         authority()?;
         let now_ms = self.elapsed_ms();
         let (writes, rekeyed) = self
@@ -4411,7 +4430,7 @@ impl V2SessionDriver {
 
     /// Sends a smallest-bucket `0x08 PADDING` commit frame to release a responder's bootstrap hold.
     pub async fn send_commit_cover(&mut self) -> Result<(), RuntimeError> {
-        self.check_write_side()?;
+        self.ready_to_seal().await?;
         let now_ms = self.elapsed_ms();
         let (writes, _) = self
             .core
@@ -4492,7 +4511,7 @@ impl V2SessionDriver {
 
     /// Sends one encrypted `0x0D PATH_UPGRADE` frame wrapped inside `0x09 PADDED`.
     pub async fn send_path_upgrade(&mut self, msg: &PathUpgradeMsg) -> Result<(), RuntimeError> {
-        self.check_write_side()?;
+        self.ready_to_seal().await?;
         let now_ms = self.elapsed_ms();
         let (writes, rekeyed) = self
             .core
@@ -4633,12 +4652,21 @@ impl V2SessionDriver {
         mut now_fn: impl FnMut() -> u64,
     ) -> Result<Option<SessionEvent>, RuntimeError> {
         let mut recv_buf = vec![0u8; MAX_OUTER_FRAME_LEN];
+        // Subscribed before the first check, so no change is missed. A borrowed roster cannot
+        // change while the poll holds it.
+        let mut admissions =
+            matches!(&roster, V2RosterRef::Locked(_) if !self.is_stream()).then(admission_changes);
         loop {
+            if !self.is_stream() {
+                // A refusal has recorded its CLOSE, which goes out below.
+                let _ = roster.read(|r| self.peer.check(&mut self.core, &mut now_fn, r));
+            }
             self.write_pending_close().await?;
             if self.core.closed {
                 self.session_ended();
             }
             self.held.settle(self.core.closed).await;
+            self.peer.withhold(&mut self.pending_events);
             if let Some(ev) = self.pending_events.pop_front() {
                 if is_application_event(&ev) {
                     self.activity.touch();
@@ -4656,7 +4684,10 @@ impl V2SessionDriver {
                 return Ok(Some(ev));
             }
             if self.core.closed {
-                return Ok(None);
+                return match self.peer.take_refused() {
+                    Some(err) => Err(self.core.rt_err(err)),
+                    None => Ok(None),
+                };
             }
             let staged = self.core.staged.take();
             let body = if staged.is_some() {
@@ -4705,6 +4736,7 @@ impl V2SessionDriver {
                         }
                         Ok(received) => received,
                     },
+                    () = changed(&mut admissions) => continue,
                 };
                 self.frame_reader
                     .push(&recv_buf[..n])
@@ -4713,9 +4745,9 @@ impl V2SessionDriver {
             };
             let now_unix = now_fn();
             let now_ms = self.elapsed_ms();
-            let core = &mut self.core;
+            let (core, peer) = (&mut self.core, &self.peer);
             let handle = |r: &mut Roster| {
-                if core.check_stream_peer(now_unix, r).is_err() {
+                if peer.check(core, || now_unix, r).is_err() {
                     return Ok(WireHandleOutcome::default());
                 }
                 match staged {
@@ -4727,7 +4759,14 @@ impl V2SessionDriver {
                 V2RosterRef::Direct(r) => handle(r),
                 V2RosterRef::Locked(m) => {
                     let mut guard = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    handle(&mut guard)
+                    let before = guard.revision();
+                    let handled = handle(&mut guard);
+                    let changed_peers = guard.revision() != before;
+                    drop(guard);
+                    if changed_peers {
+                        note_admission_change();
+                    }
+                    handled
                 }
             };
             match res {
@@ -4802,6 +4841,7 @@ impl V2SessionDriver {
                 drain_until: self.drain_until,
                 started_at: self.started_at,
                 held: self.held,
+                peer: self.peer,
                 stream_permit: self.stream_permit,
             })),
             reader: Arc::new(AsyncMutex::new(ReadHalf::new(
@@ -4840,6 +4880,7 @@ impl V2SessionDriver {
     pub fn set_route_ingest(&mut self, access: RosterAccess, policy: RoutePolicy) {
         let peer = self.core.peer_device_id().to_owned();
         self.held.keep_in(access.clone(), peer.clone());
+        self.peer.follow(access.roster());
         self.route_ingest
             .set(RouteIngest::new(access, peer, policy));
     }
@@ -4854,7 +4895,7 @@ impl V2SessionDriver {
     /// `route_seq`). Core errors are returned unchanged and leave the session open when they mean
     /// the frame cannot be sent (`FrameTooLarge`, `UnknownInnerFrameType`, not negotiated).
     pub async fn send_route_set(&mut self, payload: &[u8]) -> Result<(), RuntimeError> {
-        self.check_write_side()?;
+        self.ready_to_seal().await?;
         let now_ms = self.elapsed_ms();
         let (writes, rekeyed) = self
             .core
@@ -5485,11 +5526,21 @@ impl ConcurrentV2Session {
             .peer_route_seq
     }
 
+    /// Names the roster that decides whether a send still goes out, for a session this side
+    /// accepted: pass the one the session is polled with. Once it no longer admits the peer, the
+    /// next `send_*` call fails and the peer gets its CLOSE, also when nothing polls the session.
+    ///
+    /// The first call counts. A session from a policy connect follows its roster already.
+    pub fn follow_roster(&self, access: &RosterAccess) {
+        self.shared.peer.follow(access.roster());
+    }
+
     /// Routes received `0x0C` route sets to the client ingest; see
     /// [`V2SessionDriver::set_route_ingest`].
     pub fn set_route_ingest(&self, access: RosterAccess, policy: RoutePolicy) {
         let peer = self.peer_device_id.clone();
         self.shared.held.keep_in(access.clone(), peer.clone());
+        self.shared.peer.follow(access.roster());
         self.route_ingest
             .set(RouteIngest::new(access, peer, policy));
     }
