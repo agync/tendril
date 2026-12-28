@@ -1185,3 +1185,36 @@ fn a_revoked_grant_stays_refused_after_a_rotation() {
         assert!(!session.allows(&world), "wire {wire}");
     }
 }
+
+/// Every open session looks its peer up again when the revision moves, so it moves when an entry
+/// gets a new key, also by joining a split roster, and stays when a chain brings nothing new.
+#[test]
+fn only_a_chain_that_changes_a_key_moves_the_revision() {
+    let nothing_new = |world: &mut World, peer: &EndpointIdentity, wire: u8, case: &str| {
+        let before = world.hosts.clone();
+        world.apply(peer).unwrap();
+        assert_eq!(world.hosts.revision(), before.revision(), "{case}");
+        // A Wire v2 dial writes its floor each time; the entries stay equal.
+        world.dial(peer, wire).unwrap();
+        assert!(world.hosts.adopt_revision(&before), "{case}");
+    };
+    for (name, peer) in peers() {
+        for wire in [1, 2] {
+            let case = format!("{name}, wire {wire}");
+            let mut world = World::with_peer(peer.clone());
+            nothing_new(&mut world, &peer, wire, &case);
+            let paired = world.hosts.clone();
+
+            let rotated = rotate(&peer, 0x24);
+            world.dial(&rotated, wire).unwrap();
+            assert!(!world.hosts.adopt_revision(&paired), "{case}: rotated");
+            nothing_new(&mut world, &rotated, wire, &case);
+
+            world.hosts = split(&world.hosts, &paired, &peer.device_id());
+            let apart = world.hosts.clone();
+            world.dial(&rotated, wire).unwrap();
+            assert!(!world.hosts.adopt_revision(&apart), "{case}: joined");
+            nothing_new(&mut world, &rotated, wire, &case);
+        }
+    }
+}
