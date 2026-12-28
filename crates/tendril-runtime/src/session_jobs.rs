@@ -155,6 +155,9 @@ pub(crate) trait SessionCore: Send + 'static {
         now_ms: u64,
         roster: &Roster,
     ) -> Result<(), CoreError>;
+    /// Drops the grant of an open core when it no longer verifies. Unlike
+    /// [`Self::check_authority`], it does not check the peer and never closes the core.
+    fn drop_failed_grant(&mut self, now_unix: u64, roster: &Roster);
     /// Why a check dropped the grant, once per dropped grant.
     fn take_rejected_grant(&mut self) -> Option<&'static str>;
     /// Seals a REKEY when one is due.
@@ -363,7 +366,7 @@ pub(crate) struct Shared<C: SessionCore> {
     undo: Mutex<Option<C::Undo>>,
     /// The grant a client keeps from its host.
     pub(crate) held: HeldGrants,
-    /// The failed peer or grant check of a tick.
+    /// The failed peer check of a tick.
     unauthorized: OnceLock<CoreError>,
     is_stream: bool,
     /// The slot of an accepted stream session, freed when the session ends.
@@ -694,11 +697,16 @@ impl<C: SessionCore> Shared<C> {
             return Ok(());
         };
         let closed = {
-            let core = lock(&self.core);
-            let verdict = core.authorize(cap, now_unix, &lock(roster));
+            let mut core = lock(&self.core);
+            let roster = lock(roster);
+            let verdict = core.authorize(cap, now_unix, &roster);
             if verdict.is_ok() && !core.is_closed() {
                 return Ok(());
             }
+            // A grant that no longer verifies is dropped and reported, as a tick does it. A tick
+            // also checks the peer, and that can end the session without a CLOSE.
+            core.drop_failed_grant(now_unix, &roster);
+            self.push_events(rejected_event(core.take_rejected_grant()));
             core.is_closed()
         };
         if !closed {

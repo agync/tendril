@@ -1437,15 +1437,21 @@ impl V2TransportCore {
         }
     }
 
-    /// Fails when the peer is no longer admitted. A grant that no longer verifies is dropped and
-    /// left in `rejected_grant`. That counts as an installation, so undoing a delivery made
-    /// before it changes nothing.
+    /// Fails when the peer is no longer admitted. Then checks the grant
+    /// ([`Self::drop_failed_grant`]).
     fn verify_peer_and_active_grant(
         &mut self,
         now_unix: u64,
         roster: &Roster,
     ) -> Result<(), CoreError> {
         self.check_peer(roster)?;
+        self.drop_failed_grant(now_unix, roster);
+        Ok(())
+    }
+
+    /// Drops a grant that no longer verifies and leaves the reason in `rejected_grant`. That
+    /// counts as an installation, so undoing a delivery made before it changes nothing.
+    fn drop_failed_grant(&mut self, now_unix: u64, roster: &Roster) {
         let (subject, root_id) = self.grant_ids();
         if let Some(ref grant) = self.active_grant
             && let Err(err) = verify_grant_with_chain(
@@ -1461,7 +1467,6 @@ impl V2TransportCore {
             self.grants_installed += 1;
             self.rejected_grant = Some(err.code());
         }
-        Ok(())
     }
 
     /// Whether the session's grant allows `cap`, only for input that was received while the
@@ -2231,6 +2236,12 @@ impl SessionCore for V2TransportCore {
         roster: &Roster,
     ) -> Result<(), CoreError> {
         Self::check_authority(self, now_unix, roster)
+    }
+
+    fn drop_failed_grant(&mut self, now_unix: u64, roster: &Roster) {
+        if !self.closed {
+            Self::drop_failed_grant(self, now_unix, roster);
+        }
     }
 
     fn take_rejected_grant(&mut self) -> Option<&'static str> {

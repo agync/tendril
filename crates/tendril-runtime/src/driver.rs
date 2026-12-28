@@ -277,6 +277,10 @@ impl SessionCore for SessionMachine {
         self.check_bundle_timeout(now_ms)
     }
 
+    fn drop_failed_grant(&mut self, now_unix: u64, roster: &Roster) {
+        Self::drop_failed_grant(self, now_unix, roster);
+    }
+
     fn take_rejected_grant(&mut self) -> Option<&'static str> {
         Self::take_rejected_grant(self)
     }

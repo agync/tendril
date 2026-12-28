@@ -1620,7 +1620,8 @@ impl SessionMachine {
         self.ignored_grant.take()
     }
 
-    /// Why [`Self::tick`] dropped the active grant ([`CoreError::code`]), once per dropped grant.
+    /// Why [`Self::tick`] or [`Self::drop_failed_grant`] dropped the active grant
+    /// ([`CoreError::code`]), once per dropped grant.
     pub const fn take_rejected_grant(&mut self) -> Option<&'static str> {
         self.rejected_grant.take()
     }
@@ -1756,6 +1757,15 @@ impl SessionMachine {
             return self.send_rekey(now_ms);
         }
         Ok(Vec::new())
+    }
+
+    /// Drops the active grant of an open session when it no longer verifies, as [`Self::tick`]
+    /// does ([`Self::take_rejected_grant`]). It does not check the peer and never ends the session.
+    pub fn drop_failed_grant(&mut self, now_unix: u64, roster: &Roster) {
+        if self.is_established() {
+            // An error means that the session has no peer yet, so it has no grant either.
+            let _ = self.recheck_grant(now_unix, roster);
+        }
     }
 
     /// Authorizes `requested_cap` against the verified session grant, roster state, and active CRL
@@ -2387,10 +2397,17 @@ impl SessionMachine {
                     .unwrap_or_else(|| self.local_device_id.clone()),
             ));
         }
+        self.recheck_grant(now_unix, roster)
+    }
+
+    /// The part of [`Self::recheck_authority`] that looks at the grant only.
+    fn recheck_grant(&mut self, now_unix: u64, roster: &Roster) -> Result<(), CoreError> {
         if let Some(ref grant) = self.active_grant {
             let subject = self.incoming_grant_subject()?;
+            let root_id = self.authoritative_root_id()?;
+            let crl = roster.crl(root_id);
             let verdict =
-                verify_grant_with_chain(grant, subject, &root_id, now_unix, crl, |issuer| {
+                verify_grant_with_chain(grant, subject, root_id, now_unix, crl, |issuer| {
                     self.lookup_issuer_key(roster, issuer)
                 });
             if let Err(err) = verdict {

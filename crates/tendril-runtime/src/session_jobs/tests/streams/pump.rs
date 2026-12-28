@@ -1154,6 +1154,229 @@ async fn input_left_after_the_end_goes_with_a_revoke() {
     }
 }
 
+/// How a side finds out that the grant of its session no longer verifies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fails {
+    /// The time is up, and only the guard of the stream looks.
+    Expired,
+    /// The application ticks the session.
+    AtATick,
+    /// The host revoked it, and a REKEY of the client comes in.
+    AtARekey,
+    /// The client gets the list of the host.
+    InAList,
+}
+
+/// Only a stream that needs a capability ends with the grant. The grant is reported once.
+#[tokio::test]
+async fn a_failed_grant_is_reported_once_and_ends_only_a_gated_stream() {
+    let (host_id, _) = identities();
+    let cases = [
+        (Fails::Expired, true),
+        (Fails::AtATick, true),
+        (Fails::AtATick, false),
+        (Fails::AtARekey, true),
+        (Fails::AtARekey, false),
+        (Fails::InAList, true),
+        (Fails::InAList, false),
+    ];
+    for wire in WIRES {
+        for (fails, gated) in cases {
+            let case = format!("{wire:?} {fails:?} gated={gated}");
+            let (host, client) = pair(wire).await;
+            let ttl = if fails == Fails::Expired { 6 } else { 600 };
+            let grant = host
+                .session
+                .grant(&host.access, &host_id, &["files.read"], ttl)
+                .await
+                .unwrap();
+            let told = client.next().await;
+            assert!(told.starts_with("GrantUpdated"), "{case}: {told}");
+            let (checks, other) = if fails == Fails::InAList {
+                (&client, &host)
+            } else {
+                (&host, &client)
+            };
+            let cfg = if gated {
+                small().required_cap("files.read")
+            } else {
+                small()
+            };
+            let opened = async { tokio::join!(checks.open(cfg), other.open(small())) };
+            let (at_checks, at_other) = timeout(HANGS, opened).await.expect("both sides open");
+            let (mut at_checks, mut at_other) = (at_checks.unwrap(), at_other.unwrap());
+
+            let revoke = || {
+                let revoked = host
+                    .access
+                    .update(|roster| Ok(roster.revoke_nonce(&host_id, &grant.nonce, now())?));
+                revoked.unwrap()
+            };
+            match fails {
+                Fails::Expired => {}
+                Fails::AtATick => {
+                    for _ in 0..2 {
+                        let ticked = host.session.tick(now() + 7200, host.access.roster());
+                        ticked.await.unwrap();
+                    }
+                }
+                Fails::AtARekey => {
+                    revoke();
+                    // The guard of the host can be first and close the session.
+                    let _ = client.session.rekey().await;
+                }
+                Fails::InAList => host.session.revoke(&revoke()).await.unwrap(),
+            }
+            if gated {
+                for stream in [&mut at_checks, &mut at_other] {
+                    let read = timeout(HANGS, stream.read(&mut [0; 1])).await;
+                    assert_eq!(code(read.expect(&case)), "stream_denied", "{case}");
+                }
+            } else {
+                // Past two looks of the guard.
+                sleep(Duration::from_millis(2_200)).await;
+                let mut got = [0; 2];
+                at_checks.write_all(b"on").await.unwrap();
+                at_other.read_exact(&mut got).await.unwrap();
+                at_other.write_all(&got).await.unwrap();
+                at_checks.read_exact(&mut got).await.unwrap();
+                assert_eq!(&got, b"on", "{case}");
+                at_checks.abort();
+            }
+            let mut events = checks.events().await;
+            events.retain(|event| !event.starts_with("RevocationUpdated"));
+            let rejected = "GrantRejected { reason: \"grant_denied\" }";
+            assert_eq!(events, [rejected, "closed 1000 "], "{case}");
+        }
+    }
+}
+
+/// A stored list of the host names the side that checks its stream, and no check of the peer
+/// saw it. The check of the grant drops it and denies the stream, and the peer is told. Only a
+/// tick ends the session for that list.
+#[tokio::test]
+async fn a_list_that_names_this_side_denies_its_gated_stream() {
+    let (host_id, client_id) = identities();
+    let host_key = host_id.signing_key().public_key();
+    for wire in WIRES {
+        for by_host in [false, true] {
+            for gated in [true, false] {
+                let case = format!("{wire:?} by_host={by_host} gated={gated}");
+                let (host, client) = pair(wire).await;
+                let grant = host
+                    .session
+                    .grant(&host.access, &host_id, &["files.read"], 600);
+                grant.await.unwrap();
+                let told = client.next().await;
+                assert!(told.starts_with("GrantUpdated"), "{case}: {told}");
+                let (checks, other, named) = if by_host {
+                    (&host, &client, host_id.host_id().to_owned())
+                } else {
+                    (&client, &host, client_id.device_id())
+                };
+                let cfg = if gated {
+                    small().required_cap("files.read")
+                } else {
+                    small()
+                };
+                let opened = async { tokio::join!(checks.open(cfg), other.open(small())) };
+                let (at_checks, at_other) = timeout(HANGS, opened).await.expect("both sides open");
+                let (mut at_checks, mut at_other) = (at_checks.unwrap(), at_other.unwrap());
+
+                lock(checks.access.roster())
+                    .ingest_crl(revocation(1, &[&named]), host_id.host_id(), host_key)
+                    .unwrap();
+                let rejected = "GrantRejected { reason: \"grant_denied\" }";
+                if gated {
+                    for stream in [&mut at_checks, &mut at_other] {
+                        let read = timeout(HANGS, stream.read(&mut [0; 1])).await;
+                        assert_eq!(code(read.expect(&case)), "stream_denied", "{case}");
+                    }
+                    assert_eq!(checks.events().await, [rejected, "closed 1000 "], "{case}");
+                    assert_eq!(other.events().await, ["closed 1000 "], "{case}");
+                    continue;
+                }
+                // The guard of this stream checks no grant, so the test does it.
+                let check = |cap| {
+                    with_end!(checks, |shared| shared.check_stream(
+                        now(),
+                        checks.access.roster(),
+                        cap
+                    ))
+                };
+                let denied = check(Some("files.read"));
+                assert_eq!(denied, Err(StreamError::Denied), "{case}");
+                assert_eq!(check(None), Ok(()), "{case}");
+                at_checks.write_all(b"on").await.unwrap();
+                let read = timeout(HANGS, at_other.read_exact(&mut [0; 2])).await;
+                read.expect(&case).unwrap();
+
+                let ticked = checks.session.tick(now(), checks.access.roster()).await;
+                assert_eq!(ticked.unwrap_err().code(), "peer_revoked", "{case}");
+                assert_eq!(checks.events().await, [rejected], "{case}");
+                assert_eq!(other.events().await, [""; 0], "{case}");
+            }
+        }
+    }
+}
+
+/// The grant is dropped while input of the peer is unread. By its own dates it would still allow
+/// the capability, so only the drop can deny it.
+#[tokio::test]
+async fn input_left_by_a_peer_whose_grant_was_dropped_needs_no_capability() {
+    let (host_id, _) = identities();
+    for wire in WIRES {
+        for gated in [true, false] {
+            let case = format!("{wire:?} gated={gated}");
+            let (host, client) = pair(wire).await;
+            let grant = host
+                .session
+                .grant(&host.access, &host_id, &["files.read"], 600);
+            grant.await.unwrap();
+            let told = client.next().await;
+            assert!(told.starts_with("GrantUpdated"), "{case}: {told}");
+            let cfg = if gated {
+                small().required_cap("files.read")
+            } else {
+                small()
+            };
+            client.frame(OPEN).await.unwrap();
+            let mut stream = timeout(HANGS, host.open(cfg)).await.unwrap().unwrap();
+            client.frame(StreamFrame::Bytes(b"request")).await.unwrap();
+            client.frame(StreamFrame::Fin).await.unwrap();
+            settled(&client, &host).await;
+
+            let ticked = host.session.tick(now() + 7200, host.access.roster());
+            ticked.await.unwrap();
+            // The guard of the host can be first and close the session.
+            let _ = client.session.send_close(1000, "").await;
+            until_ended(&host).await;
+
+            let left = |cap| {
+                with_end!(host, |shared| shared.check_left_input(
+                    now(),
+                    host.access.roster(),
+                    cap
+                ))
+            };
+            assert_eq!(left(Some("files.read")), Err(StreamError::Denied), "{case}");
+            assert_eq!(left(None), Ok(()), "{case}");
+
+            // Past two looks of the guard.
+            sleep(Duration::from_millis(2_200)).await;
+            let mut got = Vec::new();
+            let read = stream.read_to_end(&mut got).await;
+            if gated {
+                assert_eq!(code(read), "stream_denied", "{case}");
+                assert_eq!(got, b"", "{case}");
+            } else {
+                read.unwrap_or_else(|err| panic!("{case}: {err}"));
+                assert_eq!(got, b"request", "{case}");
+            }
+        }
+    }
+}
+
 /// The application has read every byte but has not asked for the end. Nothing is left to guard.
 #[tokio::test]
 async fn an_end_without_bytes_before_it_outlives_a_revoke() {
