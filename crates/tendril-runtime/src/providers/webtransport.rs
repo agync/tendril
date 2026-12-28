@@ -425,14 +425,21 @@ impl WtDialer {
             .dns_resolver(PinnedDnsResolver(addr))
             .build();
 
-        let client_ep = Endpoint::client(config)?;
+        let mut client = DialEndpoint {
+            endpoint: Endpoint::client(config)?,
+            connected: false,
+        };
         let connect_fut = async {
-            let conn = client_ep.connect(&parsed.https_url).await.map_err(|err| {
-                RuntimeError::Protocol(format!(
-                    "webtransport dial {endpoint_display} failed: {}",
-                    redact_text(&err.to_string())
-                ))
-            })?;
+            let conn = client
+                .endpoint
+                .connect(&parsed.https_url)
+                .await
+                .map_err(|err| {
+                    RuntimeError::Protocol(format!(
+                        "webtransport dial {endpoint_display} failed: {}",
+                        redact_text(&err.to_string())
+                    ))
+                })?;
             let (send, recv) = conn
                 .open_bi()
                 .await
@@ -462,6 +469,7 @@ impl WtDialer {
         let stream = timeout(self.connect_timeout, connect_fut)
             .await
             .map_err(|_| RuntimeError::Timeout("webtransport connect timed out"))??;
+        client.connected = true;
         Ok(Box::new(stream))
     }
 }
@@ -497,6 +505,21 @@ struct WtConnGuard(Connection);
 impl Drop for WtConnGuard {
     fn drop(&mut self) {
         self.0.close(VarInt::from_u32(0), b"");
+    }
+}
+
+/// Until a dial succeeds, the library holds the only handle to its connection and dropping that
+/// does not close it. Closing the endpoint does.
+struct DialEndpoint {
+    endpoint: Endpoint<endpoint_side::Client>,
+    connected: bool,
+}
+
+impl Drop for DialEndpoint {
+    fn drop(&mut self) {
+        if !self.connected {
+            self.endpoint.close(VarInt::from_u32(0), b"");
+        }
     }
 }
 
@@ -873,6 +896,36 @@ mod close_tests {
         assert!(
             closed(|| listener.endpoint.open_connections()).await,
             "the listener kept the connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_dial_closes_its_connection() {
+        ensure_rustls_ring_provider();
+        let (server, certhash) = raw_server();
+        let url = format!(
+            "wt://{}?certhash={certhash}",
+            server.local_addr().expect("addr")
+        );
+        let dial = tokio::spawn(async move {
+            WtDialer::new()
+                .with_connect_timeout(Duration::from_secs(2))
+                .dial(&url)
+                .await
+                .map(|_| ())
+        });
+        let conn = server
+            .accept()
+            .await
+            .expect("incoming")
+            .await
+            .expect("quic");
+        let _streams = half_headers(&conn).await;
+        dial.await.expect("join").expect_err("nothing answers");
+
+        assert!(
+            closed(|| server.open_connections()).await,
+            "the dialer kept the connection"
         );
     }
 
