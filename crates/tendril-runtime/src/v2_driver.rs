@@ -58,8 +58,8 @@ use crate::driver::{
     collect_failures, committable_route_check, committed_error, connect_exhausted,
     current_unix_secs, day2_candidate_error, dial_source_with_init, dial_with_policy_candidates,
     finalize_connect, has_complete_outer_frame, is_application_event, pairing_persist_plan,
-    plan_connect, plan_pairing, race_candidates, record_evidence, refuse_revoked_key, reply_by,
-    sleep_until_some, write_failed_event, write_protocol_bytes,
+    plan_connect, plan_pairing, race_candidates, record_evidence, refuse_revoked_key,
+    rejected_event, reply_by, sleep_until_some, write_failed_event, write_protocol_bytes,
 };
 use crate::error::RuntimeError;
 use crate::held_grant::{HeldGrants, Offer, warn_ignored};
@@ -1299,6 +1299,8 @@ pub(crate) struct V2TransportCore {
     grants_installed: u64,
     /// Whether a delivered grant that did not verify was logged. The first one is.
     grant_ignored: bool,
+    /// Why a check dropped the active grant, until it is reported.
+    rejected_grant: Option<&'static str>,
     closed: bool,
     /// A sealed record was not fully written; operations then fail with
     /// [`RuntimeError::Closed`].
@@ -1404,63 +1406,62 @@ impl V2TransportCore {
         }
     }
 
-    fn verify_peer_and_active_grant(
-        &self,
-        now_unix: u64,
-        roster: &Roster,
-    ) -> Result<(), CoreError> {
+    /// Fails when `roster` no longer admits the peer, or when the list of the host names this
+    /// device or the host itself. Never looks at a grant.
+    fn check_peer(&self, roster: &Roster) -> Result<(), CoreError> {
+        self.role.peer().check_active(roster)?;
+        let (subject, root_id) = self.grant_ids();
+        let listed = roster.crl(root_id).is_some_and(|list| {
+            list.revoked_devices
+                .iter()
+                .any(|id| id == subject || id == root_id)
+        });
+        if listed {
+            return Err(CoreError::PeerRevoked(subject.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// The subject and the root issuer of a grant for this session.
+    fn grant_ids(&self) -> (&str, &str) {
         match &self.role {
             SessionRole::Initiator {
                 local_device_id,
                 target_host_id,
-            } => {
-                self.role.peer().check_active(roster)?;
-                let crl = roster.crl(target_host_id);
-                if let Some(list) = crl
-                    && list
-                        .revoked_devices
-                        .iter()
-                        .any(|d| d == local_device_id || d == target_host_id)
-                {
-                    return Err(CoreError::PeerRevoked(local_device_id.clone()));
-                }
-                if let Some(ref grant) = self.active_grant {
-                    verify_grant_with_chain(
-                        grant,
-                        local_device_id,
-                        target_host_id,
-                        now_unix,
-                        crl,
-                        |issuer| roster.lookup_active_signing_key(issuer),
-                    )?;
-                }
-                Ok(())
-            }
+            } => (local_device_id, target_host_id),
             SessionRole::Responder {
                 local_host_id,
                 peer_device_id,
                 ..
-            } => {
-                self.role.peer().check_active(roster)?;
-                let crl = roster.crl(local_host_id);
-                if let Some(list) = crl
-                    && list.revoked_devices.iter().any(|d| d == peer_device_id)
-                {
-                    return Err(CoreError::PeerRevoked(peer_device_id.clone()));
-                }
-                if let Some(ref grant) = self.active_grant {
-                    verify_grant_with_chain(
-                        grant,
-                        peer_device_id,
-                        local_host_id,
-                        now_unix,
-                        crl,
-                        |issuer| self.lookup_issuer_key(roster, issuer),
-                    )?;
-                }
-                Ok(())
-            }
+            } => (peer_device_id, local_host_id),
         }
+    }
+
+    /// Fails when the peer is no longer admitted. A grant that no longer verifies is dropped and
+    /// left in `rejected_grant`. That counts as an installation, so undoing a delivery made
+    /// before it changes nothing.
+    fn verify_peer_and_active_grant(
+        &mut self,
+        now_unix: u64,
+        roster: &Roster,
+    ) -> Result<(), CoreError> {
+        self.check_peer(roster)?;
+        let (subject, root_id) = self.grant_ids();
+        if let Some(ref grant) = self.active_grant
+            && let Err(err) = verify_grant_with_chain(
+                grant,
+                subject,
+                root_id,
+                now_unix,
+                roster.crl(root_id),
+                |issuer| self.lookup_issuer_key(roster, issuer),
+            )
+        {
+            self.active_grant = None;
+            self.grants_installed += 1;
+            self.rejected_grant = Some(err.code());
+        }
+        Ok(())
     }
 
     /// Whether the session's grant allows `cap`, only for input that was received while the
@@ -1535,7 +1536,7 @@ impl V2TransportCore {
         if self.closed {
             return deny(self.closed_error());
         }
-        if let Err(err) = self.verify_peer_and_active_grant(now_unix, roster) {
+        if let Err(err) = self.check_peer(roster) {
             return deny(err);
         }
         let crl = roster.crl(root_id);
@@ -1773,8 +1774,8 @@ impl V2TransportCore {
         self.closed = true;
     }
 
-    /// Closes the core when the peer or the grant no longer passes. Seals nothing, so it needs
-    /// no writer.
+    /// Closes the core when the peer no longer passes, and drops a grant that no longer does.
+    /// Seals nothing, so it needs no writer.
     fn check_authority(&mut self, now_unix: u64, roster: &Roster) -> Result<(), CoreError> {
         if self.closed {
             return Ok(());
@@ -1905,7 +1906,9 @@ impl V2TransportCore {
                                 warn_ignored(target_host_id, &err);
                             }
                         }
-                        (Err(err), SessionRole::Responder { .. }) => return Err(err),
+                        (Err(err), SessionRole::Responder { .. }) => {
+                            events.push(SessionEvent::GrantRejected { reason: err.code() });
+                        }
                     }
                 }
                 InnerFrameType::Revocation => {
@@ -1925,6 +1928,7 @@ impl V2TransportCore {
                         seq,
                     });
                     let post_verify_err = self.verify_peer_and_active_grant(now_unix, roster).err();
+                    events.extend(rejected_event(self.rejected_grant.take()));
                     if post_verify_err.is_some() {
                         self.closed = true;
                         should_close = true;
@@ -1941,6 +1945,7 @@ impl V2TransportCore {
                         self.closed = true;
                         return Err(err);
                     }
+                    events.extend(rejected_event(self.rejected_grant.take()));
                     events.push(SessionEvent::Rekeyed {
                         direction: RekeyDirection::Incoming,
                     });
@@ -2226,6 +2231,10 @@ impl SessionCore for V2TransportCore {
         roster: &Roster,
     ) -> Result<(), CoreError> {
         Self::check_authority(self, now_unix, roster)
+    }
+
+    fn take_rejected_grant(&mut self) -> Option<&'static str> {
+        self.rejected_grant.take()
     }
 
     fn seal_due_rekey(
@@ -3165,6 +3174,7 @@ impl V2SessionDriver {
                 active_grant,
                 grants_installed: 0,
                 grant_ignored: false,
+                rejected_grant: None,
                 closed: false,
                 write_failed: false,
                 staged: None,
@@ -3664,6 +3674,7 @@ impl V2SessionDriver {
 
         let mut peer_static_pub = None;
         let mut refused = None;
+        let mut rejected_grant = None;
         for action in msg3_actions {
             match action {
                 V2SessionAction::WriteBytes(bytes) => {
@@ -3685,6 +3696,7 @@ impl V2SessionDriver {
                 } => {
                     peer_static_pub = Some(p_pub);
                 }
+                V2SessionAction::GrantRejected { reason } => rejected_grant = Some(reason),
                 _ => {}
             }
         }
@@ -3758,6 +3770,7 @@ impl V2SessionDriver {
                 active_grant,
                 grants_installed: 0,
                 grant_ignored: false,
+                rejected_grant: None,
                 closed: false,
                 write_failed: false,
                 staged: None,
@@ -3775,7 +3788,7 @@ impl V2SessionDriver {
                 peer_quorum_grant: peer_quorum_grant.map(Box::new),
             },
             frame_reader,
-            pending_events: VecDeque::new(),
+            pending_events: rejected_event(rejected_grant).into(),
             started_at,
             peer_static_pub: peer_static,
             peer_crl_seq,
@@ -4150,7 +4163,8 @@ impl V2SessionDriver {
         res
     }
 
-    /// Advances rekey/grant expiration checks against `roster`.
+    /// Checks the peer and the grant against `roster` and sends a due rekey. A grant that no
+    /// longer verifies is dropped with [`SessionEvent::GrantRejected`].
     pub async fn tick(&mut self, now_unix: u64, roster: &Roster) -> Result<(), RuntimeError> {
         if let Err(err) = self.core.check_stream_peer(now_unix, roster) {
             let _ = self.write_pending_close().await;
@@ -4163,6 +4177,8 @@ impl V2SessionDriver {
         } else {
             self.core.tick(now_unix, now_ms, roster)
         };
+        self.pending_events
+            .extend(rejected_event(self.core.rejected_grant.take()));
         match ticked {
             Ok(Some(wire)) => {
                 self.write_wire_frames(std::slice::from_ref(&wire)).await?;
@@ -5358,8 +5374,9 @@ impl ConcurrentV2Session {
     }
 
     /// Checks the peer and the grant against a shared roster, locked only for the check, and
-    /// starts a due rekey. Never waits for a write. A revoked peer or an expired grant closes the
-    /// session even while a write is blocked.
+    /// starts a due rekey. Never waits for a write. A revoked peer closes the session even while
+    /// a write is blocked. A grant that no longer verifies is dropped with
+    /// [`SessionEvent::GrantRejected`].
     pub async fn tick_locked(
         &self,
         now_unix: u64,

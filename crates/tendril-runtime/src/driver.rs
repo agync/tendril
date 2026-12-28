@@ -277,6 +277,10 @@ impl SessionCore for SessionMachine {
         self.check_bundle_timeout(now_ms)
     }
 
+    fn take_rejected_grant(&mut self) -> Option<&'static str> {
+        Self::take_rejected_grant(self)
+    }
+
     fn seal_due_rekey(
         &mut self,
         now_unix: u64,
@@ -373,6 +377,10 @@ fn push_non_write_action(
         }
         SessionAction::GrantUpdated(grant) => {
             pending_events.push_back(SessionEvent::GrantUpdated(grant));
+            (true, false)
+        }
+        SessionAction::GrantRejected { reason } => {
+            pending_events.push_back(SessionEvent::GrantRejected { reason });
             (true, false)
         }
         SessionAction::RevocationUpdated { issuer, seq } => {
@@ -488,6 +496,12 @@ pub const fn pairing_path_kind_for_provider(provider: ProviderId) -> PairingPath
 pub enum SessionEvent {
     AppData(Vec<u8>),
     GrantUpdated(Grant),
+    /// A grant failed its check and counts as no grant: the one the peer presented, or this
+    /// session's own, for example because it expired. The session goes on. `reason` is
+    /// [`CoreError::code`].
+    GrantRejected {
+        reason: &'static str,
+    },
     RevocationUpdated {
         issuer: String,
         seq: u64,
@@ -511,6 +525,14 @@ pub enum SessionEvent {
         code: u16,
         reason: String,
     },
+}
+
+/// The event for what a core's `take_rejected_grant` returned.
+pub(crate) fn rejected_event(reason: Option<&'static str>) -> Vec<SessionEvent> {
+    reason
+        .map(|reason| SessionEvent::GrantRejected { reason })
+        .into_iter()
+        .collect()
 }
 
 pub(crate) const fn is_application_event(event: &SessionEvent) -> bool {
@@ -2601,7 +2623,8 @@ impl SessionDriver {
         sent
     }
 
-    /// Advances rekey/grant expiration checks against `roster`.
+    /// Checks the peer and the grant against `roster` and sends a due rekey. A grant that no
+    /// longer verifies is dropped with [`SessionEvent::GrantRejected`].
     pub async fn tick(&mut self, now_unix: u64, roster: &Roster) -> Result<(), RuntimeError> {
         if let Err(err) = self.machine.check_stream_peer(now_unix, roster) {
             let _ = self.write_pending_close().await;
@@ -2614,7 +2637,10 @@ impl SessionDriver {
         } else {
             self.elapsed_ms()
         };
-        match self.machine.tick(now_unix, now_ms, roster) {
+        let ticked = self.machine.tick(now_unix, now_ms, roster);
+        self.pending_events
+            .extend(rejected_event(self.machine.take_rejected_grant()));
+        match ticked {
             Ok(actions) => self.apply_actions(actions).await,
             Err(err) => {
                 self.session_ended();
@@ -3701,13 +3727,14 @@ impl ConcurrentSession {
     }
 
     /// Checks the peer and the grant against `roster` and starts a due rekey. Never waits for a
-    /// write; a revoked peer or an expired grant closes the session.
+    /// write. A revoked peer closes the session. A grant that no longer verifies is dropped with
+    /// [`SessionEvent::GrantRejected`].
     pub async fn tick(&self, now_unix: u64, roster: &Roster) -> Result<(), RuntimeError> {
         self.shared.tick(now_unix, RosterView::Direct(roster)).await
     }
 
-    /// [`Self::tick`] against a shared roster, locked only for the check. A revoked peer or an
-    /// expired grant closes the session even while a write is blocked.
+    /// [`Self::tick`] against a shared roster, locked only for the check. A revoked peer closes
+    /// the session even while a write is blocked.
     pub async fn tick_locked(
         &self,
         now_unix: u64,
@@ -4950,7 +4977,7 @@ pub struct ConnectOpts {
     /// The grant to present, sent as it is. `None` presents the one held from this host
     /// ([`Roster::held_grant`]), if it is still usable.
     pub grant: Option<Grant>,
-    /// Leaves the held grant out of this connect; it stays stored. For a host that ends every
+    /// Leaves the held grant out of this connect; it stays stored. For a 0.5 host that ends every
     /// session over that grant: the connect succeeds, and the session then ends before anything
     /// of the host arrives. A `grant` given above is presented all the same.
     pub skip_held_grant: bool,

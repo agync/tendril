@@ -3678,7 +3678,7 @@ async fn batch2b_sec17_sec31_concurrent_session_and_fresh_now_unix() {
         );
     }
 
-    // SEC-31: ConcurrentSession and SessionDriver sample fresh now_unix when frame arrives.
+    // ConcurrentSession and SessionDriver sample fresh now_unix when a frame arrives.
     let mut pair = setup_provider(ProviderId::Direct).await;
     let ep = pair.endpoint.clone();
     let (acc_s, dial_s) = tokio::join!(pair.listener.accept(), pair.dialer.dial(&ep));
@@ -3746,13 +3746,20 @@ async fn batch2b_sec17_sec31_concurrent_session_and_fresh_now_unix() {
             cli_conc.send_rekey().await.unwrap();
         }
     }
-    let res = timeout(Duration::from_secs(2), poll_fut)
+    let event = timeout(Duration::from_secs(2), poll_fut)
         .await
-        .expect("timeout");
-    assert!(
-        res.is_err(),
-        "expired grant must be rejected on REKEY when clock advanced mid-poll"
+        .expect("timeout")
+        .unwrap();
+    assert_eq!(
+        event,
+        Some(SessionEvent::GrantRejected {
+            reason: "grant_denied"
+        }),
+        "expired grant must be dropped on REKEY when clock advanced mid-poll"
     );
+    let now = base_now + 20;
+    let (verdict, _) = host_conc.authorize_locked("fs.read", now, &host_roster_mux);
+    assert!(verdict.is_err());
 }
 
 #[tokio::test]

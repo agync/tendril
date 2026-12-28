@@ -104,3 +104,5 @@ Grant delivery is specified in `spec/wire-v1.md` Section 5.6 and `spec/grants-v1
 | `GRD-04` | A client receives a grant for another subject, from another issuer, or outside its time | Ignored; the previous grant stays and the session carries data |
 | `GRD-05` | A host delivers to a peer that is revoked, listed on a `RevocationList`, pending or removed | Refused; no frame is sent |
 | `GRD-06` | A grant is replaced by a narrower one, then the earlier one is presented | It still verifies until it expires or its nonce is revoked |
+| `GRD-07` | A client presents a grant that fails its check on the host, for example one revoked there only | The session opens and the grant authorizes nothing; the host reports the rejected grant once; a new delivery works |
+| `GRD-08` | The active grant expires while the session is open | Both ends drop it and authorize nothing from it; the session carries data |

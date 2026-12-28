@@ -195,9 +195,13 @@ impl Session {
     }
 
     pub fn authorizes(&self, cap: &str, roster: &Mutex<Roster>) -> bool {
+        self.authorizes_at(now(), cap, roster)
+    }
+
+    pub fn authorizes_at(&self, now_unix: u64, cap: &str, roster: &Mutex<Roster>) -> bool {
         let (verdict, _) = match self {
-            Self::V1(s) => s.authorize_locked(cap, now(), roster),
-            Self::V2(s) => s.authorize_locked(cap, now(), roster),
+            Self::V1(s) => s.authorize_locked(cap, now_unix, roster),
+            Self::V2(s) => s.authorize_locked(cap, now_unix, roster),
         };
         verdict.is_ok()
     }
@@ -595,7 +599,7 @@ pub async fn connect_upgradable(
     (host.await.unwrap(), Peer::new(session, cli_roster))
 }
 
-/// A client session that has not been split.
+/// A session that has not been split.
 pub enum Driver {
     V1(Box<SessionDriver>),
     V2(Box<V2SessionDriver>),
@@ -656,6 +660,13 @@ impl Driver {
         match self {
             Self::V1(d) => d.send_data(payload).await,
             Self::V2(d) => d.send_data(payload).await,
+        }
+    }
+
+    pub fn active_grant(&self) -> Option<&Grant> {
+        match self {
+            Self::V1(d) => d.active_grant(),
+            Self::V2(d) => d.active_grant(),
         }
     }
 

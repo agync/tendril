@@ -228,19 +228,19 @@ async fn try_link(
     host_roster: &Mutex<Roster>,
     present: Present<'_>,
 ) -> (Result<Session, RuntimeError>, Session) {
-    let (accepted, dialed) = handshake(wire, host, client, host_roster, present).await;
-    (accepted, dialed.into_session())
+    let (accepted, dialed) = handshake(wire, host, client, (host_roster, now()), present).await;
+    (accepted.map(Driver::into_session), dialed.into_session())
 }
 
-/// `client` connects to `host` over its stored route. The host checks the peer against
-/// `host_roster`.
+/// `client` connects to `host` over its stored route. The host checks with
+/// `host_roster` at the time `host_now`.
 async fn handshake(
     wire: Wire,
     host: &Node,
     client: &Node,
-    host_roster: &Mutex<Roster>,
+    (host_roster, host_now): (&Mutex<Roster>, u64),
     present: Present<'_>,
-) -> (Result<Session, RuntimeError>, Driver) {
+) -> (Result<Driver, RuntimeError>, Driver) {
     let mut listener = DirectListener::bind("127.0.0.1:0".parse().unwrap(), None)
         .await
         .unwrap();
@@ -261,25 +261,25 @@ async fn handshake(
                 stream,
                 &host.identity,
                 host_roster,
-                now(),
+                host_now,
                 None,
                 None,
                 limit,
             )
             .await
-            .map(|d| Session::V1(Arc::new(d.into_concurrent()))),
+            .map(|d| Driver::V1(Box::new(d))),
             Wire::V2 => V2SessionDriver::accept_locked(
                 stream,
                 &host.identity,
                 host_roster,
-                now(),
+                host_now,
                 &V2ResponderState::new(),
                 None,
                 None,
                 limit,
             )
             .await
-            .map(|d| Session::V2(Arc::new(d.into_concurrent()))),
+            .map(|d| Driver::V2(Box::new(d))),
         }
     };
     let dial = async {
@@ -505,10 +505,29 @@ async fn a_stale_held_grant_is_left_out_and_a_new_one_restores_access() {
     }
 }
 
-/// A nonce revoked on the host only, and a host that ends the session over it.
+/// The reason of a grant that failed its check.
+fn rejected(reason: &'static str) -> Option<SessionEvent> {
+    Some(SessionEvent::GrantRejected { reason })
+}
+
+/// Data arrives in both directions, before any other event.
+async fn talk(
+    case: &str,
+    (accepted, host): (&Session, &Node),
+    (dialed, client): (&Session, &Node),
+) {
+    let expected = Some(SessionEvent::AppData(b"on it goes".to_vec()));
+    accepted.send(b"on it goes").await.unwrap();
+    assert_eq!(next(dialed, client).await, expected, "{case}: client");
+    dialed.send(b"on it goes").await.unwrap();
+    assert_eq!(next(accepted, host).await, expected, "{case}: host");
+}
+
+/// GRD-07. The client does not know that its grant is revoked, and presents it.
 #[tokio::test]
-async fn a_client_gets_past_a_host_that_drops_its_held_grant() {
+async fn a_held_grant_revoked_only_on_the_host_counts_as_no_grant() {
     for wire in WIRES {
+        let case = format!("{wire:?}");
         let (host, client) = world(wire);
         let grant = deliver(wire, &host, &client, &["notes.sync"], 3600).await;
         host.access
@@ -516,57 +535,19 @@ async fn a_client_gets_past_a_host_that_drops_its_held_grant() {
             .unwrap();
         let connect = |present| try_link(wire, &host, &client, host.session_roster(), present);
 
-        for round in 0..2 {
-            // The session ends before any event, and the grant stays.
-            let (accepted, dialed) = connect(Present::Held).await;
-            assert!(accepted.is_err(), "{wire:?} {round}");
-            assert_eq!(read_out(&dialed, &client).await, [], "{wire:?} {round}");
-            assert_eq!(client.stored_from(&host), std::slice::from_ref(&grant));
-
-            // Left out once, it is presented again by the next connect.
-            let (accepted, dialed) = connect(Present::SkipHeld).await;
-            let accepted = accepted.expect("no grant in the hello");
-            assert!(!accepted.authorizes("notes.sync", host.session_roster()));
-            assert!(!dialed.authorizes("notes.sync", client.session_roster()));
-            dialed.send_close(1000, "done").await.unwrap();
-            assert_eq!(client.stored_from(&host), std::slice::from_ref(&grant));
-        }
-
         let (accepted, dialed) = connect(Present::SkipHeld).await;
-        let renewed = accepted
-            .unwrap()
-            .grant(&host.access, &host.identity, &["notes.sync"], 3600)
-            .await
-            .unwrap();
-        next(&dialed, &client).await;
-        dialed.send_close(1000, "done").await.unwrap();
-        assert_eq!(client.stored_from(&host), [renewed], "{wire:?}");
-        let (accepted, _dialed) = connect(Present::Held).await;
-        assert!(
-            accepted
-                .unwrap()
-                .authorizes("notes.sync", host.session_roster()),
-            "{wire:?}"
-        );
-    }
-}
-
-/// The same nonce, and a host that takes a failed grant for none. This tree has no such host, so
-/// the accept reads a roster from before the revocation.
-#[tokio::test]
-async fn a_host_that_takes_a_failed_grant_for_none_grants_again() {
-    for wire in WIRES {
-        let (host, client) = world(wire);
-        let grant = deliver(wire, &host, &client, &["notes.sync"], 3600).await;
-        let before = Mutex::new(host.stored());
-        host.access
-            .update(|r| Ok(r.revoke_nonce(&host.identity, &grant.nonce, now())?))
-            .unwrap();
-
-        let (accepted, dialed) = try_link(wire, &host, &client, &before, Present::Held).await;
-        let accepted = accepted.unwrap();
+        let accepted = accepted.expect("no grant in the hello");
         assert!(!accepted.authorizes("notes.sync", host.session_roster()));
-        assert_eq!(client.stored_from(&host), [grant]);
+        talk(&case, (&accepted, &host), (&dialed, &client)).await;
+        dialed.send_close(1000, "done").await.unwrap();
+
+        let (accepted, dialed) = connect(Present::Held).await;
+        let accepted = accepted.expect("a failed grant is no grant");
+        assert_eq!(next(&accepted, &host).await, rejected("grant_denied"));
+        assert!(!accepted.authorizes("notes.sync", host.session_roster()));
+        talk(&case, (&accepted, &host), (&dialed, &client)).await;
+        assert_eq!(client.stored_from(&host), [grant], "{case}: deleted");
+
         let renewed = accepted
             .grant(&host.access, &host.identity, &["notes.sync"], 3600)
             .await
@@ -576,7 +557,413 @@ async fn a_host_that_takes_a_failed_grant_for_none_grants_again() {
             next(&dialed, &client).await,
             Some(SessionEvent::GrantUpdated(renewed.clone()))
         );
-        assert_eq!(client.stored_from(&host), [renewed], "{wire:?}");
+        dialed.send_close(1000, "done").await.unwrap();
+        assert_eq!(client.stored_from(&host), [renewed], "{case}");
+        let (accepted, _dialed) = connect(Present::Held).await;
+        assert!(
+            accepted
+                .unwrap()
+                .authorizes("notes.sync", host.session_roster()),
+            "{case}"
+        );
+    }
+}
+
+/// Grants that fail, and a host whose clock is behind or ahead of the issuing one.
+#[tokio::test]
+async fn a_presented_grant_that_fails_opens_the_session_without_it() {
+    for wire in WIRES {
+        let (host, client) = world(wire);
+        let stranger = Node::new(0x51);
+        let own = &host.identity;
+        let impostor = stranger.identity.clone().with_host_id(own.host_id());
+        let valid = (now() - 10, now() + 3600);
+        let mut altered = signed(own, &client, valid);
+        altered.caps.push("more.cap".into());
+        for (what, grant, reason, host_now) in [
+            (
+                "expired",
+                signed(own, &client, (now() - 7200, now() - 3600)),
+                "grant_denied",
+                now(),
+            ),
+            (
+                "another subject",
+                signed(own, &stranger, valid),
+                "grant_denied",
+                now(),
+            ),
+            (
+                "another issuer",
+                signed(&stranger.identity, &client, valid),
+                "grant_denied",
+                now(),
+            ),
+            (
+                "another key",
+                signed(&impostor, &client, valid),
+                "invalid_signature",
+                now(),
+            ),
+            ("altered", altered, "invalid_signature", now()),
+            (
+                "clock behind",
+                signed(own, &client, valid),
+                "grant_denied",
+                now() - 120,
+            ),
+            (
+                "clock ahead",
+                signed(own, &client, (now() - 10, now() + 60)),
+                "grant_denied",
+                now() + 120,
+            ),
+        ] {
+            let case = format!("{wire:?} {what}");
+            let (accepted, dialed) = handshake(
+                wire,
+                &host,
+                &client,
+                (host.session_roster(), host_now),
+                Present::Own(&grant),
+            )
+            .await;
+            let accepted = accepted.unwrap_or_else(|err| panic!("{case}: {err}"));
+            assert_eq!(accepted.active_grant(), None, "{case}");
+            let (accepted, dialed) = (accepted.into_session(), dialed.into_session());
+            for cap in ["foreign.cap", "more.cap", "notes.sync"] {
+                assert!(!accepted.authorizes(cap, host.session_roster()), "{case}");
+            }
+            assert_eq!(next(&accepted, &host).await, rejected(reason), "{case}");
+            talk(&case, (&accepted, &host), (&dialed, &client)).await;
+
+            let good = accepted
+                .grant(&host.access, own, &["notes.sync"], 3600)
+                .await
+                .unwrap();
+            assert!(
+                accepted.authorizes("notes.sync", host.session_roster()),
+                "{case}"
+            );
+            assert_eq!(
+                next(&dialed, &client).await,
+                Some(SessionEvent::GrantUpdated(good)),
+                "{case}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_grant_sent_to_the_host_leaves_the_earlier_one() {
+    for wire in WIRES {
+        let case = format!("{wire:?}");
+        let (host, client) = world(wire);
+        let (accepted, dialed) = link(wire, &host, &client).await;
+        let bad = signed(&host.identity, &client, (now() - 7200, now() - 3600));
+        for earlier in [false, true] {
+            dialed.send_grant(&bad).await.unwrap();
+            assert_eq!(next(&accepted, &host).await, rejected("grant_denied"));
+            assert!(!accepted.authorizes("foreign.cap", host.session_roster()));
+            let kept = accepted.authorizes("notes.sync", host.session_roster());
+            assert_eq!(kept, earlier, "{case}");
+            talk(&case, (&accepted, &host), (&dialed, &client)).await;
+            accepted
+                .grant(&host.access, &host.identity, &["notes.sync"], 3600)
+                .await
+                .unwrap();
+            next(&dialed, &client).await;
+        }
+    }
+}
+
+/// GRD-08. Both ends, whose clocks need not agree on when that is.
+#[tokio::test]
+async fn a_grant_that_expires_on_an_open_session_only_ends_the_grant() {
+    for wire in WIRES {
+        let (host, client) = world(wire);
+        let (accepted, dialed) = link(wire, &host, &client).await;
+        let grant = accepted
+            .grant(&host.access, &host.identity, &["notes.sync"], 3600)
+            .await
+            .unwrap();
+        next(&dialed, &client).await;
+        let later = now() + 7200;
+        let ends = [(&accepted, &host), (&dialed, &client)];
+        for (session, node) in ends {
+            let roster = node.session_roster();
+            assert!(!session.authorizes_at(later, "notes.sync", roster));
+            // The verdict alone drops nothing.
+            assert!(session.authorizes("notes.sync", roster), "{wire:?}");
+            for _ in 0..2 {
+                session.tick(later, roster).await.unwrap();
+            }
+            assert_eq!(next(session, node).await, rejected("grant_denied"));
+            // Gone for good, also for a clock that is set back.
+            assert!(!session.authorizes("notes.sync", roster), "{wire:?}");
+            assert!(!session.authorizes("other.cap", roster), "{wire:?}");
+        }
+        talk(&format!("{wire:?}"), ends[0], ends[1]).await;
+        assert_eq!(client.stored_from(&host), [grant], "{wire:?}: deleted");
+        accepted
+            .grant(&host.access, &host.identity, &["other.cap"], 3600)
+            .await
+            .unwrap();
+        next(&dialed, &client).await;
+        for (session, node) in ends {
+            assert!(session.authorizes("other.cap", node.session_roster()));
+        }
+    }
+}
+
+/// The drivers that are not split follow the same rules.
+#[tokio::test]
+async fn a_driver_that_is_not_split_drops_a_failed_grant_too() {
+    async fn poll(end: &mut Driver, roster: &mut Roster) -> Option<SessionEvent> {
+        let event = timeout(WAIT, end.next(roster)).await;
+        event.expect("an event").expect("no error")
+    }
+    for wire in WIRES {
+        let (host, client) = world(wire);
+        let (mut hosts, mut clients) = (host.stored(), client.stored());
+        let own = &host.identity;
+        let good = signed(own, &client, (now() - 10, now() + 3600));
+        let bad = signed(own, &client, (now() - 7200, now() - 3600));
+        let connect = |grant| {
+            let host_view = (host.session_roster(), now());
+            handshake(wire, &host, &client, host_view, Present::Own(grant))
+        };
+
+        let (accepted, _dialed) = connect(&bad).await;
+        let mut accepted = accepted.unwrap();
+        assert_eq!(accepted.active_grant(), None, "{wire:?}");
+        assert_eq!(
+            poll(&mut accepted, &mut hosts).await,
+            rejected("grant_denied")
+        );
+
+        let (accepted, mut dialed) = connect(&good).await;
+        let mut accepted = accepted.unwrap();
+        for (end, roster) in [(&mut accepted, &mut hosts), (&mut dialed, &mut clients)] {
+            assert_eq!(end.active_grant(), Some(&good), "{wire:?}");
+            for _ in 0..2 {
+                end.tick(now() + 7200, roster).await.unwrap();
+            }
+            assert_eq!(end.active_grant(), None, "{wire:?}");
+            assert_eq!(poll(end, roster).await, rejected("grant_denied"));
+        }
+        let expected = Some(SessionEvent::AppData(b"on it goes".to_vec()));
+        accepted.send(b"on it goes").await.unwrap();
+        assert_eq!(poll(&mut dialed, &mut clients).await, expected);
+        dialed.send(b"on it goes").await.unwrap();
+        assert_eq!(poll(&mut accepted, &mut hosts).await, expected);
+    }
+}
+
+/// The checks after a received list and a received REKEY.
+#[tokio::test]
+async fn a_revoked_grant_ends_with_the_next_list_or_rekey() {
+    for wire in WIRES {
+        for by_rekey in [false, true] {
+            let case = format!("{wire:?} rekey {by_rekey}");
+            let (host, client) = world(wire);
+            let (accepted, dialed) = link(wire, &host, &client).await;
+            let grant = accepted
+                .grant(&host.access, &host.identity, &["notes.sync"], 3600)
+                .await
+                .unwrap();
+            next(&dialed, &client).await;
+            let list = host
+                .access
+                .update(|r| Ok(r.revoke_nonce(&host.identity, &grant.nonce, now())?))
+                .unwrap();
+            let mut events = Vec::new();
+            if by_rekey {
+                let lists = [(host.identity.host_id().to_owned(), list)];
+                let merged = client.access.update(|r| Ok(r.merge_crl_evidence(&lists)));
+                assert_eq!(merged.unwrap(), 1);
+                accepted.rekey().await.unwrap();
+            } else {
+                accepted.revoke(&list).await.unwrap();
+            }
+            for _ in 0..2 {
+                events.push(next(&dialed, &client).await.unwrap());
+            }
+            let reason = "grant_denied";
+            assert!(
+                events.contains(&SessionEvent::GrantRejected { reason }),
+                "{case}: {events:?}"
+            );
+            assert!(!dialed.authorizes("notes.sync", client.session_roster()));
+            // The sender of a REKEY gets an event of its own.
+            if by_rekey {
+                assert!(matches!(
+                    next(&accepted, &host).await,
+                    Some(SessionEvent::Rekeyed { .. })
+                ));
+            }
+            talk(&case, (&accepted, &host), (&dialed, &client)).await;
+        }
+    }
+}
+
+/// A peer that is no longer admitted is closed with the same error, whatever its grant.
+#[tokio::test]
+async fn a_peer_revoked_while_its_grant_fails_is_still_closed() {
+    #[derive(Debug, Clone, Copy)]
+    enum Held {
+        Nothing,
+        Valid,
+        Expired,
+        Dropped,
+    }
+    for wire in WIRES {
+        for held in [Held::Nothing, Held::Valid, Held::Expired, Held::Dropped] {
+            let case = format!("{wire:?} {held:?}");
+            let (host, client) = world(wire);
+            let (accepted, _dialed) = link(wire, &host, &client).await;
+            let roster = host.session_roster();
+            if !matches!(held, Held::Nothing) {
+                accepted
+                    .grant(&host.access, &host.identity, &["notes.sync"], 3600)
+                    .await
+                    .unwrap();
+            }
+            if matches!(held, Held::Dropped) {
+                accepted.tick(now() + 7200, roster).await.unwrap();
+                next(&accepted, &host).await;
+            }
+            host.access
+                .update(|r| Ok(r.revoke_peer(&client.id())?))
+                .unwrap();
+            let at = match held {
+                Held::Expired => now() + 7200,
+                _ => now(),
+            };
+            let ended = accepted.tick(at, roster).await.unwrap_err();
+            assert_eq!(ended.code(), "peer_revoked", "{case}");
+            assert_eq!(read_out(&accepted, &host).await, [], "{case}");
+        }
+    }
+}
+
+/// A host that the client revoked under another name, by key or by id, and a host whose own list
+/// names it. These checks do not need a grant.
+#[tokio::test]
+async fn a_revoked_host_ends_the_session_with_and_without_a_grant() {
+    #[derive(Debug, Clone, Copy)]
+    enum How {
+        SameKey,
+        ListedByAnother,
+        ListsItself,
+    }
+    for wire in WIRES {
+        for how in [How::SameKey, How::ListedByAnother, How::ListsItself] {
+            for granted in [false, true] {
+                let case = format!("{wire:?} {how:?} granted {granted}");
+                let (host, client) = world(wire);
+                let (accepted, dialed) = link(wire, &host, &client).await;
+                if granted {
+                    accepted
+                        .grant(&host.access, &host.identity, &["notes.sync"], 3600)
+                        .await
+                        .unwrap();
+                    next(&dialed, &client).await;
+                }
+                let host_id = host.identity.host_id().to_owned();
+                let stranger = Node::new(0x51).identity;
+                let naming_host = |issuer: &EndpointIdentity| {
+                    let mut list = Roster::new()
+                        .revoke_nonce(issuer, "unrelated", now())
+                        .unwrap()
+                        .unsigned();
+                    list.revoked_devices.push(host_id.clone());
+                    serde_json::to_value(sign_crl(list, issuer.signing_key()).unwrap()).unwrap()
+                };
+                let (session, node) = match how {
+                    How::SameKey => {
+                        client.edit(|json| {
+                            let mut entry = json["entries"][&host_id].clone();
+                            entry["state"] = "revoked".into();
+                            json["entries"]["earlier-name"] = entry;
+                        });
+                        (&dialed, &client)
+                    }
+                    How::ListedByAnother => {
+                        let list = naming_host(&stranger);
+                        client.edit(|json| json["crls"][stranger.host_id()] = list);
+                        (&dialed, &client)
+                    }
+                    How::ListsItself => {
+                        let list = naming_host(&host.identity);
+                        host.edit(|json| json["crls"][&host_id] = list);
+                        (&accepted, &host)
+                    }
+                };
+                let ended = session.tick(now(), node.session_roster()).await;
+                assert_eq!(ended.expect_err(&case).code(), "peer_revoked", "{case}");
+            }
+        }
+    }
+}
+
+/// The write of a second grant is lost after both grants ran out.
+#[tokio::test]
+async fn an_unsent_grant_does_not_bring_a_dropped_one_back() {
+    for wire in WIRES {
+        let gate = Gate::default();
+        let (host, _client) = connect_gated_host(wire, &gate, None).await;
+        let identity = common::links::identities().0;
+        let access = RosterAccess::memory(host.roster.lock().unwrap().clone());
+        let roster = access.roster();
+        host.session
+            .grant(&access, &identity, &["first.cap"], 3600)
+            .await
+            .unwrap();
+        assert!(host.session.authorizes("first.cap", roster), "{wire:?}");
+
+        gate.set(Writes::Hold);
+        let second = host
+            .session
+            .grant(&access, &identity, &["second.cap"], 3600);
+        let drop_both = async {
+            gate.held().await;
+            host.session.tick(now() + 7200, roster).await.unwrap();
+            gate.set(Writes::Fail);
+        };
+        let (second, ()) = timeout(WAIT, async { tokio::join!(second, drop_both) })
+            .await
+            .expect("no hang");
+        second.unwrap_err();
+        for cap in ["first.cap", "second.cap"] {
+            assert!(!host.session.authorizes(cap, roster), "{wire:?} {cap}");
+        }
+    }
+}
+
+/// The event is not traffic of the application.
+#[tokio::test]
+async fn a_dropped_grant_does_not_put_off_the_idle_timeout() {
+    const IDLE: Duration = Duration::from_secs(3);
+    for wire in WIRES {
+        let (host, client) = world(wire);
+        let mut own = client.stored();
+        let grant = signed(&host.identity, &client, (now() - 10, now() + 3600));
+        let host_view = (host.session_roster(), now());
+        let (_accepted, dialed) =
+            handshake(wire, &host, &client, host_view, Present::Own(&grant)).await;
+        let started = Instant::now();
+        let mut dialed = dialed.with_idle_timeout(IDLE);
+        sleep(IDLE / 2).await;
+        dialed.tick(now() + 7200, &own).await.unwrap();
+        assert_eq!(
+            dialed.next(&mut own).await.unwrap(),
+            rejected("grant_denied")
+        );
+        let end = timeout(WAIT, dialed.next(&mut own)).await.unwrap();
+        assert_eq!(end.unwrap(), None, "{wire:?}");
+        let took = started.elapsed();
+        assert!(took < IDLE + IDLE / 3, "{wire:?}: {took:?}");
     }
 }
 
@@ -1050,9 +1437,15 @@ async fn a_session_ends_while_its_store_is_blocked() {
     async fn scenario(wire: Wire, split: bool, client_ends: bool) {
         let case = format!("{wire:?} split {split} client_ends {client_ends}");
         let (host, client) = world(wire);
-        let (accepted, dialed) =
-            handshake(wire, &host, &client, host.session_roster(), Present::Held).await;
-        let accepted = accepted.unwrap();
+        let (accepted, dialed) = handshake(
+            wire,
+            &host,
+            &client,
+            (host.session_roster(), now()),
+            Present::Held,
+        )
+        .await;
+        let accepted = accepted.unwrap().into_session();
         let mut dialed = Dialed::new(dialed, split, &client);
         let lock = FileLock::take(&client);
         let grant = accepted
@@ -1104,13 +1497,20 @@ async fn a_grant_event_waits_for_its_store_across_dropped_polls() {
         for split in [false, true] {
             let case = format!("{wire:?} split {split}");
             let (host, client) = world(wire);
-            let (accepted, dialed) =
-                handshake(wire, &host, &client, host.session_roster(), Present::Held).await;
+            let (accepted, dialed) = handshake(
+                wire,
+                &host,
+                &client,
+                (host.session_roster(), now()),
+                Present::Held,
+            )
+            .await;
             let mut dialed = Dialed::new(dialed, split, &client);
             let mut lock = Some(FileLock::take(&client));
             let begun = Instant::now();
             let grant = accepted
                 .unwrap()
+                .into_session()
                 .grant(&host.access, &host.identity, &["notes.sync"], 3600)
                 .await
                 .unwrap();
@@ -1305,7 +1705,11 @@ async fn an_earlier_wider_grant_still_works_after_it_was_replaced() {
             .unwrap();
         assert!(!accepted.authorizes("notes.admin", host.session_roster()));
         let (accepted, _dialed) = connect().await;
-        assert!(accepted.is_err(), "{wire:?}");
+        let accepted = accepted.unwrap();
+        assert!(
+            !accepted.authorizes("notes.admin", host.session_roster()),
+            "{wire:?}"
+        );
     }
 }
 
@@ -1405,9 +1809,15 @@ async fn a_sequential_client_keeps_grants_too() {
     for wire in WIRES {
         let (host, client) = world(wire);
         let mut own = client.stored();
-        let (accepted, mut dialed) =
-            handshake(wire, &host, &client, host.session_roster(), Present::Held).await;
-        let accepted = accepted.unwrap();
+        let (accepted, mut dialed) = handshake(
+            wire,
+            &host,
+            &client,
+            (host.session_roster(), now()),
+            Present::Held,
+        )
+        .await;
+        let accepted = accepted.unwrap().into_session();
         let caps = ["notes.sync"];
         let grant = accepted
             .grant(&host.access, &host.identity, &caps, 3600)

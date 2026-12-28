@@ -1,4 +1,5 @@
-//! A revoked peer or an expired grant ends a session while a write is blocked.
+//! A revoked peer ends a session while a write is blocked, and an expired grant ends only the
+//! grant.
 
 mod common;
 
@@ -28,11 +29,10 @@ async fn ends_without_data(peer: &Peer, what: &str) {
     .unwrap_or_else(|_| panic!("{what}: the session stays up"));
 }
 
-/// Blocks a host write, ticks at `now_unix` against a roster changed by `change`, and returns
-/// the tick's error.
+/// Blocks a host write, ticks against a roster changed by `change`, and returns the tick's
+/// error.
 async fn tick_past_a_blocked_write(
     wire: Wire,
-    now_unix: u64,
     change: impl FnOnce(&Mutex<Roster>),
 ) -> RuntimeError {
     let gate = Gate::default();
@@ -47,7 +47,7 @@ async fn tick_past_a_blocked_write(
 
     let err = timeout(
         Duration::from_secs(3),
-        host.session.tick(now_unix, &host.roster),
+        host.session.tick(now(), &host.roster),
     )
     .await
     .unwrap_or_else(|_| panic!("{wire:?}: the tick waits for the blocked write"))
@@ -70,7 +70,7 @@ async fn tick_past_a_blocked_write(
 async fn a_revoked_peer_is_cut_while_a_write_is_blocked() {
     for wire in [Wire::V1, Wire::V2] {
         let client = identities().1.device_id();
-        let err = tick_past_a_blocked_write(wire, now(), |roster| {
+        let err = tick_past_a_blocked_write(wire, |roster| {
             roster.lock().unwrap().revoke_peer(&client).unwrap();
         })
         .await;
@@ -82,10 +82,40 @@ async fn a_revoked_peer_is_cut_while_a_write_is_blocked() {
 }
 
 #[tokio::test]
-async fn an_expired_grant_is_cut_while_a_write_is_blocked() {
+async fn an_expired_grant_is_dropped_while_a_write_is_blocked() {
     for wire in [Wire::V1, Wire::V2] {
-        let err = tick_past_a_blocked_write(wire, AFTER_THE_GRANT, |_| {}).await;
-        assert!(matches!(err, RuntimeError::Core(_)), "{wire:?}: {err:?}");
+        let gate = Gate::default();
+        let grant = grant();
+        let (host, client) = connect_gated_host(wire, &gate, Some(&grant)).await;
+        assert!(host.session.authorizes("files.read", &host.roster));
+        gate.set(Writes::Hold);
+        let session = Arc::clone(&host.session);
+        let send = tokio::spawn(async move { session.send(b"blocked").await });
+        gate.held().await;
+
+        let limit = Duration::from_secs(3);
+        timeout(limit, host.session.tick(AFTER_THE_GRANT, &host.roster))
+            .await
+            .unwrap_or_else(|_| panic!("{wire:?}: the tick waits for the blocked write"))
+            .unwrap();
+        assert!(!host.session.authorizes("files.read", &host.roster));
+        let event = timeout(limit, host.session.next(&host.roster)).await;
+        assert_eq!(
+            event.unwrap().unwrap(),
+            Some(SessionEvent::GrantRejected {
+                reason: "grant_denied"
+            }),
+            "{wire:?}"
+        );
+
+        gate.set(Writes::Pass);
+        timeout(limit, send).await.unwrap().unwrap().unwrap();
+        let event = timeout(limit, client.session.next(&client.roster)).await;
+        assert_eq!(
+            event.unwrap().unwrap(),
+            Some(SessionEvent::AppData(b"blocked".to_vec())),
+            "{wire:?}"
+        );
     }
 }
 

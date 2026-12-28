@@ -37,7 +37,7 @@ use tokio::time::{Instant as TokioInstant, timeout};
 use crate::announce::{RosterAccess, roster_changes};
 use crate::driver::{
     IngestSlot, SessionEvent, clone_runtime_error, current_unix_secs, is_application_event,
-    limit_ms, sleep_until_some, write_failed_event, write_protocol_chunks,
+    limit_ms, rejected_event, sleep_until_some, write_failed_event, write_protocol_chunks,
 };
 use crate::error::RuntimeError;
 use crate::held_grant::HeldGrants;
@@ -155,6 +155,8 @@ pub(crate) trait SessionCore: Send + 'static {
         now_ms: u64,
         roster: &Roster,
     ) -> Result<(), CoreError>;
+    /// Why a check dropped the grant, once per dropped grant.
+    fn take_rejected_grant(&mut self) -> Option<&'static str>;
     /// Seals a REKEY when one is due.
     fn seal_due_rekey(
         &mut self,
@@ -1109,7 +1111,7 @@ impl<C: SessionCore> Shared<C> {
         let checked = {
             let mut core = lock(&self.core);
             let now_ms = self.elapsed_ms();
-            roster.with(|roster| {
+            let checked = roster.with(|roster| {
                 core.check_stream_peer(now_unix, roster)?;
                 if core.close_is_pending() {
                     return Ok(None);
@@ -1121,7 +1123,9 @@ impl<C: SessionCore> Shared<C> {
                             .map(|batch| (writer, batch))
                     })
                     .transpose()
-            })
+            });
+            self.push_events(rejected_event(core.take_rejected_grant()));
+            checked
         };
         match checked {
             Ok(Some((mut writer, batch))) if !batch.records.is_empty() => {
