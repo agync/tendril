@@ -1590,11 +1590,12 @@ test("TendrilWebSession v2 tick() drops an expired grant and the session goes on
     await client.confirmPeer("sec-v2-tick-host", bound.sas);
     await peer.call({ op: "confirm", peer_id: hostBound.device_id, sas: hostBound.sas });
 
+    // Long enough to connect on a slow machine: a grant that expires before is refused at once.
     const { grant } = await peer.call({
       op: "mint",
       peer_id: hostBound.device_id,
       caps: ["fs.read"],
-      ttl_secs: 1,
+      ttl_secs: 5,
     });
     const acceptPromise = peer.call({ op: "accept_v2", timeout_ms: 10000 });
     sess = await client.connectV2({
@@ -1608,7 +1609,7 @@ test("TendrilWebSession v2 tick() drops an expired grant and the session goes on
     await acceptPromise;
     assert.match(sess.peerDeviceId, /^dev_/);
 
-    await new Promise((r) => setTimeout(r, 1500));
+    await new Promise((r) => setTimeout(r, 6500));
     assert.equal((await sess.pollEvent(1000)).event, "established");
     await sess.tick();
     await sess.tick();
