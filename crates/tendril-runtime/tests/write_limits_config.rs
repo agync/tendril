@@ -5,13 +5,14 @@ mod common;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::links::{
-    Gate, Peer, Session, Wire, Writes, connect, connect_sequential, establish, identities,
-};
+#[cfg(target_os = "linux")]
+use common::links::establish;
+use common::links::{Gate, Peer, Session, Wire, Writes, connect, connect_sequential, identities};
 use tendril_relay::RelayConfig;
+#[cfg(target_os = "linux")]
+use tendril_runtime::DirectListener;
 use tendril_runtime::{
-    DirectListener, EmbeddedRelay, PathDialer, PathListener, RelayDialer, RelayListener,
-    RuntimeError,
+    EmbeddedRelay, PathDialer, PathListener, RelayDialer, RelayListener, RuntimeError,
 };
 use tokio::task::JoinHandle;
 use tokio::time::timeout;

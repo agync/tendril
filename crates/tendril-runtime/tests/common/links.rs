@@ -726,7 +726,8 @@ async fn handshake(
         host_roster,
         HostSide {
             gate: host_gate,
-            ..HostSide::default()
+            #[cfg(feature = "webrtc")]
+            webrtc: None,
         },
     );
     let driver = dial(wire, stream, grant, &mut cli_roster).await;
