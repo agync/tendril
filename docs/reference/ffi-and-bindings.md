@@ -37,6 +37,7 @@ Host app (Go / Python / Node.js)
 | Endpoint lifecycle | `tendril_endpoint_new`, `tendril_endpoint_new_from_state`, `tendril_endpoint_new_sealed`, `tendril_endpoint_new_sealed_with_options`, `tendril_endpoint_close`, `tendril_endpoint_free`, `tendril_endpoint_info_json`, `tendril_endpoint_export_identity_json`, `tendril_endpoint_export_roster_json`, `tendril_endpoint_configure_transports_json`, `tendril_endpoint_mint_relay_ticket`, `tendril_endpoint_serve_direct`, `tendril_endpoint_serve_relay`, `tendril_endpoint_serve_relay_v2`, `tendril_endpoint_serve_p2p`, `tendril_endpoint_serve_p2p_v2`, `tendril_endpoint_set_external_path_monitor`, `tendril_endpoint_issue_code`, `tendril_endpoint_pair_initiate`, `tendril_endpoint_pair_v2_initiate`, `tendril_endpoint_pair_accept`, `tendril_endpoint_pair_v2_accept`, `tendril_endpoint_confirm_peer`, `tendril_endpoint_peers`, `tendril_endpoint_mint_grant`, `tendril_endpoint_revoke_peer`, `tendril_endpoint_revoke_peer_with_options`, `tendril_endpoint_set_refusal_policy_json`, `tendril_endpoint_clear_refusal_notice`, `tendril_endpoint_pending_hosts`, `tendril_endpoint_remove_pending_host`, `tendril_endpoint_revoke_pending_host`, `tendril_endpoint_add_trust_anchor`, `tendril_endpoint_revoke_trust_anchor`, `tendril_endpoint_mint_enrollment_token`, `tendril_endpoint_enroll_initiate` | Opaque `TendrilEndpoint *`; NULL or empty `state_dir` selects ephemeral in-memory operation unless `tendril_endpoint_new_from_state` supplies in-memory identity/roster JSON; `tendril_endpoint_new_sealed` takes a required `state_dir` plus caller-sealed identity JSON and lets the runtime persist roster and group state in `rt-roster.sealed` and `rt-groups.sealed`, sealed under an identity-derived key (without an identity one is generated and nothing is written, so the caller saves it and reopens with it; `roster_json_opt` needs the identity and is parsed and written only for a directory with no runtime state; existing state without an identity, another identity, or a tampered file returns NULL, see [Sealed local state](../design/groups.md#sealed-local-state)); `tendril_endpoint_new_sealed_with_options` extends sealed creation with optional JSON `options_json_opt` (`runtime_profile`: `"default"` or compact `"extension"`, `client_only` failing closed with `TENDRIL_ERR_INVALID_ARG` on listener/hosting/listen-group operations, and `power_profile`: `"standard"` or `"low_power"`) plus optional `TendrilMlDsa65Signer` external ML-DSA-65 custody with immediate entry RAII `drop_ctx` ownership guaranteed on both error returns and final free; `tendril_endpoint_configure_transports_json` configures managed relay admission, P2P relay pools/tokens, `power_profile`, and persistent `WakeProvider` instances via `TransportConfigInput` (`#[serde(deny_unknown_fields)]`, `ZeroizeOnDrop`) accepting keys: `relay_auth_secret`, `relay_ticket`, `p2p_relay_mode`, `p2p_relay_urls`, `p2p_pkarr`, `p2p_advertise_direct_addrs`, `p2p_allow_private_addrs`, `p2p_ephemeral`, `p2p_port_mapping`, `p2p_bind_addrs`, `p2p_relay_auth_token`, `p2p_api_secret`, `power_profile`, `wake_url`, `wake_adapter` (`webhook`, `unified_push`, `apns`, `apns_h2`, `fcm`), `wake_secret_b64`, `wake_auth_token`, `wake_pre_wake`, `wake_retry_delay_ms`, `wake_retry_max_delay_ms`, `wake_max_attempts`, `wake_timeout_ms`, `wake_coalesce_secs`, `wake_apns_mode` (`background`, `mutable_alert`), `wake_apns_topic`, `wake_apns_loc_key`, `wake_apns_team_id`, `wake_apns_key_id`, `wake_apns_p8_pem`, `wake_apns_client_cert_pem`, `wake_apns_client_key_pem`, `advertised_endpoints`, `relay_auth_origins`, `advertise`, `route_policy`, and `sign_routes` (see [Pairing URIs and routes](#pairing-uris-and-routes)); `tendril_endpoint_set_external_path_monitor` toggles external OS path monitor control to pause redundant periodic announcer timers; `tendril_endpoint_mint_relay_ticket` signs Tier 3 `RelayTicket` JSON; `tendril_endpoint_serve_relay_v2` binds a `/v2/relay` listener; `tendril_endpoint_close` wakes parked accepts before `tendril_endpoint_free`, and `tendril_endpoint_free` closes the inbound router, stops hosting and the route announcer, and shuts down the group hub; manual `tendril_endpoint_pair_initiate` / `tendril_endpoint_pair_v2_initiate` (PAKE `0x02`) record hosts in `pending` state requiring `tendril_endpoint_confirm_peer` before `connect`; `tendril_endpoint_pair_v2_accept` accepts inbound `0x02` PAKE pairing; `tendril_endpoint_add_trust_anchor` and `tendril_endpoint_mint_enrollment_token` enable opt-in M2M enrollment acceptance with atomic nonce burning prior to response transmission; `tendril_endpoint_serve_p2p` binds a deterministic HKDF-derived `iroh` listener (`"default"` for n0 public relays, alias `"n0"`, `"disabled"`/`"local"`, or relay URL) when compiled with `p2p-iroh`; `tendril_endpoint_serve_p2p_v2` binds per-peer hourly epoch-blinded `iroh://v2` listeners synced with the roster |
 | Meetings | `tendril_endpoint_meeting_open`, `tendril_endpoint_meeting_wait`, `tendril_endpoint_meeting_close`, `tendril_endpoint_pair_meeting`, `tendril_meeting_mailbox_pub`, `tendril_meeting_mailbox_pub_for_url` | JSON in and out like the pairing calls; see [Meeting mailboxes](#meeting-mailboxes). The mailbox helpers write only a 32-byte public key into the caller's buffer |
 | Session lifecycle & polling | `tendril_session_connect`, `tendril_session_connect_v2`, `tendril_session_accept`, `tendril_session_accept_v2`, `tendril_session_shutdown`, `tendril_session_free`, `tendril_session_export_roster_json`, `tendril_session_peer_id`, `tendril_session_send_data`, `tendril_session_poll_event`, `tendril_session_grant`, `tendril_session_authorize`, `tendril_session_authorize_path`, `tendril_session_path`, `tendril_session_rekey`, `tendril_session_close` | Opaque `TendrilSession *` remains valid after `tendril_endpoint_free` and supports concurrent send/authorize/poll/peer_id/shutdown; `tendril_session_connect_v2` and `tendril_session_accept_v2` drive Wire `0x02` pseudonymous sessions with padded/jittered transport; `tendril_session_peer_id` writes the Noise-authenticated roster peer identifier (`dev_<hex16>` on responder, `target_host_id` on initiator) without blocking parked `tendril_session_poll_event` calls while `tendril_session_authorize` remains required for capability checks; `tendril_session_send_data` checks `len <= MAX_APP_DATA_LEN` before reading caller buffers; `tendril_session_poll_event` validates `out_event_json` before polling and returns `TENDRIL_OK` (`0`), `TENDRIL_WOULD_BLOCK` (`1`), or `TENDRIL_EOF` (`2`) |
+| Byte streams | `tendril_session_is_stream`, `tendril_session_open_stream`, `tendril_stream_read`, `tendril_stream_write`, `tendril_stream_shutdown_write`, `tendril_stream_close`, `tendril_stream_abort`, `tendril_stream_cancel`, `tendril_stream_free` | Opaque `TendrilStream *`, valid after its session and endpoint were freed. Every call but `tendril_stream_free` is safe on any thread at any time; buffers stay the caller's. See [Byte streams](#byte-streams) |
 
 ### Pending host claims
 
@@ -166,6 +167,82 @@ Each grant call is `tendril_session_grant` with the rules above. A dialed sessio
 Use the session call to grant to a connected peer. `mint_grant` (`MintGrant`, `mintGrant`) signs and stores a grant without sending it: use it for a grant that you hand over by other means, such as to a client that reads it from a file.
 
 Rust hosts call `grant` or `deliver_grant` on `ConcurrentSession` and `ConcurrentV2Session`. An application that opens the session of a WebRTC upgrade itself passes `Roster::held_grant` as `initial_grant` and calls `set_route_ingest` on the new session, or later grants are not kept.
+
+### Byte streams
+
+A session can carry one full-duplex, flow-controlled byte stream in place of messages, for example to forward a TCP connection. Both sides ask for it, then both open it. How such sessions behave on the wire and in the runtime: [Byte stream sessions](../design/relay-and-runtime.md#byte-stream-sessions).
+
+| Side | Asks with | Without agreement |
+|---|---|---|
+| Host | `"accept_streams": true` in `tendril_endpoint_configure_transports_json`, off by default | A message session |
+| Client | `"stream": true` in `tendril_session_connect_with_options`, on Wire v1 and v2 | The connect returns `NULL` with `stream_unsupported` |
+
+A host with `accept_streams` cannot serve 0.1.0 clients. Without the option nothing changes for a host. `max_streams` (1 to 4096, default 64) and `max_streams_per_peer` (1 to `max_streams`, default 8, or `max_streams` if that is lower) limit the accepted stream sessions that are open at once. A client over a limit reads `stream_busy`, and the accept returns `NULL` with an empty `tendril_last_error_code`: go on with the next accept. New values leave open streams alone. A configure call replaces the whole configuration, so repeat these keys in each one.
+
+```c
+/* Sends a request and reads the whole answer. Returns 0 when both sides finished. */
+int ask(TendrilSession *sess, const uint8_t *req, size_t len) {
+    TendrilStream *s = NULL;
+    uint8_t buf[16384];
+    size_t n;
+    int32_t rc = tendril_session_open_stream(sess, NULL, 10000, &s);
+    if (rc != TENDRIL_OK) return rc; /* tendril_last_error_code tells why */
+    rc = tendril_stream_write(s, req, len, UINT64_MAX, &n);
+    if (rc == TENDRIL_OK) rc = tendril_stream_shutdown_write(s);
+    while (rc == TENDRIL_OK) {
+        rc = tendril_stream_read(s, buf, sizeof buf, UINT64_MAX, &n);
+        if (rc == TENDRIL_OK) use_answer(buf, n);
+    }
+    if (rc == TENDRIL_EOF) rc = tendril_stream_close(s, 10000);
+    tendril_stream_free(s); /* aborts a stream that failed on the way */
+    return rc;
+}
+```
+
+| Call | Blocks | Returns |
+|---|---|---|
+| `tendril_session_is_stream(sess)` | no | `1`, `0`, or an error below 0 |
+| `tendril_session_open_stream(sess, options_json, timeout_ms, out)` | until the peer has opened too, 1000 to 60000 ms | `OK`, or an error with `*out` `NULL` |
+| `tendril_stream_read(s, buf, cap, timeout_ms, out_n)` | `timeout_ms` | `OK` with 1 to `cap` bytes, `WOULD_BLOCK` with 0, `EOF` when the peer has ended its side |
+| `tendril_stream_write(s, data, len, timeout_ms, out_n)` | `timeout_ms` | `OK` when all bytes were accepted, `WOULD_BLOCK` when only `*out_n` were |
+| `tendril_stream_shutdown_write(s)` | no | `OK`. The peer reads `EOF` after every accepted byte |
+| `tendril_stream_close(s, linger_ms)` | `linger_ms`, 120000 at most | `OK` when the peer has read or discarded everything and has ended its side. Else the stream is aborted: `stream_timeout` |
+| `tendril_stream_abort(s)` | no | `OK` |
+| `tendril_stream_cancel(s, which)` | no | `OK`, or `INVALID_ARG` for another `which` |
+| `tendril_stream_free(s)` | no | nothing |
+
+A `timeout_ms` of 0 polls and `UINT64_MAX` waits for ever.
+
+- **Accepted is not delivered.** A write returns when its bytes are in a local buffer of 256 KiB. `*out_n` counts them after an error too. An `OK` of `tendril_stream_close` does not prove that the peer read them: a peer that closes drops what it has not read. Only an answer from its application proves that.
+- **Threads.** One read and one write run side by side. A second read waits for the first, and a second write for the first, within its own `timeout_ms`. Cancel, close and abort work from any thread at any time.
+- **Cancel** ends one call with `WOULD_BLOCK`: the one that is running, else the next one. A call that waits for its turn is a next one. The stream goes on and no byte is lost. A call that ends for another reason at that moment leaves the cancel to the next call, so a loop that must stop always sees it. A binding with deadlines checks its deadline after each `WOULD_BLOCK` and goes on when it has not passed. Several cancels with no call to end count as one.
+- **Close and abort** end running reads and writes with `stream_closed`. After a close the accepted bytes still leave. A second close waits for the first and returns the same result, whatever its own `linger_ms`; to cut a close short, abort.
+- **Free** needs that no call is running or will start: abort or close, wait for the calls to return, then free. Without `tendril_stream_shutdown_write` before it the stream is aborted. After one it finishes in the background for 10 s at most, but only while another handle of the endpoint (the endpoint, a session, a stream) stays unfreed. The usual order of destructors (stream, session, endpoint) therefore cuts what has not left yet, and the peer reads `stream_reset`, not `EOF`. To be sure of the last bytes, call `tendril_stream_close` first.
+- **Lifetime.** The stream keeps its session, the runtime and the identity alive, so also an external ML-DSA-65 signer: `drop_ctx` comes after the last session, stream and group is freed. `tendril_session_free` alone does not end an open stream.
+- **Ending the session.** `tendril_session_close` ends the stream with its close code, and a poll returns the `closed` event, then `TENDRIL_EOF`. `tendril_session_shutdown` ends the stream like an abort, also one that finishes in the background after its free, and an open that runs; polls then return `TENDRIL_EOF` without a `closed` event. The peer keeps a clean end only when `tendril_stream_close` returned `TENDRIL_OK` before: `EOF` from a read is not enough. When this side never called `tendril_session_open_stream`, a shutdown tells the peer nothing: it waits for its open timeout or for the free of the session, so use `tendril_session_close` there.
+- **The session beside the stream.** `tendril_session_send_data` fails with `stream_session`. `tendril_session_grant` works. `tendril_session_poll_event` returns grants, revocation lists and one `closed` event, and nobody has to call it. A received revocation list counts at once, but it may only be saved when its event is polled.
+- **Revoking the peer** on this endpoint ends the stream at once, and a revoke by another process on the same state directory within about 2 s. Unread bytes are dropped.
+
+| Option of the open | Values | Default |
+|---|---|---|
+| `window` | 65536 to 16777216 bytes that the peer sends ahead of what was read here | 1048576 |
+| `max_send_window` | 65536 to 16777216, the same for this side's writes | 16777216 |
+| `required_cap` | A capability that the grant of the session must allow, checked at the open and every second | none |
+| `keepalive_ms` | 1000 to 3600000, or 0 for off. A peer that is silent for this time plus 10 s ends the stream | 60000 on an accepted stream, off on a dialed one |
+
+A value out of its bounds, also of the open `timeout_ms`, fails with `stream_invalid_config`. Bad JSON and an unknown key fail with an empty code.
+
+| Return code | `tendril_last_error_code` | Try a new connection? |
+|---|---|---|
+| `TENDRIL_ERR_INVALID_ARG` | `stream_invalid_config`, `stream_not_negotiated`, `stream_already_open`, `stream_session` | no |
+| `TENDRIL_ERR_CLOSED` | `stream_open_timeout`, `stream_reset`, `stream_timeout` | yes |
+| `TENDRIL_ERR_CLOSED` | `stream_busy` | yes, after a wait |
+| `TENDRIL_ERR_CLOSED` | `stream_closed` (this side ended it), `peer_revoked` | no |
+| `TENDRIL_ERR_REFUSED` | `stream_denied`: `required_cap` is missing, here or at the peer | no |
+| `TENDRIL_ERR_REFUSED` | `refused_revoked`, `refused_pending`, `refused` | no |
+| `TENDRIL_ERR_PROTOCOL` | `stream_protocol`, `stream_unsupported` | no |
+
+The first cause stays: every later call reports it.
 
 ### Pairing calls and failure codes
 
@@ -373,7 +450,7 @@ Swift: `TendrilError.refused(TendrilRefusal)` (`.revoked`, `.pending`, `.other(U
 ### `TendrilResult` status codes
 
 - `TENDRIL_OK` (`0`): operation succeeded.
-- `TENDRIL_WOULD_BLOCK` (`1`): timed poll completed with no queued event ready.
+- `TENDRIL_WOULD_BLOCK` (`1`): timed poll completed with no queued event ready, or a stream read or write ended by its time limit or a cancel.
 - `TENDRIL_EOF` (`2`): peer stream ended cleanly.
 - Negative codes (`TENDRIL_ERR_INVALID_ARG` `-1`, `TENDRIL_ERR_NOT_FOUND` `-2`, `TENDRIL_ERR_CLOSED` `-5`, `TENDRIL_ERR_PROTOCOL` `-6`, `TENDRIL_ERR_INTERNAL` `-7`, `TENDRIL_ERR_REFUSED` `-8`): error details are readable via `tendril_last_error` and, for a typed failure, its stable code via `tendril_last_error_code`.
 

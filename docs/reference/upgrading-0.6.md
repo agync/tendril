@@ -110,6 +110,14 @@ New calls, nothing to change for them: `open_stream` on `ConcurrentSession` and 
 
 How such sessions behave: [Byte stream sessions](../design/relay-and-runtime.md#byte-stream-sessions).
 
+## Byte streams in the C ABI
+
+New calls: `tendril_session_open_stream` and the `tendril_stream_*` functions ([Byte streams](ffi-and-bindings.md#byte-streams)). An application that uses none of them has nothing to change.
+
+- **A host that sets `"accept_streams": true` cannot serve 0.1.0 clients any more.** It is off by default. Each call of `tendril_endpoint_configure_transports_json` replaces the whole configuration, so repeat the key in every call.
+- **An open stream keeps an external ML-DSA-65 signer,** as an open session does. `drop_ctx` comes after the last stream is freed too.
+- `TENDRIL_ERR_REFUSED` can now also mean `stream_denied`, but only from a stream call. Tell the two apart by `tendril_last_error_code`.
+
 ## Typed pairing errors in Go, Swift and Kotlin
 
 The pair, enroll and confirm calls now raise a typed error when the failure has a stable code. A failure without a code is raised as before. The new session grant call has its own typed error, and Swift `TendrilError` gains `grant(code:message:)` for it: **breaking** for an exhaustive `switch`.
