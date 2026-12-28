@@ -1040,12 +1040,23 @@ impl<C: SessionCore> Shared<C> {
     /// again. Whatever else the session owes is settled by this job: a close that the core
     /// recorded, the drain after a lost write, or the bare end of the transport.
     fn close_step(&self, frame: CloseFrame) -> CloseStep {
+        let cell = self.attached.cell();
+        // The application wakes as soon as the stream is denied, so its close can come before the
+        // RESET that says why. Whichever comes first gives the reason.
+        let denied = cell.is_some_and(|cell| cell.error() == Some(StreamError::Denied));
+        let frame = match frame {
+            CloseFrame::Reset(_)
+            | CloseFrame::Send {
+                code: SessionCloseCode::NORMAL,
+                ..
+            } if denied => CloseFrame::Reset(ResetCode::CapabilityDenied),
+            frame => frame,
+        };
         let mut state = lock(&self.close);
         let mut core = lock(&self.core);
         if self.is_lost() || core.is_closed() {
             return CloseStep::Bare(RuntimeError::Closed);
         }
-        let cell = self.attached.cell();
         let closed = |code, reason: &str| cell.map(|_| (code, reason.to_owned()));
         if let Some(close) = core.pending_close() {
             return match core.seal_pending_close() {

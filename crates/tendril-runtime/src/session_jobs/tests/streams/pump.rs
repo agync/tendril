@@ -1856,6 +1856,37 @@ async fn a_finished_direction_outlives_the_path() {
     }
 }
 
+/// The guard records that a capability is missing and then tells the peer. The application wakes
+/// between the two, and what it does then must not hide the reason.
+#[tokio::test]
+async fn a_denied_stream_tells_the_peer_so_whoever_closes_first() {
+    for wire in WIRES {
+        for by_host in [true, false] {
+            for first in ["drop", "close", "shutdown"] {
+                let case = format!("{wire:?} by_host={by_host} {first}");
+                let (host, client) = pair(wire).await;
+                let (at_host, at_client) = open_both((&host, &client), small()).await;
+                let (local, at_local, at_peer) = if by_host {
+                    (&host, at_host, at_client)
+                } else {
+                    (&client, at_client, at_host)
+                };
+                with_end!(local, |shared| {
+                    let cell = shared.attached.cell().expect("an open stream");
+                    assert!(cell.fail(StreamError::Denied), "{case}");
+                });
+                match first {
+                    "drop" => drop(at_local),
+                    "close" => local.session.send_close(1000, "").await.unwrap(),
+                    _ => local.session.shutdown(),
+                }
+                let told = timeout(HANGS, at_peer.ended()).await.expect("no wait");
+                assert_eq!(told.unwrap_err().code(), "stream_denied", "{case}");
+            }
+        }
+    }
+}
+
 /// `shutdown` of the session, called outside the runtime.
 #[tokio::test]
 async fn a_session_shutdown_ends_an_open_stream_as_an_abort_does() {
