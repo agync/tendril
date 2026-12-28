@@ -1999,7 +1999,8 @@ pub struct RevokedMembership {
 
 impl GroupBook {
     /// Lists the stored groups of `local_device_id` that still list the peer `peer_id`, a roster
-    /// label or `device_id`, which `roster` revokes.
+    /// label or `device_id`, which `roster` revokes. The local device is never the member: a host
+    /// does not prove the signing key it names, which may be the one of this device.
     #[must_use]
     pub fn revoked_memberships(
         &self,
@@ -2026,7 +2027,8 @@ impl GroupBook {
             .as_ref()
             .map(|key| b64url_encode(key.ed25519_bytes()));
         let is_peer = |id: &str, static_pub: &str, relay_pub: &str| {
-            (handles.contains(id) || signer.as_deref() == Some(relay_pub))
+            id != local_device_id
+                && (handles.contains(id) || signer.as_deref() == Some(relay_pub))
                 && roster_revokes_member(roster, id, static_pub, relay_pub)
         };
         let mut out = Vec::new();

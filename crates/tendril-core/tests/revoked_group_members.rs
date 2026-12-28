@@ -272,3 +272,30 @@ fn a_revoked_peer_is_listed_with_the_step_each_member_can_take() {
     assert!(steps(&laptop, &id(0x41, None)).is_empty());
     assert!(steps(&id(0x51, None), &phone).is_empty());
 }
+
+#[test]
+fn a_revoked_peer_never_names_the_local_device_as_the_member() {
+    let (root, phone) = (id(0x11, None), id(0x21, None));
+    let params = GroupBuildParams::new(NOW);
+    let (m1, s1) = create_group(root.signing_key(), "home", 1, member(&root), params).unwrap();
+    let signer = GroupSigner::root(root.signing_key());
+    let (m2, _) = add_member(&m1, &signer, member(&phone), &s1, params).unwrap();
+    let mut book = GroupBook::new();
+    book.ingest_group_manifest(&m2, NOW, None).unwrap();
+
+    for local in [&root, &phone] {
+        // A host that gave the signing key of this device as its own.
+        let host = EndpointIdentity::from_keys(
+            StaticKeypair::from_scalar([0x71; 32]),
+            local.signing_key().clone(),
+        )
+        .with_host_id("studio");
+        let mut roster = Roster::new();
+        pin(&mut roster, &host);
+        roster.revoke_peer("studio").unwrap();
+        assert_eq!(
+            book.revoked_memberships(&roster, &local.device_id(), "studio"),
+            vec![]
+        );
+    }
+}
