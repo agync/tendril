@@ -122,12 +122,42 @@ pub fn x25519_public_from_scalar(scalar: &[u8; 32]) -> [u8; 32] {
     X25519PublicKey::from(&secret).to_bytes()
 }
 
+/// Every encoding of a small-order point on Curve25519 and its twist, without the top bit, which
+/// X25519 ignores: 0, 1, the two points of order 8, then p - 1, p and p + 1.
+const X25519_SMALL_ORDER: [[u8; 32]; 7] = [
+    [0; 32],
+    x25519_edge(0x01, 0x00, 0x00),
+    [
+        0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4,
+        0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49,
+        0xb8, 0x00,
+    ],
+    [
+        0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef,
+        0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f,
+        0x11, 0x57,
+    ],
+    x25519_edge(0xec, 0xff, 0x7f),
+    x25519_edge(0xed, 0xff, 0x7f),
+    x25519_edge(0xee, 0xff, 0x7f),
+];
+
+const fn x25519_edge(first: u8, middle: u8, last: u8) -> [u8; 32] {
+    let mut key = [middle; 32];
+    key[0] = first;
+    key[31] = last;
+    key
+}
+
 /// Validates that `pub_bytes` is a full-order Curve25519 public key (not in any small-order subgroup).
+///
+/// A DH with such a key gives zero whatever the secret is. This compares encodings, as sessions
+/// look a peer up for every frame and a DH is far slower.
 #[must_use]
 pub fn is_valid_x25519_public_key(pub_bytes: &[u8; 32]) -> bool {
-    let zero_scalar = X25519StaticSecret::from([0u8; 32]);
-    let peer_pub = X25519PublicKey::from(*pub_bytes);
-    zero_scalar.diffie_hellman(&peer_pub).was_contributory()
+    let mut key = *pub_bytes;
+    key[31] &= 0x7f;
+    !X25519_SMALL_ORDER.contains(&key)
 }
 
 /// Validates that `pub_bytes` decodes as a non-zero, non-weak Ed25519 verifying key.
@@ -721,6 +751,40 @@ pub(crate) fn has_control_chars(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn x25519_keys_are_refused_exactly_when_a_dh_gives_zero() {
+        let secret = X25519StaticSecret::from([0; 32]);
+        let dh_accepts = |key: [u8; 32]| {
+            let shared = secret.diffie_hellman(&X25519PublicKey::from(key));
+            shared.was_contributory()
+        };
+        let mut keys = X25519_SMALL_ORDER.to_vec();
+        for low in 0..=u8::MAX {
+            // Around 0, and from below p to 2^255 - 1.
+            keys.push(x25519_edge(low, 0x00, 0x00));
+            keys.push(x25519_edge(low, 0xff, 0x7f));
+        }
+        for small in X25519_SMALL_ORDER {
+            for bit in 0..255 {
+                let mut near = small;
+                near[bit / 8] ^= 1 << (bit % 8);
+                keys.push(near);
+            }
+        }
+        keys.extend((0..3_000).map(|_| random_bytes::<32>().unwrap()));
+        for key in keys {
+            let mut flipped = key;
+            flipped[31] ^= 0x80;
+            for key in [key, flipped] {
+                let valid = is_valid_x25519_public_key(&key);
+                assert_eq!(valid, dh_accepts(key), "{key:02x?}");
+            }
+        }
+        for small in X25519_SMALL_ORDER {
+            assert!(!is_valid_x25519_public_key(&small), "{small:02x?}");
+        }
+    }
 
     #[test]
     fn hkdf_sha256_32_matches_rfc5869_vectors() {
