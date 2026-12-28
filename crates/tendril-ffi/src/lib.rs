@@ -2,7 +2,9 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod group_v2;
+mod stream;
 pub use group_v2::*;
+pub use stream::*;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -413,6 +415,67 @@ struct TransportConfigInput {
     power_profile: Option<PowerProfile>,
     #[zeroize(skip)]
     session_write_timeout_ms: Option<u64>,
+    #[zeroize(skip)]
+    accept_streams: Option<bool>,
+    #[zeroize(skip)]
+    max_streams: Option<u64>,
+    #[zeroize(skip)]
+    max_streams_per_peer: Option<u64>,
+}
+
+/// Which byte streams an endpoint accepts.
+#[derive(Debug, Clone, Copy)]
+struct StreamAccept {
+    on: bool,
+    total: usize,
+    per_peer: usize,
+}
+
+impl Default for StreamAccept {
+    fn default() -> Self {
+        Self {
+            on: false,
+            total: 64,
+            per_peer: 8,
+        }
+    }
+}
+
+impl StreamAccept {
+    const MAX_TOTAL: usize = 4096;
+
+    fn from_input(input: &TransportConfigInput) -> Result<Self, String> {
+        let default = Self::default();
+        let limit = |name: &str, value: Option<u64>, default: usize, max: usize| {
+            value.map_or(Ok(default.min(max)), |value| {
+                usize::try_from(value)
+                    .ok()
+                    .filter(|value| (1..=max).contains(value))
+                    .ok_or_else(|| format!("{name} must be 1 to {max}"))
+            })
+        };
+        let total = limit(
+            "max_streams",
+            input.max_streams,
+            default.total,
+            Self::MAX_TOTAL,
+        )?;
+        Ok(Self {
+            on: input.accept_streams.unwrap_or(default.on),
+            total,
+            per_peer: limit(
+                "max_streams_per_peer",
+                input.max_streams_per_peer,
+                default.per_peer,
+                total,
+            )?,
+        })
+    }
+
+    fn apply(self, state: &V2ResponderState) {
+        state.set_stream_limits(self.total, self.per_peer);
+        state.set_accept_streams(self.on);
+    }
 }
 
 #[derive(Clone, Default)]
@@ -447,6 +510,7 @@ struct EndpointTransportConfig {
     power_profile: Option<PowerProfile>,
     /// `None` keeps the runtime's default session write limit.
     session_write_timeout: Option<Duration>,
+    streams: StreamAccept,
 }
 
 impl fmt::Debug for EndpointTransportConfig {
@@ -475,6 +539,7 @@ impl fmt::Debug for EndpointTransportConfig {
             .field("sign_routes", &self.sign_routes)
             .field("power_profile", &self.power_profile)
             .field("session_write_timeout", &self.session_write_timeout)
+            .field("streams", &self.streams)
             .finish()
     }
 }
@@ -541,6 +606,7 @@ impl EndpointTransportConfig {
                     format!("session_write_timeout_ms: {e}"),
                 )
             })?;
+        let streams = StreamAccept::from_input(&input).map_err(|e| (TENDRIL_ERR_INVALID_ARG, e))?;
 
         let relay_auth = if let Some(sec) = input.relay_auth_secret.take().map(Zeroizing::new) {
             let trimmed = sec.trim_end_matches(['\r', '\n']);
@@ -702,6 +768,7 @@ impl EndpointTransportConfig {
             sign_routes: input.sign_routes,
             power_profile: input.power_profile,
             session_write_timeout,
+            streams,
             relay_auth,
             #[cfg(feature = "p2p-iroh")]
             p2p_relay_mode,
@@ -1240,6 +1307,7 @@ impl TendrilEndpoint {
         let parsed = EndpointTransportConfig::from_input_with_root_certs(input, Some(root_certs))?;
         let jitter = self.effective_power_profile(&parsed).v2_jitter();
         self.v2_state.set_jitter(jitter);
+        parsed.streams.apply(&self.v2_state);
         *self
             .transport_cfg
             .lock()
@@ -4507,6 +4575,7 @@ struct ConnectRequest<'a> {
     replace_routes: bool,
     route_policy: Option<RoutePolicy>,
     idle_timeout: Option<Duration>,
+    stream: bool,
 }
 
 /// Runs `SessionDriver` / `V2SessionDriver::connect_with_policy_and_store` against the
@@ -4537,7 +4606,8 @@ fn connect_session(ep: &TendrilEndpoint, req: ConnectRequest<'_>) -> *mut Tendri
         let mut opts = ConnectOpts::new(Arc::clone(&dialers))
             .with_power_profile(eff_profile)
             .with_idle_timeout(req.idle_timeout)
-            .with_skip_held_grant(req.skip_held_grant);
+            .with_skip_held_grant(req.skip_held_grant)
+            .with_stream(req.stream);
         opts.grant.clone_from(&req.grant);
         opts.recovery_uri.clone_from(&req.recovery_uri);
         opts.replace_routes = req.replace_routes;
@@ -4681,6 +4751,7 @@ pub unsafe extern "C" fn tendril_session_connect(
                 replace_routes: false,
                 route_policy: None,
                 idle_timeout: None,
+                stream: false,
             },
         )
     })
@@ -4767,14 +4838,17 @@ pub unsafe extern "C" fn tendril_session_accept(
             // holds. A revocation the handshake adds stays in the shared roster too, and the
             // commit after the accept persists it.
             ep.held_revocations().commit().await?;
-            SessionDriver::accept_locked(
+            SessionDriver::accept_locked_with_state(
                 stream,
                 &ep.identity,
                 &ep.roster,
                 now_unix(),
+                &ep.v2_state,
                 Some(ep.router.rate_limiter()),
                 Some(guard),
                 DEFAULT_PRE_AUTH_TIMEOUT,
+                Vec::new(),
+                Some(ep.router.refusal_state()),
             )
             .await
             .map_err(|e| e.to_string())
@@ -4826,6 +4900,9 @@ pub unsafe extern "C" fn tendril_session_accept(
 }
 
 /// Signals parked [`tendril_session_poll_event`] calls on `sess` to exit immediately with `TENDRIL_EOF`.
+/// The stream of a stream session is ended as [`tendril_stream_abort`] does, also after its
+/// [`tendril_stream_free`] and while its open runs. A stream that was never opened is not: the peer
+/// hears nothing before [`tendril_session_free`], so use [`tendril_session_close`] there.
 ///
 /// Safe to invoke concurrently prior to exclusive [`tendril_session_free`].
 ///
@@ -5302,6 +5379,7 @@ pub unsafe extern "C" fn tendril_endpoint_configure_transports_json(
         let ep = unsafe { &*ep };
         let jitter = ep.effective_power_profile(&parsed).v2_jitter();
         ep.v2_state.set_jitter(jitter);
+        parsed.streams.apply(&ep.v2_state);
         *ep.transport_cfg
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = parsed;
@@ -6406,6 +6484,7 @@ pub unsafe extern "C" fn tendril_session_connect_v2(
                 replace_routes: false,
                 route_policy: None,
                 idle_timeout: None,
+                stream: false,
             },
         )
     })
@@ -6627,15 +6706,18 @@ const fn refusal_name(reason: RefusalReason) -> &'static str {
 }
 
 /// Records a failed session call and returns its result code: [`TENDRIL_ERR_REFUSED`] for an
-/// authenticated refusal, [`TENDRIL_ERR_PROTOCOL`] otherwise. The stable code of the error is
-/// stored for [`tendril_last_error_code`] either way.
+/// authenticated refusal, the code of [`stream::stream_error_code`] for a stream error and
+/// [`TENDRIL_ERR_PROTOCOL`] otherwise. The stable code of the error is stored for
+/// [`tendril_last_error_code`] either way.
 fn fail_session_err(err: &RuntimeError) -> i32 {
     fail_session_err_msg(err, err.to_string())
 }
 
 fn fail_session_err_msg(err: &RuntimeError, msg: String) -> i32 {
     set_last_typed_error(msg, err.code());
-    if err.refusal().is_some() {
+    if let RuntimeError::Stream(err) = err {
+        stream::stream_error_code(*err)
+    } else if err.refusal().is_some() {
         TENDRIL_ERR_REFUSED
     } else {
         TENDRIL_ERR_PROTOCOL
@@ -7129,14 +7211,16 @@ struct ConnectOptionsInput {
     replace_routes: Option<bool>,
     route_policy: Option<RoutePolicy>,
     idle_timeout_ms: Option<u64>,
+    stream: Option<bool>,
 }
 
 /// Opens a session toward `target_host_id` with options.
 ///
 /// `options_json` is `NULL` or `{"wire": 1|2, "grant": obj, "skip_held_grant": bool, "endpoint":
 /// str, "relay_host": str, "recovery_uri": str, "replace_routes": bool, "route_policy": str,
-/// "idle_timeout_ms": u64}`. Without `grant` the grant kept from the host is presented, unless
-/// `skip_held_grant` is `true`. Without `endpoint` the stored routes are dialed. `relay_host` is the expected relay host of an explicit `endpoint`
+/// "idle_timeout_ms": u64, "stream": bool}`. With `stream` the session carries a byte stream
+/// ([`tendril_session_open_stream`]) and no messages. Without `grant` the grant kept from the
+/// host is presented, unless `skip_held_grant` is `true`. Without `endpoint` the stored routes are dialed. `relay_host` is the expected relay host of an explicit `endpoint`
 /// (the Iroh relay mode for `iroh://`), as in [`tendril_session_connect`]. `recovery_uri` is a fresh pairing URI of the peer, honoured with and without
 /// `endpoint`: its keys are checked before session `msg3` on every candidate, a signed one adds
 /// its hints, and its routes replace the `signed` routes when its `rq` is newer (or with
@@ -7192,6 +7276,7 @@ pub unsafe extern "C" fn tendril_session_connect_with_options(
                 replace_routes: opts.replace_routes.unwrap_or(false),
                 route_policy: opts.route_policy,
                 idle_timeout,
+                stream: opts.stream.unwrap_or(false),
             },
         )
     })

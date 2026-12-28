@@ -17,6 +17,7 @@ extern "C" {
 
 typedef struct TendrilEndpoint TendrilEndpoint;
 typedef struct TendrilSession TendrilSession;
+typedef struct TendrilStream TendrilStream;
 typedef struct TendrilGroup TendrilGroup;
 typedef struct TendrilGroupV2 TendrilGroupV2;
 
@@ -30,7 +31,8 @@ enum TendrilResult {
     TENDRIL_ERR_PROTOCOL = -6,
     TENDRIL_ERR_INTERNAL = -7,
     /* The peer authenticated a refusal: its host revoked or has not confirmed this device.
-     * tendril_last_error_code holds refused_revoked, refused_pending or refused. */
+     * tendril_last_error_code holds refused_revoked, refused_pending or refused. Also a byte
+     * stream that lacks a capability, here or at the peer: stream_denied. */
     TENDRIL_ERR_REFUSED = -8
 };
 
@@ -135,8 +137,9 @@ TendrilEndpoint *tendril_endpoint_new_sealed(const char *state_dir, const char *
  * "client_only": bool, "power_profile": "standard"|"low_power"}. When mldsa_signer_opt is
  * non-NULL, ownership of mldsa_signer_opt->ctx transfers immediately on entry so drop_ctx(ctx)
  * (if both drop_ctx and ctx are non-NULL) runs once on any failure (NULL return) or when the
- * endpoint and all internal handles drop. An open session or group keeps the signer: free them too
- * before you expect drop_ctx. */
+ * endpoint and all internal handles drop. An open session, byte stream or group keeps the signer:
+ * free them too before you expect drop_ctx. A TendrilStream keeps its session, the runtime and the
+ * identity alive, also after tendril_session_free and tendril_endpoint_free. */
 TendrilEndpoint *tendril_endpoint_new_sealed_with_options(
     const char *state_dir,
     const char *identity_json_opt,
@@ -308,6 +311,16 @@ int32_t tendril_endpoint_enroll_initiate(
  * Group pools keep their own 1 s write limit, on purpose: this key does not change it. Each call
  * replaces the whole configuration, so a later call without the key sets the limit back to 30000.
  * The merging helpers of the Go, Kotlin and Swift bindings, such as ConfigureRoutes, keep it.
+ *
+ * accept_streams (bool, default false) lets tendril_session_accept and tendril_session_accept_v2
+ * accept byte stream sessions from the clients that ask for one; the others still get message
+ * sessions. A host with this on cannot serve 0.1.0 clients. max_streams (1..=4096, default 64) and
+ * max_streams_per_peer (1..=max_streams, default 8 or max_streams if that is lower) limit the
+ * accepted stream sessions that are open at once; a value outside is refused. Over a limit the
+ * client gets stream_busy, and the accept returns NULL with an empty tendril_last_error_code: the
+ * endpoint is fine, so go on with the next accept. All three count from the next accept on, and
+ * open streams stay. Each call replaces them, so a later call without accept_streams turns it off
+ * again.
  */
 /* options_json_opt: NULL or {"kind": "auto"|"lan"|"remote", "host_name": str, "sign_routes": bool}.
  * out_json: {"uri", "code_kind", "dropped", "uri_len", "qr_version_m", "route_seq"}.
@@ -387,7 +400,10 @@ TendrilSession *tendril_session_connect(
 TendrilSession *tendril_session_accept(TendrilEndpoint *ep, uint64_t timeout_ms);
 /* options_json: NULL or {"wire": 1|2, "grant": obj, "skip_held_grant": bool, "endpoint": str,
  * "relay_host": str, "recovery_uri": str, "replace_routes": bool, "route_policy": str,
- * "idle_timeout_ms": u64}.
+ * "idle_timeout_ms": u64, "stream": bool}.
+ * "stream": true asks for a session with one byte stream and no messages
+ * (tendril_session_open_stream). A host without accept_streams makes the connect fail with
+ * stream_unsupported.
  * Without "grant" the grant kept from the host (tendril_session_grant) is presented. With
  * "skip_held_grant": true it is left out and stays stored: use it when a host drops every session
  * right after the connect. A "grant" given beside it is presented.
@@ -475,6 +491,132 @@ int32_t tendril_session_authorize_path(
 int32_t tendril_session_path(const TendrilSession *sess, char **out_path);
 int32_t tendril_session_rekey(TendrilSession *sess);
 int32_t tendril_session_close(TendrilSession *sess, uint16_t code, const char *reason);
+
+/*
+ * Byte streams. A session holds one stream in place of messages when the client connected with
+ * "stream": true and the host configured "accept_streams": true. Both sides then call
+ * tendril_session_open_stream. The stream is full-duplex and flow-controlled, and each direction
+ * ends on its own. When the stream ends, the session ends.
+ *
+ * On a stream session tendril_session_send_data fails with stream_session.
+ * tendril_session_grant works, and tendril_session_poll_event returns everything but data: grants,
+ * revocation lists and one closed event. Nobody has to poll, and the last 64 events are kept. A
+ * received revocation list counts at once, but it may only be saved when its event is polled.
+ *
+ * Ending the session:
+ *   tendril_session_close     ends the stream with its close code; a poll returns the closed event,
+ *                             then TENDRIL_EOF.
+ *   tendril_session_shutdown  ends the stream as tendril_stream_abort does, also one that finishes
+ *                             in the background after its free, and an open that runs; a later open
+ *                             fails with stream_closed. The peer keeps a clean end only when
+ *                             tendril_stream_close returned TENDRIL_OK before; EOF from a read is
+ *                             not enough. Polls return TENDRIL_EOF, without a closed event. When
+ *                             this side never called tendril_session_open_stream the peer hears
+ *                             nothing: it waits for its open timeout or for your
+ *                             tendril_session_free. Use tendril_session_close there.
+ *   tendril_session_free      alone does not end an open stream.
+ *
+ * Threads: every call but tendril_stream_free may run on any thread at any time, also while others
+ * run. One read and one write make progress side by side; a second read waits for the first, and a
+ * second write for the first, within its own timeout_ms. Do not call from the ML-DSA-65 signer
+ * callback.
+ *
+ * timeout_ms of a read or write: 0 does what is possible now, UINT64_MAX waits for ever.
+ *
+ * Failures, with the code of tendril_last_error_code. The first cause stays:
+ *   TENDRIL_ERR_INVALID_ARG  ""                     a NULL pointer, bad JSON, an unknown key
+ *   TENDRIL_ERR_INVALID_ARG  stream_invalid_config  an option or the open timeout_ms out of bounds
+ *   TENDRIL_ERR_INVALID_ARG  stream_not_negotiated  the session carries messages
+ *   TENDRIL_ERR_INVALID_ARG  stream_already_open    a session has one stream
+ *   TENDRIL_ERR_INVALID_ARG  stream_session         a message call on a stream session
+ *   TENDRIL_ERR_CLOSED       stream_open_timeout    the peer did not open its side in time
+ *   TENDRIL_ERR_CLOSED       stream_busy            the host is at its stream limit
+ *   TENDRIL_ERR_CLOSED       stream_reset           the peer or the path ended the stream early
+ *   TENDRIL_ERR_CLOSED       stream_timeout         keepalive, write limit or linger is over
+ *   TENDRIL_ERR_CLOSED       stream_closed          this side closed, aborted or shut down
+ *   TENDRIL_ERR_CLOSED       peer_revoked           the peer is revoked on this device
+ *   TENDRIL_ERR_REFUSED      stream_denied          required_cap is missing, here or at the peer
+ *   TENDRIL_ERR_REFUSED      refused_revoked, refused_pending, refused   the host refuses us
+ *   TENDRIL_ERR_PROTOCOL     stream_protocol        a side broke the stream rules
+ *   NULL from the connect    stream_unsupported     the host does not accept streams
+ * A new connection can help after stream_open_timeout, stream_busy (wait first), stream_reset and
+ * stream_timeout. The others need a change by the user or the operator.
+ */
+/* 1 for a stream session, 0 for a message session. Never blocks. */
+int32_t tendril_session_is_stream(const TendrilSession *sess);
+/* Opens the stream of a session, once. Blocks until the peer has opened its side, for timeout_ms
+ * at most (1000..=60000). tendril_session_shutdown on another thread ends the wait. After a
+ * failure *out is NULL.
+ * options_json: NULL or {"window": n, "max_send_window": n, "required_cap": str,
+ * "keepalive_ms": n}. A value out of its bounds is refused, not adjusted.
+ *   window           65536..=16777216, default 1048576: most bytes the peer sends ahead of what was
+ *                    read here. The stream buffers no more than this for reads.
+ *   max_send_window  65536..=16777216, default 16777216: the same limit for this side's writes.
+ *   required_cap     the session's grant must allow it, now and on a check every second. Otherwise
+ *                    both sides get stream_denied.
+ *   keepalive_ms     1000..=3600000, 0 for off. Without it an accepted stream sends a PING every
+ *                    60000 ms and a dialed one sends none. A peer that is silent for this time plus
+ *                    10 s ends the stream with stream_timeout. */
+int32_t tendril_session_open_stream(
+    TendrilSession *sess,
+    const char *options_json,
+    uint64_t timeout_ms,
+    TendrilStream **out
+);
+/* TENDRIL_OK with 1 to cap bytes. TENDRIL_WOULD_BLOCK (*out_n is 0) after timeout_ms or a cancel.
+ * TENDRIL_EOF once the peer has ended its side and everything was read. A connection that was cut
+ * is an error, never EOF. cap 0 returns TENDRIL_OK at once. */
+int32_t tendril_stream_read(
+    TendrilStream *s,
+    uint8_t *buf,
+    size_t cap,
+    uint64_t timeout_ms,
+    size_t *out_n
+);
+/* TENDRIL_OK when all len bytes were accepted. TENDRIL_WOULD_BLOCK after timeout_ms or a cancel.
+ * *out_n tells how many bytes were accepted, also after TENDRIL_WOULD_BLOCK and an error: go on
+ * with data + *out_n. Accepted means copied to a local buffer of 256 KiB, not delivered. len 0
+ * returns TENDRIL_OK at once. */
+int32_t tendril_stream_write(
+    TendrilStream *s,
+    const uint8_t *data,
+    size_t len,
+    uint64_t timeout_ms,
+    size_t *out_n
+);
+/* Ends the write side after every accepted byte; the peer then reads EOF. Reading goes on. A write
+ * that is running fails with stream_closed. Can be repeated. Never blocks. */
+int32_t tendril_stream_shutdown_write(TendrilStream *s);
+/* Ends the write side as above, drops unread input, and waits for linger_ms at most (120000 at
+ * most). A read or write that is running fails with stream_closed, and its *out_n is still correct.
+ * TENDRIL_OK means that the peer has read or discarded everything and has ended its side too. It is
+ * no proof that the peer used the bytes: only an answer from the peer's application is. After
+ * linger_ms the stream is aborted and this returns TENDRIL_ERR_CLOSED, stream_timeout. linger_ms 0
+ * aborts unless both sides had finished. tendril_stream_abort ends the wait with stream_closed. A
+ * stream that failed before returns that error. A second call waits for the first, whatever its own
+ * linger_ms, and returns the same result. The stream must still be freed. */
+int32_t tendril_stream_close(TendrilStream *s, uint64_t linger_ms);
+/* Ends the stream at once in both directions. Running calls fail with stream_closed, and the peer's
+ * with stream_reset. TENDRIL_OK also when the stream was over. Never blocks. */
+int32_t tendril_stream_abort(TendrilStream *s);
+#define TENDRIL_STREAM_CANCEL_READ 1
+#define TENDRIL_STREAM_CANCEL_WRITE 2
+/* Makes one read or write (which: one of the two values above) return TENDRIL_WOULD_BLOCK, the one
+ * that is running or, when none is, the next one. A call that waits for its turn is a next one. No
+ * byte is lost: *out_n of a write counts what was accepted, and what was not read stays for the
+ * next read. A call that ends for another reason at that moment does not use the cancel up: it
+ * then ends the next call. Several cancels with no call to end count as one. The stream goes on.
+ * Never blocks. */
+int32_t tendril_stream_cancel(TendrilStream *s, int32_t which);
+/* Frees a stream; NULL is allowed. No other call on s may be running or start: end them with
+ * tendril_stream_abort or tendril_stream_close, wait until every call has returned, then free.
+ * Never blocks. The stream may be freed before or after its session and endpoint.
+ * Without tendril_stream_shutdown_write before it the stream is aborted. After one it finishes in
+ * the background, for 10 s at most, but only while another handle of the endpoint (the endpoint,
+ * a session, a stream) stays unfreed. Freeing the last one cuts what has not left yet, and the
+ * peer then gets stream_reset, not EOF. To be sure of the last bytes, call tendril_stream_close
+ * first. */
+void tendril_stream_free(TendrilStream *s);
 
 int32_t tendril_endpoint_configure_transports_json(TendrilEndpoint *ep, const char *transport_config_json);
 int32_t tendril_endpoint_mint_relay_ticket(TendrilEndpoint *ep, const char *relay_host, const char *role, const char *target_pub_b64_or_wildcard, uint64_t ttl_secs, char **out_ticket_json);
