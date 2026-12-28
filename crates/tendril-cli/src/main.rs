@@ -2,6 +2,7 @@
 
 mod group;
 mod group_v2;
+mod pipe;
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -57,6 +58,8 @@ use tendril_runtime::{
     recv_routed,
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::LevelFilter;
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Debug, Parser)]
@@ -389,7 +392,16 @@ enum Command {
         /// Limit of one write on an established session, for slow links (default 30000).
         #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u64).range(1000..=120_000))]
         write_timeout_ms: Option<u64>,
+        /// Offer a loopback TCP service to `tendril pipe` under a name (repeatable). A device
+        /// needs the capability `pipe.open:NAME`.
+        #[arg(long, value_name = "NAME=ADDR", value_parser = pipe::parse_service)]
+        expose: Vec<(String, SocketAddr)>,
     },
+    /// Connect stdin and stdout to a service that a paired host exposes with `serve --expose`.
+    ///
+    /// The grant of the host must allow `pipe.open:NAME`. Exit codes: 0 done, 1 connection lost
+    /// or host busy, 2 usage, 3 denied, 4 service unreachable, 5 the host offers no streams.
+    Pipe(pipe::PipeArgs),
     /// Mint a signed stateless Ed25519 relay admission ticket (`RelayTicket`).
     RelayTicket {
         #[arg(long)]
@@ -1795,6 +1807,7 @@ async fn handle_v1_session(
     groups: Arc<group::ServeGroups>,
     announcer: Arc<RouteAnnouncer>,
     webrtc_handle: Option<WebRtcUpgradeHandle>,
+    pipes: Option<Arc<pipe::Host>>,
 ) {
     let now = now_unix();
     let (mut roster, initial_stamp) = {
@@ -1813,18 +1826,30 @@ async fn handle_v1_session(
     } else {
         Vec::new()
     };
-    let Ok(mut driver) = SessionDriver::accept_with_upgrade_caps(
-        stream,
-        &identity,
-        &mut roster,
-        now,
-        Some(&rate_limiter),
-        Some(pre_auth_guard),
-        DEFAULT_PRE_AUTH_TIMEOUT,
-        upgrade_caps,
-    )
-    .await
-    else {
+    let accepted = if let Some(pipes) = &pipes {
+        pipes
+            .accept_v1(
+                stream,
+                &mut roster,
+                &rate_limiter,
+                pre_auth_guard,
+                upgrade_caps,
+            )
+            .await
+    } else {
+        SessionDriver::accept_with_upgrade_caps(
+            stream,
+            &identity,
+            &mut roster,
+            now,
+            Some(&rate_limiter),
+            Some(pre_auth_guard),
+            DEFAULT_PRE_AUTH_TIMEOUT,
+            upgrade_caps,
+        )
+        .await
+    };
+    let Ok(mut driver) = accepted else {
         tracing::debug!("inbound session rejected");
         return;
     };
@@ -1842,6 +1867,7 @@ async fn handle_v1_session(
         write_timeout,
         groups,
         announcer,
+        pipes,
     )
     .await;
 }
@@ -1929,6 +1955,7 @@ async fn run_v1_session(
     write_timeout: Duration,
     groups: Arc<group::ServeGroups>,
     announcer: Arc<RouteAnnouncer>,
+    pipes: Option<Arc<pipe::Host>>,
 ) {
     let peer_id = driver.peer_device_id().unwrap_or_default().to_owned();
     let mut last_stamp = initial_stamp;
@@ -1981,6 +2008,13 @@ async fn run_v1_session(
             "reason": ROUTE_REGISTRATION_FAILED,
         }));
         session.shutdown();
+        return;
+    }
+    if session.is_stream() {
+        match pipes {
+            Some(pipes) => pipes.serve(pipe::Session::V1(session)).await,
+            None => session.shutdown(),
+        }
         return;
     }
     let roster_arc = Arc::new(StdMutex::new(roster));
@@ -2204,6 +2238,7 @@ async fn handle_v2_session(
     write_timeout: Duration,
     groups: Arc<group::ServeGroups>,
     announcer: Arc<RouteAnnouncer>,
+    pipes: Option<Arc<pipe::Host>>,
 ) {
     let Ok(driver) = V2SessionDriver::accept_with_store(
         stream,
@@ -2230,6 +2265,7 @@ async fn handle_v2_session(
         write_timeout,
         groups,
         announcer,
+        pipes,
     )
     .await;
 }
@@ -2247,6 +2283,7 @@ async fn run_v2_session(
     write_timeout: Duration,
     groups: Arc<group::ServeGroups>,
     announcer: Arc<RouteAnnouncer>,
+    pipes: Option<Arc<pipe::Host>>,
 ) {
     let peer_id = driver.peer_device_id().to_owned();
     let provider = format!("{:?}", driver.provider_id());
@@ -2287,6 +2324,13 @@ async fn run_v2_session(
             "reason": ROUTE_REGISTRATION_FAILED,
         }));
         session.shutdown();
+        return;
+    }
+    if session.is_stream() {
+        match pipes {
+            Some(pipes) => pipes.serve(pipe::Session::V2(session)).await,
+            None => session.shutdown(),
+        }
         return;
     }
     let roster_arc = Arc::new(StdMutex::new(initial_roster));
@@ -2861,10 +2905,16 @@ fn load_grant_arg(arg: &str) -> Result<Grant, Box<dyn std::error::Error>> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .init();
     let cli = Cli::parse();
+    let logs = tracing_subscriber::fmt().with_writer(std::io::stderr);
+    if matches!(cli.cmd, Command::Pipe(_)) {
+        let filter = EnvFilter::builder()
+            .with_default_directive(LevelFilter::INFO.into())
+            .from_env_lossy();
+        logs.with_env_filter(filter).init();
+    } else {
+        logs.init();
+    }
     let store = Arc::new(StateStore::open_or_create(&cli.state_dir)?);
 
     match cli.cmd {
@@ -2936,7 +2986,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             meeting_issuer_seed_file,
             meeting_require_admission,
             write_timeout_ms,
+            expose,
         } => {
+            let services = pipe::services(expose).unwrap_or_else(|err| {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            });
             let write_timeout =
                 write_timeout_ms.map_or(DEFAULT_SESSION_WRITE_TIMEOUT, Duration::from_millis);
             if meeting && embedded_relay {
@@ -2970,6 +3025,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .with_refusal_state(router.refusal_state().clone()),
             );
+            let pipes = (!services.is_empty()).then(|| {
+                v2_state.set_accept_streams(true);
+                Arc::new(pipe::Host {
+                    services,
+                    state: Arc::clone(&v2_state),
+                    refusal: router.refusal_state().clone(),
+                    keys: pipe::Keys {
+                        store: Arc::clone(&store),
+                        identity: Arc::clone(&identity),
+                    },
+                })
+            });
             let pair_enabled = issue_code.is_some() || allow_enroll;
             router.set_pair_enabled(pair_enabled);
             router.set_v2_pair_enabled(wire_v2 && pair_enabled);
@@ -3377,6 +3444,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let v2_c = Arc::clone(&v2_state);
                 let ann_c = Arc::clone(&announcer);
                 let webrtc_c = webrtc_handle.clone();
+                let pipes_c = pipes.clone();
                 worker_handles.push(spawn_routed_worker(v1_sess_q, move |stream, guard| {
                     let s = Arc::clone(&store_c);
                     let l = Arc::clone(&lock_c);
@@ -3386,6 +3454,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let v2 = Arc::clone(&v2_c);
                     let ann = Arc::clone(&ann_c);
                     let webrtc = webrtc_c.clone();
+                    let pipes = pipes_c.clone();
                     async move {
                         if !hub.refresh() {
                             handle_v1_session(
@@ -3400,6 +3469,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 hub,
                                 ann,
                                 webrtc,
+                                pipes,
                             )
                             .await;
                             return;
@@ -3426,6 +3496,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     write_timeout,
                                     Arc::clone(&hub),
                                     ann,
+                                    pipes,
                                 )
                                 .await;
                             }
@@ -3439,6 +3510,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     write_timeout,
                                     Arc::clone(&hub),
                                     ann,
+                                    pipes,
                                 )
                                 .await;
                             }
@@ -3479,6 +3551,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let hub_c = Arc::clone(&group_hub);
                 let ann_c = Arc::clone(&announcer);
                 let webrtc_c = webrtc_handle.clone();
+                let pipes_c = pipes.clone();
                 worker_handles.push(spawn_routed_worker(v2_sess_q, move |mut stream, guard| {
                     let s = Arc::clone(&store_c);
                     let l = Arc::clone(&lock_c);
@@ -3488,6 +3561,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let hub = Arc::clone(&hub_c);
                     let ann = Arc::clone(&ann_c);
                     let webrtc = webrtc_c.clone();
+                    let pipes = pipes_c.clone();
                     async move {
                         if !wire_v2 {
                             let _ = stream.close().await;
@@ -3506,6 +3580,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 write_timeout,
                                 hub,
                                 ann,
+                                pipes,
                             )
                             .await;
                             return;
@@ -3521,6 +3596,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     write_timeout,
                                     Arc::clone(&hub),
                                     ann,
+                                    pipes,
                                 )
                                 .await;
                             }
@@ -3545,6 +3621,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     write_timeout,
                                     Arc::clone(&hub),
                                     ann,
+                                    pipes,
                                 )
                                 .await;
                             }
@@ -4252,6 +4329,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             print_json_line(&out);
         }
         Command::Group { cmd } => group::run(Arc::clone(&store), cmd).await?,
+        Command::Pipe(args) => std::process::exit(pipe::run(Arc::clone(&store), args).await),
         Command::Revoke { peer_id, no_notify } => {
             let now = now_unix();
             let notice = store.update_roster(|roster| {
