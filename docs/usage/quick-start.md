@@ -574,7 +574,7 @@ In a project of your own, outside the clone, against the published crates:
 ```bash
 cd ..
 cargo new --lib tendril-quickstart && cd tendril-quickstart
-cargo add tendril-core serde_json
+cargo add tendril-core
 cargo add tendril-runtime --features auto-advertise
 cargo add tokio --features io-std,macros,rt-multi-thread,time
 mkdir src/bin

@@ -17,7 +17,6 @@ name = "quickstart-client"
 path = "src/bin/client.rs"
 
 [dependencies]
-serde_json = "1"
 tendril-core = { path = "../../crates/tendril-core" }
 tendril-runtime = { path = "../../crates/tendril-runtime", features = ["auto-advertise"] }
 tokio = { version = "1", features = ["io-std", "macros", "rt-multi-thread", "time"] }
