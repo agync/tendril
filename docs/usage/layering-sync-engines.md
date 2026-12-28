@@ -82,7 +82,7 @@ def send_sync_blob(session, payload: bytes) -> None:
             session.send_data(bytes([done]) + piece)
 ```
 
-Enforce the same ceiling on `total` (`MAX_SYNC_BATCH`) before allocating the reassembly buffer on the receiving side so a revoked or buggy peer cannot exhaust host memory mid-stream. Because `Session.send_data` releases the lock/GIL between frames and continuation chunks above carry no stream identifier, serialize `send_sync_blob` calls when multiple application tasks share one `Session` (or prepend a stream ID to each chunk).
+Enforce the same ceiling on `total` (`MAX_SYNC_BATCH`) before allocating the reassembly buffer on the receiving side so one oversized message cannot exhaust host memory mid-stream. Because `Session.send_data` releases the lock/GIL between frames and continuation chunks above carry no stream identifier, serialize `send_sync_blob` calls when multiple application tasks share one `Session` (or prepend a stream ID to each chunk).
 
 ## 3. Gate replication directions with Tendril capabilities
 
@@ -97,7 +97,7 @@ Use both layers for their strengths:
 | Fetch content-addressed blobs | `blob.read:<space_id>` | Gate large attachment reads independently from lightweight metadata sync |
 | Invite a temporary collaborator | `pair.mint` + subset `sync.pull:<space_id>` | Delegate a read-only, time-bounded pull grant up to 4 hops offline without modifying group root membership |
 
-Note that `session.authorize` matches opaque ASCII strings; whenever you scope grants to `/` path prefixes such as `/spaces/<org>/*` instead of flat `<space_id>` identifiers, call `authorize_path` in Rust or canonicalize paths per `spec/grants-v1.md` Section 1.2 before calling `session.authorize` in host bindings so `..` segments and sibling prefixes fail closed. Evaluating capabilities before passing wire bytes into a CRDT or log parser rejects expired devices and revoked grant nonces at the session boundary (returning a structured `AuditEvent` in Rust/WASM or a boolean allow/deny result across FFI/Python/Node bindings) before complex deserialization runs.
+Note that `session.authorize` matches opaque ASCII strings; whenever you scope grants to `/` path prefixes such as `/spaces/<org>/*` instead of flat `<space_id>` identifiers, call `authorize_path` (every binding has it, such as `authorizePath` in Node), which checks the path as `spec/grants-v1.md` Section 1.2 sets out, so `..` segments and sibling prefixes fail closed. A path with a raw `?` or `#` is refused. If your code decodes percent escapes, decode once, after the check, with a percent decoder and not a URL parser. Evaluating capabilities before passing wire bytes into a CRDT or log parser rejects revoked devices and expired or revoked grants at the session boundary (returning a structured `AuditEvent` in Rust or a boolean allow/deny result in the bindings and in WASM) before complex deserialization runs.
 
 ## 4. Keep cryptographic and metadata boundaries explicit
 
@@ -109,7 +109,7 @@ Keep three operational rules in mind when combining the two models:
 
 1. **Bootstrap invites over Tendril first.** Use Tendril's QR `sh=` hash-pinned pairing, 16-character SAS check, or M2M Trust Anchor enrollment to establish an authenticated pairwise link before exchanging `p2panda` space invite bundles or initial CRDT documents, eliminating out-of-band key-exchange guesswork.
 2. **Enable wire v2 when syncing chatty CRDT awareness.** Keystroke-level CRDT updates and cursor-awareness beacons emit small, frequent frames whose sizes and intervals leak activity patterns on wire v1. Running over [wire v2](../design/wire-v2-privacy.md) rounds inner frames to fixed size buckets (`256 B` to `32,768 B` powers of two plus `65,503 B`) and jitters background keepalives and `REKEY` ratchets.
-3. **Treat revocation at both layers.** Revoking a stolen laptop in Tendril (`tendril revoke <peer_id>`) immediately causes your hosts to terminate active sessions and reject future handshakes across direct and relayed paths (rotate managed relay admission tickets separately if you also want edge drops at a private relay), while removing that member inside `p2panda-spaces` rotates the shared group encryption secret so other replicas in a mesh stop encrypting future group entries to it.
+3. **Treat revocation at both layers.** Revoking a stolen laptop in Tendril (`tendril revoke <peer_id>`, on each host it paired with) makes that host reject its new handshakes across direct and relayed paths. A running `tendril serve` ends its open sessions within about a quarter of a second, and its `pipe` streams within about 2 s. An app built on the library sees a revoke made by another process when it loads its roster again. Rotate managed relay admission tickets separately if you also want edge drops at a private relay. Removing that member inside `p2panda-spaces` rotates the shared group encryption secret, so other replicas in a mesh stop encrypting future group entries to it.
 
 [^p2panda]: p2panda modular local-first crates
 [^automerge]: Automerge CRDT library

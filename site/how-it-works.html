@@ -406,7 +406,7 @@
 <section id="revocation" class="part" aria-labelledby="h-revocation">
   <p class="part-n">05</p>
   <h2 id="h-revocation">Taking access back</h2>
-  <p class="part-lead">A phone gets lost. It has to be cut off now, including any session it already has open. The host keeps a roster, a list of every device it knows and the state of each. Revoking a device changes its state and sends a signed revocation list into live sessions.</p>
+  <p class="part-lead">A phone gets lost. It has to be cut off now, including any session it already has open. The host keeps a roster, a list of every device it knows and the state of each. Revoking a device changes its state and ends its open sessions.</p>
   <figure class="fig">
     <svg class="dia" viewBox="0 0 400 168" role="img" aria-label="A device moves from pending to active when a person confirms it, and from active to revoked when it is revoked. In a live session, revocation list 41 is followed by list 42, which revokes the phone. After that the phone's requests are denied.">
       <rect class="b" x="4" y="8" width="100" height="44"/>
@@ -432,7 +432,7 @@
       <text class="t-xs t-mut" x="208" y="146" text-anchor="middle">revokes the phone</text>
       <text class="t-xs t-crit" x="316" y="106" text-anchor="middle">phone's requests denied</text>
     </svg>
-    <figcaption>Illustrative. List numbers are examples.</figcaption>
+    <figcaption>Illustrative. List numbers are examples. Your app decides when a list is sent.</figcaption>
   </figure>
   <ul class="gains" aria-label="What this means">
     <li>Revoking a device also ends what it can do in sessions that are already open.</li>
@@ -443,11 +443,12 @@
     <summary><svg class="chev" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M4 2.5 7.5 6 4 9.5"/></svg>The details</summary>
     <div class="more-body">
       <p><strong>States.</strong> Devices paired by a person start pending. A machine enrolled with a token starts active, with no grants. Pending devices cannot open sessions. Active devices can, and hold whatever grants they were given. Revoked devices are refused, and trying to pair again with the same key fails while still burning the code.</p>
+      <p><strong>Open sessions.</strong> A revoke made through the library ends the sessions of that app at once. In a browser this happens at the next <code>tick</code>. <code>tendril serve</code> notices a <code>tendril revoke</code> from another terminal within about a quarter of a second, and closes a <code>pipe</code> within about 2 seconds. An app built on the library sees a revoke made by another program when it reads its roster again. Its open byte streams check for themselves, within about 2 seconds.</p>
       <p><strong>Being told.</strong> A host tells a known device that it is revoked or still pending, in a message only that device can read, at most once every 10 seconds per device. A revoked device is told for 30 days by default, and the app can revoke silently instead. A stranger sees the same silence as before, or on Wire v2 the same decoy.</p>
-      <p><strong>Revocation lists.</strong> A list names revoked devices and revoked grants, carries a sequence number, and is signed with the host's signing key, Ed25519 and ML-DSA-65 together, over RFC 8785 JSON. A device rejects any list whose number is lower than the highest it has already seen, and any newer list from the same signer that leaves out a device or grant an older one revoked, so lists only grow. Lists travel inside a live session as their own frame type.</p>
+      <p><strong>Revocation lists.</strong> A list names revoked devices and revoked grants, carries a sequence number, and is signed with the host's signing key, Ed25519 and ML-DSA-65 together, over RFC 8785 JSON. A device rejects any list whose number is lower than the highest it has already seen, and any newer list from the same signer that leaves out a device or grant an older one revoked, so lists only grow. Lists travel inside a live session as their own frame type. A Rust app sends one with <code>send_revocation</code>. Revoking a device does not send a list by itself.</p>
       <p><strong>Rekeying.</strong> Every 15 minutes or 2<sup>20</sup> frames, whichever comes first, a session switches to fresh keys. With Wire v2, each switch comes at a random point between 75 and 100 percent of those limits. The receiving side then checks its active grants again against the latest list.</p>
       <p><strong>Key rotation.</strong> A host can replace its keys by signing a numbered rotation record with the old key. Peers follow the chain of records one number at a time. Two valid records with the same number mean someone else may hold the key. The peer is then marked revoked, its grants are cleared, and the check returns an error.</p>
-      <p><strong>Offline devices.</strong> Revocation is not instant for a device that is offline. It learns of it only when it reconnects or rekeys.</p>
+      <p><strong>Offline devices.</strong> Revocation is not instant for a device that is offline. If the host tells it, that happens at its next connect.</p>
       <p><strong>Evidence is kept.</strong> A revocation list a session receives is written along with any route update or other roster change, so no write drops it, and a connect refused because of it saves the list before it fails. If a write fails, the list stays queued for the next one. Revocations survive a restart, so a revoked key stays revoked.</p>
       <p class="more-link">Read more: <a href="/docs/design/grants.html">Grants design</a></p>
     </div>
@@ -717,7 +718,7 @@
   <details class="more">
     <summary><svg class="chev" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M4 2.5 7.5 6 4 9.5"/></svg>The details</summary>
     <div class="more-body">
-      <p>A revoked device that is offline learns of it only when it reconnects or rekeys. Browser tabs cannot open raw sockets or hold a connection while the browser suspends them. Phones suspend background sockets while asleep, so a phone reaches its peer again when it wakes. On iOS and Android a low-power profile is the default: fewer relay sockets, keepalives every 55 to 75 seconds instead of about every 30, at most two dials at once and no router port mapping. A browser app can opt in to dialing fewer routes at once.</p>
+      <p>A revoked device that is offline learns of it only at its next connect. Browser tabs cannot open raw sockets or hold a connection while the browser suspends them. Phones suspend background sockets while asleep, so a phone reaches its peer again when it wakes. On iOS and Android a low-power profile is the default: fewer relay sockets, keepalives every 55 to 75 seconds instead of about every 30, at most two dials at once and no router port mapping. A browser app can opt in to dialing fewer routes at once.</p>
       <p><strong>Waking a peer.</strong> With Wire v2, a device that dials a sleeping peer can first send it a wake hint through a push service the app sets up, such as UnifiedPush, FCM, an APNs gateway or APNs directly. The hint carries only a tag that changes every hour: no data, no names, no keys and no permission. The app can send it first, or only after a connect misses in a way a wake can fix: the peer is unreachable or its relay reports it offline. A wrong key or a refused permission never sends a hint. The woken connect can use an explicit endpoint or the stored routes, and runs the same route checks as any other connect. If a hint is lost, nothing breaks: the peer comes back when it next wakes on its own.</p>
       <p><strong>What is post-quantum.</strong> The session key exchange (X25519 with ML-KEM-768), and the signatures on grants, key rotation, revocation lists and enrollment (Ed25519 with ML-DSA-65). <strong>What is not.</strong> Relay mailbox proofs, which use Ed25519 alone, and the iroh transport below the peer-to-peer path. Data inside the session is still covered on every path. The Noise code is Tendril's own and is checked against a separate Go implementation. A peer without the hybrid handshake is rejected, so every device must run a current version.</p>
       <p><strong>Metadata.</strong> Tendril hides your data, not who talks to whom. Wire v2 is an opt-in mode that narrows what the default, version 1 of the wire format, gives away.</p>
