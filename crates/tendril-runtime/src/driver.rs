@@ -1,7 +1,7 @@
 //! Async drivers binding `tendril-core` pairing, session, and path planning state machines
 //! to concrete [`PathStream`] and [`PathDialer`] transports.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -5406,6 +5406,37 @@ fn apply_recovery_routes(
     })
 }
 
+/// Logs, once in this process, each other entry that still pins a signing key the `chain` of
+/// `target` replaced, and returns how many are new. 0.5 left such an entry behind when it followed
+/// a rotation. The chain does not prove that it is the same device, so only the user can tell.
+fn warn_entries_left_behind(roster: &Roster, target: &str, chain: &[RotationRecord]) -> usize {
+    static LOGGED: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
+    let mut logged = LOGGED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut new = 0;
+    for (id, entry) in roster.entries() {
+        let replaced = entry.signing_pub.as_ref().is_some_and(|key| {
+            let key = key.to_b64url();
+            chain.iter().any(|r| r.prev_signing_pub == key)
+        });
+        if replaced
+            && id != target
+            && entry.state == PeerState::Active
+            && !roster.revokes_peer(id)
+            && logged.insert((target.to_owned(), id.clone()))
+        {
+            new += 1;
+            tracing::warn!(
+                peer = target,
+                entry = %id,
+                "another roster entry has an old signing key of this peer; if it is the same device, revoke that entry too"
+            );
+        }
+    }
+    new
+}
+
 /// Reconciles the evidence of a Day-2 connect and, for a winner, runs the final authorization
 /// check, all in one roster transaction against the latest roster.
 ///
@@ -5444,6 +5475,7 @@ pub(crate) fn finalize_connect(
         {
             return Ok(Err(err.into()));
         }
+        warn_entries_left_behind(roster, target, &w.applied_rotation);
         if let Err(err) =
             roster.check_established_session(target, &w.static_pub, &w.signing_pub, w.wire)
         {
@@ -6581,6 +6613,38 @@ mod tests {
             1,
             "evidence kept for the next run"
         );
+    }
+
+    #[test]
+    fn an_entry_left_with_an_old_key_is_logged_once() {
+        let mut peer = identity(0x6A).with_host_id("left-behind");
+        let old = peer.clone();
+        let new_keys = identity(0x6B);
+        peer.rotate(
+            new_keys.static_key().clone(),
+            new_keys.signing_key().clone(),
+            1_795_564_800,
+        )
+        .expect("rotate");
+        let mut roster = Roster::new();
+        for (id, keys) in [
+            ("left-behind", &peer),
+            ("old-entry", &old),
+            ("else", &new_keys),
+        ] {
+            let signing = Some(keys.signing_key().public_key().clone());
+            let key = *keys.static_key().public_bytes();
+            roster
+                .insert_pinned_host(id.into(), "p".into(), key, signing, 0, vec![])
+                .expect("pin");
+        }
+        let chain = peer.rotation_chain();
+        let mut revoked = roster.clone();
+        revoked.revoke_peer("old-entry").expect("revoke");
+        assert_eq!(warn_entries_left_behind(&revoked, "left-behind", chain), 0);
+        assert_eq!(warn_entries_left_behind(&roster, "left-behind", &[]), 0);
+        assert_eq!(warn_entries_left_behind(&roster, "left-behind", chain), 1);
+        assert_eq!(warn_entries_left_behind(&roster, "left-behind", chain), 0);
     }
 
     #[tokio::test(start_paused = true)]

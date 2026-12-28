@@ -525,7 +525,7 @@ tendril --state-dir ./host-state clear-refusal-notice <client_device_id>
 
 ### Find every entry of a device
 
-A device has two entries when you paired it in both directions under a host id of its own, or when it rotated its keys and then paired again. They are in `roster.json` in the state directory, under `entries`. The key of an entry is the `<peer_id>` that `revoke` takes:
+A device has two entries when you paired it in both directions under a host id of its own, or when it rotated its keys and then paired again. After an upgrade from 0.5 one of them can still have the old key. They are in `roster.json` in the state directory, under `entries`. The key of an entry is the `<peer_id>` that `revoke` takes:
 
 ```bash
 jq -r '.entries | to_entries[] | [.key, .value.state, .value.name, .value.kind, .value.rotation_seq, (.value.static_pub[:6] | join("-")), (.value.signing_pub // "-")[:16]] | @tsv' \
@@ -537,7 +537,7 @@ tendril --state-dir ./host-state revoke <peer_id>   # once for each entry of the
 |---|---|
 | `static_pub`, `signing_pub` | Entries that share either one count as one device; the command prints the start of each key. Revoking one of them blocks all of them |
 | `name`, `kind` | The name and kind the device gave when it paired. After a rotation and a new pairing the two entries share no key, so these are the only hint. An entry you made by pairing with a host has the kind `host` |
-| `rotation_seq` | The key rotation this entry has followed. A new entry of a device that paired with this host starts at `0`, also when the device rotated before |
+| `rotation_seq` | The key rotation this entry has followed. A new entry of a device that paired with this host starts at `0`, also when the device rotated before. Of two entries that 0.5 left apart, the one with the lower number has the old key |
 | `state` | `active` entries still work. Go on until every entry of the device is `revoked` |
 | `grants` | The grants of the entry. `tendril revoke-token <nonce>` withdraws one by its `nonce` and keeps the device |
 

@@ -2,9 +2,14 @@
 //! entries for one static key, one keyed by the device id and one by the host id. They stay the
 //! entries of one device when the peer rotates its keys.
 
+use tendril_core::RefusalReason;
 use tendril_core::crypto::{SigningKeypair, StaticKeypair};
 use tendril_core::error::CoreError;
-use tendril_core::grants::{Grant, RevocationList, RevocationListUnsigned, sign_crl};
+use tendril_core::grants::{Capability, Grant, RevocationList, RevocationListUnsigned, sign_crl};
+use tendril_core::group::{
+    GroupBook, GroupBuildParams, GroupMember, GroupSigner, add_member, check_first_contact,
+    create_group, group_id_from_root,
+};
 use tendril_core::identity::EndpointIdentity;
 use tendril_core::roster::{PeerState, Roster, StaticResolution, V2PeerSecrets};
 use tendril_core::session::{SessionAction, SessionMachine};
@@ -704,7 +709,7 @@ fn split(roster: &Roster, before: &Roster, id: &str) -> Roster {
 }
 
 #[test]
-fn the_next_dial_joins_entries_an_earlier_rotation_split() {
+fn the_next_dial_joins_a_split_roster_only_when_the_chain_shows_both_old_keys() {
     for wire in [1, 2] {
         for (name, peer) in peers() {
             let case = format!("{name}, wire {wire}");
@@ -740,9 +745,12 @@ fn the_next_dial_joins_entries_an_earlier_rotation_split() {
             assert!(!revoke_host_entry(&world.hosts), "{case}: paired again");
 
             world.dial(&rotated, wire).unwrap();
-            assert!(revoke_host_entry(&world.hosts), "{case}: dialed");
+            // Only the peer that rotated before it was paired has the old static key in its chain.
+            let shown = name == "default id";
+            assert_eq!(revoke_host_entry(&world.hosts), shown, "{case}: dialed");
             let entry = world.hosts.get(&device).unwrap();
-            assert_eq!(&entry.static_pub, rotated.static_key().public_bytes());
+            let moved = &entry.static_pub == rotated.static_key().public_bytes();
+            assert_eq!(moved, shown, "{case}");
 
             // An entry the user revoked while it was apart stays revoked, and the host in use.
             let mut world = World::with_peer(peer.clone());
@@ -1211,10 +1219,269 @@ fn only_a_chain_that_changes_a_key_moves_the_revision() {
             nothing_new(&mut world, &rotated, wire, &case);
 
             world.hosts = split(&world.hosts, &paired, &peer.device_id());
-            let apart = world.hosts.clone();
-            world.dial(&rotated, wire).unwrap();
-            assert!(!world.hosts.adopt_revision(&apart), "{case}: joined");
+            if name == "default id" {
+                let apart = world.hosts.clone();
+                world.dial(&rotated, wire).unwrap();
+                assert!(!world.hosts.adopt_revision(&apart), "{case}: joined");
+            }
             nothing_new(&mut world, &rotated, wire, &case);
         }
     }
+}
+
+/// How this device is paired with the peer whose signing key another one claimed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Paired {
+    AsHost,
+    AsDevice,
+    BothWays,
+    BothWaysDefaultId,
+}
+
+/// A host does not prove its signing key when this device pairs with it, so `other` could name
+/// that of `genuine`. Both have a grant of their own.
+struct Claim {
+    world: World,
+    genuine: EndpointIdentity,
+    other: EndpointIdentity,
+    grants: [Grant; 2],
+}
+
+const CLAIMED: [u8; 32] = [0x88; 32];
+const CAPS: [&str; 2] = ["genuine.only", "other.only"];
+
+impl Claim {
+    /// With `inbound`, `other` also paired as a device, naming no signing key.
+    fn new(paired: Paired, inbound: bool) -> Self {
+        let genuine = match paired {
+            Paired::BothWaysDefaultId => identity(0x22),
+            _ => identity(0x22).with_host_id("studio"),
+        };
+        let claimed = SigningKeypair::from_seed([0x22 + 0x40; 32]);
+        let other = EndpointIdentity::from_keys(StaticKeypair::from_scalar([0x36; 32]), claimed);
+        let mut world = World::with_peer(genuine.clone());
+        let (device, host) = (genuine.device_id(), genuine.host_id().to_string());
+        match paired {
+            Paired::AsHost => world.hosts.retain_active(|id, _| *id != device),
+            Paired::AsDevice => world.hosts.retain_active(|id, _| *id != host),
+            Paired::BothWays | Paired::BothWaysDefaultId => {}
+        }
+        pin(&mut world.hosts, &other);
+        if inbound {
+            let key = *other.static_key().public_bytes();
+            let (name, kind) = ("Other".to_string(), "cli".to_string());
+            world
+                .hosts
+                .record_pending_pair(key, None, name, kind, "sas".into())
+                .unwrap();
+        }
+        let secrets = V2PeerSecrets::new(CLAIMED, [0x56; 32]);
+        world
+            .hosts
+            .set_peer_v2_secrets(&other.device_id(), secrets)
+            .unwrap();
+        let own = if paired == Paired::AsHost {
+            host
+        } else {
+            device
+        };
+        let mut mint = |id: &str, cap: &str, nonce: u8| {
+            let caps = vec![cap.to_string()];
+            world
+                .hosts
+                .mint_grant(&world.host, id, caps, NOW, NOW + 3600, [nonce; 16])
+                .unwrap()
+        };
+        let grants = [mint(&own, CAPS[0], 1), mint(&other.device_id(), CAPS[1], 2)];
+        Self {
+            world,
+            genuine,
+            other,
+            grants,
+        }
+    }
+
+    /// The name `peer` connects under and which of [`CAPS`] it may use, for each grant it shows.
+    fn access(&self, peer: &EndpointIdentity, wire: u8) -> Vec<(String, [bool; 2])> {
+        let secrets = match wire {
+            1 => vec![SERVED],
+            _ => vec![SERVED, DIALED, CLAIMED],
+        };
+        let mut seen = Vec::new();
+        for grant in [None, Some(&self.grants[0]), Some(&self.grants[1])] {
+            for secret in &secrets {
+                let mut world = self.world.copy();
+                let Ok(host) = world.connect_as(peer, wire, *secret, grant.cloned()) else {
+                    continue;
+                };
+                let caps = CAPS.map(|cap| match &host {
+                    Host::V1(r) => r.authorize(cap, NOW, &world.hosts).0.is_ok(),
+                    Host::V2(r) => r.authorize(cap, NOW, &world.hosts).0.is_ok(),
+                });
+                seen.push((host.peer_id().unwrap().to_string(), caps));
+            }
+        }
+        seen
+    }
+
+    /// Whether `peer` is refused on connect, and the notice it gets.
+    fn refused(hosts: &Roster, peer: &EndpointIdentity) -> (bool, Option<RefusalReason>) {
+        let key = peer.static_key().public_bytes();
+        (
+            hosts.lookup_active_by_static(key).is_err(),
+            hosts.refusal_for_static(key, NOW),
+        )
+    }
+}
+
+/// Runs `check` for every kind of pairing and wire: before the genuine peer rotated, after the
+/// dial that brings the rotation, and after a second one. A peer that is only a device is never
+/// dialed: it pairs again with its new key.
+fn with_claims(check: impl Fn(&Claim, &EndpointIdentity, u8, &str)) {
+    use Paired::{AsDevice, AsHost, BothWays, BothWaysDefaultId};
+    for paired in [AsHost, AsDevice, BothWays, BothWaysDefaultId] {
+        for (inbound, wire) in [(false, 1), (false, 2), (true, 1), (true, 2)] {
+            let mut claim = Claim::new(paired, inbound);
+            let case = format!("{paired:?}, inbound {inbound}, wire {wire}");
+            check(&claim, &claim.genuine, wire, &format!("{case}, before"));
+            let rotated = rotate(&claim.genuine, 0x24);
+            for dial in 1..=2 {
+                if paired == AsDevice {
+                    let key = *rotated.static_key().public_bytes();
+                    let signing = Some(rotated.signing_key().public_key().clone());
+                    let (name, kind) = ("Peer".to_string(), "cli".to_string());
+                    let hosts = &mut claim.world.hosts;
+                    hosts
+                        .record_pending_pair(key, signing, name, kind, "sas".into())
+                        .unwrap();
+                    let id = rotated.device_id();
+                    hosts.confirm_peer(&id, Some("sas")).unwrap();
+                    let secrets = V2PeerSecrets::new(SERVED, [0x55; 32]);
+                    hosts.set_peer_v2_secrets(&id, secrets).unwrap();
+                } else {
+                    claim.world.dial(&rotated, wire).unwrap();
+                }
+                check(&claim, &rotated, wire, &format!("{case}, dial {dial}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_peer_that_claimed_the_signing_key_of_another_gets_nothing_of_it() {
+    with_claims(|claim, _, wire, case| {
+        let seen = claim.access(&claim.other, wire);
+        assert_eq!(seen.len(), 3, "{case}: {seen:?}");
+        for (grant, (name, caps)) in seen.iter().enumerate() {
+            assert_eq!(*name, claim.other.device_id(), "{case}");
+            assert_eq!(*caps, [false, grant == 2], "{case}");
+        }
+    });
+}
+
+#[test]
+fn a_peer_whose_signing_key_another_claimed_gets_nothing_of_that_one() {
+    with_claims(|claim, genuine, wire, case| {
+        let seen = claim.access(genuine, wire);
+        assert!(seen.len() >= 3, "{case}: {seen:?}");
+        for (name, caps) in seen {
+            assert_ne!(name, claim.other.device_id(), "{case}");
+            assert!(!caps[1], "{case}");
+        }
+    });
+}
+
+/// While both entries pin one signing key, revoking either refuses both peers: a dial says so, the
+/// peer list shows both as revoked, and only the peer that was named gets a notice. Once the
+/// genuine peer rotated, they are apart.
+#[test]
+fn revoking_one_of_two_peers_with_one_signing_key_is_clear_to_both() {
+    with_claims(|claim, genuine, wire, case| {
+        let revoked = (true, Some(RefusalReason::Revoked));
+        let rotated = genuine.rotation_seq() > 0;
+        let one_device = !rotated || claim.world.hosts.get(&genuine.device_id()).is_none();
+
+        let mut world = claim.world.copy();
+        let other = claim.other.device_id();
+        world.hosts.revoke_peer_at(&other, true, NOW).unwrap();
+        assert_eq!(
+            Claim::refused(&world.hosts, &claim.other),
+            revoked,
+            "{case}"
+        );
+        let expected = (!rotated, None);
+        assert_eq!(Claim::refused(&world.hosts, genuine), expected, "{case}");
+        let peers = world.hosts.peers_json();
+        let mut rows = peers.as_array().unwrap().iter();
+        let shown = rows.all(|row| row["state"] == "revoked");
+        assert_eq!(shown, !rotated, "{case}: {peers}");
+        if world.hosts.get(genuine.host_id()).is_some() {
+            let refused = CoreError::PeerRevoked(genuine.host_id().to_string());
+            let dialed = if rotated { Ok(()) } else { Err(refused) };
+            assert_eq!(world.dial(genuine, wire), dialed, "{case}");
+        }
+
+        // Every entry of the genuine peer reaches all of its keys. A device that paired again has
+        // two that share none.
+        let ids: Vec<String> = claim
+            .world
+            .hosts
+            .entries()
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids.iter().filter(|id| **id != other && one_device) {
+            let mut world = claim.world.copy();
+            world.hosts.revoke_peer_at(id, true, NOW).unwrap();
+            assert_eq!(
+                Claim::refused(&world.hosts, genuine),
+                revoked,
+                "{case}: {id}"
+            );
+            assert!(
+                Claim::refused(&world.hosts, &claim.genuine).0,
+                "{case}: {id}"
+            );
+            let other = Claim::refused(&world.hosts, &claim.other);
+            assert_eq!(other, expected, "{case}: {id}");
+        }
+    });
+}
+
+/// The other peer can neither bring a group the genuine one signed nor act in it.
+#[test]
+fn a_claimed_signing_key_opens_no_group() {
+    with_claims(|claim, genuine, _, case| {
+        let gid = group_id_from_root(claim.genuine.signing_key().public_key());
+        let member = |id: &EndpointIdentity| {
+            let (key, signing) = (
+                id.static_key().public_bytes(),
+                id.signing_key().public_key(),
+            );
+            let caps = vec![format!("group.send:{gid}")];
+            GroupMember::new(key, "m", signing, vec![], caps)
+        };
+        let root = &claim.genuine;
+        let params = GroupBuildParams::new(NOW);
+        let (manifest, secrets) =
+            create_group(root.signing_key(), "g", 1, member(root), params).unwrap();
+        let signer = GroupSigner::root(root.signing_key());
+        let us = member(&claim.world.host);
+        let (manifest, _) = add_member(&manifest, &signer, us, &secrets, params).unwrap();
+        let (hosts, local) = (&claim.world.hosts, claim.world.host.device_id());
+        let other = claim.other.device_id();
+        assert!(
+            check_first_contact(hosts, &local, &other, &manifest).is_err(),
+            "{case}"
+        );
+        if genuine.rotation_seq() == 0 {
+            let first = check_first_contact(hosts, &local, &root.device_id(), &manifest);
+            assert!(first.is_ok(), "{case}: {first:?}");
+        }
+        let mut book = GroupBook::new();
+        book.ingest_group_manifest(&manifest, NOW, None).unwrap();
+        let cap = Capability::parse(&format!("group.send:{gid}")).unwrap();
+        let allowed = |id: &str| book.authorize_group(&gid, id, &cap, NOW, None);
+        assert!(allowed(&other).is_err(), "{case}");
+        assert!(allowed(&root.device_id()).is_ok(), "{case}");
+    });
 }

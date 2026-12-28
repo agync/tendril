@@ -2406,9 +2406,9 @@ impl Roster {
 
     /// The `Active`, unrevoked entries the verified `chain` speaks for: they pin a signing key it
     /// replaces together with the static key of that time, which the record before gives, or
-    /// `pinned` for the keys the chain was verified from. A record does not prove who owns the new
-    /// signing key, so the signing key alone does not make an entry the same device. For a first
-    /// key the static key of which is unknown here, only an entry that never rotated counts.
+    /// `pinned` for the keys the chain was verified from. Neither a record nor a first pairing
+    /// with a host proves who owns a signing key, so an equal signing key alone does not make an
+    /// entry the same device, and a first key with an unknown static key moves nothing.
     fn entries_rotated_by(
         &self,
         chain: &[RotationRecord],
@@ -2421,19 +2421,16 @@ impl Roster {
                 break;
             };
             let old_static = before.or_else(|| (signing == *pinned.0).then_some(*pinned.1));
-            let of_chain = |key: &str, e: &RosterEntry| match old_static {
-                Some(old) => e.static_pub == old && e.rotation_seq < record.seq,
-                None => e.rotation_seq == 0 && key == device_id(&e.static_pub),
-            };
+            before = b64url_decode_array::<32>(&record.new_static_pub).ok();
             let entries = self.entries.iter().filter(|(key, e)| {
                 e.state == PeerState::Active
                     && e.signing_pub.as_ref() == Some(&signing)
-                    && of_chain(key, e)
+                    && Some(e.static_pub) == old_static
+                    && e.rotation_seq < record.seq
                     && !self.is_manifest_pinned(key)
                     && !self.revokes_entry(e)
             });
             linked.extend(entries.map(|(key, _)| key.clone()));
-            before = b64url_decode_array::<32>(&record.new_static_pub).ok();
         }
         linked
     }
@@ -2442,10 +2439,10 @@ impl Roster {
     ///
     /// Every other `Active` entry that pins keys the verified chain replaces gets the new keys
     /// in the same step, so a two-way pair stays one device and revoking either entry reaches
-    /// both. That includes an entry an earlier rotation left behind, also when the chain brings
-    /// `peer_id` nothing new. Labels, grants and wire floors stay as they are. Without v2 secrets
-    /// of its own the entry of `peer_id` takes over those of another `Active` entry with the old
-    /// static key.
+    /// both. That includes an entry an earlier rotation left behind when the chain shows its keys,
+    /// also when it brings `peer_id` nothing new. Labels, grants and wire floors stay as they are.
+    /// Without v2 secrets of its own the entry of `peer_id` takes over those of another `Active`
+    /// entry with the old static key.
     ///
     /// Fails with [`CoreError::PeerRevoked`], changing nothing, when an entry, revocation list or
     /// trust anchor here revokes the pinned keys or any key the chain adds after them. A revoked
