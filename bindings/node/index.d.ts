@@ -209,6 +209,12 @@ export class Endpoint {
    * here, until `confirmPeer`.
    */
   peers(): Promise<string>;
+  /**
+   * A signed grant that stays on this host until the application delivers it: for a grant handed
+   * over by other means, such as a file, a QR code or a client that is not connected. The client
+   * passes it as `grantJson`. On an accepted session use `Session.grant`, which sends it and
+   * lets the client keep it.
+   */
   mintGrant(peerId: string, caps: string[], ttlSecs?: number | null): string;
   /**
    * Revokes `peerId` and clears its grants. `notify` unset follows the refusal policy, which
@@ -268,7 +274,11 @@ export class Endpoint {
     name?: string | null,
     kind?: string | null
   ): Promise<string>;
-  /** An empty or null `endpoint` dials the target's stored routes. */
+  /**
+   * An empty or null `endpoint` dials the target's stored routes. Without `grantJson` the grant
+   * that the host delivered earlier is presented, if it is still usable: it is kept in the state
+   * directory, or in memory without one. `connectWithOptions` with `skipHeldGrant` leaves it out.
+   */
   connect(
     endpoint: string | null | undefined,
     targetHostId: string,
@@ -358,8 +368,14 @@ export class Endpoint {
   ): Promise<Session>;
   /**
    * Day-2 connect with every option in one JSON object: `{"wire": 1 | 2, "grant": object,
-   * "endpoint": string, "recovery_uri": string, "replace_routes": boolean,
-   * "route_policy": string, "relay_host": string, "idle_timeout_ms" | "idleTimeoutMs": number}`.
+   * "skipHeldGrant": boolean, "endpoint": string, "recovery_uri": string,
+   * "replace_routes": boolean, "route_policy": string, "relay_host": string,
+   * "idle_timeout_ms" | "idleTimeoutMs": number}`.
+   *
+   * Without `grant` the grant kept from the host is presented. `skipHeldGrant` (or
+   * `skip_held_grant`) leaves it out of this connect and keeps it stored. Set it when a host
+   * ends every session over that grant (the connect resolves and the session then ends before
+   * any event), for example a 0.5 host that revoked it.
    */
   connectWithOptions(targetHostId: string, optionsJson: string): Promise<Session>;
   /**
@@ -544,6 +560,33 @@ export class Session {
    * after this check. Never parse the path as a URL.
    */
   authorizePath(action: string, path: string): boolean;
+  /**
+   * Grants `caps` to the peer of this accepted session and resolves to the grant JSON.
+   *
+   * The grant is saved, made the grant of this session and sent, so `authorize` allows `caps`
+   * when the promise resolves. The client keeps it and presents it on later connects by itself.
+   * The host loop, with the capabilities chosen by the peer id:
+   *
+   * ```js
+   * const session = await host.acceptSession();
+   * const caps = capsByPeer.get(session.peerId);
+   * if (caps && !session.authorize("notes.sync")) await session.grant(caps, 86400);
+   * ```
+   *
+   * A client's `authorize` is no decision for the host: it answers from a grant that the other
+   * side signed. A new grant replaces the grant of this session but revokes nothing: the client
+   * can present the earlier one until it expires or its nonce is revoked, so use short
+   * lifetimes. Use `Endpoint.mintGrant` only for a grant that reaches the client by other means,
+   * such as a file or a QR code.
+   *
+   * Rejects with `code` `peer_revoked`, `peer_pending`, `peer_not_found` (also a peer known only
+   * as a host under a custom host id: pair it as a device), `invalid_capability`,
+   * `invalid_timestamp` (a lifetime of 0), `frame_too_large` (over 32 KiB of grant JSON),
+   * `storage`, `closed`, `timeout` or `io`. After `closed`, `timeout` or `io` the grant may be
+   * saved and not delivered: grant again on the next session. A dialed session rejects with
+   * `code` `InvalidArg` and mints nothing. The call can wait for the session write limit.
+   */
+  grant(caps: string[], ttlSecs?: number | null): Promise<string>;
   rekey(): Promise<void>;
   close(code?: number | null, reason?: string | null): Promise<void>;
 }

@@ -120,7 +120,7 @@ wrap(native.Endpoint.prototype, [
   "groupV2ListJson",
   "groupV2Open",
 ]);
-wrap(native.Session.prototype, ["sendData", "pollEvent", "rekey", "close"]);
+wrap(native.Session.prototype, ["grant", "sendData", "pollEvent", "rekey", "close"]);
 wrap(native.GroupV2.prototype, [
   "sync",
   "sendTo",

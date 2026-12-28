@@ -343,6 +343,15 @@ fn pair_accept_result<T>(
     }
 }
 
+/// The error of a failed `grant`, with the stable code. The refusal of a dialed session is an
+/// invalid argument without one.
+fn grant_err(err: &RuntimeError) -> Error {
+    if matches!(err, RuntimeError::Core(CoreError::NotReady(_))) {
+        return to_invalid_arg("only an accepted session grants");
+    }
+    meeting::runtime_err(err)
+}
+
 fn rt_err(err: RuntimeError) -> Error {
     Error::new(Status::GenericFailure, redact_error(&err))
 }
@@ -1106,6 +1115,7 @@ struct ConnectArgs {
     policy: Option<RoutePolicy>,
     relay_host: Option<String>,
     idle_timeout: Option<Duration>,
+    skip_held_grant: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -1113,6 +1123,8 @@ struct ConnectArgs {
 struct ConnectOptionsInput {
     wire: Option<u8>,
     grant: Option<Grant>,
+    #[serde(alias = "skipHeldGrant")]
+    skip_held_grant: Option<bool>,
     endpoint: Option<String>,
     #[serde(alias = "recoveryUri")]
     recovery_uri: Option<String>,
@@ -1653,6 +1665,7 @@ impl Endpoint {
             identity: Arc::clone(&self.identity),
             roster: Arc::clone(&self.roster),
             p2p_v2_sync: Arc::clone(&self.p2p_v2_sync),
+            access: self.access.clone(),
             session: Arc::new(backend),
         }
     }
@@ -1769,7 +1782,8 @@ impl Endpoint {
         let mut opts = ConnectOpts::new(dialers)
             .with_power_profile(cfg.power_profile)
             .with_idle_timeout(args.idle_timeout)
-            .with_write_timeout(cfg.session_write_timeout);
+            .with_write_timeout(cfg.session_write_timeout)
+            .with_skip_held_grant(args.skip_held_grant);
         opts.grant = args.grant;
         opts.recovery_uri = args.recovery_uri;
         opts.replace_routes = args.replace_routes;
@@ -3139,7 +3153,8 @@ impl Endpoint {
     }
 
     /// Wire v1 Day-2 connect. A missing or empty `endpoint` dials the stored routes of the target.
-    /// A non-empty one is normalized and dialed alone.
+    /// A non-empty one is normalized and dialed alone. Without `grant_json` the grant kept from
+    /// the host is presented; `connectWithOptions` can leave it out.
     #[napi]
     pub async fn connect(
         &self,
@@ -3529,8 +3544,9 @@ impl Endpoint {
     }
 
     /// Day-2 connect with every option in one JSON object: `wire` (`1` or `2`),
-    /// `grant` (object), `endpoint`, `recovery_uri`, `replace_routes`, `route_policy` and
-    /// `relay_host` (the expected relay challenge host of an explicit relay endpoint).
+    /// `grant` (object), `skipHeldGrant`, `endpoint`, `recovery_uri`, `replace_routes`,
+    /// `route_policy` and `relay_host` (the expected relay challenge host of an explicit relay
+    /// endpoint).
     #[napi]
     pub async fn connect_with_options(
         &self,
@@ -3558,6 +3574,7 @@ impl Endpoint {
             policy: Some(policy),
             relay_host: opts.relay_host,
             idle_timeout: opts.idle_timeout_ms.map(Duration::from_millis),
+            skip_held_grant: opts.skip_held_grant.unwrap_or(false),
         };
         self.connect_policy(&target_host_id, args).await
     }
@@ -3997,6 +4014,19 @@ impl SessionBackend {
         }
     }
 
+    async fn grant(
+        &self,
+        access: &RosterAccess,
+        identity: &EndpointIdentity,
+        caps: Vec<String>,
+        ttl_secs: u64,
+    ) -> std::result::Result<Grant, RuntimeError> {
+        match self {
+            Self::V1(s) => s.grant(access, identity, caps, ttl_secs).await,
+            Self::V2(s) => s.grant(access, identity, caps, ttl_secs).await,
+        }
+    }
+
     async fn send_rekey(&self) -> std::result::Result<(), RuntimeError> {
         match self {
             Self::V1(s) => s.send_rekey().await,
@@ -4019,6 +4049,7 @@ pub struct Session {
     identity: Arc<EndpointIdentity>,
     roster: Arc<StdMutex<Roster>>,
     p2p_v2_sync: Arc<P2pV2RosterSync>,
+    access: RosterAccess,
     session: Arc<SessionBackend>,
     /// `true` for a session this endpoint dialed: only an initiator maps a refusal close.
     initiator: bool,
@@ -4143,6 +4174,23 @@ impl Session {
             .authorize_path_locked(&action, &path, now_unix(), &self.roster)
             .0
             .is_ok()
+    }
+
+    /// Grants `caps` to the peer of this accepted session and resolves to the grant JSON. The
+    /// grant is saved, made the grant of this session and sent; the client keeps it. A dialed
+    /// session rejects and mints nothing. `index.d.ts` holds the whole contract.
+    #[napi]
+    pub async fn grant(&self, caps: Vec<String>, ttl_secs: Option<f64>) -> Result<String> {
+        let ttl = match ttl_secs {
+            Some(v) => f64_to_u64(v, "ttl_secs")?,
+            None => 3600,
+        };
+        let grant = self
+            .session
+            .grant(&self.access, &self.identity, caps, ttl)
+            .await
+            .map_err(|e| grant_err(&e))?;
+        serde_json::to_string(&grant).map_err(to_generic_err)
     }
 
     #[napi]
