@@ -1333,6 +1333,29 @@ would let the peer take a part for the whole.
 The limits, the errors and each language's calls:
 [Per-language stream surface](../reference/ffi-and-bindings.md#per-language-stream-surface).
 
+## Stay connected
+
+A phone loses its session when the network changes or the app sleeps. The Kotlin and Swift bindings
+have a `TendrilConnection` that makes a new one: on use, after a loss you report, on a network change
+and on resume.
+
+```kotlin
+val connection = TendrilConnection(client, hostId) { state -> show(state) }
+connection.resume()
+val session = connection.session() // off the main thread
+```
+
+```swift
+let connection = try TendrilConnection(endpoint: client, targetHostId: hostId) { state in show(state) }
+connection.resume()
+let session = try connection.session()  // off the main thread
+```
+
+It stops after a refusal and other errors that a retry cannot fix, until `retry()`. Lifecycle and
+network wiring:
+[Kotlin](https://github.com/agync/tendril/blob/main/bindings/kotlin/README.md#stay-connected),
+[Swift](https://github.com/agync/tendril/blob/main/bindings/swift/README.md#stay-connected).
+
 ## Browser
 
 A browser is always the client, and it reaches the host through a relay. It needs a relay, the Node

@@ -81,6 +81,101 @@ A session can carry one byte stream in place of messages. The host calls
 The calls: [byte streams per language](https://github.com/agync/tendril/blob/main/docs/reference/ffi-and-bindings.md#per-language-stream-surface). An example:
 [quick starts](https://github.com/agync/tendril/blob/main/docs/usage/quick-start.md).
 
+## Stay connected
+
+`TendrilConnection` keeps a session to one host. It connects when you ask for the session, after a
+loss you report, when the network changes and when the app resumes. Every session is a new one:
+nothing is resumed or sent again.
+
+```swift
+@MainActor
+final class HostLink: ObservableObject {
+  @Published private(set) var state = TendrilConnectionState.idle
+  let connection: TendrilConnection
+  private let network: TendrilNetworkMonitor
+
+  init(endpoint: TendrilEndpoint, hostId: String) throws {
+    connection = try TendrilConnection(endpoint: endpoint, targetHostId: hostId)
+    network = TendrilNetworkMonitor(connection: connection)
+    // One queue that reads the session of each .connected: pollEvent blocks.
+    let reader = DispatchQueue(label: "host.reader")
+    Task { [weak self, states = connection.states()] in
+      for await state in states {
+        guard let self else { return }
+        self.state = state
+        if state == .connected {
+          reader.async { [connection = self.connection] in read(connection) }
+        }
+      }
+    }
+  }
+
+  func changed(to phase: ScenePhase) {
+    switch phase {
+    case .active:
+      network.start()
+      connection.resume()
+    case .background:
+      connection.pause(closeSession: true)
+      network.stop()
+    default:
+      break
+    }
+  }
+}
+
+private func read(_ connection: TendrilConnection) {
+  // It can be gone again already. liveSession never connects.
+  guard let session = connection.liveSession else { return }
+  do {
+    while true {
+      do {
+        let event = try session.pollEvent(timeoutMs: 30_000)
+        if let refusal = TendrilRefusal(closedEventJson: event) {
+          throw TendrilError.refused(refusal)
+        }
+        handle(event)
+      } catch TendrilError.wouldBlock {
+        continue
+      }
+    }
+  } catch {
+    connection.lost(session, error: error)  // TendrilError.eof for a session that just ended
+  }
+}
+```
+
+The connection does not read its session, so read it yourself, each time the state turns
+`.connected`, and report what you see with `lost`. `session()` is for an action of the user: it cuts
+a wait for a retry short, so do not loop on it.
+
+| State | Show |
+|---|---|
+| `.connecting`, `.waiting` | Trying. `.waiting(nil, "no_network")` waits for a network |
+| `.gaveUp("refused_pending", .pending)` | The host has not approved this device: ask the user to approve it on the host, then call `retry()` |
+| `.gaveUp("refused_revoked", .revoked)` | The host blocks this device for good: offer to forget the host |
+| `.gaveUp(code, nil)` | This device made a mistake, or the host has a final answer: `invalid_pairing_uri` (bad endpoint), `invalid_argument` (a grant or an option that the library refuses), `peer_not_found`, `incomplete_pin`, `version_downgrade`, `stream_denied`, ... Call `retry()` once the cause is fixed |
+
+- The session belongs to the connection: do not free it. Close the connection before the endpoint.
+- Call `close()` when you are done. An `onState` closure is held until then, so capture its owner
+  weakly: `onState: { [weak self] state in self?.show(state) }`.
+- Options that no connect could use make `TendrilConnection` throw `invalidArgument`.
+- A host that was paired over Wire v2 needs `wire: 2`: without it the connection gives up with
+  `version_downgrade`.
+- Two attempts never start less than a second apart, whatever you call.
+- `retry()` on a paused connection makes one attempt. If that fails for a reason that a retry can
+  fix, the state is `.idle` and shows no code: call `resume()` to keep trying.
+- A dead path shows only when a call on the session fails or times out.
+- A suspended app has no connection, and the helper promises no background work: call `pause()`
+  when the app goes away and `resume()` when it is back. A `resume()` without a `pause()` before it
+  changes nothing.
+- iOS does not tell `TendrilNetworkMonitor` which Wi-Fi network an interface is on. A move between
+  two Wi-Fi networks is not seen as another network: report the failed call with `lost`.
+- A connect cannot be cancelled. `connection.close()` returns at once, `endpoint.close()` waits for a
+  running connect.
+- Whatever someone on the network path can cause is retried, so one bad answer does not stop the
+  connection.
+
 ## Pairing and paths
 
 `pairAccept` waits past a bad attempt, so make one long call: with several at once, any of them may

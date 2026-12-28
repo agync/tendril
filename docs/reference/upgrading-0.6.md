@@ -144,6 +144,17 @@ for `ssh` for example. See [Run ssh through Tendril](../usage/cli-demo.md#run-ss
 Without `--expose`, `serve` behaves as before. With it, **0.1.0 clients are not served any more**,
 because the host offers byte streams.
 
+## Keep-connected helper in Kotlin and Swift
+
+New: `TendrilConnection` keeps a session to one host, with an optional `TendrilNetworkMonitor` for
+network changes. Nothing changes for callers that do not use it, and nothing changes on the wire.
+
+| Note | What to do |
+|---|---|
+| A suspended app still has no connection | Call `pause()` when the app goes away and `resume()` when it is back |
+| `TendrilNetworkMonitor` on Android reads the default network | Declare `android.permission.ACCESS_NETWORK_STATE` |
+| Kotlin: a failed call with a stable code now throws `TendrilCodedException` | Nothing: it is an `IllegalStateException`, as before |
+
 ## Typed pairing errors in Go, Swift and Kotlin
 
 The pair, enroll and confirm calls now raise a typed error when the failure has a stable code. A failure without a code is raised as before. The new session grant call has its own typed error, and Swift `TendrilError` gains `grant(code:message:)` for it: **breaking** for an exhaustive `switch`.

@@ -92,6 +92,88 @@ A session can carry one byte stream in place of messages. The host calls
 The calls: [byte streams per language](https://github.com/agync/tendril/blob/main/docs/reference/ffi-and-bindings.md#per-language-stream-surface). An example:
 [quick starts](https://github.com/agync/tendril/blob/main/docs/usage/quick-start.md).
 
+## Stay connected
+
+`TendrilConnection` keeps a session to one host. It connects when you ask for the session, after a
+loss you report, when the network changes and when the app resumes. Every session is a new one:
+nothing is resumed or sent again.
+
+```kotlin
+// DefaultLifecycleObserver and StateFlow come from the app's own libraries.
+class HostLink(context: Context, endpoint: TendrilEndpoint, hostId: String) :
+  DefaultLifecycleObserver {
+  private val _state = MutableStateFlow<TendrilConnectionState>(TendrilConnectionState.Idle)
+  val state: StateFlow<TendrilConnectionState> = _state
+  // One thread that reads the session of each Connected.
+  private val reader = Executors.newSingleThreadExecutor()
+  val connection: TendrilConnection =
+    TendrilConnection(endpoint, hostId) { new ->
+      _state.value = new
+      if (new == TendrilConnectionState.Connected) reader.execute { read() }
+    }
+  private val network = TendrilNetworkMonitor(context, connection)
+
+  override fun onStart(owner: LifecycleOwner) {
+    network.start()
+    connection.resume()
+  }
+
+  override fun onStop(owner: LifecycleOwner) {
+    connection.pause(closeSession = true)
+    network.stop()
+  }
+
+  private fun read() {
+    // It can be gone again already. liveSession never connects.
+    val session = connection.liveSession ?: return
+    try {
+      while (true) {
+        val event = session.pollEvent(30_000)
+        val json = JSONObject(event)
+        if (json.optString("status") == "would_block") continue
+        if (json.optString("status") == "eof" || json.optString("event") == "closed") {
+          connection.lost(session, closedEventRefusal(event))
+          return
+        }
+        handle(json)
+      }
+    } catch (e: Exception) {
+      connection.lost(session, e)
+    }
+  }
+}
+```
+
+The connection does not read its session, so read it yourself, each time the state turns
+`Connected`, and report what you see with `lost`. `session()` is for an action of the user: it cuts a
+wait for a retry short, so do not loop on it.
+
+| State | Show |
+|---|---|
+| `Connecting`, `Waiting` | Trying. `Waiting(null, "no_network")` waits for a network |
+| `GaveUp("refused_pending", PENDING)` | The host has not approved this device: ask the user to approve it on the host, then call `retry()` |
+| `GaveUp("refused_revoked", REVOKED)` | The host blocks this device for good: offer to forget the host |
+| `GaveUp(code, null)` | This device made a mistake, or the host has a final answer: `invalid_pairing_uri` (bad endpoint), `invalid_argument` (a grant or an option that the library refuses), `peer_not_found`, `incomplete_pin`, `version_downgrade`, `stream_denied`, ... Call `retry()` once the cause is fixed |
+
+- The session belongs to the connection: do not close it. Close the connection before the endpoint.
+- Options that no connect could use make `TendrilConnectionOptions` throw
+  `IllegalArgumentException`.
+- A host that was paired over Wire v2 needs `wire = 2`: without it the connection gives up with
+  `version_downgrade`.
+- Two attempts never start less than a second apart, whatever you call.
+- `retry()` on a paused connection makes one attempt. If that fails for a reason that a retry can
+  fix, the state is `Idle` and shows no code: call `resume()` to keep trying.
+- A dead path shows only when a call on the session fails or times out.
+- A suspended app has no connection. The helper takes no wake lock and promises no background work:
+  call `pause()` when the app goes away and `resume()` when it is back. A `resume()` without a
+  `pause()` before it changes nothing.
+- `TendrilNetworkMonitor` is optional and needs `android.permission.ACCESS_NETWORK_STATE`, which your
+  app declares.
+- A connect cannot be cancelled. `connection.close()` returns at once, `endpoint.close()` waits for a
+  running connect.
+- Whatever someone on the network path can cause is retried, so one bad answer does not stop the
+  connection.
+
 ## Pairing and paths
 
 `pairAccept` waits past a bad attempt, so make one long call: with several at once, any of them may
