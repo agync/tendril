@@ -14,7 +14,7 @@ py_node_upstream='^(crates/tendril-(core|relay|runtime|cli)/|'"$core_manifests"'
 # A quick start selects the jobs that run it. Each use closes the group.
 examples='^examples/(run-pair\.py$|'
 
-names=(rust rust-platforms vectors-go python node web android apple site container scripts)
+names=(rust rust-platforms vectors-go python node web android apple apple-xcframework site container scripts)
 declare -A uses_shared_vectors=(
     [rust]=true
     [rust-platforms]=true
@@ -26,14 +26,16 @@ declare -A uses_shared_vectors=(
     [apple]=true
 )
 declare -A areas=(
-    [rust]="(^(crates/|${core_manifests})|${examples}(rust|pipe)/))"
+    [rust]="(^(crates/|scripts/test-shard\.py$|${core_manifests})|${examples}(rust|pipe)/))"
     [rust-platforms]="^(crates/|${core_manifests})"
     [vectors-go]="(${ffi_upstream}|^bindings/(go|kotlin|python)/|^spec/vectors/|${examples}(go|kotlin|python)/))"
     [python]="(${py_node_upstream}|^bindings/python/|${examples}python/))"
     [node]="(${ffi_upstream}|^bindings/(go|node)/|${examples}node/)|^examples/go/(http/|go\.mod$))"
     [web]="^(crates/tendril-(core|relay|runtime|cli|wasm)/|${core_manifests}|bindings/(node|web)/|deploy/cloudflare/)|${examples}(node|web)/)"
     [android]="(${ffi_upstream}|^bindings/kotlin/|^examples/(android|kotlin/src/shared)/)"
-    [apple]="(${ffi_upstream}|^bindings/swift/|^Package\.swift$|^scripts/build-xcframework\.sh$|${examples}swift/))"
+    [apple]="(${ffi_upstream}|^bindings/swift/|^Package\.swift$|^scripts/(build-xcframework\.sh|check_min_os\.py)$|${examples}swift/))"
+    # Two whole builds on a Mac: only for what the XCFramework is made of.
+    [apple-xcframework]="^(crates/tendril-(core|relay|runtime|ffi)/(src/|include/|build\.rs$|Cargo\.toml$)|${core_manifests}|bindings/swift/Sources/CTendril/|scripts/(build-xcframework\.sh|check_min_os\.py)$)"
     [site]='^(site/|docs/)'
     [container]="^(Containerfile$|\.containerignore$|crates/|${core_manifests})"
     [scripts]='^scripts/'

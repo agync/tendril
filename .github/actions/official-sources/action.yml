@@ -1,0 +1,23 @@
+name: Official sources
+description: >-
+  For jobs that build release files. Drops the download mirrors, build caches and build settings
+  that a rented runner adds, and stops the job when one is left.
+
+outputs:
+  upload-ca:
+    description: >-
+      The file with the runner's own certificate. A rented runner passes uploads of artifacts through
+      a proxy, so only the upload step gets it, as NODE_EXTRA_CA_CERTS. Empty on GitHub's runners.
+    value: ${{ steps.reset.outputs.upload-ca }}
+
+runs:
+  using: composite
+  steps:
+    - name: Drop mirrors, caches and added build settings
+      id: reset
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/sources.sh" reset'
+    # A step of its own: only here does the job see what the reset wrote.
+    - name: Check that none is left
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/sources.sh" check'

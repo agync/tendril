@@ -179,11 +179,37 @@ class CiAreasTests(unittest.TestCase):
         self.assertTrue(areas["apple"])
         self.assertTrue(areas["scripts"])
         for other in areas:
-            if other not in ("apple", "scripts"):
+            if other not in ("apple", "apple-xcframework", "scripts"):
                 self.assertFalse(areas[other], other)
 
         nested_areas = classify(["examples/Package.swift"])
         self.assertFalse(nested_areas["apple"])
+
+    def test_the_xcframework_builds_run_only_for_what_goes_into_them(self):
+        for changed in (
+            "crates/tendril-core/src/lib.rs",
+            "crates/tendril-relay/src/lib.rs",
+            "crates/tendril-runtime/Cargo.toml",
+            "crates/tendril-ffi/include/tendril.h",
+            "Cargo.lock",
+            "scripts/build-xcframework.sh",
+            "scripts/check_min_os.py",
+            "bindings/swift/Sources/CTendril/include/module.modulemap",
+            "rust-toolchain.toml",
+            ".github/actions/official-sources/sources.sh",
+            ".github/workflows/ci.yml",
+        ):
+            self.assertTrue(classify([changed])["apple-xcframework"], changed)
+        for changed in (
+            "crates/tendril-core/tests/stream.rs",
+            "crates/tendril-cli/src/main.rs",
+            "bindings/swift/Sources/Tendril/Session.swift",
+            "examples/swift/quickstart/Sources/Host/main.swift",
+            "spec/vectors/routes.json",
+        ):
+            areas = classify([changed])
+            self.assertTrue(areas["apple"], changed)
+            self.assertFalse(areas["apple-xcframework"], changed)
 
     def test_example_changes_select_the_jobs_that_run_them(self):
         cases = {
@@ -394,12 +420,15 @@ class CiGateTests(unittest.TestCase):
     AREA_ENV_BY_JOB = {
         "scripts": "AREA_SCRIPTS",
         "rust": "AREA_RUST",
+        "rust-tests": "AREA_RUST",
         "vectors-go": "AREA_VECTORS_GO",
         "bindings-python": "AREA_PYTHON",
         "bindings-node": "AREA_NODE",
         "bindings-web": "AREA_WEB",
         "bindings-android": "AREA_ANDROID",
         "bindings-apple": "AREA_APPLE",
+        "apple-xcframework": "AREA_APPLE_XCFRAMEWORK",
+        "apple-reproducible": "AREA_APPLE_XCFRAMEWORK",
         "rust-platforms": "AREA_RUST_PLATFORMS",
         "site": "AREA_SITE",
         "container": "AREA_CONTAINER",
@@ -409,26 +438,33 @@ class CiGateTests(unittest.TestCase):
         "hygiene": "RES_HYGIENE",
         "scripts": "RES_SCRIPTS",
         "rust": "RES_RUST",
+        "rust-tests": "RES_RUST_TESTS",
         "vectors-go": "RES_VECTORS_GO",
         "bindings-python": "RES_PYTHON",
         "bindings-node": "RES_NODE",
         "bindings-web": "RES_WEB",
         "bindings-android": "RES_ANDROID",
         "bindings-apple": "RES_APPLE",
+        "apple-xcframework": "RES_APPLE_XCFRAMEWORK",
+        "apple-reproducible": "RES_APPLE_REPRODUCIBLE",
         "rust-platforms": "RES_RUST_PLATFORMS",
         "site": "RES_SITE",
         "container": "RES_CONTAINER",
     }
 
+    APPLE_JOBS = ("bindings-apple", "apple-xcframework", "apple-reproducible")
     AREA_OUTPUT_BY_JOB = {
         "scripts": "scripts",
         "rust": "rust",
+        "rust-tests": "rust",
         "vectors-go": "vectors-go",
         "bindings-python": "python",
         "bindings-node": "node",
         "bindings-web": "web",
         "bindings-android": "android",
         "bindings-apple": "apple",
+        "apple-xcframework": "apple-xcframework",
+        "apple-reproducible": "apple-xcframework",
         "rust-platforms": "rust-platforms",
         "site": "site",
         "container": "container",
@@ -446,9 +482,10 @@ class CiGateTests(unittest.TestCase):
             "RES_CHANGES": "success",
             "RES_HYGIENE": "success",
         }
-        selected_set = set(self.AREA_ENV_BY_JOB) if selected == "all" else set(selected)
+        jobs = self.AREA_ENV_BY_JOB if selected == "all" else selected
+        selected_areas = {self.AREA_ENV_BY_JOB[job] for job in jobs}
         for job, area_var in self.AREA_ENV_BY_JOB.items():
-            is_selected = job in selected_set
+            is_selected = area_var in selected_areas
             env[area_var] = "true" if is_selected else "false"
             env[self.RES_ENV_BY_JOB[job]] = "success" if is_selected else "skipped"
         return env
@@ -482,8 +519,9 @@ class CiGateTests(unittest.TestCase):
             self.assertIn(f'check_job {job} "${self.RES_ENV_BY_JOB[job]}" true || status=1', script_lines)
         for job, area_var in self.AREA_ENV_BY_JOB.items():
             res_var = self.RES_ENV_BY_JOB[job]
-            if job == "bindings-apple":
-                self.assertIn(f'check_job {job} "${res_var}" "$apple_required" || status=1', script_lines)
+            if job in self.APPLE_JOBS:
+                required = "$apple_required" if job == "bindings-apple" else "$xcframework_required"
+                self.assertIn(f'check_job {job} "${res_var}" "{required}" || status=1', script_lines)
             else:
                 self.assertIn(
                     f'check_job {job} "${res_var}" "$(area_required "${area_var}")" || status=1',
@@ -532,25 +570,33 @@ class CiGateTests(unittest.TestCase):
 
     def test_gate_enforces_apple_job_on_release_please_prs(self):
         head_ref = "release-please--branches--main--components--tendril"
-        for bad_result in ("abandoned", "skipped", "failure", "cancelled"):
-            env = self._base_env(selected=["rust"], event_name="pull_request", head_ref=head_ref)
-            env["AREA_APPLE"] = "false"
-            env["RES_APPLE"] = bad_result
+        def run(event_name, **results):
+            env = self._base_env(selected=["rust"], event_name=event_name, head_ref=head_ref)
+            env["AREA_APPLE"] = env["AREA_APPLE_XCFRAMEWORK"] = "false"
+            for job in self.APPLE_JOBS:
+                env[self.RES_ENV_BY_JOB[job]] = results.get(job.replace("-", "_"), results["others"])
+            return self._run_gate(env)
+
+        for job in self.APPLE_JOBS:
+            for bad_result in ("abandoned", "skipped", "failure", "cancelled"):
+                with self.subTest(job=job, result=bad_result):
+                    proc = run("pull_request", others="success", **{job.replace("-", "_"): bad_result})
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(job, proc.stderr)
+
+        proc = run("pull_request", others="success")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = run("push", others="skipped")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_gate_rejects_a_missing_test_part(self):
+        # A matrix job reports one result, and it is `success` only when every part passed.
+        for bad_result in ("skipped", "failure", "cancelled", ""):
+            env = self._base_env(selected="all")
+            env["RES_RUST_TESTS"] = bad_result
             proc = self._run_gate(env)
             self.assertNotEqual(proc.returncode, 0, bad_result)
-            self.assertIn("bindings-apple", proc.stderr, bad_result)
-
-        env = self._base_env(selected=["rust"], event_name="pull_request", head_ref=head_ref)
-        env["AREA_APPLE"] = "false"
-        env["RES_APPLE"] = "success"
-        proc = self._run_gate(env)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-
-        env = self._base_env(selected=["rust"], event_name="push", head_ref=head_ref)
-        env["AREA_APPLE"] = "false"
-        env["RES_APPLE"] = "skipped"
-        proc = self._run_gate(env)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("rust-tests", proc.stderr, bad_result)
 
     def test_gate_rejects_abandoned_or_failed_unselected_job(self):
         for bad_result in ("abandoned", "failure", "cancelled", "timed_out", ""):

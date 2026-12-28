@@ -33,9 +33,16 @@ jobs:
       web: ${{ steps.paths.outputs.web }}
       android: ${{ steps.paths.outputs.android }}
       apple: ${{ steps.paths.outputs.apple }}
+      apple-xcframework: ${{ steps.paths.outputs.apple-xcframework }}
       site: ${{ steps.paths.outputs.site }}
       container: ${{ steps.paths.outputs.container }}
       scripts: ${{ steps.paths.outputs.scripts }}
+      # Rented Macs. The repository variable CI_RUNNERS=github moves every Mac job of all workflows
+      # back to GitHub's runners, and pull requests from forks never leave those.
+      mac-runner: >-
+        ${{ vars.CI_RUNNERS != 'github'
+        && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        && 'avrea-macos-26-8-vcpu' || 'macos-15' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -140,11 +147,11 @@ jobs:
       - run: python3 -m unittest discover -s scripts -v
 
   rust:
-    name: rust workspace
+    name: rust checks and examples
     needs: changes
     if: needs.changes.outputs.rust != 'false'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -156,11 +163,10 @@ jobs:
         with:
           prefix-key: v0-rust-core
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo check -p tendril-ffi --no-default-features
-      - run: cargo test --workspace
-      - run: make test
       - run: make examples/rust
       - name: Ensure ncat
         run: |
@@ -169,6 +175,40 @@ jobs:
             sudo apt-get update -qq && sudo apt-get install -y -qq ncat
           fi
       - run: make examples/pipe
+
+  # The same tests as `cargo test --workspace` and `make test`, split by test program.
+  rust-tests:
+    name: rust tests (${{ matrix.features }} features, part ${{ matrix.part }} of 2)
+    needs: changes
+    if: needs.changes.outputs.rust != 'false'
+    strategy:
+      fail-fast: false
+      matrix:
+        features: [default, all]
+        part: [1, 2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v0-rust-tests
+          key: ${{ matrix.features }}
+          cache-on-failure: true
+          # Both parts have the same dependencies.
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.part == 1 }}
+      - if: matrix.features == 'default'
+        run: scripts/test-shard.py ${{ matrix.part }} 2
+      - if: matrix.features == 'all'
+        run: scripts/test-shard.py ${{ matrix.part }} 2 --all-features
+      # The second command of `make test`.
+      - if: matrix.features == 'all' && matrix.part == 1
+        run: cargo test -p tendril-core --test v2_privacy
 
   vectors-go:
     name: vectors and Go bindings
@@ -351,10 +391,12 @@ jobs:
     if: >-
       needs.changes.outputs.apple != 'false'
       || (github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-please--'))
-    runs-on: macos-15
-    timeout-minutes: 75
+    runs-on: ${{ needs.changes.outputs.mac-runner }}
+    timeout-minutes: 45
     permissions:
       contents: read
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -369,6 +411,7 @@ jobs:
         with:
           prefix-key: v0-rust-apple
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build -p tendril-relay --bin tendril-relay
       - run: cargo build -p tendril-cli --bin tendril-conformance-peer
       - run: cargo build --release --target aarch64-apple-darwin -p tendril-ffi --lib
@@ -427,8 +470,41 @@ jobs:
       # release one. Debug key generation overflows the stack of a Swift worker thread.
       - name: Run the Swift quick start, host against client
         run: make examples/swift
+
+  # Two builds on machines of their own, without any cache: a cached second build would only read
+  # back the first one.
+  apple-xcframework:
+    name: Apple XCFramework (${{ matrix.build }} build)
+    needs: changes
+    if: >-
+      needs.changes.outputs.apple-xcframework != 'false'
+      || (github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-please--'))
+    strategy:
+      matrix:
+        build: [first, second]
+    runs-on: ${{ needs.changes.outputs.mac-runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      first: ${{ steps.first.outputs.sha256 }}
+      second: ${{ steps.second.outputs.sha256 }}
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/official-sources
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          targets: aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim
       - name: Build and verify TendrilFFI.xcframework smoke link
-        id: xcframework
+        id: first
+        if: matrix.build == 'first'
         env:
           EVENT_NAME: ${{ github.event_name }}
           HEAD_REF: ${{ github.head_ref }}
@@ -562,23 +638,35 @@ jobs:
           SWIFT
 
           swift run --package-path "$smoke_dir"
-          {
-            echo "version=$version"
-            echo "zip_path=$zip_path"
-          } >> "$GITHUB_OUTPUT"
-      - name: Verify TendrilFFI.xcframework build is reproducible
-        env:
-          VERSION: ${{ steps.xcframework.outputs.version }}
-          ZIP_PATH: ${{ steps.xcframework.outputs.zip_path }}
+          echo "sha256=$built_sha" >> "$GITHUB_OUTPUT"
+      - name: Build TendrilFFI.xcframework again in another directory
+        id: second
+        if: matrix.build == 'second'
         run: |
           set -euo pipefail
-          first_sha=$(shasum -a 256 "$ZIP_PATH" | cut -d' ' -f1)
-          second_sha=$(CARGO_TARGET_DIR="$RUNNER_TEMP/xcframework-rebuild-target" \
-            scripts/build-xcframework.sh "$VERSION" "$RUNNER_TEMP/rebuild/TendrilFFI.xcframework-${VERSION}.zip")
-          if [ "$first_sha" != "$second_sha" ]; then
-            echo "xcframework build is not reproducible: first=$first_sha second=$second_sha" >&2
+          sha=$(CARGO_TARGET_DIR="$RUNNER_TEMP/xcframework-rebuild-target" \
+            scripts/build-xcframework.sh 0.1.0 "$RUNNER_TEMP/rebuild/TendrilFFI.xcframework.zip")
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+
+  apple-reproducible:
+    name: Apple XCFramework is reproducible
+    needs: apple-xcframework
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Compare the checksums of both builds
+        env:
+          FIRST: ${{ needs.apple-xcframework.outputs.first }}
+          SECOND: ${{ needs.apple-xcframework.outputs.second }}
+        run: |
+          set -euo pipefail
+          [[ "$FIRST" =~ ^[0-9a-f]{64}$ ]] || { echo "not a checksum: $FIRST" >&2; exit 1; }
+          if [ "$FIRST" != "$SECOND" ]; then
+            echo "xcframework build is not reproducible: first=$FIRST second=$SECOND" >&2
             exit 1
           fi
+          echo "both builds: $FIRST"
 
   rust-platforms:
     name: cross-platform (${{ matrix.os }})
@@ -587,11 +675,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm, macos-15, windows-2022]
-    runs-on: ${{ matrix.os }}
+        os: [ubuntu-24.04-arm, macos, windows-2022]
+    runs-on: ${{ matrix.os == 'macos' && needs.changes.outputs.mac-runner || matrix.os }}
     timeout-minutes: 45
     permissions:
       contents: read
+    env:
+      DEVELOPER_DIR: ${{ matrix.os == 'macos' && '/Applications/Xcode_26.3.app/Contents/Developer' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -601,6 +691,7 @@ jobs:
         with:
           prefix-key: v0-rust-plat
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - if: runner.os != 'Windows'
         run: |
           cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -720,12 +811,15 @@ jobs:
       - hygiene
       - scripts
       - rust
+      - rust-tests
       - vectors-go
       - bindings-python
       - bindings-node
       - bindings-web
       - bindings-android
       - bindings-apple
+      - apple-xcframework
+      - apple-reproducible
       - rust-platforms
       - site
       - container
@@ -742,12 +836,15 @@ jobs:
           RES_HYGIENE: ${{ needs.hygiene.result }}
           RES_SCRIPTS: ${{ needs.scripts.result }}
           RES_RUST: ${{ needs.rust.result }}
+          RES_RUST_TESTS: ${{ needs.rust-tests.result }}
           RES_VECTORS_GO: ${{ needs.vectors-go.result }}
           RES_PYTHON: ${{ needs.bindings-python.result }}
           RES_NODE: ${{ needs.bindings-node.result }}
           RES_WEB: ${{ needs.bindings-web.result }}
           RES_ANDROID: ${{ needs.bindings-android.result }}
           RES_APPLE: ${{ needs.bindings-apple.result }}
+          RES_APPLE_XCFRAMEWORK: ${{ needs.apple-xcframework.result }}
+          RES_APPLE_REPRODUCIBLE: ${{ needs.apple-reproducible.result }}
           RES_RUST_PLATFORMS: ${{ needs.rust-platforms.result }}
           RES_SITE: ${{ needs.site.result }}
           RES_CONTAINER: ${{ needs.container.result }}
@@ -759,6 +856,7 @@ jobs:
           AREA_WEB: ${{ needs.changes.outputs.web }}
           AREA_ANDROID: ${{ needs.changes.outputs.android }}
           AREA_APPLE: ${{ needs.changes.outputs.apple }}
+          AREA_APPLE_XCFRAMEWORK: ${{ needs.changes.outputs.apple-xcframework }}
           AREA_RUST_PLATFORMS: ${{ needs.changes.outputs.rust-platforms }}
           AREA_SITE: ${{ needs.changes.outputs.site }}
           AREA_CONTAINER: ${{ needs.changes.outputs.container }}
@@ -787,9 +885,10 @@ jobs:
             fi
           }
           apple_required=$(area_required "$AREA_APPLE")
+          xcframework_required=$(area_required "$AREA_APPLE_XCFRAMEWORK")
           if [ "$EVENT_NAME" = "pull_request" ]; then
             case "$HEAD_REF" in
-              release-please--*) apple_required=true ;;
+              release-please--*) apple_required=true xcframework_required=true ;;
             esac
           fi
           status=0
@@ -797,12 +896,15 @@ jobs:
           check_job hygiene "$RES_HYGIENE" true || status=1
           check_job scripts "$RES_SCRIPTS" "$(area_required "$AREA_SCRIPTS")" || status=1
           check_job rust "$RES_RUST" "$(area_required "$AREA_RUST")" || status=1
+          check_job rust-tests "$RES_RUST_TESTS" "$(area_required "$AREA_RUST")" || status=1
           check_job vectors-go "$RES_VECTORS_GO" "$(area_required "$AREA_VECTORS_GO")" || status=1
           check_job bindings-python "$RES_PYTHON" "$(area_required "$AREA_PYTHON")" || status=1
           check_job bindings-node "$RES_NODE" "$(area_required "$AREA_NODE")" || status=1
           check_job bindings-web "$RES_WEB" "$(area_required "$AREA_WEB")" || status=1
           check_job bindings-android "$RES_ANDROID" "$(area_required "$AREA_ANDROID")" || status=1
           check_job bindings-apple "$RES_APPLE" "$apple_required" || status=1
+          check_job apple-xcframework "$RES_APPLE_XCFRAMEWORK" "$xcframework_required" || status=1
+          check_job apple-reproducible "$RES_APPLE_REPRODUCIBLE" "$xcframework_required" || status=1
           check_job rust-platforms "$RES_RUST_PLATFORMS" "$(area_required "$AREA_RUST_PLATFORMS")" || status=1
           check_job site "$RES_SITE" "$(area_required "$AREA_SITE")" || status=1
           check_job container "$RES_CONTAINER" "$(area_required "$AREA_CONTAINER")" || status=1
