@@ -162,7 +162,7 @@ The per-address limits then apply once the request headers are read, and an over
 
 Name a header yourself with `--client-ip-header <name>` or `TENDRIL_RELAY_CLIENT_IP_HEADER`. This is safe only when every client reaches the relay through a proxy that sets that header and overwrites any value the client sent. A client that can reach the relay directly could claim any address. Other services on the same private network as the relay can reach it without the proxy, so they can set the header too. The value `none` turns the header off: use it if a detected platform forwards raw TCP to the relay instead of HTTP.
 
-With `--trusted-proxy` set, no platform header is picked, and the two options cannot be combined.
+With `--trusted-proxy` set, no platform header is picked. `--trusted-proxy` cannot be combined with `--client-ip-header`, except with the value `none`.
 
 ## Relay admission control
 
