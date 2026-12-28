@@ -1,5 +1,206 @@
 # Changelog
 
+## [0.6.0](https://github.com/agync/tendril/compare/v0.5.0...v0.6.0) (2026-12-28)
+
+
+### ⚠ BREAKING CHANGES
+
+* **webtransport:** limit unauthenticated peers
+* **ffi:** answer waiting peers side by side
+* **runtime:** end the session of a revoked peer
+* **p2p:** take 64 KiB until a peer is accepted
+* **cli:** keep serving while a relay is away
+* **relay:** reconnect a lost relay listener
+* **groups:** open an expired group to renew it
+* **groups:** keep an unfinished root change
+* **groups:** block devices this host revoked
+* **core:** stop peer lists revoking others
+* **relay:** limit per client behind platforms
+* **cloudflare:** refuse blank admission values
+* **web:** check pinnedHost against the URI
+* **swift:** add byte streams
+* **kotlin:** add byte streams
+* **runtime:** `ConnectOpts` has a new public field, `stream`. Code that writes out every field must set it.
+* **runtime:** `RuntimeError` has a new variant, `Stream`. A `match` without a wildcard arm needs one more.
+* **swift:** TendrilError gains grant(code:message:), which an exhaustive switch must handle.
+* **kotlin:** connectWithOptions takes a new parameter, skipHeldGrant, so code compiled against the old AAR must be rebuilt.
+* **runtime:** keep and present delivered grants
+* **core:** resolve a two-way peer by device id
+* **node:** expose peers, paths, pairing codes
+* **python:** expose peers, paths, pairing codes
+* **node:** make session authorize synchronous
+* **bindings:** expose the session write limit
+* **swift:** add peers, paths and pairing errors
+* **core:** refuse paths an app may misread
+* **runtime:** lengthen and guard session writes
+* **relay:** give bridge writes a 30 s limit
+* **ffi:** expose peers, paths and pairing codes
+* **core:** refuse ambiguous path escapes
+* **core:** CoreError gains PairingSasMismatch and PairingSasRequired in place of ProtocolViolation.
+* **android:** the app now owns its backup policy and declares TendrilForegroundService if it uses it. The backup rule resources exclude filesDir/tendril only. See upgrading to 0.6.
+
+### Features
+
+* **android:** add an x86_64 slice to the AAR ([dfbc195](https://github.com/agync/tendril/commit/dfbc19552e4be17500d142b0df26294905cf6db4))
+* **bindings:** add a session write limit ([e0a49d3](https://github.com/agync/tendril/commit/e0a49d3ec5b37383b13f38c37f43a20b028a366a))
+* **bindings:** expose the session write limit ([d3e3b9f](https://github.com/agync/tendril/commit/d3e3b9fa65e6cc1e97784239c678220d9557f3dd))
+* **bindings:** let the helper skip a held grant ([2de2820](https://github.com/agync/tendril/commit/2de2820fb85b992b289c509701762fe9084533f3))
+* **bindings:** report a rejected grant ([f1f4702](https://github.com/agync/tendril/commit/f1f4702ec0ec13d9b89533f1f3242665ac507393))
+* **cli:** add --write-timeout-ms ([9e197b7](https://github.com/agync/tendril/commit/9e197b7db53b38e7a2be9cf668fc4d529ce9a2fd))
+* **cli:** add pipe and serve --expose ([f0a2fc2](https://github.com/agync/tendril/commit/f0a2fc2c886ac7c4f0a56d2562fa628938d8f2aa))
+* **cli:** list groups that hold a revoked device ([74e16ba](https://github.com/agync/tendril/commit/74e16bab963d920fa13e4034f6e432a3a5cb4a98))
+* **core:** add peers list and SAS error codes ([f433ee8](https://github.com/agync/tendril/commit/f433ee8e90e1a0d4d843dc47940d653f3d3d0e29))
+* **core:** add sans-I/O byte stream ([c66d20e](https://github.com/agync/tendril/commit/c66d20e6bcb37b0d5a035311e1d15718617c8852))
+* **core:** count changes of who a roster admits ([2c7250b](https://github.com/agync/tendril/commit/2c7250b7b9bbd5da3de4efb69a9106e75447192d))
+* **core:** deliver grants and keep held ones ([c03073d](https://github.com/agync/tendril/commit/c03073d87be9b778ceb0564d0950dd77ecde262c))
+* **core:** expose the grant time parser ([a039603](https://github.com/agync/tendril/commit/a0396033afa8921ce1f2a7e9842297b961cf835a))
+* **core:** negotiate stream/v1 on sessions ([59dfb85](https://github.com/agync/tendril/commit/59dfb85e3b9ebec3dd6c48638150d7cf01379d68))
+* **examples:** add runnable quick starts ([ec6307c](https://github.com/agync/tendril/commit/ec6307c4d993fa622235aa74b90935285cedcc03))
+* **examples:** serve an HTTP app over a session ([e8b6a90](https://github.com/agync/tendril/commit/e8b6a90637db43f88bcffa74bb096c8643ec5278))
+* **ffi:** add a session write limit key ([3892058](https://github.com/agync/tendril/commit/38920586bf7cfa38ec5cc9e3353c481d24ac9c2c))
+* **ffi:** add byte streams to the C ABI ([46c7850](https://github.com/agync/tendril/commit/46c7850f9807219701369f71d34ed292904c5b42))
+* **ffi:** add tendril_session_grant ([ddd53f3](https://github.com/agync/tendril/commit/ddd53f35bca8f18ff45fd914b099b6134d17aeb1))
+* **ffi:** expose peers, paths and pairing codes ([8d18dfc](https://github.com/agync/tendril/commit/8d18dfc3e76f18ceaf7117de67569ec50415aeb6))
+* **go:** add byte streams ([e45f7ac](https://github.com/agync/tendril/commit/e45f7ac1607e5efbd064db3fef19c35fe3f683aa))
+* **go:** add peers, paths and pairing errors ([c17dbed](https://github.com/agync/tendril/commit/c17dbedb8ebc1c35f3b3ac1247c0c55695900fb9))
+* **go:** grant on an open session ([417639c](https://github.com/agync/tendril/commit/417639cd3cc5c3ded9f18460402108375077e5e4))
+* **groups:** add group renew commands ([330431b](https://github.com/agync/tendril/commit/330431b9c126397fa938120a1349d004bf1937ab))
+* **groups:** keep an unfinished root change ([c22cb3f](https://github.com/agync/tendril/commit/c22cb3fe3e4981dacca395af43d45e5bc38c808b))
+* **groups:** open an expired group to renew it ([84645a6](https://github.com/agync/tendril/commit/84645a69ecaf932528ed785821cc78a23a24ea99))
+* **kotlin:** add byte streams ([b5bf9c6](https://github.com/agync/tendril/commit/b5bf9c63575e48e51b01ff5e24591e49a0c22a68))
+* **kotlin:** add peers, paths and pairing errors ([b07b800](https://github.com/agync/tendril/commit/b07b800a22095a3b5bd61fef4f381b10a3274c54))
+* **kotlin:** add TendrilConnection helper ([3d51ab2](https://github.com/agync/tendril/commit/3d51ab2bdace3aefa91802c10acd927aa1c31ba8))
+* **kotlin:** grant on an open session ([b45e264](https://github.com/agync/tendril/commit/b45e264ffb330d8fad91b2e106389c1f1778ad49))
+* **node:** add byte streams on sessions ([c872980](https://github.com/agync/tendril/commit/c872980d1e5cc7d823926f8f1a682380e7fa3816))
+* **node:** expose peers, paths, pairing codes ([b051db1](https://github.com/agync/tendril/commit/b051db13140864c7243de8941b605d7bb1b32c11))
+* **node:** grant on an open session ([285b603](https://github.com/agync/tendril/commit/285b6030952b9b0f1593cd0e6948386a591f2922))
+* **node:** make session authorize synchronous ([653dbe6](https://github.com/agync/tendril/commit/653dbe6dd2e9efe3d030da59cdd7a3b065c12154))
+* **node:** package the addon for npm ([608fc50](https://github.com/agync/tendril/commit/608fc5014d3ed66cee631497c349700ac09a66db))
+* **python:** add byte streams on sessions ([76fc107](https://github.com/agync/tendril/commit/76fc1070d6ee6ce0c508b55731f32236ff657ed1))
+* **python:** expose peers, paths, pairing codes ([970bd4d](https://github.com/agync/tendril/commit/970bd4d87da86a3ef7471f0a465f91b2ee164479))
+* **python:** grant on an open session ([72542d8](https://github.com/agync/tendril/commit/72542d802f82d916deddb1d8ad6ae875a24bd5ec))
+* **runtime:** accept and check stream sessions ([8266eb6](https://github.com/agync/tendril/commit/8266eb6f1d517a9b5a0d79d05226db21943aa91f))
+* **runtime:** add a pump for accept calls ([1f60fc6](https://github.com/agync/tendril/commit/1f60fc6d2c1d3b1b677acdab3a2a263735d809aa))
+* **runtime:** add a stream error variant ([b8629ac](https://github.com/agync/tendril/commit/b8629acec8fc31a81a847768a32909f09f3d7d7d))
+* **runtime:** ask for a stream on reconnect ([a013340](https://github.com/agync/tendril/commit/a01334005a4867f81059c08b88b326ac6ed30a5b))
+* **runtime:** end idle streams on a revoke ([00f053d](https://github.com/agync/tendril/commit/00f053d4d2a3ed3a410a484220e55839d53bcfe2))
+* **runtime:** grant on an open session ([1d69131](https://github.com/agync/tendril/commit/1d691316761b2bb4674337e1f7c6c87a6e7a2df5))
+* **runtime:** keep accepting after bad attempts ([9dcd819](https://github.com/agync/tendril/commit/9dcd8194d8f3e319ba7e02a3296d9d7f172d678a))
+* **runtime:** keep and present delivered grants ([855482f](https://github.com/agync/tendril/commit/855482f5c43171a68c49cfb080eba895a8d78dde))
+* **runtime:** open the byte stream of a session ([294a30a](https://github.com/agync/tendril/commit/294a30a83e22aeabc4929bbe7a8f44553341b526))
+* **site:** refresh for 0.5 and groups v2 ([#144](https://github.com/agync/tendril/issues/144)) ([1e00fd7](https://github.com/agync/tendril/commit/1e00fd7729497b5711877edd453e86f94cc13d74))
+* **swift:** add byte streams ([4e6f740](https://github.com/agync/tendril/commit/4e6f7404622393305bb67339d0fa31e2ba609ab9))
+* **swift:** add peers, paths and pairing errors ([f2f3b5b](https://github.com/agync/tendril/commit/f2f3b5b91945feee14b0ae73921cb396069114b5))
+* **swift:** add TendrilConnection helper ([b7de324](https://github.com/agync/tendril/commit/b7de324a2029ab2e5304f493f34a0aab711f6651))
+* **swift:** grant on an open session ([49879ca](https://github.com/agync/tendril/commit/49879cab7e8708c0a9a119b909c9f07730bc4d98))
+* **web:** expose peers, paths and pairing codes ([ab5e316](https://github.com/agync/tendril/commit/ab5e3165efcca5d222137cda513f3449625dd2bb))
+* **web:** keep and present delivered grants ([761d844](https://github.com/agync/tendril/commit/761d844829bde4332de39bc4b20e0e172fefa563))
+
+
+### Bug Fixes
+
+* **android:** stop overriding app manifests ([a67dd15](https://github.com/agync/tendril/commit/a67dd1539dae414d50d8bc915ac676154a5b797d))
+* **android:** stop the service on FGS timeout ([2529442](https://github.com/agync/tendril/commit/2529442a24bacd3f84961017585519e6a97cb5e8))
+* **apple:** build for macOS 13 and iOS 16 ([110cb8c](https://github.com/agync/tendril/commit/110cb8ce8deef77d43ffc61b6919101230a9cbd1))
+* **bindings:** check a pin before the code ([0a8a0f3](https://github.com/agync/tendril/commit/0a8a0f3c7bd37f971a0e7042e14da6c7d3f5d042))
+* **bindings:** enter runtime in v2 sync calls ([ebc6bc6](https://github.com/agync/tendril/commit/ebc6bc63f00c36a622eeea4baa22197fddbd476a))
+* **bindings:** name one path encoder ([d9eb8da](https://github.com/agync/tendril/commit/d9eb8da133d20fef002e0352535b4977854016a1))
+* **bindings:** never parse a checked path as URL ([f86207b](https://github.com/agync/tendril/commit/f86207bbc2c7f4f2c252046c78914d697c17874c))
+* **bindings:** report a failed accept commit ([e30575d](https://github.com/agync/tendril/commit/e30575dd5d53eae2cf87249aaa8ed55e980b333f))
+* **bindings:** stop dialed sends after a revoke ([e12933d](https://github.com/agync/tendril/commit/e12933d32e637e9e06e432e14add119d0624dfbf))
+* **bindings:** stop sends to a revoked peer ([32854e8](https://github.com/agync/tendril/commit/32854e8d86b632d24070619607150fbcdbf92a53))
+* **bindings:** sync after any returned pairing ([68d7cdc](https://github.com/agync/tendril/commit/68d7cdc8d227e385d966a1775b84973a05c9a6f8))
+* **build:** fail bindings/jni when javac fails ([483f282](https://github.com/agync/tendril/commit/483f282f815ee6298a9d23cbce930c61fc2db1ad))
+* **ci:** fail gate closed on abandoned jobs ([4cbe103](https://github.com/agync/tendril/commit/4cbe103c3967942390d9f78463fcba3595bcac24))
+* **cli:** close a revoked peer with its code ([9b1f2a6](https://github.com/agync/tendril/commit/9b1f2a66ba851a95e757167c3bec537b5cc30caa))
+* **cli:** do not report a cut pipe as done ([5292798](https://github.com/agync/tendril/commit/5292798d40f93a864c7a2444200ae4737d8995bb))
+* **cli:** keep serving while a relay is away ([69ac8bb](https://github.com/agync/tendril/commit/69ac8bb59e0ec1ddebe257a139b65f4b1d679a83))
+* **cli:** reset a service that got a cut upload ([08b3575](https://github.com/agync/tendril/commit/08b357525db78cd6b8ca96c560bbab409c7f6791))
+* **cli:** write the meeting code to pairing-out ([ac2bd46](https://github.com/agync/tendril/commit/ac2bd4691bbc16b7631bce0ed3284cb5b5375b40))
+* **cloudflare:** close slow reader streams ([8d4567a](https://github.com/agync/tendril/commit/8d4567a7f06cce4bc7874cee0b50ecc1aeabddf6))
+* **cloudflare:** refuse blank admission values ([8d9ff58](https://github.com/agync/tendril/commit/8d9ff58f0f98fde9012bb94f68831ecc9e8af26e))
+* **core:** end sessions with a revoked host key ([3ff9afd](https://github.com/agync/tendril/commit/3ff9afdb36aca7a89aea22ab87a13cedb627bd11))
+* **core:** ignore peers named like the local root ([dc4a796](https://github.com/agync/tendril/commit/dc4a79696259a15b2299a87e35017b4d8418c0ec))
+* **core:** join only entries the chain proves ([de9fa40](https://github.com/agync/tendril/commit/de9fa403b9c75ad0e35c180562dcbd577d3b7a58))
+* **core:** keep a session whose grant fails ([802300d](https://github.com/agync/tendril/commit/802300d957e75fa8d89855e47a0ae658bfee6c40))
+* **core:** keep revoked static keys in every merge ([1fcc6e5](https://github.com/agync/tendril/commit/1fcc6e51b84584d906a2c85c0b2f04694f27020a))
+* **core:** limit a received list to its sender ([f45f7ee](https://github.com/agync/tendril/commit/f45f7ee629cb06bde5f6dc3c311a2ca001cef92f))
+* **core:** match both keys of a rotated entry ([0dd8e9f](https://github.com/agync/tendril/commit/0dd8e9f476cdab1b4bf990b3bd6b322205ec0dad))
+* **core:** move every entry of a rotated peer ([3055f24](https://github.com/agync/tendril/commit/3055f24e4d7ef5747a6e6ac5ade6d396f81b617c))
+* **core:** name the clock when a host is unproven ([874c481](https://github.com/agync/tendril/commit/874c4817612a3cf3610e7611590092d381e5c5f2))
+* **core:** never report this device as revoked ([0536bfa](https://github.com/agync/tendril/commit/0536bfa94ded8d8ada93ed3826694fc0eb07a522))
+* **core:** refuse a revoked host at connect ([f0a1a36](https://github.com/agync/tendril/commit/f0a1a366bfc1cf546e684afa77ac0498f49de14d))
+* **core:** refuse ambiguous path escapes ([a95e7f9](https://github.com/agync/tendril/commit/a95e7f985dd4d1bd81e5f63e6990873af1dd9a3b))
+* **core:** refuse paths an app may misread ([84b09bb](https://github.com/agync/tendril/commit/84b09bbd3abb0a757ce5f4d04e157d5f5daffd13))
+* **core:** resolve a two-way peer by device id ([c8b4b58](https://github.com/agync/tendril/commit/c8b4b580b449d7fe6c445d1907724b8f76a7be4e))
+* **core:** stop peer lists revoking others ([9687b8c](https://github.com/agync/tendril/commit/9687b8c57bbc180fe26fa22feb9159a6d53477f4))
+* **examples:** build the Swift quick start ([b02bf49](https://github.com/agync/tendril/commit/b02bf49ba3979ebb1c58e9eff7f7f1018ecd1a02))
+* **examples:** update the Android quick start ([657e168](https://github.com/agync/tendril/commit/657e16875c144e83b254ac0612d01afe00408e78))
+* **ffi:** answer waiting peers side by side ([d89beb1](https://github.com/agync/tendril/commit/d89beb1d3723f520f758cec305e4cab6a2f00abf))
+* **go:** close the session with its stream ([684f3a1](https://github.com/agync/tendril/commit/684f3a1e62f32377a76004f3b71129b9e890f86c))
+* **groups:** block devices this host revoked ([67921c8](https://github.com/agync/tendril/commit/67921c83c65e9ae38bb8faa858a16e6d0c084e6c))
+* **groups:** keep dialed links up over a rekey ([f085045](https://github.com/agync/tendril/commit/f085045d3d039f8d3e14b20f9882b070e3cba379))
+* **groups:** keep dialed v1 links up over a rekey ([7a7e47e](https://github.com/agync/tendril/commit/7a7e47e12477b023f50f57b7c0bcc70112432ea1))
+* **groups:** refuse to sign huge counter jumps ([9da1777](https://github.com/agync/tendril/commit/9da17774a82b0a030a3e6c7e890e80f9c29145db))
+* **groups:** report a cut-off stream as an error ([89bc8ac](https://github.com/agync/tendril/commit/89bc8acde647d6793dd8be04dcf82e096f7eb79d))
+* **group:** use link runtime in v2 close_transport ([ac889f2](https://github.com/agync/tendril/commit/ac889f2f9ae4a20ae77ad9b715fdf6876825b96f))
+* keep error texts whole after redaction ([e0052af](https://github.com/agync/tendril/commit/e0052afc8684bb26397f800df0f7c290f4d88226))
+* **limits:** separate half-open slots by path ([ce031e4](https://github.com/agync/tendril/commit/ce031e4f1ba3b84a3e75db3cee54479a723e05cb))
+* **make:** run the Go vector checks uncached ([000fa17](https://github.com/agync/tendril/commit/000fa173251a99541da5d1b67151e4b062837f4d))
+* **net:** drop blocked addresses, keep the rest ([a3d518b](https://github.com/agync/tendril/commit/a3d518b0d77ee8cb2e37ed6674c0c87cd8b3638a))
+* **node:** answer waiting peers side by side ([016f893](https://github.com/agync/tendril/commit/016f893bc2d9b7103ce65f7e76e6e61fab97acf7))
+* **p2p:** drop connection attempts nobody takes ([9652853](https://github.com/agync/tendril/commit/96528532912d4ef9d37ca33cce5baaa0e5176fd8))
+* **p2p:** take 64 KiB until a peer is accepted ([2f86134](https://github.com/agync/tendril/commit/2f861349147eb4c59d7d15000bd1c4e1ac5b57aa))
+* **python:** answer waiting peers side by side ([cfc3ed9](https://github.com/agync/tendril/commit/cfc3ed9784484da4fdd05803b846389b2069a729))
+* **python:** type every export of the module ([6af2da5](https://github.com/agync/tendril/commit/6af2da50204ca8e74d6ab0cefe67324133fd5bd5))
+* **relay:** give bridge writes a 30 s limit ([1fbdccb](https://github.com/agync/tendril/commit/1fbdccb563348740f47a394a0ce5a3f65438818e))
+* **relay:** keep tickets with their relay ([59c16ac](https://github.com/agync/tendril/commit/59c16ac1ec0dd993e292c4ad4e1c32ded8f2e627))
+* **relay:** limit per client behind platforms ([cdb36d3](https://github.com/agync/tendril/commit/cdb36d3077cafb2fdd82776b49db27b9c34d6d46))
+* **relay:** reconnect a lost relay listener ([ca689e2](https://github.com/agync/tendril/commit/ca689e28a19fe3ba10d37fe1baa70fc667a6304e))
+* **relay:** refresh v2 epochs after a sleep ([01ac58e](https://github.com/agync/tendril/commit/01ac58e0f83a24d7d93f131fb731342274c4a820))
+* **relay:** retry a v2 epoch refused at bind ([bdf4c25](https://github.com/agync/tendril/commit/bdf4c252187ce6126a8aa8bb25dc71690412ab5c))
+* **relay:** stop capping admitted listeners ([cebeede](https://github.com/agync/tendril/commit/cebeede95836b4732b7ea02742ab848f8fac1689))
+* **runtime:** always finish a started close ([d33d15c](https://github.com/agync/tendril/commit/d33d15ce9f7c1563c8e9752aa6c9112061b4965a))
+* **runtime:** answer clients during a claim check ([1e6f9ee](https://github.com/agync/tendril/commit/1e6f9eef1961f0a7f69097ed2a128e1423f4b89f))
+* **runtime:** check host signing key on v2 ([350857a](https://github.com/agync/tendril/commit/350857afca27f415441b675b6806a1cfde11235a))
+* **runtime:** check one v1 claim at a time ([f522d64](https://github.com/agync/tendril/commit/f522d6408a49d676af33dafb3e4e08f57388635c))
+* **runtime:** end the session of a revoked peer ([bb5671a](https://github.com/agync/tendril/commit/bb5671a1542a69c255258e0ecda178e32f3a640a))
+* **runtime:** give no event after a stream shutdown ([5e2e7f2](https://github.com/agync/tendril/commit/5e2e7f2aaf05b2cbc9287890ca046152abadf0be))
+* **runtime:** keep a session whose grant fails ([8a5daba](https://github.com/agync/tendril/commit/8a5daba660fc22723a98145f641a98f61aebf79b))
+* **runtime:** keep events when a poll is dropped ([cd4f31a](https://github.com/agync/tendril/commit/cd4f31abb55407259cae4ef98e8d3b8fec1a354a))
+* **runtime:** keep failures between two waits ([71cb210](https://github.com/agync/tendril/commit/71cb210ecdc34e9bb1d3a626eae4f73742f43456))
+* **runtime:** keep tasks going during a check ([9c9eb68](https://github.com/agync/tendril/commit/9c9eb682e52f7b2ca717714c0b22ec11b4150e07))
+* **runtime:** lengthen and guard session writes ([3f2dc85](https://github.com/agync/tendril/commit/3f2dc8598d8162fa74732461ac1ca73c6543b959))
+* **runtime:** name both entries in the warning ([3e5f7c1](https://github.com/agync/tendril/commit/3e5f7c10978b40eee694515fbe57dc2ee61c07ca))
+* **runtime:** order pongs and never block reads ([9d26dec](https://github.com/agync/tendril/commit/9d26dec9eceb0317d09a2b3dc35605b698ae6005))
+* **runtime:** reconnect by a sibling entry's secret ([3150747](https://github.com/agync/tendril/commit/3150747ef908a4867e45f6504ad52af8233a1917))
+* **runtime:** refuse a v1 dial to a revoked key ([0a27246](https://github.com/agync/tendril/commit/0a2724653ef7547d3d06c66cdf93dc3ee669b06b))
+* **runtime:** release a dropped session's link ([64d6401](https://github.com/agync/tendril/commit/64d64017c3456144959e270e5f3a0e6c710ea16d))
+* **runtime:** report a grant a stream check drops ([f180184](https://github.com/agync/tendril/commit/f1801848d2512fbee209edcaa8c09caa0d73c54d))
+* **runtime:** report a stored list before the close ([d5e519e](https://github.com/agync/tendril/commit/d5e519ee26b8c19fd74b24ebec4fd591fbcb8a6b))
+* **runtime:** report a stream closed by its link ([5f4ca29](https://github.com/agync/tendril/commit/5f4ca299feae915413cf8872fac3bafc256ec3ea))
+* **runtime:** report codes burned between calls ([222e865](https://github.com/agync/tendril/commit/222e8658f6ea0cf3f06b5eb28d24f6c0970ac7fd))
+* **runtime:** seal only the end after shutdown ([a6bb27b](https://github.com/agync/tendril/commit/a6bb27bae75f2c35b39ac40750cf278d89eb25d9))
+* **runtime:** send route sets per session ([f2c4279](https://github.com/agync/tendril/commit/f2c4279e8b785c65db2236098ccd0acfe1eaee31))
+* **runtime:** settle races between closes ([afdac39](https://github.com/agync/tendril/commit/afdac39ad25da5f1a2ad9d3920def057aa3d34a5))
+* **runtime:** tell each call of a pairing failure ([12cee18](https://github.com/agync/tendril/commit/12cee18734ac2dec28d76232192de09f3eae299f))
+* **runtime:** tell the peer why a stream is denied ([84a6047](https://github.com/agync/tendril/commit/84a6047a34c48e13dbcf8ff01c36bc9e9f8c52a0))
+* **tls:** pass explicit rustls ring provider ([193378f](https://github.com/agync/tendril/commit/193378f736b5b263d3e15bb5cc6f49fd34200e29))
+* **web:** accept typed codes, code refusals ([959048c](https://github.com/agync/tendril/commit/959048c74bbe47dd14aa7db2a14251e85b7030ac))
+* **web:** check pinnedHost against the URI ([9615711](https://github.com/agync/tendril/commit/96157113c93b325b9a48ccb64e84d371da41f484))
+* **web:** keep bursts the page has not read ([199b24c](https://github.com/agync/tendril/commit/199b24c1fc3e5d13e7954056aa8c6ee4a13224c1))
+* **web:** keep relay tickets with their relay ([3d1bf98](https://github.com/agync/tendril/commit/3d1bf98011a889ac8be8b126705e396a34270a0d))
+* **web:** refuse a dial to a revoked key ([3e883a7](https://github.com/agync/tendril/commit/3e883a701dd5782d74574fc489be93cfb1aa98d2))
+* **webtransport:** close a failed dial ([0d6fed6](https://github.com/agync/tendril/commit/0d6fed63661693fb67ea0e1520f14258ecc0627a))
+* **webtransport:** close timed out connections ([39856e3](https://github.com/agync/tendril/commit/39856e3f672d56c57a42eeb9fda85da655daf542))
+* **webtransport:** limit streams and unread data ([efb54dd](https://github.com/agync/tendril/commit/efb54dd9fe832fb2c5fd077a8feb543e8239ad21))
+* **webtransport:** limit unauthenticated peers ([7225511](https://github.com/agync/tendril/commit/722551107cbbb42b4df3a3d3b95645cf63f53292))
+
+
+### Performance Improvements
+
+* **core:** check x25519 keys without a DH ([6aef91b](https://github.com/agync/tendril/commit/6aef91b4c93dace5a0912dbea7a7b33b1c5157ce))
+
 ## [0.5.0](https://github.com/agync/tendril/compare/v0.4.1...v0.5.0) (2026-12-20)
 
 
