@@ -136,8 +136,7 @@ ssh -o ProxyCommand='tendril --state-dir /path/to/cli-state pipe --target my-hos
   also opens `ssh-admin`.
 - To take it back, `tendril revoke-token <nonce>` withdraws **one grant** (the `nonce` is in its
   JSON) and `tendril revoke <device_id>` withdraws the **device**.
-  A device that rotated its keys and then paired again can have two entries, both listed by
-  `peers()` in the bindings and in `roster.json`. Revoke every entry of the device.
+  A device can have more than one entry: [find and revoke them all](#find-every-entry-of-a-device).
 
 **The service name** is `[a-z0-9][a-z0-9-]{0,31}`. **The address** is a loopback IP address and a
 port: a host name, `0.0.0.0`, `[::]`, port 0 and a name given twice are refused at startup. Without
@@ -523,6 +522,26 @@ tendril --state-dir ./host-state clear-refusal-notice <client_device_id>
 | `clear-refusal-notice <peer_id>` | Drops the peer's notice and prints `{"cleared": <peer_id>}`. The peer stays `Revoked`. |
 
 `tendril serve` prints one `{"event":"session_refused","peer_device_id":...,"code":4001}` line on stdout for each refusal it sends (`code` is `4001` or `4004`). A peer is refused at most once per rate-limit window, so a flood of attempts from one peer yields one line.
+
+### Find every entry of a device
+
+A device has two entries when you paired it in both directions under a host id of its own, or when it rotated its keys and then paired again. They are in `roster.json` in the state directory, under `entries`. The key of an entry is the `<peer_id>` that `revoke` takes:
+
+```bash
+jq -r '.entries | to_entries[] | [.key, .value.state, .value.name, .value.kind, .value.rotation_seq, (.value.static_pub[:6] | join("-")), (.value.signing_pub // "-")[:16]] | @tsv' \
+  ./host-state/roster.json
+tendril --state-dir ./host-state revoke <peer_id>   # once for each entry of the device
+```
+
+| Field | What it tells you |
+|---|---|
+| `static_pub`, `signing_pub` | Entries that share either one count as one device; the command prints the start of each key. Revoking one of them blocks all of them |
+| `name`, `kind` | The name and kind the device gave when it paired. After a rotation and a new pairing the two entries share no key, so these are the only hint. An entry you made by pairing with a host has the kind `host` |
+| `rotation_seq` | The key rotation this entry has followed. A new entry of a device that paired with this host starts at `0`, also when the device rotated before |
+| `state` | `active` entries still work. Go on until every entry of the device is `revoked` |
+| `grants` | The grants of the entry. `tendril revoke-token <nonce>` withdraws one by its `nonce` and keeps the device |
+
+Only read the file. Use the commands to change it.
 
 ## Peer groups
 
