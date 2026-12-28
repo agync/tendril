@@ -143,7 +143,7 @@ async fn a_zero_limit_is_raised_to_one_second() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_slow_link_fails_a_transfer_pinned_to_one_second() {
-    use common::slow_link::{Slow, slow_link, small_send_buffer};
+    use common::slow_link::{Slow, fixed_send_buffer, slow_link};
 
     for wire in [Wire::V1, Wire::V2] {
         let listener = DirectListener::bind("127.0.0.1:0".parse().unwrap(), None)
@@ -151,7 +151,7 @@ async fn a_slow_link_fails_a_transfer_pinned_to_one_second() {
             .unwrap();
         // 16 kB/s: one full record takes 2 s once the buffers are full.
         let addr = slow_link(listener.local_addr(), Slow::FromClient, 16_000);
-        let stream = small_send_buffer(addr).await;
+        let stream = fixed_send_buffer(addr, 64 * 1024).await;
         let (host, client) = establish(wire, listener, stream).await;
         set_limit(&client.session, Duration::from_secs(1));
         let receiver = tokio::spawn(async move {

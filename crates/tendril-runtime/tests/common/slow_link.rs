@@ -83,16 +83,16 @@ async fn pump(
     let _ = to.shutdown().await;
 }
 
-/// A TCP path to `addr` whose send buffer is fixed, and which leaves every write limit to the
-/// session.
-pub async fn small_send_buffer(addr: SocketAddr) -> Box<dyn PathStream> {
+/// A TCP path to `addr` that asks for a send buffer of `bytes`, and which leaves every write
+/// limit to the session.
+pub async fn fixed_send_buffer(addr: SocketAddr, bytes: u32) -> Box<dyn PathStream> {
     let socket = TcpSocket::new_v4().unwrap();
-    socket.set_send_buffer_size(RECV_BUFFER).unwrap();
+    socket.set_send_buffer_size(bytes).unwrap();
     let (reader, writer) = socket.connect(addr).await.unwrap().into_split();
-    Box::new(SmallBuffer(Reader(reader), Writer(writer)))
+    Box::new(FixedBuffer(Reader(reader), Writer(writer)))
 }
 
-struct SmallBuffer(Reader, Writer);
+struct FixedBuffer(Reader, Writer);
 struct Reader(OwnedReadHalf);
 struct Writer(OwnedWriteHalf);
 
@@ -115,7 +115,7 @@ impl PathWriter for Writer {
 }
 
 #[async_trait]
-impl PathStream for SmallBuffer {
+impl PathStream for FixedBuffer {
     fn provider_id(&self) -> ProviderId {
         ProviderId::Direct
     }
