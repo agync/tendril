@@ -3,7 +3,7 @@
 //! peer's static key, and only one of them holds the reconnect secret both directions use.
 
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -18,7 +18,7 @@ use tendril_runtime::providers::hints::{HintDialerConfig, HintDialers};
 use tendril_runtime::{
     ConnectOpts, DEFAULT_PRE_AUTH_TIMEOUT, DirectDialer, DirectListener, GroupHub, GroupPoolConfig,
     InboundSession, PathDialer, PathReader, PathStream, PathWriter, RosterAccess, RuntimeError,
-    SessionEvent, StateStore, V2ResponderState, V2SessionDriver,
+    SessionDriver, SessionEvent, StateStore, V2ResponderState, V2SessionDriver,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
@@ -445,4 +445,82 @@ async fn a_dialer_uses_no_secrets_beside_a_revoked_entry() {
             res.err()
         );
     }
+}
+
+/// How `laptop` dials on Wire v1.
+#[derive(Debug, Clone, Copy)]
+enum DialV1 {
+    Policy,
+    Stream,
+    LockedStream,
+}
+
+/// `laptop` pinned `tower` under two ids, both on Wire v1, and one of them is revoked.
+#[tokio::test]
+async fn a_wire_v1_dial_to_a_revoked_key_sends_nothing() {
+    let mut failed = Vec::new();
+    for by_list in [false, true] {
+        for dial in [DialV1::Policy, DialV1::Stream, DialV1::LockedStream] {
+            let case = format!("by_list {by_list} {dial:?}");
+            let (tower, laptop) = (Node::new(0x21, "tower"), Node::new(0x41, "laptop"));
+            pair(&tower, &laptop, None);
+            pair(&laptop, &tower, None);
+            let (mut listener, addr) = listener().await;
+            store_route(&laptop, &tower, &addr);
+            let sibling = tower.identity.device_id();
+            revoke_only(&laptop.store, &laptop.identity, &sibling, by_list);
+
+            let mut roster = laptop.store.load_roster().unwrap();
+            let me = &laptop.identity;
+            let dialed = async {
+                match dial {
+                    DialV1::Policy => {
+                        let store = Arc::new(laptop.store.clone());
+                        let access = RosterAccess::from_store(store).unwrap();
+                        let dialers = Arc::new(HintDialers::new(HintDialerConfig::default()));
+                        SessionDriver::connect_with_policy_and_store(
+                            Arc::clone(me),
+                            "tower",
+                            &access,
+                            ConnectOpts::new(dialers),
+                        )
+                        .await
+                        .map(|won| won.session)
+                        .map_err(Into::into)
+                    }
+                    DialV1::Stream => {
+                        let stream = DirectDialer::new().dial(&addr).await?;
+                        SessionDriver::connect(stream, me, "tower", None, &mut roster, now()).await
+                    }
+                    DialV1::LockedStream => {
+                        let stream = DirectDialer::new().dial(&addr).await?;
+                        let roster = Mutex::new(roster);
+                        SessionDriver::connect_locked(stream, me, "tower", None, &roster, now())
+                            .await
+                    }
+                }
+            };
+            // A dialer that sends its first message goes on only when the host answers.
+            let seen = async {
+                let stream = accept_tendril(&mut listener).await;
+                let mut roster = tower.store.load_roster().unwrap();
+                let accepted =
+                    SessionDriver::accept(stream, &tower.identity, &mut roster, now(), None).await;
+                format!("the host got a session: {}", accepted.is_ok())
+            };
+            tokio::pin!(seen);
+            let outcome = tokio::select! {
+                res = dialed => match res {
+                    Err(RuntimeError::Core(CoreError::PeerRevoked(id))) if id == "tower" => {
+                        timeout(Duration::from_millis(300), seen).await.ok()
+                    }
+                    Err(err) => Some(format!("{err:?}")),
+                    Ok(_) => Some("the session opened".to_owned()),
+                },
+                seen = &mut seen => Some(seen),
+            };
+            failed.extend(outcome.map(|why| format!("{case}: {why}")));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }

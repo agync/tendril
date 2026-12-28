@@ -57,8 +57,8 @@ use crate::driver::{
     collect_failures, committable_route_check, committed_error, connect_exhausted,
     current_unix_secs, day2_candidate_error, dial_source_with_init, dial_with_policy_candidates,
     finalize_connect, has_complete_outer_frame, is_application_event, pairing_persist_plan,
-    plan_connect, plan_pairing, race_candidates, record_evidence, reply_by, sleep_until_some,
-    write_failed_event, write_protocol_bytes,
+    plan_connect, plan_pairing, race_candidates, record_evidence, refuse_revoked_key, reply_by,
+    sleep_until_some, write_failed_event, write_protocol_bytes,
 };
 use crate::error::RuntimeError;
 use crate::held_grant::{HeldGrants, Offer, warn_ignored};
@@ -2250,9 +2250,7 @@ pub(crate) fn require_v2_secrets<'r>(
         PeerState::Revoked => return Err(CoreError::PeerRevoked(peer_id.to_owned())),
         PeerState::Active => {}
     }
-    if let Err(CoreError::PeerRevoked(_)) = roster.lookup_active_by_static(&entry.static_pub) {
-        return Err(CoreError::PeerRevoked(peer_id.to_owned()));
-    }
+    refuse_revoked_key(roster, peer_id)?;
     peer_v2_secrets(roster, entry)
         .next()
         .ok_or_else(|| CoreError::IncompletePin(peer_id.to_owned()))

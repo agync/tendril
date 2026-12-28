@@ -1622,6 +1622,24 @@ pub struct SessionDriver {
     webrtc_upgrade_handle: Option<WebRtcUpgradeHandle>,
 }
 
+/// Refuses a dial to `peer_id` when the roster revokes its static key, under any entry and by a
+/// state or a list. An id with no entry passes: the handshake then finds no pin for it.
+pub(crate) fn refuse_revoked_key(roster: &Roster, peer_id: &str) -> Result<(), CoreError> {
+    let Some(entry) = roster.get(peer_id) else {
+        return Ok(());
+    };
+    match roster.lookup_active_by_static(&entry.static_pub) {
+        Err(CoreError::PeerRevoked(_)) => Err(CoreError::PeerRevoked(peer_id.to_owned())),
+        _ => Ok(()),
+    }
+}
+
+/// The checks before a Wire v1 dial sends anything.
+fn check_v1_dial(roster: &Roster, peer_id: &str) -> Result<(), CoreError> {
+    refuse_revoked_key(roster, peer_id)?;
+    check_peer_allows_wire_v1(roster, peer_id)
+}
+
 type Reload = fn(&mut Roster) -> Result<bool, RuntimeError>;
 
 /// A poll without [`SessionDriver::next_event_with_refresh`]'s roster reload.
@@ -1792,7 +1810,7 @@ impl SessionDriver {
         roster: &mut Roster,
         now_unix: u64,
     ) -> Result<(CandidateEndpoint, Self), RuntimeError> {
-        check_peer_allows_wire_v1(roster, target_host_id)?;
+        check_v1_dial(roster, target_host_id)?;
         struct RosterSyncGuard<'a> {
             dst: &'a mut Roster,
             shared: Arc<Mutex<Roster>>,
@@ -1882,11 +1900,10 @@ impl SessionDriver {
         group_v2: Option<V1GroupV2Init>,
     ) -> Result<Self, RuntimeError> {
         match &roster {
-            RosterRef::Direct(r) => check_peer_allows_wire_v1(r, target_host_id)?,
-            RosterRef::Locked(m) => check_peer_allows_wire_v1(
-                &m.lock().expect("roster mutex poisoned"),
-                target_host_id,
-            )?,
+            RosterRef::Direct(r) => check_v1_dial(r, target_host_id)?,
+            RosterRef::Locked(m) => {
+                check_v1_dial(&m.lock().expect("roster mutex poisoned"), target_host_id)?;
+            }
         }
         let mut machine = SessionMachine::new_initiator(
             local_identity,
@@ -4838,10 +4855,7 @@ pub(crate) async fn plan_connect(
     match entry.state {
         PeerState::Pending => return Err(CoreError::PeerPending(target.to_owned()).into()),
         PeerState::Revoked => return Err(CoreError::PeerRevoked(target.to_owned()).into()),
-        PeerState::Active if roster.crl_revokes_entry(entry) => {
-            return Err(CoreError::PeerRevoked(target.to_owned()).into());
-        }
-        PeerState::Active => {}
+        PeerState::Active => refuse_revoked_key(&roster, target)?,
     }
     if wire == DialWire::V2 {
         require_v2_secrets(&roster, target)?;
