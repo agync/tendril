@@ -15,7 +15,7 @@ ANDROID_RUST_TARGETS := aarch64-linux-android x86_64-linux-android
 override MSG := $(value MSG)
 export MSG
 
-.PHONY: help setup build test rust/lint lint lint/staged fmt fmt/check check clean vectors/check bindings/go bindings/python bindings/node bindings/wasm bindings/wasm-p2p bindings/web bindings/jni bindings/jni-lib bindings/android bindings/check examples/python examples/python-ext examples/node examples/node-addon examples/http-fixture examples/go examples/rust examples/kotlin examples/swift examples/android examples/web examples/cross examples/pipe examples/drift examples/check relay/cloudflare docs/check docs/build docs/serve docs/log site site/serve site/check site/brand site/clean hooks/require hooks/update
+.PHONY: help setup build test rust/lint lint lint/staged fmt fmt/check check clean vectors/check bindings/go bindings/python bindings/node bindings/wasm bindings/wasm-p2p bindings/web bindings/jni bindings/jni-lib bindings/kotlin-jvm bindings/android bindings/check examples/python examples/python-ext examples/node examples/node-addon examples/http-fixture examples/go examples/rust examples/kotlin examples/swift examples/android examples/web examples/cross examples/pipe examples/drift examples/check relay/cloudflare docs/check docs/build docs/serve docs/log site site/serve site/check site/brand site/clean hooks/require hooks/update
 
 ##@ Bootstrap
 
@@ -134,6 +134,7 @@ bindings/jni: bindings/jni-lib ## Build tendril_jni shared library and run host 
 	javac -d bindings/kotlin/build-jni/classes \
 	  bindings/kotlin/src/main/java/dev/tendril/TendrilNative.java \
 	  bindings/kotlin/src/main/java/dev/tendril/TendrilRefusedException.java \
+	  bindings/kotlin/src/main/java/dev/tendril/TendrilCodedException.java \
 	  bindings/kotlin/src/main/java/dev/tendril/TendrilMeetingException.java \
 	  bindings/kotlin/src/main/java/dev/tendril/TendrilGroupV2Exception.java \
 	  bindings/kotlin/src/main/java/dev/tendril/TendrilPairingException.java \
@@ -218,6 +219,14 @@ else
 	$(PAIR) uri $(KOTLIN_RUN) HostKt -- $(KOTLIN_RUN) ClientKt
 	$(PAIR) code $(KOTLIN_RUN) HostKt -- $(KOTLIN_RUN) ClientKt
 	$(KOTLIN_RUN) HttpCheckKt target/examples-go/http-fixture
+endif
+
+bindings/kotlin-jvm: ## Test TendrilConnection on the JVM, also against a host (skipped without Gradle)
+ifeq ($(GRADLE),)
+	@printf 'bindings/kotlin-jvm: SKIPPED, no gradle on PATH or under ~/.gradle/wrapper\n' >&2
+else
+	$(MAKE) --no-print-directory bindings/jni-lib
+	JAVA_HOME="$(EXAMPLES_JDK)" "$(GRADLE)" -p bindings/kotlin/jvm-test --no-daemon test
 endif
 
 examples/swift: ## Run the Swift quick start, host against client (macOS)

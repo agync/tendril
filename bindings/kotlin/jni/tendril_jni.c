@@ -254,6 +254,8 @@ static void throw_ffi_error_kind(JNIEnv *env, int32_t rc, const char *fallback, 
     threw = throw_coded(env, "dev/tendril/TendrilStreamException", err_code, text);
   } else if (kind == 0 && strncmp(err_code, "stream_", 7) == 0) {
     threw = throw_coded(env, "dev/tendril/TendrilStreamStateException", err_code, text);
+  } else if (kind == 0 && err_code[0] != '\0') {
+    threw = throw_coded(env, "dev/tendril/TendrilCodedException", err_code, text);
   }
   if (!threw) {
     throw_ex(env, class_name, text);

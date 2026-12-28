@@ -202,6 +202,7 @@ jobs:
           gradle-version: "9.6.1"
           cache-provider: basic
       - run: make examples/kotlin
+      - run: make bindings/kotlin-jvm
       - run: make examples/cross
 
   bindings-python:

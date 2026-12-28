@@ -16,8 +16,12 @@ sourceSets {
 
 kotlin {
   sourceSets.main {
-    // The two files that need the Android framework.
-    kotlin.exclude("**/KeystoreStateCipher.kt", "**/TendrilForegroundService.kt")
+    // The files that need the Android framework.
+    kotlin.exclude(
+      "**/KeystoreStateCipher.kt",
+      "**/TendrilForegroundService.kt",
+      "**/TendrilNetworkMonitor.kt",
+    )
   }
 }
 

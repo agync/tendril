@@ -586,7 +586,9 @@ class TendrilEndpoint private constructor(handle: Long) : Closeable {
   private inline fun <T> withHandle(fn: (Long) -> T): T =
     lock.read {
       val ptr = handleValue
-      check(ptr != 0L) { "TendrilEndpoint is closed" }
+      if (ptr == 0L) {
+        throw TendrilCodedException("endpoint_closed", "TendrilEndpoint is closed")
+      }
       fn(ptr)
     }
 

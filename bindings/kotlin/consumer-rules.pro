@@ -13,6 +13,7 @@
 # The JNI layer also builds this one by name.
 -keep class dev.tendril.TendrilGrantException { *; }
 
-# The JNI layer also builds these two by name.
+# The JNI layer also builds these three by name.
+-keep class dev.tendril.TendrilCodedException { *; }
 -keep class dev.tendril.TendrilStreamException { *; }
 -keep class dev.tendril.TendrilStreamStateException { *; }
