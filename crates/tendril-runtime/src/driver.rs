@@ -45,6 +45,7 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant as TokioInstant, timeout, timeout_at};
 
+use crate::accept_pump::check_claim;
 use crate::announce::{
     RosterAccess, RouteSetLimiter, RouteSetSink, admission_changes, ingest_route_sets,
     note_admission_change, unix_ms,
@@ -1634,16 +1635,18 @@ async fn drive_pair_responder_inner(
                         }
                         Ok::<_, RuntimeError>(actions)
                     };
-                    match store {
-                        Some(s) => s.with_roster_lock(|s| claim(Some(s)))?,
-                        None => claim(None)?,
-                    }
+                    check_claim(|| match store {
+                        Some(s) => s.with_roster_lock(|s| claim(Some(s))),
+                        None => claim(None),
+                    })?
                 }
-                ResponderRosterBackend::DiskStore { store, .. } => store.update_roster(|rst| {
-                    let mut mgr = manager.lock().expect("pairing manager mutex poisoned");
-                    machine
-                        .feed_bytes(&claim_bytes, now_unix, &mut mgr, rst)
-                        .map_err(Into::into)
+                ResponderRosterBackend::DiskStore { store, .. } => check_claim(|| {
+                    store.update_roster(|rst| {
+                        let mut mgr = manager.lock().expect("pairing manager mutex poisoned");
+                        machine
+                            .feed_bytes(&claim_bytes, now_unix, &mut mgr, rst)
+                            .map_err(Into::into)
+                    })
                 })?,
             };
             drop(locks);

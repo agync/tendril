@@ -20,7 +20,7 @@ use tendril_runtime::{
     PairStream, PathDialer, PathReader, PathStream, PathWriter, RuntimeError, accept_pair_until,
 };
 use tokio::sync::Semaphore;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::{JoinHandle, JoinSet, LocalSet};
 
 const LONG: Duration = Duration::from_secs(20);
 
@@ -121,11 +121,15 @@ impl Host {
     }
 
     fn accept(&self, wait: Duration) -> JoinHandle<Accepted> {
+        tokio::spawn(self.accepted(wait))
+    }
+
+    fn accepted(&self, wait: Duration) -> impl Future<Output = Accepted> + Send + 'static {
         let (identity, manager) = (Arc::clone(&self.identity), Arc::clone(&self.manager));
         let (roster, pump) = (Arc::clone(&self.roster), Arc::clone(&self.pump));
         let (gate, no_reply) = (Arc::clone(&self.gate), Arc::clone(&self.no_reply));
         let started = Arc::clone(&self.started);
-        tokio::spawn(async move {
+        async move {
             let burn_exit = BurnExit::UnlessEnrolling(&|| false);
             accept_pair_until(wait, &manager, burn_exit, |left| {
                 pump.next_attempt(left, |stream, guard| {
@@ -160,7 +164,7 @@ impl Host {
                 })
             })
             .await
-        })
+        }
     }
 
     fn peers(&self) -> serde_json::Value {
@@ -323,4 +327,50 @@ async fn a_store_that_fails_ends_the_call() {
     });
     let err = accepted.await.expect_err("the store failed");
     assert_eq!(err.code(), "storage");
+}
+
+/// An application may bring a current-thread runtime, or call from a `LocalSet`.
+#[tokio::test]
+async fn a_pump_pairs_on_a_current_thread_runtime() {
+    let host = Host::start().await;
+    let claims = host.claims(1, &host.code());
+    let accepted = host.accept(LONG).await.expect("call");
+    assert!(matches!(accepted, Ok(PairAccepted::Done(_))));
+    assert_eq!(claims.join_all().await, [true]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pairing_works_from_a_local_set() {
+    let host = Host::start().await;
+    LocalSet::new()
+        .run_until(async {
+            let claims = host.claims(1, &host.code());
+            let call = tokio::task::spawn_local(host.accepted(LONG));
+            assert!(matches!(call.await, Ok(Ok(PairAccepted::Done(_)))));
+            assert_eq!(claims.join_all().await, [true]);
+
+            // A responder without a pump runs in the `LocalSet` itself.
+            let claims = host.claims(1, &host.code());
+            let inbound = host.router.recv_pair(LONG).await;
+            let (mut stream, guard) = inbound.expect("in time").expect("open");
+            let (identity, manager) = (Arc::clone(&host.identity), Arc::clone(&host.manager));
+            let roster = Arc::clone(&host.roster);
+            let driven = tokio::task::spawn_local(async move {
+                drive_pair_responder_with_options(
+                    stream.as_mut(),
+                    &identity,
+                    &manager,
+                    &roster,
+                    PairingPathKind::Lan,
+                    now(),
+                    None,
+                    Some(guard),
+                    LONG,
+                )
+                .await
+            });
+            driven.await.expect("no panic").expect("paired");
+            assert_eq!(claims.join_all().await, [true]);
+        })
+        .await;
 }

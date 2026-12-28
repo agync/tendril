@@ -11,7 +11,9 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::Notify;
+use tokio::task::block_in_place;
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::driver::DEFAULT_PRE_AUTH_TIMEOUT;
@@ -50,6 +52,26 @@ pub struct AcceptPump<T, E> {
 
 /// The pump of one wire's pairing accept calls.
 pub type PairPump<T> = AcceptPump<T, PairAttempt<T>>;
+
+tokio::task_local! {
+    /// Set in the tasks of handshakes. The pump spawns them, so none runs in a `LocalSet`, where
+    /// `block_in_place` panics.
+    static IN_PUMP: ();
+}
+
+/// Runs `check`, which hashes. In a handshake of a pump on a multi-thread runtime the other tasks
+/// of this worker move to another thread meanwhile. When the blocking pool has none free, they wait
+/// until `check` ends. Anywhere else `check` simply runs.
+///
+/// Temporary, until the hash no longer runs under the locks of the roster and the codes.
+pub(crate) fn check_claim<R>(check: impl FnOnce() -> R) -> R {
+    let multi_thread = || Handle::current().runtime_flavor() == RuntimeFlavor::MultiThread;
+    if IN_PUMP.try_with(|()| ()).is_ok() && multi_thread() {
+        block_in_place(check)
+    } else {
+        check()
+    }
+}
 
 struct Shared<T, E> {
     state: Mutex<State<T, E>>,
@@ -208,7 +230,7 @@ impl<T: Send + 'static, E: Send + 'static> AcceptPump<T, E> {
             id,
         };
         let (shared, queue, hold) = (Arc::clone(&self.shared), self.queue.clone(), self.hold);
-        tokio::spawn(async move {
+        tokio::spawn(IN_PUMP.scope((), async move {
             let outcome = tokio::select! {
                 biased;
                 () = queue.closed() => return,
@@ -219,7 +241,7 @@ impl<T: Send + 'static, E: Send + 'static> AcceptPump<T, E> {
             {
                 drop_untaken(&shared, &queue, id, hold).await;
             }
-        });
+        }));
     }
 
     async fn wait(
@@ -646,5 +668,52 @@ mod tests {
             assert_eq!(matches!(next, PumpNext::Ready(1)), stays, "{next:?}");
             assert!(matches!(rig.next(WAIT).await, PumpNext::Closed));
         }
+    }
+
+    /// Runs one handshake on a runtime with one worker. It checks a claim, which ends once another
+    /// task has run or after `patience`; the result says whether that task ran meanwhile.
+    fn others_run_during_a_check(runtime: &tokio::runtime::Runtime, patience: Duration) -> bool {
+        runtime.block_on(async {
+            let rig = Rig::pairings();
+            let _gate = rig.arrive();
+            let pump = Arc::clone(&rig.pump);
+            let call = tokio::spawn(async move {
+                pump.next(WAIT, |_| async move {
+                    let (ran, wait) = std::sync::mpsc::channel();
+                    tokio::spawn(async move { ran.send(()) });
+                    let seen = check_claim(|| wait.recv_timeout(patience).is_ok());
+                    Some(Ok(u32::from(seen)))
+                })
+                .await
+            });
+            ready(&call.await.unwrap()) == 1
+        })
+    }
+
+    #[test]
+    fn a_claim_check_leaves_a_multi_thread_runtime_free() {
+        use tokio::runtime::Builder;
+        let build = |mut builder: Builder| builder.enable_all().build().unwrap();
+        let one_worker = || {
+            let mut builder = Builder::new_multi_thread();
+            builder.worker_threads(1).max_blocking_threads(1);
+            build(builder)
+        };
+        assert!(others_run_during_a_check(&one_worker(), WAIT));
+
+        // Without a free thread for the other tasks the check runs all the same, and they wait.
+        let busy = one_worker();
+        let (free, taken) = std::sync::mpsc::channel::<()>();
+        let (started, start) = std::sync::mpsc::channel();
+        busy.spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = taken.recv();
+        });
+        start.recv().unwrap();
+        assert!(!others_run_during_a_check(&busy, 50 * MS));
+        drop(free);
+
+        let current = build(Builder::new_current_thread());
+        assert!(!others_run_during_a_check(&current, 50 * MS));
     }
 }
