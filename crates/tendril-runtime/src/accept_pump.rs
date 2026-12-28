@@ -53,6 +53,13 @@ pub struct AcceptPump<T, E> {
 /// The pump of one wire's pairing accept calls.
 pub type PairPump<T> = AcceptPump<T, PairAttempt<T>>;
 
+/// One pairing accept call. While it exists the pump keeps every attempt that fails for it, also
+/// between two of its waits.
+pub struct PairCall<'a, T> {
+    pump: &'a PairPump<T>,
+    _waiting: Waiting<'a, T, PairAttempt<T>>,
+}
+
 tokio::task_local! {
     /// Set in the tasks of handshakes. The pump spawns them, so none runs in a `LocalSet`, where
     /// `block_in_place` panics.
@@ -325,14 +332,34 @@ impl<T: Send + 'static> PairPump<T> {
         Self::new(queue, None)
     }
 
-    /// [`Self::next`] as one attempt of [`crate::accept_pair_until`]. That call's own rules, such
-    /// as when burned codes end it, apply to each failed attempt.
+    /// Begins an accept call. Hold it for the whole [`crate::accept_pair_until`].
+    #[must_use]
+    pub fn call(&self) -> PairCall<'_, T> {
+        PairCall {
+            pump: self,
+            _waiting: Waiting::enter(&self.shared),
+        }
+    }
+
+    /// Takes a failure on this host, which ends a call whatever else failed.
+    fn take_local(&self) -> Option<PairAttempt<T>> {
+        let failed = &mut self.shared.lock().failed;
+        let at = failed
+            .iter()
+            .position(|failed| matches!(failed, PairAttempt::Local(_)))?;
+        failed.remove(at)
+    }
+}
+
+impl<T: Send + 'static> PairCall<'_, T> {
+    /// [`AcceptPump::next`] as one attempt of [`crate::accept_pair_until`]. That call's own rules,
+    /// such as when burned codes end it, apply to each failed attempt.
     pub async fn next_attempt<F, Fut>(&self, wait: Duration, mut start: F) -> PairAttempt<T>
     where
         F: FnMut(PairStream, HalfOpenGuard) -> Fut,
         Fut: Future<Output = PairAttempt<T>> + Send + 'static,
     {
-        let next = self.next(wait, |(stream, guard)| {
+        let next = self.pump.next(wait, |(stream, guard)| {
             let attempt = start(PairStream::new(stream), guard);
             async move {
                 Some(match attempt.await {
@@ -343,7 +370,8 @@ impl<T: Send + 'static> PairPump<T> {
         });
         match next.await {
             PumpNext::Ready(done) => PairAttempt::Done(done),
-            PumpNext::Failed(failed) => failed,
+            PumpNext::Failed(failed @ PairAttempt::Local(_)) => failed,
+            PumpNext::Failed(failed) => self.pump.take_local().unwrap_or(failed),
             PumpNext::TimedOut => PairAttempt::Idle,
             PumpNext::Closed => PairAttempt::ListenerClosed,
         }
@@ -368,13 +396,17 @@ async fn drop_untaken<T, E>(shared: &Shared<T, E>, queue: &InboundQueue, id: u64
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use tendril_core::pairing::{PairingCodeKind, PairingConfig, PairingManager, PairingPathKind};
     use tendril_core::policy::ProviderId;
-    use tokio::sync::oneshot;
+    use tokio::sync::{Barrier, oneshot};
     use tokio::task::yield_now;
 
     use super::*;
+    use crate::error::RuntimeError;
+    use crate::pair_accept::{BurnExit, accept_pair_until, now_unix};
     use crate::provider::IoPathStream;
     use crate::rate_limit::{PreAuthConfig, PreAuthRateLimiter};
 
@@ -416,14 +448,7 @@ mod tests {
         fn arrive(&self) -> oneshot::Sender<Outcome> {
             let (gate, opened) = oneshot::channel();
             self.gates.lock().unwrap().push_back(opened);
-            let (near, _) = tokio::io::duplex(1);
-            let stream = IoPathStream::new(ProviderId::Direct, None, WAIT, near);
-            let guard = self
-                .limiter
-                .try_acquire_half_open_for_stream(ProviderId::Direct, None, None)
-                .expect("slot");
-            let expires = Instant::now() + Duration::from_secs(3600);
-            assert!(self.queue.try_push((Box::new(stream), guard), expires));
+            push_stream(&self.queue, &self.limiter);
             gate
         }
 
@@ -446,6 +471,34 @@ mod tests {
         fn started(&self) -> usize {
             self.started.load(Ordering::SeqCst)
         }
+    }
+
+    fn push_stream(queue: &InboundQueue, limiter: &PreAuthRateLimiter) {
+        let (near, _) = tokio::io::duplex(1);
+        let stream = IoPathStream::new(ProviderId::Direct, None, WAIT, near);
+        let guard = limiter
+            .try_acquire_half_open_for_stream(ProviderId::Direct, None, None)
+            .expect("slot");
+        let expires = Instant::now() + Duration::from_secs(3600);
+        assert!(queue.try_push((Box::new(stream), guard), expires));
+    }
+
+    /// A pump for pairing with two streams that wait, and its host's codes.
+    fn two_pairings() -> (PairPump<u32>, PreAuthRateLimiter, Mutex<PairingManager>) {
+        let queue = InboundQueue::new(16, Arc::new(Notify::new()));
+        let limiter = PreAuthRateLimiter::new(PreAuthConfig::default());
+        for _ in 0..2 {
+            push_stream(&queue, &limiter);
+        }
+        let codes = PairingManager::new(PairingConfig {
+            max_failed_attempts: 1,
+            ..PairingConfig::default()
+        });
+        (PairPump::pairings(queue), limiter, Mutex::new(codes))
+    }
+
+    fn disk_full() -> PairAttempt<u32> {
+        PairAttempt::Local(RuntimeError::Storage("disk full".to_owned()))
     }
 
     async fn settle() {
@@ -715,5 +768,78 @@ mod tests {
 
         let current = build(Builder::new_current_thread());
         assert!(!others_run_during_a_check(&current, 50 * MS));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_store_that_fails_beside_another_failure_ends_the_call() {
+        for wait in [WAIT, Duration::ZERO] {
+            let (pump, _limiter, codes) = two_pairings();
+            let call = pump.call();
+            // Both end before the call wakes, the second one first.
+            let both = Arc::new(Barrier::new(2));
+            let outcomes = Mutex::new(vec![PairAttempt::PeerFailed("closed"), disk_full()]);
+            let accepted = accept_pair_until(wait, &codes, BurnExit::Never, |left| {
+                call.next_attempt(left, |_, _| {
+                    let both = Arc::clone(&both);
+                    let outcome = outcomes.lock().unwrap().pop().expect("two");
+                    async move {
+                        both.wait().await;
+                        outcome
+                    }
+                })
+            });
+            let err = accepted.await.expect_err("the store failed");
+            assert_eq!(err.code(), "storage");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_sees_what_fails_between_two_of_its_waits() {
+        for (code, burns) in [("storage", false), ("pairing_code_burned", true)] {
+            let (pump, _limiter, codes) = two_pairings();
+            let issue = PairingCodeKind::Lan2Group;
+            codes.lock().unwrap().issue_code(issue, now_unix()).unwrap();
+            let call = pump.call();
+            // The first stream fails at once, the second one between the first two waits.
+            let (end, ended) = oneshot::channel();
+            let (end, ended) = (Cell::new(Some(end)), Cell::new(Some(ended)));
+            let (waits, started) = (Cell::new(0), Cell::new(0));
+            let start = Instant::now();
+            let burn_exit = BurnExit::UnlessEnrolling(&|| false);
+            let accepted = accept_pair_until(WAIT, &codes, burn_exit, async |left| {
+                waits.set(waits.get() + 1);
+                if waits.get() == 2 {
+                    if burns {
+                        let (hash, path) = ([0; 32], PairingPathKind::Lan);
+                        let mut codes = codes.lock().unwrap();
+                        let wrong = codes.verify_claim(&hash, &[0; 32], path, now_unix());
+                        assert!(wrong.is_err());
+                    }
+                    end.take().unwrap().send(()).unwrap();
+                    settle().await;
+                }
+                call.next_attempt(left, |_, _| {
+                    started.set(started.get() + 1);
+                    let held = (started.get() == 2).then(|| ended.take().unwrap());
+                    async move {
+                        match held {
+                            None => PairAttempt::PeerFailed("closed"),
+                            Some(held) => {
+                                held.await.unwrap();
+                                if burns {
+                                    PairAttempt::PeerFailed("unauthorized")
+                                } else {
+                                    disk_full()
+                                }
+                            }
+                        }
+                    }
+                })
+                .await
+            });
+            let err = accepted.await.expect_err("the call ends");
+            assert_eq!(err.code(), code);
+            assert_eq!(start.elapsed(), Duration::ZERO);
+        }
     }
 }

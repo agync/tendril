@@ -3907,12 +3907,13 @@ pub unsafe extern "C" fn tendril_endpoint_pair_accept(
         let ep = unsafe { &*ep };
         let wait = Duration::from_millis(timeout_ms);
         let accepted = std::cell::Cell::new(false);
+        let call = ep.v1_pairs.call();
         let res = ep.rt.block_on(accept_pair_until(
             wait,
             &ep.pair_mgr,
             BurnExit::UnlessEnrolling(&|| ep.m2m_enabled.load(Ordering::Acquire)),
             |left| {
-                ep.v1_pairs.next_attempt(left, |stream, guard| {
+                call.next_attempt(left, |stream, guard| {
                     accepted.set(true);
                     // Read when the stream arrives: anchors can change while the call waits.
                     let policy = if ep.m2m_enabled.load(Ordering::Acquire) {
@@ -5889,12 +5890,13 @@ pub unsafe extern "C" fn tendril_endpoint_pair_v2_accept(
         let ep = unsafe { &*ep };
         let wait = Duration::from_millis(timeout_ms);
         let accepted = std::cell::Cell::new(false);
+        let call = ep.v2_pairs.call();
         let res = ep.rt.block_on(accept_pair_until(
             wait,
             &ep.pair_mgr,
             BurnExit::Never,
             |left| {
-                ep.v2_pairs.next_attempt(left, |stream, guard| {
+                call.next_attempt(left, |stream, guard| {
                     accepted.set(true);
                     let limiter = ep.router.v2_pair_rate_limiter().clone();
                     ep.responder().pair_v2(stream, guard, limiter)

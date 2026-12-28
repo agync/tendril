@@ -1671,7 +1671,8 @@ async fn drive_pair_responder_inner(
 }
 
 /// Waits until the peer of a responder that holds the whole claim goes away. The claim is the last
-/// frame a peer sends, so what it sends after it is not kept.
+/// frame a peer sends, so what it sends after it is not kept. A peer that closes only its sending
+/// side after the claim counts as gone too; no Tendril client does that.
 async fn peer_left(stream: &mut dyn PathStream, buf: &mut [u8]) -> RuntimeError {
     match stream.recv_chunk(buf).await {
         Ok(0) => RuntimeError::Closed,

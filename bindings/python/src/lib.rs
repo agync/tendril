@@ -3115,12 +3115,13 @@ impl Endpoint {
             )?;
             refresh_m2m_flags(self_m2m, m2m, &lock_roster(roster_arc));
             let accepted = Cell::new(false);
+            let call = pump.call();
             let res = rt.block_on(accept_pair_until(
                 wait,
                 pair_mgr,
                 BurnExit::UnlessEnrolling(&|| m2m.load(Ordering::Acquire)),
                 |left| {
-                    pump.next_attempt(left, |stream, guard| {
+                    call.next_attempt(left, |stream, guard| {
                         accepted.set(true);
                         responder.clone().pair_v1(stream, guard, limiter.clone())
                     })
@@ -3863,12 +3864,13 @@ impl Endpoint {
 
         py.detach(move || {
             let accepted = Cell::new(false);
+            let call = pump.call();
             let res = rt.block_on(accept_pair_until(
                 wait,
                 &responder.pair_mgr,
                 BurnExit::Never,
                 |left| {
-                    pump.next_attempt(left, |stream, guard| {
+                    call.next_attempt(left, |stream, guard| {
                         accepted.set(true);
                         responder.clone().pair_v2(stream, guard, limiter.clone())
                     })

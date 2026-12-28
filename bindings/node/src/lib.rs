@@ -2967,12 +2967,13 @@ impl Endpoint {
         let accepted = AtomicBool::new(false);
         let limiter = self.router.rate_limiter();
         let responder = self.responder();
+        let call = self.v1_pairs.call();
         let res = accept_pair_until(
             wait,
             &self.pair_mgr,
             BurnExit::UnlessEnrolling(&|| self.m2m_enabled.load(Ordering::Acquire)),
             |left| {
-                self.v1_pairs.next_attempt(left, |stream, guard| {
+                call.next_attempt(left, |stream, guard| {
                     accepted.store(true, Ordering::Release);
                     responder.clone().pair_v1(stream, guard, limiter.clone())
                 })
@@ -3683,8 +3684,9 @@ impl Endpoint {
         let accepted = AtomicBool::new(false);
         let limiter = self.router.v2_pair_rate_limiter();
         let responder = self.responder();
+        let call = self.v2_pairs.call();
         let res = accept_pair_until(wait, &self.pair_mgr, BurnExit::Never, |left| {
-            self.v2_pairs.next_attempt(left, |stream, guard| {
+            call.next_attempt(left, |stream, guard| {
                 accepted.store(true, Ordering::Release);
                 responder.clone().pair_v2(stream, guard, limiter.clone())
             })

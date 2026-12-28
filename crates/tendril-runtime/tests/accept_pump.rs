@@ -131,8 +131,9 @@ impl Host {
         let started = Arc::clone(&self.started);
         async move {
             let burn_exit = BurnExit::UnlessEnrolling(&|| false);
+            let call = pump.call();
             accept_pair_until(wait, &manager, burn_exit, |left| {
-                pump.next_attempt(left, |stream, guard| {
+                call.next_attempt(left, |stream, guard| {
                     started.fetch_add(1, Ordering::SeqCst);
                     let (identity, manager) = (Arc::clone(&identity), Arc::clone(&manager));
                     let (roster, gate) = (Arc::clone(&roster), Arc::clone(&gate));
@@ -320,8 +321,9 @@ async fn a_store_that_fails_ends_the_call() {
     let host = Host::start().await;
     let mut stream = DirectDialer::new().dial(&host.addr).await.expect("dial");
     stream.send_chunk(b"TND\x01\x02\x00").await.expect("send");
+    let call = host.pump.call();
     let accepted = accept_pair_until(LONG, &host.manager, BurnExit::Never, |left| {
-        host.pump.next_attempt(left, |_, _| async {
+        call.next_attempt(left, |_, _| async {
             PairAttempt::Local(RuntimeError::Storage("disk full".to_owned()))
         })
     });
