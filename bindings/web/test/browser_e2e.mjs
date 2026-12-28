@@ -617,6 +617,17 @@ async function main() {
     await peer.call({ op: "revoke", peer_id: peerPair.device_id });
     assert.equal((await peer.call({ op: "authorize", cap: "fs.read" })).allowed, false);
 
+    await cdp.evalAsync(`window.__e2eRevokePoll = window.__e2eSession.pollEvent(5000);`);
+    peer.send({ op: "recv", timeout_ms: 2000 });
+    const evRevoked = await peer.recv();
+    assert.equal(evRevoked.ok, false);
+    assert.match(evRevoked.error, /peer is revoked/);
+    const hostClose = await cdp.evalAsync(`return await window.__e2eRevokePoll;`);
+    assert.equal(hostClose.status, "event", JSON.stringify(hostClose));
+    assert.equal(hostClose.event, "closed");
+    // The test peer revokes without a refusal notice, so the CLOSE is a plain 1000.
+    assert.equal(hostClose.code, 1000);
+
     const pollCloseRes = await cdp.evalAsync(`
       const pendingPoll = window.__e2eSession.pollEvent(2000);
       await window.__e2eSession.close(1000, 'done');
@@ -625,8 +636,8 @@ async function main() {
       return res;
     `);
     assert.equal(pollCloseRes.status, "eof");
-    const evClosed = await peer.call({ op: "recv", timeout_ms: 2000 });
-    assert.equal(evClosed.event, "closed");
+    const evEnd = await peer.call({ op: "recv", timeout_ms: 2000 });
+    assert.equal(evEnd.event, "eof");
     await peer.call({ op: "shutdown" });
 
     // Verify default sans-I/O + relay flows never eagerly load iroh.js or pkg-p2p.
@@ -896,11 +907,14 @@ async function main() {
         const ev = await window.__wtSession.pollEvent(2000);
         if (ev.event !== 'data') throw new Error('expected data event: ' + JSON.stringify(ev));
         const text = new TextDecoder().decode(window.__e2eSdk.b64urlDecode(ev.data_b64));
+        const pendingPoll = window.__wtSession.pollEvent(2000);
         await window.__wtSession.close(1000, 'done');
+        const parked = await pendingPoll;
         window.__wtClient.free();
-        return text;
+        return { text, parkedStatus: parked.status };
       `);
-      assert.equal(wtBack, "back-to-chrome-wt");
+      assert.equal(wtBack.text, "back-to-chrome-wt");
+      assert.equal(wtBack.parkedStatus, "eof", "close must end a pending poll");
       await wtPeer.call({ op: "recv", timeout_ms: 2000 }).catch(() => {});
       await wtPeer.call({ op: "shutdown" });
     } finally {
