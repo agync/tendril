@@ -439,6 +439,8 @@ int32_t tendril_session_poll_event(
  *
  * When the grant expires or is revoked, the session stays open, tendril_session_authorize denies
  * and one {"event":"grant_rejected","reason":code} event reports it. Grant again to restore access.
+ * The event comes with the next REKEY or revocation list, not at the expiry: call
+ * tendril_session_authorize before each use, and renew before not_after.
  *
  * It can block for the session write limit (30 s by default, "session_write_timeout_ms").
  * Another thread may call tendril_session_close or tendril_session_shutdown meanwhile, which ends

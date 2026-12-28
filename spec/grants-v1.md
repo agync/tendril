@@ -161,7 +161,8 @@ A session grant that fails steps 1 to 7, for any reason, never adds access and n
 
 - The peer itself is checked first, and that check does not depend on a grant: a peer that is missing, `pending` or revoked, or that the local list or roster revokes by id or key, is refused or closed with or without a grant (`spec/wire-v1.md` Section 3.3).
 - A payload that is not a `Grant` in JSON still fails the hello or closes the session.
-- An implementation MUST NOT expose a grant that failed a check as the session's active grant. It SHOULD report each failure of the first three rows to the application with a reason code and without the content of the grant; an initiator MAY report only the first `0x02 GRANT` it ignored.
+- An implementation MUST NOT expose a grant that failed a check of the first three rows as the session's active grant. A denial by `authorize` alone does not remove the grant: the next check of the third row does.
+- An implementation SHOULD report each failure of the first three rows to the application with a reason code and without the content of the grant. The exception is an initiator that ignores a `0x02 GRANT`: it raises no event and SHOULD log the first one of the session.
 - Nothing is sent to the peer. Close code `4002` stays reserved.
 
 A responder built before this section fails the handshake or closes the session instead.

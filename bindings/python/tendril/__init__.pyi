@@ -508,8 +508,8 @@ class Endpoint:
 
         Without `grant_json` the grant that the host delivered earlier is presented, if it is
         still usable: it is kept in the state directory, or in memory without one.
-        `skip_held_grant` leaves it out of this connect and keeps it stored. Set it when a host
-        ends every session over that grant (the connect succeeds and the session then ends
+        `skip_held_grant` leaves it out of this connect and keeps it stored. Set it when a 0.5
+        host ends every session over that grant (the connect succeeds and the session then ends
         before any event), for example because it revoked the grant.
 
         `stream` asks for a byte stream in place of messages (`Session.open_stream`). A host

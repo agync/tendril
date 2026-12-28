@@ -56,6 +56,8 @@ if let caps = policy[try session.peerId()], try !session.authorize("notes.sync")
   revoked or the peer is revoked. Use short lifetimes.
 - When a grant expires or is revoked, the session stays open and `authorize` denies. The event
   `grant_rejected` reports it once. Grant again to restore access.
+- That event comes with the next REKEY or revocation list, not at the expiry: call `authorize` before
+  each use, and renew before `not_after`.
 - `connectWithOptions(targetHostId:skipHeldGrant: true)` connects without the kept grant and leaves
   it stored. Set it when a 0.5 host ends every session right after the connect.
 - `grant` can block for the write limit (30 s); `free()` from another thread ends it.
