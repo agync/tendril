@@ -2148,6 +2148,39 @@ impl WasmRoster {
         self.inner.peers_json().to_string()
     }
 
+    /// The grant this device holds from the host `host_id` and may present now
+    /// (`spec/grants-v1.md` Section 6.2), for `set_held_grant`.
+    #[wasm_bindgen]
+    pub fn held_grant_json(
+        &self,
+        host_id: &str,
+        local_device_id: &str,
+        now_unix: f64,
+    ) -> Result<Option<String>, JsValue> {
+        let now = f64_to_u64(now_unix, "now_unix").map_err(to_js_err)?;
+        self.inner
+            .held_grant(host_id, local_device_id, now)
+            .map(|grant| serde_json::to_string(&grant).map_err(to_js_err))
+            .transpose()
+    }
+
+    /// Checks a grant the host `host_id` delivered and makes it the one held from it. Returns
+    /// `false` when it already was, so nothing needs to be persisted.
+    #[wasm_bindgen]
+    pub fn store_held_grant(
+        &mut self,
+        host_id: &str,
+        local_device_id: &str,
+        grant_json: &str,
+        now_unix: f64,
+    ) -> Result<bool, JsValue> {
+        let now = f64_to_u64(now_unix, "now_unix").map_err(to_js_err)?;
+        let grant: Grant = serde_json::from_str(grant_json).map_err(to_js_err)?;
+        self.inner
+            .store_held_grant(host_id, local_device_id, grant, now)
+            .map_err(to_js_err)
+    }
+
     #[wasm_bindgen]
     #[must_use]
     pub fn get_peer_json(&self, peer_id: &str) -> Option<String> {
@@ -3559,6 +3592,24 @@ impl WasmSessionClient {
         self.with_group_v2_opt_in_inner().map_err(to_js_err)
     }
 
+    /// Presents a grant `WasmRoster.held_grant_json` returned. A grant given to the
+    /// constructor wins. Valid only before `start()`.
+    #[wasm_bindgen]
+    pub fn set_held_grant(&mut self, grant_json: &str) -> Result<(), JsValue> {
+        let grant: Grant = serde_json::from_str(grant_json).map_err(to_js_err)?;
+        self.machine_mut()
+            .map_err(to_js_err)?
+            .set_held_grant(grant)
+            .map_err(to_js_err)
+    }
+
+    /// The code of the first delivered grant that did not verify and was ignored, once.
+    #[wasm_bindgen]
+    pub fn take_ignored_grant_code(&mut self) -> Option<String> {
+        let ignored = self.inner.as_mut()?.take_ignored_grant()?;
+        Some(ignored.code().to_owned())
+    }
+
     #[wasm_bindgen]
     #[must_use]
     pub fn is_established(&self) -> bool {
@@ -4865,6 +4916,25 @@ impl WasmV2SessionInitiator {
     #[wasm_bindgen]
     pub fn with_group_v2_opt_in(&mut self) -> Result<(), JsValue> {
         self.with_group_v2_opt_in_inner().map_err(to_js_err)
+    }
+
+    /// As `WasmSessionClient.set_held_grant`.
+    #[wasm_bindgen]
+    pub fn set_held_grant(&mut self, grant_json: &str) -> Result<(), JsValue> {
+        let grant: Grant = serde_json::from_str(grant_json).map_err(to_js_err)?;
+        let V2WasmSessionPhase::Active(ref mut machine) = self.phase else {
+            return Err(to_js_err("v2 session closed"));
+        };
+        machine.set_held_grant(grant).map_err(to_js_err)
+    }
+
+    /// As `WasmSessionClient.take_ignored_grant_code`.
+    #[wasm_bindgen]
+    pub fn take_ignored_grant_code(&mut self) -> Option<String> {
+        let V2WasmSessionPhase::Active(ref mut machine) = self.phase else {
+            return None;
+        };
+        Some(machine.take_ignored_grant()?.code().to_owned())
     }
 
     /// Sets what the connect expects of the host, checked against `HostHello` before `msg3`.

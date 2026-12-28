@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { TendrilWebClient, initTendril } from "../src/index.js";
 import { RelayStream } from "../src/relay.js";
 import { buildUri, cliOnCopy, deadPort, liveHost } from "./live_peer.mjs";
+import "./grants_live.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WASM_PATH = path.join(__dirname, "..", "pkg", "tendril_wasm_bg.wasm");

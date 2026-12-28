@@ -303,6 +303,9 @@ const APP_ACTIVITY_EVENTS = new Set([
 const RUNG_BUDGET_MS = 4000;
 const ROSTER_LOCK_WARN_MS = 5000;
 const CLIENT_ROUTE_SET_INTERVAL_MS = 10000;
+const HELD_GRANT_WRITE_INTERVAL_MS = 1000;
+/** The longest an event or `close` waits for a held grant to be stored. */
+const HELD_GRANT_WAIT_MS = 2000;
 const NO_BROWSER_ENDPOINTS =
   "pairing URI contains no browser-compatible endpoints (need wt://, iroh:// or wss://)";
 const DAY2_RECOVERY_GUIDANCE =
@@ -328,6 +331,92 @@ function errorText(err) {
 }
 
 function noop() {}
+
+function atMost(promise, ms) {
+  let timer = null;
+  const limit = new Promise((resolve) => {
+    timer = setTimeout(resolve, ms);
+  });
+  return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
+}
+
+/** Core keeps the earlier grant when a delivered one does not verify. Only the code is logged. */
+function warnIgnoredGrant(session) {
+  const code = session.take_ignored_grant_code();
+  if (code) {
+    console.warn(`TendrilWebClient: ignored a delivered grant that does not verify (${code})`);
+  }
+}
+
+/**
+ * Stores the grants the host of one session delivers (`spec/grants-v1.md` Section 6.2): one write
+ * at a time, the first at once and then at most one a second, and only the newest waits. A write
+ * that fails is logged and the session goes on.
+ */
+class HeldGrantWriter {
+  #write;
+  #latest = null;
+  #pending = null;
+  #running = null;
+  #wake = noop;
+  #ended = false;
+
+  constructor(write) {
+    this.#write = write;
+  }
+
+  /** Resolves once an idle writer has stored `grantJson`; a later one is not waited for. */
+  keep(grantJson) {
+    if (grantJson === this.#latest) {
+      return undefined;
+    }
+    this.#latest = grantJson;
+    this.#pending = grantJson;
+    if (this.#running) {
+      return undefined;
+    }
+    let written;
+    const first = new Promise((resolve) => {
+      written = resolve;
+    });
+    this.#running = this.#run(written);
+    return atMost(first, HELD_GRANT_WAIT_MS);
+  }
+
+  /** The session is over: what waits is written now. */
+  flush() {
+    this.#ended = true;
+    this.#wake();
+    return this.#running ? atMost(this.#running, HELD_GRANT_WAIT_MS) : undefined;
+  }
+
+  async #run(written) {
+    while (this.#pending !== null) {
+      const grantJson = this.#pending;
+      this.#pending = null;
+      try {
+        await this.#write(grantJson);
+      } catch (err) {
+        // The same grant delivered again is then tried again.
+        if (this.#pending === null) {
+          this.#latest = null;
+        }
+        console.warn(`TendrilWebClient: held grant not stored: ${errorText(err)}`);
+      }
+      written();
+      if (!this.#ended) {
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, HELD_GRANT_WRITE_INTERVAL_MS);
+          this.#wake = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+        });
+      }
+    }
+    this.#running = null;
+  }
+}
 
 function bytesEqual(a, b) {
   if (a.length !== b.length) {
@@ -2897,6 +2986,7 @@ export class TendrilWebClient {
       allowInsecureWs = false,
       targetHostId,
       grantJson = null,
+      skipHeldGrant = false,
       crlSeq = null,
       timeoutMs = 15000,
       recoveryUri = null,
@@ -2940,6 +3030,7 @@ export class TendrilWebClient {
         base: wire === 2 ? "v2 session" : "session",
         peer: targetHostId,
         grantJson,
+        skipHeldGrant: Boolean(skipHeldGrant),
         crlSeq,
         timeoutMs,
         recoveryUri: recoveryUri || null,
@@ -2998,6 +3089,18 @@ export class TendrilWebClient {
     }
   }
 
+  #deviceId() {
+    return JSON.parse(this.#identity.info_json()).device_id;
+  }
+
+  /** Makes `grantJson` the grant held from `peer` and persists the roster. */
+  #storeHeldGrant(peer, grantJson) {
+    return this.#mutateRoster(
+      () => this.#roster.store_held_grant(peer, this.#deviceId(), grantJson, nowUnixSecs()),
+      (changed) => changed
+    );
+  }
+
   #newSession(ctx, roster, routeSeq, operatorKey, upgradeCaps = null) {
     const seq = ctx.crlSeq ?? roster.crl_seq(ctx.peer);
     const session =
@@ -3022,6 +3125,13 @@ export class TendrilWebClient {
       }
       if (ctx.groupV2OptIn === true) {
         session.with_group_v2_opt_in();
+      }
+      // Every connect path builds its session here, the one after a WebRTC upgrade too.
+      if (!ctx.grantJson && !ctx.skipHeldGrant) {
+        const held = roster.held_grant_json(ctx.peer, this.#deviceId(), nowUnixSecs());
+        if (held) {
+          session.set_held_grant(held);
+        }
       }
     } catch (err) {
       session.free();
@@ -3054,6 +3164,7 @@ export class TendrilWebClient {
       const elapsedMs = Math.max(0, Math.floor(performance.now() - startedMs));
       const feed = () => {
         const step = JSON.parse(session.feed_bytes(frame.bytes, nowUnixSecs(), elapsedMs, roster));
+        warnIgnoredGrant(session);
         if (wire === 2) {
           return {
             step,
@@ -3183,6 +3294,7 @@ export class TendrilWebClient {
           recoveryRoutes: recoveryRoutes ?? null,
           routeProvider,
           grantJson: ctx.grantJson ?? null,
+          grantWriter: new HeldGrantWriter((json) => this.#storeHeldGrant(ctx.peer, json)),
           idleTimeoutMs: ctx.idleTimeoutMs ?? null,
           dialUpgradeSession: async (newStream, deadlineMs, expectedPeerDeviceId) => {
             this.#ensureOpen();
@@ -4181,6 +4293,7 @@ export class TendrilWebSession {
   #routeProvider;
   #dialUpgradeSession;
   #grantJson;
+  #grantWriter;
   #lastRouteSet = null;
   #lastRouteSetMs = null;
   #onRelease;
@@ -4231,6 +4344,7 @@ export class TendrilWebSession {
     this.#routeProvider = rosterOps.routeProvider ?? null;
     this.#dialUpgradeSession = rosterOps.dialUpgradeSession ?? null;
     this.#grantJson = rosterOps.grantJson ?? null;
+    this.#grantWriter = rosterOps.grantWriter;
     this.#idleTimeoutMs = rosterOps.idleTimeoutMs ?? null;
     this.#onRelease = onRelease;
     this.#queue = [...initialEvents];
@@ -4280,6 +4394,15 @@ export class TendrilWebSession {
 
   _currentGrantJson() {
     return this.#grantJson;
+  }
+
+  /** A grant the host delivered: kept for a path upgrade and stored for later connects. */
+  async #keepGrant(events) {
+    const delivered = events.findLast((ev) => ev.event === "grant_updated" && ev.grant);
+    if (delivered) {
+      this.#grantJson = JSON.stringify(delivered.grant);
+      await this.#grantWriter.keep(this.#grantJson);
+    }
   }
 
   #rejectPendingUpgrade(err) {
@@ -4390,6 +4513,7 @@ export class TendrilWebSession {
     if (v2Events.length > 0) {
       await this.#applyGroupEvents(v2Events);
     }
+    await this.#keepGrant(events);
     this.#queue.push(...events);
   }
 
@@ -4872,10 +4996,14 @@ export class TendrilWebSession {
 
   pollEvent(timeoutMs = 5000) {
     this.#ensureOpen();
-    const run = this.#recvChain.then(
-      () => this.#pollEventImpl(timeoutMs),
-      () => this.#pollEventImpl(timeoutMs)
-    );
+    const poll = async () => {
+      const result = await this.#pollEventImpl(timeoutMs);
+      if (result.status === "eof") {
+        await this.#grantWriter.flush();
+      }
+      return result;
+    };
+    const run = this.#recvChain.then(poll, poll);
     this.#recvChain = run.catch(() => {});
     return run;
   }
@@ -4989,6 +5117,7 @@ export class TendrilWebSession {
             throw feedErr;
           }
           prev?.fill(0);
+          warnIgnoredGrant(this.#session);
           let out;
           let events;
           if (this.#isV2) {
@@ -5017,11 +5146,6 @@ export class TendrilWebSession {
         const keptEvents = [];
         let matchedUpgradeMsg = null;
         for (const ev of step.events) {
-          if (ev.event === "grant_updated" && ev.grant) {
-            try {
-              this.#grantJson = JSON.stringify(ev.grant);
-            } catch {}
-          }
           const upgradePayload = ev.upgrade ?? ev.msg;
           if (
             ev.event === "path_upgrade" &&
@@ -5041,6 +5165,7 @@ export class TendrilWebSession {
         }
         if (keptEvents.length > 0) {
           await this.#applyGroupEvents(keptEvents);
+          await this.#keepGrant(keptEvents);
           if (keptEvents.some((ev) => APP_ACTIVITY_EVENTS.has(ev?.event))) {
             this.#armIdleTimer();
           }
@@ -5097,6 +5222,7 @@ export class TendrilWebSession {
         try {
           await this.#recvChain.catch(() => {});
         } catch {}
+        await this.#grantWriter.flush();
         if (!this.#freed) {
           this.#freed = true;
           this.#session.free();
