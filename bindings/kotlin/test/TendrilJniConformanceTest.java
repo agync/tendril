@@ -3127,12 +3127,537 @@ public final class TendrilJniConformanceTest {
     }
   }
 
+  // Byte streams: the public TendrilByteStream over the JNI calls, on wire v1 and v2.
+
+  private interface IoTask {
+    void run() throws Exception;
+  }
+
+  /** A thread whose failure the test sees. */
+  private static final class Task {
+    private final Thread thread;
+    private volatile Throwable failure;
+
+    private Task(IoTask body) {
+      thread =
+          new Thread(
+              () -> {
+                try {
+                  body.run();
+                } catch (Throwable t) {
+                  failure = t;
+                }
+              });
+      thread.setDaemon(true);
+      thread.start();
+    }
+
+    Throwable end(String what) throws InterruptedException {
+      thread.join(60_000);
+      check(!thread.isAlive(), what + " did not return");
+      return failure;
+    }
+
+    void ok(String what) throws InterruptedException {
+      Throwable t = end(what);
+      check(t == null, what + " failed: " + t);
+    }
+
+    boolean running() {
+      return thread.isAlive();
+    }
+  }
+
+  private static RefusalFixture streamFixture(boolean v2) throws Exception {
+    RefusalFixture f = grantFixture(v2);
+    TendrilNative.endpointConfigureTransportsJson(
+        f.host, "{\"accept_streams\":true,\"max_streams_per_peer\":64}");
+    return f;
+  }
+
+  /** Returns {client, host} sessions that carry a stream. */
+  private static long[] streamSessions(RefusalFixture f, boolean v2, String grant) throws Exception {
+    String options =
+        "{\"wire\":" + (v2 ? 2 : 1) + ",\"stream\":true"
+            + (grant == null ? "}" : ",\"grant\":" + grant + "}");
+    return connectAndAccept(
+        f.host, v2, 10000, () -> TendrilNative.sessionConnectWithOptions(f.client, f.hostId, options));
+  }
+
+  private static TendrilByteStream openStream(long session, String options) {
+    try {
+      return TendrilByteStream.open(session, options, 10_000);
+    } catch (IOException e) {
+      throw new AssertionError("open failed: " + e, e);
+    }
+  }
+
+  /** Opens both sides; returns {client, host} streams. */
+  private static TendrilByteStream[] openBoth(long[] sessions, String clientOpts, String hostOpts)
+      throws Exception {
+    TendrilByteStream[] out = new TendrilByteStream[2];
+    Task host = new Task(() -> out[1] = TendrilByteStream.open(sessions[1], hostOpts, 10_000));
+    out[0] = TendrilByteStream.open(sessions[0], clientOpts, 10_000);
+    host.ok("host open");
+    return out;
+  }
+
+  private static TendrilByteStream[] streamPair(
+      RefusalFixture f, boolean v2, String clientOpts, String hostOpts) throws Exception {
+    long[] sessions = streamSessions(f, v2, null);
+    TendrilByteStream[] pair = openBoth(sessions, clientOpts, hostOpts);
+    // A stream outlives its session.
+    freeAll(sessions);
+    return pair;
+  }
+
+  private static byte[] randomBytes(int n, long seed) {
+    byte[] data = new byte[n];
+    new java.util.Random(seed).nextBytes(data);
+    return data;
+  }
+
+  private static byte[] readAll(TendrilByteStream stream) throws IOException {
+    return stream.getInputStream().readAllBytes();
+  }
+
+  private static String streamFailure(IoTask call) {
+    try {
+      call.run();
+    } catch (TendrilStreamException e) {
+      return e.getCode();
+    } catch (TendrilStreamStateException e) {
+      return e.getCode();
+    } catch (Exception e) {
+      return e.getClass().getSimpleName();
+    }
+    return "ok";
+  }
+
+  private static void checkStreamCode(String want, String what, IoTask call) {
+    String got = streamFailure(call);
+    check(want.equals(got), what + ": want " + want + ", got " + got);
+  }
+
+  private static void closeBoth(TendrilByteStream[] pair) throws Exception {
+    Task other = new Task(() -> pair[1].close());
+    pair[0].close();
+    other.ok("peer close");
+  }
+
+  private static void streamBulk(RefusalFixture f, boolean v2) throws Exception {
+    TendrilByteStream[] pair = streamPair(f, v2, null, null);
+    byte[][] data = {randomBytes(8 << 20, 1), randomBytes(8 << 20, 2)};
+    Task[] tasks = new Task[4];
+    for (int i = 0; i < 2; i++) {
+      TendrilByteStream from = pair[i];
+      TendrilByteStream to = pair[1 - i];
+      byte[] bytes = data[i];
+      tasks[2 * i] =
+          new Task(
+              () -> {
+                from.getOutputStream().write(bytes);
+                from.shutdownOutput();
+              });
+      tasks[2 * i + 1] =
+          new Task(
+              () -> {
+                java.security.MessageDigest sha = java.security.MessageDigest.getInstance("SHA-256");
+                byte[] want = sha.digest(bytes);
+                byte[] got = sha.digest(readAll(to));
+                check(java.util.Arrays.equals(want, got), "bulk checksum differs");
+              });
+    }
+    for (Task t : tasks) {
+      t.ok("bulk transfer");
+    }
+    closeBoth(pair);
+  }
+
+  /** A write with a time limit needs no wait when no other write runs, also when interrupted. */
+  private static void streamWriteOnAnInterruptedThread(RefusalFixture f, boolean v2)
+      throws Exception {
+    TendrilByteStream[] pair = streamPair(f, v2, null, null);
+    pair[0].setWriteTimeout(5_000);
+    Task write =
+        new Task(
+            () -> {
+              Thread.currentThread().interrupt();
+              pair[0].getOutputStream().write(7);
+              check(Thread.interrupted(), "the interrupt of the thread was lost");
+            });
+    write.ok("write on an interrupted thread");
+    check(pair[1].getInputStream().read() == 7, "the byte did not arrive");
+    pair[0].abort();
+    pair[1].abort();
+  }
+
+  private static void streamHalfClose(RefusalFixture f, boolean v2) throws Exception {
+    long[] sessions = streamSessions(f, v2, null);
+    check(TendrilNative.sessionIsStream(sessions[0]), "client is not a stream session");
+    check(TendrilNative.sessionIsStream(sessions[1]), "host is not a stream session");
+    checkStreamCode(
+        "stream_session",
+        "send on a stream session",
+        () -> TendrilNative.sessionSendData(sessions[0], new byte[] {1}));
+    checkStreamCode(
+        "stream_invalid_config",
+        "window of 1",
+        () -> TendrilByteStream.open(sessions[0], "{\"window\":1}", 10_000));
+    TendrilByteStream[] pair = openBoth(sessions, null, null);
+    checkStreamCode(
+        "stream_already_open",
+        "second open",
+        () -> TendrilByteStream.open(sessions[0], null, 10_000));
+    TendrilByteStream c = pair[0];
+    TendrilByteStream h = pair[1];
+    c.getOutputStream().write("request".getBytes(StandardCharsets.UTF_8));
+    c.shutdownOutput();
+    checkStreamCode("stream_closed", "write after shutdownOutput", () -> c.getOutputStream().write(1));
+    check("request".equals(new String(readAll(h), StandardCharsets.UTF_8)), "host read");
+    for (int b : "answer".getBytes(StandardCharsets.UTF_8)) {
+      h.getOutputStream().write(b);
+    }
+    h.shutdownOutput();
+    check(c.getInputStream().read() == 'a', "one byte read");
+    check("nswer".equals(new String(readAll(c), StandardCharsets.UTF_8)), "client read");
+    check(c.getInputStream().read() == -1, "read after the end");
+    closeBoth(pair);
+    checkStreamCode("stream_closed", "read after close", () -> c.getInputStream().read());
+    checkStreamCode("stream_closed", "write after close", () -> c.getOutputStream().write(1));
+    checkStreamCode("stream_closed", "shutdownOutput after close", c::shutdownOutput);
+    c.close();
+    c.abort();
+    c.close();
+    freeAll(sessions);
+
+    long[] messages = connectHeld(f, v2, false);
+    check(!TendrilNative.sessionIsStream(messages[0]), "a message session is a stream");
+    checkStreamCode(
+        "stream_not_negotiated",
+        "open on a message session",
+        () -> TendrilByteStream.open(messages[0], null, 10_000));
+    freeAll(messages);
+  }
+
+  /** Reads and writes end at random time limits, and every byte arrives once and in order. */
+  private static void streamTimeoutsLoseNoByte(RefusalFixture f, boolean v2) throws Exception {
+    TendrilByteStream[] pair = streamPair(f, v2, null, "{\"window\":65536}");
+    TendrilByteStream c = pair[0];
+    TendrilByteStream h = pair[1];
+    byte[] data = randomBytes(3 << 20, 3);
+    java.util.concurrent.atomic.AtomicInteger writeTimeouts =
+        new java.util.concurrent.atomic.AtomicInteger();
+    Task writer =
+        new Task(
+            () -> {
+              java.util.Random rng = new java.util.Random(4);
+              for (int off = 0; off < data.length; ) {
+                int size = Math.min(1 + rng.nextInt(200_000), data.length - off);
+                c.setWriteTimeout(1 + rng.nextInt(3));
+                try {
+                  c.getOutputStream().write(data, off, size);
+                  off += size;
+                } catch (java.net.SocketTimeoutException e) {
+                  off += e.bytesTransferred;
+                  writeTimeouts.incrementAndGet();
+                }
+              }
+              c.shutdownOutput();
+            });
+    java.util.Random rng = new java.util.Random(5);
+    java.io.ByteArrayOutputStream got = new java.io.ByteArrayOutputStream();
+    byte[] buf = new byte[40_000];
+    int readTimeouts = 0;
+    long end = System.nanoTime() + 60_000_000_000L;
+    while (System.nanoTime() < end) {
+      h.setSoTimeout(1 + rng.nextInt(3));
+      try {
+        int n = h.getInputStream().read(buf, 0, 1 + rng.nextInt(buf.length));
+        if (n < 0) {
+          break;
+        }
+        got.write(buf, 0, n);
+      } catch (java.net.SocketTimeoutException e) {
+        readTimeouts++;
+      }
+      if (rng.nextInt(20) == 0) {
+        Thread.sleep(5);
+      }
+    }
+    writer.ok("writer");
+    check(
+        java.util.Arrays.equals(data, got.toByteArray()),
+        "received " + got.size() + " of " + data.length + " bytes, or other bytes");
+    check(
+        writeTimeouts.get() > 0 && readTimeouts > 0,
+        "no time limit ended a call: " + writeTimeouts.get() + " writes, " + readTimeouts + " reads");
+    h.abort();
+    c.abort();
+  }
+
+  /** The count of a write that a time limit or a close ends is what the peer gets. */
+  private static void streamWriteCounts(RefusalFixture f, boolean v2) throws Exception {
+    byte[] data = randomBytes(8 << 20, 6);
+    for (boolean close : new boolean[] {false, true}) {
+      TendrilByteStream[] pair = streamPair(f, v2, null, null);
+      TendrilByteStream c = pair[0];
+      TendrilByteStream h = pair[1];
+      int[] accepted = new int[1];
+      c.setWriteTimeout(close ? 0 : 500);
+      Task writer =
+          new Task(
+              () -> {
+                try {
+                  c.getOutputStream().write(data);
+                  throw new AssertionError("a write nobody reads ended");
+                } catch (java.net.SocketTimeoutException e) {
+                  check(!close, "timed out without a limit");
+                  accepted[0] = e.bytesTransferred;
+                } catch (TendrilStreamException e) {
+                  check(close && e.getCode().equals("stream_closed"), "write: " + e.getCode());
+                  accepted[0] = e.getBytesTransferred();
+                }
+              });
+      Task closer = null;
+      if (close) {
+        Thread.sleep(500);
+        closer = new Task(c::close);
+      }
+      writer.ok("writer");
+      check(accepted[0] > 0 && accepted[0] < data.length, "accepted " + accepted[0]);
+      if (!close) {
+        c.shutdownOutput();
+      }
+      check(
+          java.util.Arrays.equals(java.util.Arrays.copyOf(data, accepted[0]), readAll(h)),
+          "the peer did not get the " + accepted[0] + " accepted bytes");
+      if (close) {
+        h.close();
+        closer.ok("close beside a blocked write");
+      } else {
+        closeBoth(pair);
+      }
+    }
+  }
+
+  private static void streamEndsBlockedCalls(RefusalFixture f, boolean v2) throws Exception {
+    for (boolean abort : new boolean[] {false, true}) {
+      TendrilByteStream[] pair = streamPair(f, v2, null, null);
+      TendrilByteStream c = pair[0];
+      Task reader =
+          new Task(
+              () -> checkStreamCode("stream_closed", "blocked read", () -> c.getInputStream().read()));
+      Task writer =
+          new Task(
+              () ->
+                  checkStreamCode(
+                      "stream_closed",
+                      "blocked write",
+                      () -> c.getOutputStream().write(new byte[8 << 20])));
+      Thread.sleep(300);
+      check(reader.running() && writer.running(), "the calls did not block");
+      if (abort) {
+        c.abort();
+      } else {
+        // The peer never reads, so nothing can be delivered.
+        checkStreamCode("stream_timeout", "close", () -> c.close(300));
+        checkStreamCode("stream_timeout", "second close", c::close);
+      }
+      reader.ok("blocked read");
+      writer.ok("blocked write");
+      checkStreamCode("stream_reset", "peer read", () -> readAll(pair[1]));
+      pair[1].abort();
+    }
+
+    TendrilByteStream[] pair = streamPair(f, v2, null, null);
+    Task[] closers = {
+      new Task(() -> checkStreamCode("stream_closed", "close", () -> pair[0].close(60_000))),
+      new Task(() -> checkStreamCode("stream_closed", "close", () -> pair[0].close(60_000))),
+    };
+    Thread.sleep(300);
+    pair[0].abort();
+    for (Task t : closers) {
+      t.ok("close ended by abort");
+    }
+    pair[1].abort();
+  }
+
+  /** Close and abort free the handle only after the last running call returned. */
+  private static void streamFreeWaitsForCalls(RefusalFixture f, boolean v2) throws Exception {
+    for (boolean abort : new boolean[] {false, true}) {
+      TendrilByteStream[] pair = streamPair(f, v2, null, null);
+      TendrilByteStream c = pair[0];
+      c.acquire();
+      Task end =
+          new Task(
+              () -> {
+                if (abort) {
+                  c.abort();
+                } else {
+                  streamFailure(() -> c.close(100));
+                }
+              });
+      Thread.sleep(500);
+      check(end.running(), "the handle was freed beside a running call");
+      c.release();
+      end.ok("end after the last call");
+      pair[1].abort();
+    }
+  }
+
+  /** Every method beside close and abort, for the free of the handle. */
+  private static void streamCloseRaces(RefusalFixture f, boolean v2) throws Exception {
+    java.util.Random rng = new java.util.Random(7);
+    for (int round = 0; round < 12; round++) {
+      TendrilByteStream[] pair = streamPair(f, v2, null, null);
+      TendrilByteStream c = pair[0];
+      TendrilByteStream h = pair[1];
+      IoTask[] calls = {
+        () -> c.getInputStream().read(new byte[1024]),
+        () -> c.getOutputStream().write(new byte[200_000]),
+        () -> c.getOutputStream().write(new byte[10]),
+        () -> {
+          c.setSoTimeout(rng.nextInt(2));
+          c.setWriteTimeout(rng.nextInt(2));
+        },
+        c::shutdownOutput,
+        () -> h.getInputStream().read(new byte[1024]),
+        () -> h.getOutputStream().write(new byte[1024]),
+      };
+      java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean();
+      List<Task> tasks = new ArrayList<>();
+      for (IoTask call : calls) {
+        tasks.add(
+            new Task(
+                () -> {
+                  while (!stop.get()) {
+                    try {
+                      call.run();
+                    } catch (IOException expected) {
+                      // Closed, reset or timed out.
+                    }
+                  }
+                }));
+      }
+      Thread.sleep(rng.nextInt(20));
+      Task[] ends = {
+        new Task(() -> streamFailure(() -> c.close(20))),
+        new Task(c::abort),
+        new Task(() -> streamFailure(() -> c.close(20))),
+      };
+      for (Task t : ends) {
+        t.ok("close race");
+      }
+      stop.set(true);
+      h.abort();
+      for (Task t : tasks) {
+        t.ok("call beside close");
+      }
+    }
+  }
+
+  private static void streamCapabilityAndRevoke(RefusalFixture f, boolean v2) throws Exception {
+    String gate = "{\"required_cap\":\"stream.test\"}";
+    long[] sessions = streamSessions(f, v2, null);
+    Task host =
+        new Task(
+            () ->
+                checkStreamCode(
+                    "stream_denied",
+                    "host open without the capability",
+                    () -> TendrilByteStream.open(sessions[1], gate, 10_000)));
+    checkStreamCode(
+        "stream_denied",
+        "client open without the capability",
+        () -> TendrilByteStream.open(sessions[0], null, 10_000));
+    host.ok("denied host open");
+    freeAll(sessions);
+
+    String grant =
+        TendrilNative.endpointMintGrant(
+            f.host, f.clientId, Json.stringify(List.of("stream.test")), 3600);
+    long[] granted = streamSessions(f, v2, grant);
+    TendrilByteStream[] pair = openBoth(granted, null, gate);
+    freeAll(granted);
+    pair[0].getOutputStream().write(1);
+    check(pair[1].getInputStream().read() == 1, "read with the capability");
+
+    Task hostRead =
+        new Task(
+            () ->
+                checkStreamCode(
+                    "peer_revoked", "host read", () -> pair[1].getInputStream().read()));
+    Task clientRead =
+        new Task(
+            () -> {
+              String code = streamFailure(() -> pair[0].getInputStream().read());
+              check(
+                  code.equals("stream_reset") || code.startsWith("refused_"), "client read: " + code);
+            });
+    Thread.sleep(200);
+    TendrilNative.endpointRevokePeer(f.host, f.clientId);
+    hostRead.ok("host read at a revoke");
+    clientRead.ok("client read at a revoke");
+    pair[0].abort();
+    pair[1].abort();
+  }
+
+  private static void streamOpenEnds(RefusalFixture f, boolean v2) throws Exception {
+    long[] sessions = streamSessions(f, v2, null);
+    Task open = new Task(() -> TendrilByteStream.open(sessions[0], null, 60_000));
+    Thread.sleep(300);
+    check(open.running(), "open did not wait for the peer");
+    TendrilNative.sessionShutdown(sessions[0]);
+    check(open.end("open ended by shutdown") instanceof TendrilStreamException, "open succeeded");
+    freeAll(sessions);
+
+    TendrilNative.endpointConfigureTransportsJson(f.host, "{\"accept_streams\":false}");
+    try {
+      long[] refused = streamSessions(f, v2, null);
+      freeAll(refused);
+      throw new AssertionError("a host without accept_streams took a stream");
+    } catch (TendrilStreamStateException e) {
+      check(e.getCode().equals("stream_unsupported"), "connect: " + e.getCode());
+    }
+  }
+
+  private static void verifyByteStreams(boolean v2) throws Exception {
+    RefusalFixture f = streamFixture(v2);
+    try {
+      streamWriteOnAnInterruptedThread(f, v2);
+      streamHalfClose(f, v2);
+      streamBulk(f, v2);
+      streamTimeoutsLoseNoByte(f, v2);
+      streamWriteCounts(f, v2);
+      streamEndsBlockedCalls(f, v2);
+      streamFreeWaitsForCalls(f, v2);
+      streamCloseRaces(f, v2);
+      streamOpenEnds(f, v2);
+    } finally {
+      closeFixture(f);
+    }
+    // The last part revokes the client.
+    RefusalFixture revoked = streamFixture(v2);
+    try {
+      streamCapabilityAndRevoke(revoked, v2);
+    } finally {
+      closeFixture(revoked);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path root = Paths.get("").toAbsolutePath().normalize();
     Path peerBin = root.resolve("target").resolve("debug").resolve("tendril-conformance-peer");
     if (args.length == 1 && args[0].equals("refusal")) {
       verifyRefusal();
       System.out.println("JNI_REFUSAL_OK=true");
+      return;
+    }
+    if (args.length == 1 && args[0].equals("stream")) {
+      verifyByteStreams(false);
+      verifyByteStreams(true);
+      System.out.println("JNI_STREAM_OK=true");
       return;
     }
     verifyVectors(root);
@@ -3162,6 +3687,9 @@ public final class TendrilJniConformanceTest {
     System.out.println("JNI_PAIRING_URI_ROUTES_OK=true");
     verifyRefusal();
     System.out.println("JNI_REFUSAL_OK=true");
+    verifyByteStreams(false);
+    verifyByteStreams(true);
+    System.out.println("JNI_STREAM_OK=true");
     verifyMeetingFlow(root);
     System.out.println("JNI_MEETING_OK=true");
     verifyGroupV2();

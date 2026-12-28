@@ -138,6 +138,9 @@ bindings/jni: bindings/jni-lib ## Build tendril_jni shared library and run host 
 	  bindings/kotlin/src/main/java/dev/tendril/TendrilGroupV2Exception.java \
 	  bindings/kotlin/src/main/java/dev/tendril/TendrilPairingException.java \
 	  bindings/kotlin/src/main/java/dev/tendril/TendrilGrantException.java \
+	  bindings/kotlin/src/main/java/dev/tendril/TendrilStreamException.java \
+	  bindings/kotlin/src/main/java/dev/tendril/TendrilStreamStateException.java \
+	  bindings/kotlin/src/main/java/dev/tendril/TendrilByteStream.java \
 	  bindings/kotlin/test/TendrilJniConformanceTest.java && \
 	java --enable-native-access=ALL-UNNAMED \
 	  -Djava.library.path="$$(pwd)/bindings/kotlin/build-jni" \

@@ -3,6 +3,7 @@ package dev.tendril
 import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
@@ -830,6 +831,10 @@ class TendrilEndpoint private constructor(handle: Long) : Closeable {
    *
    * A null [grantJson] presents the grant kept from the host. [skipHeldGrant] leaves it out and
    * stored: set it when a host ends every session right after the connect.
+   *
+   * [stream] asks for a session with one byte stream and no messages: see
+   * [TendrilSession.openStream]. A host that does not accept streams makes the connect throw a
+   * [TendrilStreamStateException] with the code `stream_unsupported`.
    */
   fun connectWithOptions(
     targetHostId: String,
@@ -842,6 +847,7 @@ class TendrilEndpoint private constructor(handle: Long) : Closeable {
     relayHost: String? = null,
     idleTimeoutMs: Long? = null,
     skipHeldGrant: Boolean = false,
+    stream: Boolean = false,
   ): TendrilSession {
     val options =
       optionsJson(
@@ -854,6 +860,7 @@ class TendrilEndpoint private constructor(handle: Long) : Closeable {
         "relay_host" to relayHost,
         "idle_timeout_ms" to idleTimeoutMs,
         "skip_held_grant" to skipHeldGrant.takeIf { it },
+        "stream" to stream.takeIf { it },
       )
     return withHandle {
       TendrilSession(TendrilNative.sessionConnectWithOptions(it, targetHostId, options))
@@ -1027,6 +1034,34 @@ class TendrilEndpoint private constructor(handle: Long) : Closeable {
   fun configurePower(powerProfile: PowerProfile? = null, wakeRetryMaxDelayMs: Long? = null) {
     val keys =
       listOf("power_profile" to powerProfile?.wire, "wake_retry_max_delay_ms" to wakeRetryMaxDelayMs)
+        .mapNotNull { (k, v) -> v?.let { k to it } }
+        .toMap()
+    if (keys.isEmpty()) return
+    transportConfig.merge(keys) { json ->
+      withHandle { TendrilNative.endpointConfigureTransportsJson(it, json) }
+    }
+  }
+
+  /**
+   * Sets which byte stream sessions this host accepts, keeping every other key of the last
+   * configuration sent; a null keeps the current value. [acceptStreams] (default `false`) lets
+   * accepts take stream sessions from the clients that ask for one; a host with it on cannot
+   * serve 0.1.0 clients. [maxStreams] (1 to 4096, default 64) limits the stream sessions open at
+   * once and [maxStreamsPerPeer] (1 to [maxStreams], default 8) those of one peer: a client over a
+   * limit reads `stream_busy` and the accept fails.
+   */
+  @JvmOverloads
+  fun configureStreams(
+    acceptStreams: Boolean? = null,
+    maxStreams: Int? = null,
+    maxStreamsPerPeer: Int? = null,
+  ) {
+    val keys =
+      listOf(
+          "accept_streams" to acceptStreams,
+          "max_streams" to maxStreams,
+          "max_streams_per_peer" to maxStreamsPerPeer,
+        )
         .mapNotNull { (k, v) -> v?.let { k to it } }
         .toMap()
     if (keys.isEmpty()) return
@@ -1236,6 +1271,46 @@ class TendrilSession internal constructor(handle: Long) : Closeable {
 
   fun sendData(payload: ByteArray) =
     withHandle { TendrilNative.sessionSendData(it, payload) }
+
+  /**
+   * Whether the session carries a byte stream in place of messages: the client connected with
+   * `stream = true` and the host accepts streams ([TendrilEndpoint.configureStreams]).
+   */
+  val isStream: Boolean
+    get() = withHandle { TendrilNative.sessionIsStream(it) }
+
+  /**
+   * Opens the byte stream of a stream session, once, on both sides. It blocks until the peer has
+   * opened its side too, at most [openTimeoutMs] (1000 to 60000); [close] from another thread
+   * ends the wait.
+   *
+   * A null keeps the default: [window] is the most bytes the peer sends ahead of what was read
+   * here (64 KiB to 16 MiB, default 1 MiB) and [maxSendWindow] the same limit for this side's
+   * writes (default 16 MiB). [requiredCap] is a capability the grant of the session must allow,
+   * checked at the open and every second. [keepaliveMs] (1000 to 3600000, or 0 for off) is the
+   * PING interval: by default an accepted stream sends one every 60 s and a dialed one none.
+   *
+   * The stream belongs to the caller: close it before the session, as [close] ends an open stream
+   * as [TendrilByteStream.abort] does.
+   */
+  @JvmOverloads
+  @Throws(IOException::class)
+  fun openStream(
+    window: Long? = null,
+    maxSendWindow: Long? = null,
+    requiredCap: String? = null,
+    keepaliveMs: Long? = null,
+    openTimeoutMs: Long = 10_000,
+  ): TendrilByteStream {
+    val options =
+      optionsJson(
+        "window" to window,
+        "max_send_window" to maxSendWindow,
+        "required_cap" to requiredCap,
+        "keepalive_ms" to keepaliveMs,
+      )
+    return withHandle { TendrilByteStream.open(it, options, openTimeoutMs) }
+  }
 
   fun pollEvent(timeoutMs: Long): String =
     withHandle { TendrilNative.sessionPollEvent(it, timeoutMs) }

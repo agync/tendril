@@ -214,8 +214,13 @@ static void throw_ffi_error_kind(JNIEnv *env, int32_t rc, const char *fallback, 
   const char *err_code = dyn_code != NULL ? dyn_code : codebuf;
   const char *reason = NULL;
   int close_code = 0;
-  int refused = refusal_from_code(err_code, &reason, &close_code);
+  /* A stream call (kind 5) reports every coded failure, a refusal too, as an IOException. */
+  int refused = kind != 5 && refusal_from_code(err_code, &reason, &close_code);
   const char *class_name = "java/lang/IllegalStateException";
+  if (kind == 5) {
+    class_name = rc == TENDRIL_ERR_INVALID_ARG ? "java/lang/IllegalArgumentException"
+                                               : "java/io/IOException";
+  }
   if (refused) {
     rc = TENDRIL_ERR_REFUSED;
   }
@@ -245,6 +250,10 @@ static void throw_ffi_error_kind(JNIEnv *env, int32_t rc, const char *fallback, 
     threw = throw_pairing(env, err_code, text);
   } else if (kind == 4 && err_code[0] != '\0') {
     threw = throw_grant(env, err_code, text);
+  } else if (kind == 5 && err_code[0] != '\0') {
+    threw = throw_coded(env, "dev/tendril/TendrilStreamException", err_code, text);
+  } else if (kind == 0 && strncmp(err_code, "stream_", 7) == 0) {
+    threw = throw_coded(env, "dev/tendril/TendrilStreamStateException", err_code, text);
   }
   if (!threw) {
     throw_ex(env, class_name, text);
@@ -280,6 +289,10 @@ static void throw_pairing_error(JNIEnv *env, int32_t rc, const char *fallback) {
  * dev.tendril.TendrilGrantException(code, message). */
 static void throw_grant_error(JNIEnv *env, int32_t rc, const char *fallback) {
   throw_ffi_error_kind(env, rc, fallback, 4);
+}
+
+static void throw_stream_error(JNIEnv *env, int32_t rc, const char *fallback) {
+  throw_ffi_error_kind(env, rc, fallback, 5);
 }
 
 static int dup_opt_utf8(JNIEnv *env, jstring s, char **out_buf) {
@@ -2189,6 +2202,161 @@ JNIEXPORT void JNICALL Java_dev_tendril_TendrilNative_sessionClose(
   if (rc != TENDRIL_OK) {
     throw_ffi_error(env, rc, "tendril_session_close failed");
   }
+}
+
+JNIEXPORT jboolean JNICALL Java_dev_tendril_TendrilNative_sessionIsStream(
+    JNIEnv *env, jclass cls, jlong ptr) {
+  (void)cls;
+  if (ptr == 0) {
+    throw_ex(env, "java/lang/IllegalStateException", "session freed");
+    return JNI_FALSE;
+  }
+  int32_t rc = tendril_session_is_stream((const TendrilSession *)(uintptr_t)ptr);
+  if (rc < 0) {
+    throw_ffi_error(env, rc, "tendril_session_is_stream failed");
+    return JNI_FALSE;
+  }
+  return rc == 1 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jlong JNICALL Java_dev_tendril_TendrilNative_sessionOpenStream(
+    JNIEnv *env, jclass cls, jlong ptr, jstring options_json, jlong timeout_ms) {
+  (void)cls;
+  if (ptr == 0) {
+    throw_ex(env, "java/lang/IllegalStateException", "session freed");
+    return 0;
+  }
+  if (!require_non_negative_jlong(env, timeout_ms, "timeout_ms")) {
+    return 0;
+  }
+  char *c_opts = NULL;
+  if (!dup_opt_utf8(env, options_json, &c_opts)) {
+    return 0;
+  }
+  TendrilStream *out = NULL;
+  int32_t rc = tendril_session_open_stream(
+      (TendrilSession *)(uintptr_t)ptr, c_opts, (uint64_t)timeout_ms, &out);
+  free(c_opts);
+  if (rc != TENDRIL_OK) {
+    throw_stream_error(env, rc, "tendril_session_open_stream failed");
+    return 0;
+  }
+  return (jlong)(uintptr_t)out;
+}
+
+/* The most one stream call copies between the Java array and native memory. */
+#define STREAM_CHUNK ((jint)65536)
+
+/* The arguments of streamRead and streamWrite. Copies go through GetByteArrayRegion and
+ * SetByteArrayRegion, so no array is pinned while the call blocks. */
+static int check_stream_io(
+    JNIEnv *env, jlong ptr, jbyteArray buf, jint off, jint len, jintArray count) {
+  if (ptr == 0 || buf == NULL || count == NULL || off < 0 || len < 0 ||
+      len > (*env)->GetArrayLength(env, buf) - off || (*env)->GetArrayLength(env, count) < 1) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid stream buffer");
+    return 0;
+  }
+  return 1;
+}
+
+JNIEXPORT jint JNICALL Java_dev_tendril_TendrilNative_streamRead(
+    JNIEnv *env, jclass cls, jlong ptr, jbyteArray buf, jint off, jint len, jlong timeout_ms,
+    jintArray count) {
+  (void)cls;
+  if (!check_stream_io(env, ptr, buf, off, len, count)) {
+    return TENDRIL_ERR_INVALID_ARG;
+  }
+  size_t cap = (size_t)(len < STREAM_CHUNK ? len : STREAM_CHUNK);
+  uint8_t stack_buf[4096];
+  uint8_t *tmp = cap > sizeof(stack_buf) ? (uint8_t *)malloc(cap) : stack_buf;
+  if (tmp == NULL) {
+    throw_ex(env, "java/lang/OutOfMemoryError", "malloc failed");
+    return TENDRIL_ERR_INTERNAL;
+  }
+  size_t n = 0;
+  /* -1 is UINT64_MAX: no time limit. */
+  int32_t rc = tendril_stream_read(
+      (TendrilStream *)(uintptr_t)ptr, tmp, cap, (uint64_t)timeout_ms, &n);
+  if (n > 0) {
+    (*env)->SetByteArrayRegion(env, buf, off, (jsize)n, (const jbyte *)tmp);
+    zeroize_bytes(tmp, n);
+  }
+  if (tmp != stack_buf) {
+    free(tmp);
+  }
+  jint accepted = (jint)n;
+  (*env)->SetIntArrayRegion(env, count, 0, 1, &accepted);
+  if (rc < 0) {
+    throw_stream_error(env, rc, "tendril_stream_read failed");
+  }
+  return rc;
+}
+
+JNIEXPORT jint JNICALL Java_dev_tendril_TendrilNative_streamWrite(
+    JNIEnv *env, jclass cls, jlong ptr, jbyteArray data, jint off, jint len, jlong timeout_ms,
+    jintArray count) {
+  (void)cls;
+  if (!check_stream_io(env, ptr, data, off, len, count)) {
+    return TENDRIL_ERR_INVALID_ARG;
+  }
+  size_t size = (size_t)(len < STREAM_CHUNK ? len : STREAM_CHUNK);
+  uint8_t stack_buf[4096];
+  uint8_t *tmp = size > sizeof(stack_buf) ? (uint8_t *)malloc(size) : stack_buf;
+  if (tmp == NULL) {
+    throw_ex(env, "java/lang/OutOfMemoryError", "malloc failed");
+    return TENDRIL_ERR_INTERNAL;
+  }
+  (*env)->GetByteArrayRegion(env, data, off, (jsize)size, (jbyte *)tmp);
+  size_t n = 0;
+  int32_t rc = tendril_stream_write(
+      (TendrilStream *)(uintptr_t)ptr, tmp, size, (uint64_t)timeout_ms, &n);
+  zeroize_bytes(tmp, size);
+  if (tmp != stack_buf) {
+    free(tmp);
+  }
+  jint accepted = (jint)n;
+  (*env)->SetIntArrayRegion(env, count, 0, 1, &accepted);
+  if (rc < 0) {
+    throw_stream_error(env, rc, "tendril_stream_write failed");
+  }
+  return rc;
+}
+
+JNIEXPORT void JNICALL Java_dev_tendril_TendrilNative_streamShutdownWrite(
+    JNIEnv *env, jclass cls, jlong ptr) {
+  (void)cls;
+  int32_t rc = tendril_stream_shutdown_write((TendrilStream *)(uintptr_t)ptr);
+  if (rc != TENDRIL_OK) {
+    throw_stream_error(env, rc, "tendril_stream_shutdown_write failed");
+  }
+}
+
+JNIEXPORT void JNICALL Java_dev_tendril_TendrilNative_streamClose(
+    JNIEnv *env, jclass cls, jlong ptr, jlong linger_ms) {
+  (void)cls;
+  if (!require_non_negative_jlong(env, linger_ms, "linger_ms")) {
+    return;
+  }
+  int32_t rc = tendril_stream_close((TendrilStream *)(uintptr_t)ptr, (uint64_t)linger_ms);
+  if (rc != TENDRIL_OK) {
+    throw_stream_error(env, rc, "tendril_stream_close failed");
+  }
+}
+
+JNIEXPORT void JNICALL Java_dev_tendril_TendrilNative_streamAbort(
+    JNIEnv *env, jclass cls, jlong ptr) {
+  (void)env;
+  (void)cls;
+  if (ptr != 0) {
+    tendril_stream_abort((TendrilStream *)(uintptr_t)ptr);
+  }
+}
+
+JNIEXPORT void JNICALL Java_dev_tendril_TendrilNative_streamFree(
+    JNIEnv *env, jclass cls, jlong ptr) {
+  (void)env;
+  (void)cls;
+  tendril_stream_free((TendrilStream *)(uintptr_t)ptr);
 }
 
 JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_groupCreate(

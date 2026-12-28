@@ -221,6 +221,42 @@ final class TendrilNative {
 
   public static native void sessionClose(long ptr, int code, String reason);
 
+  /** Whether the session carries one byte stream in place of messages. */
+  public static native boolean sessionIsStream(long ptr);
+
+  /**
+   * Opens the byte stream of a stream session and returns its pointer, which {@link
+   * TendrilByteStream} owns. Blocks up to {@code timeoutMs}; {@link #sessionShutdown} from another
+   * thread ends it.
+   */
+  public static native long sessionOpenStream(long ptr, String optionsJson, long timeoutMs)
+      throws java.io.IOException;
+
+  // The stream calls take a pointer of sessionOpenStream. Every one but streamFree may run beside
+  // another, and streamFree needs that no other call is running or will start: TendrilByteStream
+  // keeps that rule. A timeoutMs of -1 waits for ever.
+
+  /** Reads into {@code buf}; returns 0 (count in {@code count[0]}), 1 (time limit) or 2 (end). */
+  public static native int streamRead(
+      long ptr, byte[] buf, int off, int len, long timeoutMs, int[] count)
+      throws java.io.IOException;
+
+  /**
+   * Writes at most 64 KiB of {@code data}; returns 0 (all of that part accepted) or 1 (time
+   * limit). {@code count[0]} is the accepted count, also when this throws.
+   */
+  public static native int streamWrite(
+      long ptr, byte[] data, int off, int len, long timeoutMs, int[] count)
+      throws java.io.IOException;
+
+  public static native void streamShutdownWrite(long ptr) throws java.io.IOException;
+
+  public static native void streamClose(long ptr, long lingerMs) throws java.io.IOException;
+
+  public static native void streamAbort(long ptr);
+
+  public static native void streamFree(long ptr);
+
   public static native String groupCreate(
       long epPtr, String name, int minWireVersion, String endpointsJson);
 
