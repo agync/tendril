@@ -418,7 +418,12 @@ struct ConnectionTests {
     let f = Fixture()
     let connection = f.connection
     let task = Task { try await connection.sessionAsync(timeoutMs: 60_000) }
-    try waitUntil("sessionAsync did not start to wait") { connection.waiting == 1 }
+    // Not waitUntil: that blocks a thread that the task can need to start.
+    let end = Date(timeIntervalSinceNow: 30)
+    while connection.waiting != 1 {
+      try #require(Date() < end, "sessionAsync did not start to wait")
+      try await Task.sleep(nanoseconds: 10_000_000)
+    }
     task.cancel()
     await #expect(throws: CancellationError.self) { _ = try await task.value }
     #expect(connection.waiting == 0)

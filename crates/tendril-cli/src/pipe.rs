@@ -1055,6 +1055,9 @@ mod tests {
 
     /// The service ends its side and then takes nothing, so the last bytes block while the stream
     /// is over: no revoke and no keepalive reaches the task any more.
+    ///
+    /// Only on Linux: macOS can make room again in a full connection, and can lose the reset.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_service_that_takes_nothing_after_the_end_is_reset() {
         let (near, far) = stream_pair().await;

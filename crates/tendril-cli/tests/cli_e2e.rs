@@ -4894,9 +4894,10 @@ async fn serve_applies_its_write_timeout_flag() {
         }
     });
     let next_event = |events: &std::sync::mpsc::Receiver<String>| -> serde_json::Value {
+        // The buffers have to fill, and after the limit `serve` still reads for up to 10 s.
         let line = events
-            .recv_timeout(std::time::Duration::from_secs(20))
-            .expect("serve reports the event within 20 s");
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("serve reports the event within 60 s");
         serde_json::from_str(&line).expect("event json")
     };
     assert_eq!(next_event(&events)["event"], "session_established");
