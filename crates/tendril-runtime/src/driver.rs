@@ -21,9 +21,9 @@ use tendril_core::group_v2::{
 use tendril_core::identity::{EndpointIdentity, RotationRecord};
 use tendril_core::pairing::{
     EnrollmentPolicy, EnrollmentRouteReject, EnrollmentRoutes, PairAction, PairOutcome,
-    PairRouteBinding, PairRouteVerdict, PairingCodeKind, PairingInitiator, PairingManager,
-    PairingPathKind, PairingResponder, PairingUri, PersistOpts, PersistPlan, PinnedHost,
-    RouteCheck, RoutePolicy, VerifiedHost, VerifiedRouteStatement, is_v2_relay_hint,
+    PairRouteBinding, PairRouteVerdict, PairingCodeKind, PairingConfig, PairingInitiator,
+    PairingManager, PairingPathKind, PairingResponder, PairingUri, PersistOpts, PersistPlan,
+    PinnedHost, RouteCheck, RoutePolicy, VerifiedHost, VerifiedRouteStatement, is_v2_relay_hint,
     persistable_routes,
 };
 use tendril_core::policy::{
@@ -1568,7 +1568,8 @@ async fn drive_pair_responder_inner(
                 return Err(CoreError::ProtocolViolation("expected pair preamble intent").into());
             }
             // Feed only the preamble + msg1 frame before entering AwaitMsg3 so coalesced msg3
-            // bytes can never execute against an empty roster.
+            // bytes can never execute against an empty roster. Msg1 needs no code either: taking
+            // the lock of the codes would wait for the claim that is being checked.
             let after_pre = &pre_claim_buf[PREAMBLE_LEN..];
             if !has_complete_outer_frame(after_pre)? {
                 continue;
@@ -1579,9 +1580,9 @@ async fn drive_pair_responder_inner(
             pending_claim_bytes.extend_from_slice(&trailing);
             let msg1_bytes = std::mem::take(&mut pre_claim_buf);
 
-            let mut mgr = manager.lock().expect("pairing manager mutex poisoned");
+            let mut no_codes = PairingManager::new(PairingConfig::default());
             let mut empty_roster = Roster::new();
-            machine.feed_bytes(&msg1_bytes, now_unix, &mut mgr, &mut empty_roster)?
+            machine.feed_bytes(&msg1_bytes, now_unix, &mut no_codes, &mut empty_roster)?
         } else {
             if !has_complete_outer_frame(&pending_claim_bytes)? {
                 continue;
@@ -5831,6 +5832,63 @@ mod tests {
         let err = claim_without_a_turn(Duration::from_secs(20), client_wait).await;
         assert!(matches!(err, RuntimeError::Closed), "{err:?}");
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn the_first_reply_does_not_wait_for_a_claim_check() {
+        let limit = Duration::from_secs(20);
+        let manager = Arc::new(Mutex::new(PairingManager::new(PairingConfig::default())));
+        // A check holds the lock of the codes for as long as it hashes.
+        let (done, checked) = std::sync::mpsc::channel::<()>();
+        let (locked, lock) = std::sync::mpsc::channel();
+        let checking = {
+            let manager = Arc::clone(&manager);
+            std::thread::spawn(move || {
+                let _codes = manager.lock().unwrap();
+                locked.send(()).unwrap();
+                let _ = checked.recv_timeout(Duration::from_secs(5));
+            })
+        };
+        lock.recv().unwrap();
+
+        let (near, far) = tokio::io::duplex(4096);
+        let stream = |io| IoPathStream::new(ProviderId::Direct, None, limit, io);
+        let (mut near, mut far) = (stream(near), stream(far));
+        let host = tokio::spawn(async move {
+            let (host, roster) = (identity(3).with_host_id("host"), Mutex::new(Roster::new()));
+            drive_pair_responder_with_options(
+                &mut near,
+                &host,
+                &manager,
+                &roster,
+                PairingPathKind::Lan,
+                NOW,
+                None,
+                None,
+                limit,
+            )
+            .await
+        });
+        let mut client = PairingInitiator::new(
+            &identity(1),
+            "client".to_owned(),
+            "desktop".to_owned(),
+            "TND-AAAA-AAAA".to_owned(),
+            None,
+            None,
+        )
+        .unwrap();
+        for action in client.start().unwrap() {
+            if let PairAction::WriteBytes(bytes) = action {
+                far.send_chunk(&bytes).await.unwrap();
+            }
+        }
+        let mut reply = [0; 4096];
+        assert!(far.recv_chunk(&mut reply).await.unwrap() > 0);
+        assert!(!checking.is_finished(), "the reply waited for the check");
+        done.send(()).unwrap();
+        checking.join().unwrap();
+        host.abort();
     }
 
     #[tokio::test]
