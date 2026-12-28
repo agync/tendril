@@ -4866,10 +4866,6 @@ impl V2SessionResponder {
                 }
 
                 let crl = roster.crl(&self.local_host_id);
-                if roster.crl_revokes_entry(peer_entry) || roster.crl_revokes_id(&canonical_peer_id)
-                {
-                    return Err(CoreError::PeerRevoked(canonical_peer_id));
-                }
                 if mixes_stream {
                     // Only an admitted peer learns why: everyone else took a branch above.
                     let mut sealed = SealedSession::with_v2_policies(
@@ -5144,7 +5140,7 @@ impl V2SessionResponder {
         let peer_static = self
             .peer_static_pub
             .ok_or(CoreError::NotReady("peer static missing"))?;
-        let peer_entry = roster.lookup_active_by_static(&peer_static)?;
+        roster.lookup_active_by_static(&peer_static)?;
         let peer_id = self
             .peer_device_id
             .as_deref()
@@ -5152,7 +5148,7 @@ impl V2SessionResponder {
         let local_revoked = roster
             .crl(&self.local_host_id)
             .is_some_and(|list| list.revoked_devices.contains(&self.local_host_id));
-        if local_revoked || roster.crl_revokes_entry(peer_entry) || roster.crl_revokes_id(peer_id) {
+        if local_revoked {
             return Err(CoreError::PeerRevoked(peer_id.to_string()));
         }
         Ok(())

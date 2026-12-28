@@ -111,7 +111,7 @@ impl SessionPeer<'_> {
             PeerState::Pending => Err(CoreError::PeerPending(host_id.to_string())),
             PeerState::Revoked => Err(CoreError::PeerRevoked(host_id.to_string())),
             PeerState::Active => {
-                if roster.host_pin_revoked(host_id, entry) {
+                if roster.revokes_entry(entry) {
                     return Err(CoreError::PeerRevoked(host_id.to_string()));
                 }
                 entry.require_complete_pin()?;
@@ -530,7 +530,7 @@ fn verify_host_pin(
                     return Err(CoreError::PeerRevoked(target_id.to_string()));
                 }
                 PeerState::Active => {
-                    if roster.host_pin_revoked(target_id, entry) {
+                    if roster.revokes_entry(entry) {
                         return Err(CoreError::PeerRevoked(target_id.to_string()));
                     }
                     entry.require_complete_pin()?
@@ -2132,10 +2132,6 @@ impl SessionMachine {
                 let peer_entry = roster.lookup_active_by_static(&peer_static)?;
                 let canonical_peer_id = peer_entry.device_id.clone();
                 let crl = roster.crl(&self.local_host_id);
-                if roster.crl_revokes_entry(peer_entry) || roster.crl_revokes_id(&canonical_peer_id)
-                {
-                    return Err(CoreError::PeerRevoked(canonical_peer_id));
-                }
                 if mixes_stream {
                     // Only an admitted peer learns why: everyone else took a branch above.
                     let mut tx = hs.into_transport_mode()?;
@@ -2399,12 +2395,7 @@ impl SessionMachine {
                 .iter()
                 .any(|d| *d == self.local_device_id || *d == root_id)
         });
-        if local_revoked
-            || self
-                .peer_device_id
-                .as_deref()
-                .is_some_and(|peer| roster.crl_revokes_id(peer))
-        {
+        if local_revoked {
             return Err(CoreError::PeerRevoked(
                 self.peer_device_id
                     .clone()

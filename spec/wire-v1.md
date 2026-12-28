@@ -132,7 +132,7 @@ For human pairing, confirming the peer (`pair.confirm`) and minting capabilities
    Resolution of `s` considers every roster entry and every pending host claim (`spec/pairing-v1.md` Section 5) whose static key is `s`, and never depends on roster key order:
 
    - **Floor:** the effective floor is the highest `min_wire_version` across all of those records. When it is above `1`, the responder fails closed before any admission or refusal, so it never writes a transport frame to a peer whose floor forbids `0x01`.
-   - **State, revoked wins:** `s` resolves as revoked when any matching entry is `revoked`, when a matching `active` entry is revoked by a stored CRL, or when a matching `active` entry shares its signing identity with a `revoked` entry. Otherwise it resolves as `active` when a matching entry is `active`, otherwise as `pending` when a matching entry is `pending`, otherwise as not found. When more than one matching entry is `active`, the entry stored under the `device_id` derived from `s`, when there is one, names the peer.
+   - **State, revoked wins:** `s` resolves as revoked when any matching entry is `revoked`, when a matching `active` entry is revoked by a stored CRL, or when a matching `active` entry shares its signing identity with a `revoked` entry or trust anchor. Otherwise it resolves as `active` when a matching entry is `active`, otherwise as `pending` when a matching entry is `pending`, otherwise as not found. When more than one matching entry is `active`, the entry stored under the `device_id` derived from `s`, when there is one, names the peer.
    - **Notice:** when `s` resolves as revoked, a notice is live when any matching entry that is not manifest-pinned (a group sibling pin) carries a live refusal notice (`spec/pairing-v1.md` Section 5.1). An `active` entry revoked by a stored CRL counts as carrying a live notice while `revoked_notice_ttl_secs` is not `0`.
 
    | Resolution of `s` | Action |
@@ -401,7 +401,7 @@ A `0x0D` frame that fails the checks of Section 5.3 item 2 is an invalid inner f
 
 #### 5.5.6 Revocation
 
-A side checks the roster for its peer on every received stream frame and before it seals one. An initiator applies the revocation rule of Section 3.3 step 3 to the entry of its host: a stored CRL revokes it, or a `revoked` entry shares its signing identity, whatever label either entry has. When the peer is no longer `active`, it seals no further stream frame, drops buffered input and sends exactly one `0x07 CLOSE` with empty text:
+A side checks the roster for its peer on every received stream frame and before it seals one. An initiator applies the revocation rule of Section 3.3 step 3 to the entry of its host: a stored CRL revokes it, or a `revoked` entry or trust anchor shares its signing identity, whatever label either entry has. When the peer is no longer `active`, it seals no further stream frame, drops buffered input and sends exactly one `0x07 CLOSE` with empty text:
 
 | Closing side | Code |
 |---|---|

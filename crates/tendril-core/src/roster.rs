@@ -1220,14 +1220,7 @@ impl Roster {
     #[must_use]
     pub fn revokes_peer(&self, id: &str) -> bool {
         self.entries.iter().any(|(label, e)| {
-            (label == id || device_id(&e.static_pub) == id)
-                && self.revokes_device(
-                    &e.device_id,
-                    &e.static_pub,
-                    e.signing_pub
-                        .as_ref()
-                        .map(HybridSigningPublicKey::ed25519_bytes),
-                )
+            (label == id || device_id(&e.static_pub) == id) && self.revokes_entry(e)
         })
     }
 
@@ -1238,15 +1231,21 @@ impl Roster {
         self.crl_revokes_widely(id)
             || self.entries.values().any(|e| {
                 let derived = device_id(&e.static_pub) == id;
-                (derived || (e.rotation_seq > 0 && e.device_id == id))
-                    && self.revokes_device(
-                        &e.device_id,
-                        &e.static_pub,
-                        e.signing_pub
-                            .as_ref()
-                            .map(HybridSigningPublicKey::ed25519_bytes),
-                    )
+                (derived || (e.rotation_seq > 0 && e.device_id == id)) && self.revokes_entry(e)
             })
+    }
+
+    /// Whether the device of `entry` is revoked here ([`Self::revokes_device`]): the one rule for
+    /// a connect, an open session and its stream. An `Active` entry can be, by a list or by
+    /// another entry or trust anchor with one of its keys. A `Revoked` entry that only has the
+    /// same label does not count: a peer picks its label.
+    pub(crate) fn revokes_entry(&self, entry: &RosterEntry) -> bool {
+        let signing = entry.signing_pub.as_ref();
+        self.revokes_device(
+            &entry.device_id,
+            &entry.static_pub,
+            signing.map(HybridSigningPublicKey::ed25519_bytes),
+        )
     }
 
     fn revoked_key_conflict(
@@ -2647,51 +2646,14 @@ impl Roster {
         }
     }
 
-    fn revoked_signing_sibling(&self, entry: &RosterEntry) -> bool {
-        entry.signing_pub.as_ref().is_some_and(|sig| {
-            self.entries.values().any(|other| {
-                other.state == PeerState::Revoked
-                    && other
-                        .signing_pub
-                        .as_ref()
-                        .is_some_and(|o| signing_keys_share_identity(sig, o))
-            })
-        })
-    }
-
-    /// `true` when a stored CRL revokes `entry` or a `Revoked` entry shares its signing identity.
-    /// Compares keys, never the label a peer picked.
-    pub(crate) fn active_entry_revoked(&self, entry: &RosterEntry) -> bool {
-        self.crl_revokes_entry(entry) || self.revoked_signing_sibling(entry)
-    }
-
-    /// `true` when the `Active` pin `entry` of `host_id` is revoked under any name: by
-    /// [`Self::active_entry_revoked`], a list that names the host id, a `Revoked` entry with its
-    /// static key, or a revoked trust anchor that shares its signing identity. A `Revoked` entry
-    /// that only has the same label does not count: a peer picks its label.
-    pub(crate) fn host_pin_revoked(&self, host_id: &str, entry: &RosterEntry) -> bool {
-        self.active_entry_revoked(entry)
-            || self.crl_revokes_id(host_id)
-            || self
-                .entries
-                .values()
-                .any(|e| e.state == PeerState::Revoked && e.static_pub == entry.static_pub)
-            || entry.signing_pub.as_ref().is_some_and(|sig| {
-                self.trust_anchors.values().any(|a| {
-                    a.state == AnchorState::Revoked
-                        && signing_keys_share_identity(&a.signing_pub, sig)
-                })
-            })
-    }
-
     /// Resolves `static_pub` across every entry holding it (`spec/wire-v1.md` Section 3.3).
     ///
-    /// Revoked wins: any matching `Revoked` entry, or a matching `Active` entry that a stored
-    /// CRL revokes or that shares its signing identity with a `Revoked` entry, makes the key
-    /// revoked. Otherwise an `Active` entry wins over a `Pending` one. Among several `Active`
-    /// entries the one keyed by the key's device id names the peer (a two-way pair under a custom
-    /// host id has both), else the first by roster key. Unconfirmed host claims are not entries
-    /// and never match; they count only toward the wire floor ([`Self::pairing_floor`]).
+    /// Revoked wins: any matching `Revoked` entry, or a matching `Active` entry that
+    /// [`Self::revokes_device`] covers, makes the key revoked. Otherwise an `Active` entry wins
+    /// over a `Pending` one. Among several `Active` entries the one keyed by the key's device id
+    /// names the peer (a two-way pair under a custom host id has both), else the first by roster
+    /// key. Unconfirmed host claims are not entries and never match; they count only toward the
+    /// wire floor ([`Self::pairing_floor`]).
     #[must_use]
     pub fn resolve_static(&self, static_pub: &[u8; 32]) -> StaticResolution<'_> {
         let mut revoked: Option<&RosterEntry> = None;
@@ -2710,7 +2672,7 @@ impl Roster {
                 }
                 PeerState::Pending => pending = Some(entry),
                 PeerState::Active => {
-                    if self.active_entry_revoked(entry) {
+                    if self.revokes_entry(entry) {
                         revoked_active.get_or_insert(entry);
                     }
                     if *key == own_id {
@@ -3948,6 +3910,26 @@ mod tests {
         }
         roster.entries.get_mut(&ids[1]).unwrap().state = PeerState::Revoked;
         (roster, ids.swap_remove(0))
+    }
+
+    #[test]
+    fn a_peer_with_the_signing_key_of_a_revoked_trust_anchor_is_revoked() {
+        let (mut roster, id) = sibling_revoked_roster();
+        roster.entries.retain(|key, _| *key == id);
+        let peer = roster.entries[&id].clone();
+        let anchor = TrustAnchor {
+            anchor_id: "anchor".into(),
+            signing_pub: peer.signing_pub.clone().unwrap(),
+            state: AnchorState::Active,
+        };
+        roster.trust_anchors.insert("anchor".into(), anchor);
+        assert!(roster.lookup_active_by_static(&peer.static_pub).is_ok());
+
+        roster.trust_anchors.get_mut("anchor").unwrap().state = AnchorState::Revoked;
+        assert_eq!(
+            roster.lookup_active_by_static(&peer.static_pub),
+            Err(CoreError::PeerRevoked(id))
+        );
     }
 
     /// An `Active` peer that a stored CRL lists without the entry having been rewritten.
