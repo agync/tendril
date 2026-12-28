@@ -1826,3 +1826,104 @@ fn a_complete_upload_arrives_whole_after_the_host_has_closed() {
     assert_eq!(got.len(), upload.len());
     assert!(got == upload);
 }
+
+/// The shell script of the CLI guide whose first line is `# name`.
+#[cfg(unix)]
+fn guide_script(name: &str) -> String {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/usage/cli-demo.md");
+    let guide = std::fs::read_to_string(path).expect("the CLI guide");
+    let head = format!("```sh\n# {name}\n");
+    let (_, rest) = guide.split_once(&head).expect("the script");
+    let (script, _) = rest.split_once("```\n").expect("its end");
+    script.to_owned()
+}
+
+/// Runs `script` with `sh`, with the `tendril` under test on the `PATH`.
+#[cfg(unix)]
+fn sh(script: &str, dir: &Path, vars: &[(&str, &str)], stdin: &[u8]) -> Output {
+    let bin = Path::new(env!("CARGO_BIN_EXE_tendril"))
+        .parent()
+        .expect("bin dir");
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").expect("PATH"));
+    let mut child = Command::new("sh")
+        .args(["-c", script])
+        .current_dir(dir)
+        .env("PATH", path)
+        .env("TMPDIR", dir)
+        .envs(vars.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("sh");
+    // A script that fails does not read its stdin.
+    let _ = child.stdin.take().expect("stdin").write_all(stdin);
+    child.wait_with_output().expect("sh output")
+}
+
+/// The part "From a CI job" of the CLI guide, run as written: its setup script on the host, then
+/// its job script up to the deploy, whose `ProxyCommand` is run as `ssh` would run it.
+#[cfg(unix)]
+#[test]
+fn the_ci_job_of_the_guide_reaches_the_service_until_revoked() {
+    let host_state = TempDir::new().expect("host dir");
+    let work = TempDir::new().expect("work dir");
+    ok(host_state.path(), &["init", "--host-id", HOST_ID]);
+    let (addr, _ends) = Service::start().echo();
+    let spec = format!("ssh={addr}");
+    let host = Host::start(host_state.path(), &["--allow-enroll", "--expose", &spec]);
+
+    let state = host_state.path().to_str().expect("path");
+    let out = sh(
+        &guide_script("tendril-ci-setup.sh"),
+        work.path(),
+        &[("HOST_STATE", state), ("ENROLL_ENDPOINT", &host.endpoint)],
+        b"",
+    );
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let device = said.trim().strip_prefix("device: ").expect("the device id");
+    // Enrollment is needed for the setup only.
+    drop(host);
+    let host = Host::start(host_state.path(), &["--expose", &spec]);
+    let secret = |name: &str| std::fs::read_to_string(work.path().join(name)).expect(name);
+    let (packed, grant) = (secret("state.b64"), secret("grant.json"));
+
+    let script = guide_script("tendril-ci-job.sh");
+    let (unpack, _deploy) = script.split_once("# deploy\n").expect("the deploy lines");
+    let job = format!(
+        "{unpack}echo \"$dir\" >job-dir\n\
+         sed -n 's/^ *ProxyCommand //p' \"$dir/ssh_config\" >proxy\nsh proxy\n"
+    );
+    let vars = [
+        ("TENDRIL_STATE", packed.as_str()),
+        ("TENDRIL_GRANT", grant.trim()),
+        ("TENDRIL_HOST_ID", HOST_ID),
+        ("TENDRIL_ENDPOINT", host.endpoint.as_str()),
+        ("DEPLOY_USER", "deploy"),
+        ("DEPLOY_SSH_KEY", "not used here"),
+        ("DEPLOY_KNOWN_HOSTS", "not used here"),
+    ];
+    let upload = pattern(256 * 1024, 11);
+    let run = || {
+        let out = sh(&job, work.path(), &vars, &upload);
+        let dir = secret("job-dir");
+        assert!(!Path::new(dir.trim()).exists(), "the job leaves no files");
+        out
+    };
+    let out = run();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert_eq!(out.stdout.len(), upload.len(), "{err}");
+    assert!(out.stdout == upload, "{err}");
+
+    ok(host_state.path(), &["revoke", device]);
+    let out = run();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert!(out.stdout.is_empty(), "{err}");
+}
