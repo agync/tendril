@@ -371,7 +371,15 @@ impl<T: Send + 'static> PairCall<'_, T> {
         match next.await {
             PumpNext::Ready(done) => PairAttempt::Done(done),
             PumpNext::Failed(failed @ PairAttempt::Local(_)) => failed,
-            PumpNext::Failed(failed) => self.pump.take_local().unwrap_or(failed),
+            PumpNext::Failed(failed) => match self.pump.take_local() {
+                Some(local) => {
+                    // Another call still has to hear of the one passed over.
+                    self.pump.shared.lock().failed.push_front(failed);
+                    self.pump.shared.changed.notify_waiters();
+                    local
+                }
+                None => failed,
+            },
             PumpNext::TimedOut => PairAttempt::Idle,
             PumpNext::Closed => PairAttempt::ListenerClosed,
         }
@@ -791,6 +799,49 @@ mod tests {
             let err = accepted.await.expect_err("the store failed");
             assert_eq!(err.code(), "storage");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_passed_over_for_a_store_failure_reaches_another_call() {
+        let (pump, _limiter, codes) = two_pairings();
+        let issue = PairingCodeKind::Lan2Group;
+        codes.lock().unwrap().issue_code(issue, now_unix()).unwrap();
+        // Both end before a call wakes, the wrong claim that burns the code first.
+        let both = Barrier::new(2);
+        let (both, codes) = (Arc::new(both), Arc::new(codes));
+        let started = AtomicUsize::new(0);
+        let start = Instant::now();
+        let accept = async || {
+            let call = pump.call();
+            let burn_exit = BurnExit::UnlessEnrolling(&|| false);
+            let accepted = accept_pair_until(WAIT, &codes, burn_exit, |left| {
+                call.next_attempt(left, |_, _| {
+                    let (both, codes) = (Arc::clone(&both), Arc::clone(&codes));
+                    let burns = started.fetch_add(1, Ordering::SeqCst) == 1;
+                    async move {
+                        both.wait().await;
+                        if !burns {
+                            return disk_full();
+                        }
+                        let (hash, path) = ([0; 32], PairingPathKind::Lan);
+                        let mut codes = codes.lock().unwrap();
+                        let wrong = codes.verify_claim(&hash, &[0; 32], path, now_unix());
+                        assert!(wrong.is_err());
+                        PairAttempt::PeerFailed("unauthorized")
+                    }
+                })
+            });
+            let err = accepted.await.expect_err("the call ends");
+            (err.code(), start.elapsed())
+        };
+        let (one, other) = tokio::join!(accept(), accept());
+        let mut ended = [one, other];
+        ended.sort_unstable();
+        let at_once = Duration::ZERO;
+        assert_eq!(
+            ended,
+            [("pairing_code_burned", at_once), ("storage", at_once)]
+        );
     }
 
     #[tokio::test(start_paused = true)]
