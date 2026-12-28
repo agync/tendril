@@ -27,8 +27,7 @@ QR code or typed code. In short:
 |---|---|---|
 | Pair | `serveDirect`, `issuePairingUri`, `pairAccept` | `pairUri(uri)` |
 | Compare the check string, then confirm | `confirmPeer(peerId: deviceId, sas:)` | nothing after a URI |
-| Grant | `mintGrant`, send it over a first session | receive it, close |
-| Talk | `acceptSession`, `authorize` | `connect(targetHostId:grantJson:)`, `sendData` |
+| Grant and talk | `acceptSession`, `authorize`, `grant` | `connect(targetHostId:)`, `sendData` |
 
 | Also | Call | Note |
 |---|---|---|
@@ -37,6 +36,33 @@ QR code or typed code. In short:
 | Check a capability | `authorize(_:)` | The text is matched as it is, with no path rules |
 | Check a path | `authorizePath(_:path:)` | Percent-encode spaces and non-ASCII with uppercase hex ([rule](https://github.com/agync/tendril/blob/main/spec/grants-v1.md)) |
 | Handle a failed pairing | `TendrilError.pairing(code:message:)` | For example `pairing_auth_failed`, `pairing_sas_mismatch` |
+| Handle a failed grant | `TendrilError.grant(code:message:)` | `peer_revoked` is not `closed` |
+
+## Granting
+
+A host grants in its accept loop: check, and grant if the check fails. Choose the capabilities by
+the peer id.
+
+```swift
+if let caps = policy[try session.peerId()], try !session.authorize("notes.sync") {
+  _ = try session.grant(capsJson: caps, ttlSecs: 3600)
+}
+```
+
+- The client keeps the grant by itself and presents it on every later connect that names none.
+- Only the host's `authorize` decides. On a client it says what the client may ask for: never use
+  it to decide what the host may do.
+- Replacing is not revoking: a client can present an earlier grant until it expires, its nonce is
+  revoked or the peer is revoked. Use short lifetimes. A session ends when its grant expires.
+- `connectWithOptions(targetHostId:skipHeldGrant: true)` connects without the kept grant and leaves
+  it stored. Set it when a host ends every session right after the connect.
+- `grant` can block for the write limit (30 s); `free()` from another thread ends it.
+- `TendrilSession.grant` delivers on an accepted session. `TendrilEndpoint.mintGrant` only signs:
+  use it for a grant you hand over by other means.
+
+The full contract: [granting on an open session](https://github.com/agync/tendril/blob/main/docs/reference/ffi-and-bindings.md#granting-on-an-open-session).
+
+## Pairing and paths
 
 `pairAccept` waits past a bad attempt, so make one long call: with several at once, any of them may
 take the result. After its error `storage` the pairing may exist: read `peers()`.
@@ -59,7 +85,7 @@ check, with `removingPercentEncoding`, and never parse it as a URL.
 `configureRoutes(sessionWriteTimeoutMs:)` limits one write on later sessions, 1000 to 120000 ms
 (default 30000).
 
-A minted grant stays on the host until your application delivers it. After a typed code
+After a typed code
 (`pairInitiate`), the client also calls `confirmPeer` with the host id and connects with the host's
 address. One message holds [at most 65,499 bytes](https://github.com/agync/tendril/blob/main/docs/usage/layering-sync-engines.md#2-frame-or-chunk-sync-messages-within-data-limits).
 

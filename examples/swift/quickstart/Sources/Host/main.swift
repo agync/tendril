@@ -25,17 +25,16 @@ try host.confirmPeer(peerId: device, sas: sas)
 print("CONFIRMED")
 
 // grant hand-over: begin
-// Minting a grant does not send it. Send it over a first session, which holds no
-// capability. The client keeps it and reconnects presenting it.
-let grant = try host.mintGrant(peerId: device, capsJson: #"["notes.sync"]"#, ttlSecs: 3600)
-let first = try host.acceptSession(timeoutMs: waitMs)
-guard try first.peerId() == device else { fatalError("another device connected first") }
-try first.sendData(Data(grant.utf8))
-_ = try nextData(first)  // returns nil when the client closes
+// Grant on the open session: the client keeps the grant and presents it on later connects.
+// Your policy chooses the capabilities by the peer id. Here: the device just paired.
+let policy = [device: #"["notes.sync"]"#]
+let session = try host.acceptSession(timeoutMs: waitMs)
+if let caps = policy[try session.peerId()], try !session.authorize("notes.sync") {
+  _ = try session.grant(capsJson: caps, ttlSecs: 3600)
+}
 // grant hand-over: end
 
-let session = try host.acceptSession(timeoutMs: waitMs)
-guard try session.authorize("notes.sync") else { fatalError("no valid grant presented") }
+guard try session.authorize("notes.sync") else { fatalError("this device may not sync notes") }
 print("authorize(notes.sync): true")
 let message = try nextData(session) ?? Data()
 print("received:", String(decoding: message, as: UTF8.self))

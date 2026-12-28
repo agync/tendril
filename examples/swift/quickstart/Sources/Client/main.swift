@@ -25,12 +25,10 @@ if address != nil {
 }
 
 // grant hand-over: begin
-let first = try client.connect(endpoint: address, targetHostId: hostId)
-let grant = String(decoding: try nextData(first) ?? Data(), as: UTF8.self)
-try first.close()
+// Name no grant: the host grants on the session, and the client keeps the grant.
+let session = try client.connect(endpoint: address, targetHostId: hostId)
 // grant hand-over: end
 
-let session = try client.connect(endpoint: address, targetHostId: hostId, grantJson: grant)
 try session.sendData(Data("hello from the client".utf8))
 let reply = try nextData(session) ?? Data()
 print("received:", String(decoding: reply, as: UTF8.self))

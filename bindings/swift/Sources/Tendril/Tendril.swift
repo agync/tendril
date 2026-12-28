@@ -34,6 +34,15 @@ public enum TendrilError: Error, Equatable, Sendable {
   /// added. A failure with no stable code is `ffi` or `invalidArgument`, a refusal is `refused`
   /// and an accept that times out is `wouldBlock`.
   case pairing(code: String, message: String)
+  /// `TendrilSession.grant` failed with a stable core code: `peer_revoked`, `peer_pending`,
+  /// `peer_not_found` (not on the roster, or known only as a host under a custom host id: pair it
+  /// as a device), `invalid_capability`, `invalid_timestamp` (a lifetime of 0), `frame_too_large`
+  /// (more than 32 KiB of grant JSON), `storage`, `closed` or `session_closed` (the session has
+  /// ended), `timeout` or `io` (the write failed); more may be added. After `closed`,
+  /// `session_closed`, `timeout` and `io` the grant can be saved on the host without having
+  /// reached the client: grant again on the next session. A call on a freed session is `closed`,
+  /// the case without a code, and a dialed session or bad JSON is `ffi`.
+  case grant(code: String, message: String)
 }
 
 /// Why a host refused this device. Read the app guidance on each case.
@@ -362,6 +371,22 @@ private func pairingError(_ code: Int32, fallback: String) -> TendrilError {
   let message = msg.isEmpty ? fallback : msg
   if !stableCode.isEmpty {
     return .pairing(code: stableCode, message: message)
+  }
+  return .ffi(code: code, message: message)
+}
+
+/// `ffiError` for `TendrilSession.grant`: a failure with a stable core code that is no refusal
+/// is `.grant(code:message:)`.
+private func grantError(_ code: Int32, fallback: String) -> TendrilError {
+  // Both reads happen back to back on the failing thread; every other FFI call clears them.
+  let msg = lastFfiError()
+  let stableCode = lastFfiErrorCode()
+  if let refusal = TendrilRefusal(code: stableCode) {
+    return .refused(refusal)
+  }
+  let message = msg.isEmpty ? fallback : msg
+  if !stableCode.isEmpty {
+    return .grant(code: stableCode, message: message)
   }
   return .ffi(code: code, message: message)
 }
@@ -1816,6 +1841,8 @@ public final class TendrilEndpoint: @unchecked Sendable {
     }
   }
 
+  /// Signs and stores a grant for `peerId` without sending it. Use it for a grant that you hand
+  /// over by other means; on an open session use `TendrilSession.grant`.
   public func mintGrant(peerId: String, capsJson: String, ttlSecs: UInt64 = 3600) throws -> String {
     try withExpiringStateActivityIfNeeded {
       try self.withHandle { h in
@@ -2002,7 +2029,8 @@ public final class TendrilEndpoint: @unchecked Sendable {
   }
 
   /// Opens a Wire v1 session. A `nil` or empty `endpoint` dials the peer's stored routes; a
-  /// non-empty one is an explicit operator endpoint, dialed alone.
+  /// non-empty one is an explicit operator endpoint, dialed alone. A `nil` `grantJson` presents
+  /// the grant kept from the host, if there is a usable one (see `TendrilSession.grant`).
   public func connect(
     endpoint: String? = nil,
     relayHost: String? = nil,
@@ -2140,6 +2168,9 @@ public final class TendrilEndpoint: @unchecked Sendable {
   /// a `recoveryUri` (fresh pairing URI of the peer) has its keys checked before `msg3`, and a
   /// signed one replaces the signed routes when newer or with `replaceRoutes`. `relayHost` is the
   /// expected relay host of an explicit `endpoint` (the Iroh relay mode for `iroh://`).
+  ///
+  /// A `nil` `grantJson` presents the grant kept from the host. `skipHeldGrant` leaves it out and
+  /// stored: set it when a host ends every session right after the connect.
   public func connectWithOptions(
     targetHostId: String,
     wire: Int = 1,
@@ -2149,7 +2180,8 @@ public final class TendrilEndpoint: @unchecked Sendable {
     replaceRoutes: Bool? = nil,
     routePolicy: String? = nil,
     relayHost: String? = nil,
-    idleTimeoutMs: UInt64? = nil
+    idleTimeoutMs: UInt64? = nil,
+    skipHeldGrant: Bool = false
   ) throws -> TendrilSession {
     var fields: [String: Any?] = [
       "wire": wire, "endpoint": endpoint, "recovery_uri": recoveryUri,
@@ -2161,6 +2193,9 @@ public final class TendrilEndpoint: @unchecked Sendable {
         throw TendrilError.invalidArgument("grantJson is not valid JSON")
       }
       fields["grant"] = obj
+    }
+    if skipHeldGrant {
+      fields["skip_held_grant"] = true
     }
     let options = try transportOptionsJSON(fields)
     return try withExpiringStateActivityIfNeeded(allowExpireClose: true) {
@@ -2711,6 +2746,45 @@ public final class TendrilSession: @unchecked Sendable {
         let rc = tendril_session_poll_event(h, timeoutMs, &out)
         guard rc == TENDRIL_OK.rawValue else {
           throw ffiError(rc, fallback: "tendril_session_poll_event failed")
+        }
+        return takeOutCString(out)
+      }
+    }
+  }
+
+  /// Mints a grant of `capsJson` (a JSON array of strings) for the peer of an accepted session,
+  /// valid for `ttlSecs`, saves it, makes it the grant of this session and sends it. Returns the
+  /// grant JSON. `authorize` allows the capabilities as soon as it returns. The client gets a
+  /// `grant_updated` event, keeps the grant by itself and presents it on its later connects, so
+  /// nothing is copied by hand.
+  ///
+  /// A host grants in its accept loop, with the capabilities chosen by the peer id:
+  ///
+  /// ```swift
+  /// if let caps = policy[try session.peerId()], try !session.authorize("notes.sync") {
+  ///   _ = try session.grant(capsJson: caps)
+  /// }
+  /// ```
+  ///
+  /// Only an accepted session grants. `authorize` on a dialed session says what that client may
+  /// ask the host for: never use it to decide what the host may do.
+  ///
+  /// A new grant replaces the one of the session, but replacing is not revoking: a client can
+  /// present an earlier grant until it expires, its nonce is revoked or the peer is revoked. Use
+  /// short lifetimes. A session ends when its grant expires, so grant again before then to keep it
+  /// open.
+  ///
+  /// The call can block for the session write limit (30 s by default). `free()` from another
+  /// thread ends it. A failure with a stable code is `TendrilError.grant(code:message:)`.
+  public func grant(capsJson: String, ttlSecs: UInt64 = 3600) throws -> String {
+    try withExpiringStateActivityIfNeeded {
+      try self.withHandle { h in
+        var out: UnsafeMutablePointer<CChar>?
+        let rc = try withValidatedCString(capsJson, name: "capsJson") { cCaps in
+          tendril_session_grant(h, cCaps, ttlSecs, &out)
+        }
+        guard rc == TENDRIL_OK.rawValue else {
+          throw grantError(rc, fallback: "tendril_session_grant failed")
         }
         return takeOutCString(out)
       }

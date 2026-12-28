@@ -327,4 +327,171 @@ struct PeersTests {
   }
 }
 
+private let photoCaps = #"["fs.read:/photos/*"]"#
+
+private func grantCode(_ body: () throws -> Void) -> String {
+  do {
+    try body()
+  } catch TendrilError.grant(let code, _) {
+    return code
+  } catch {
+    Issue.record("expected a grant error, got \(error)")
+  }
+  return ""
+}
+
+/// A host and a client paired and confirmed on both sides, with nothing granted.
+private struct GrantPair {
+  let host: TendrilEndpoint
+  let client: TendrilEndpoint
+  let paired: Paired
+
+  init() throws {
+    host = try TendrilEndpoint(hostId: "swift-grant-host")
+    client = try TendrilEndpoint(hostId: "swift-grant-client")
+    paired = try pairByCode(host, client)
+    try host.confirmPeer(peerId: paired.peerId, sas: paired.sas)
+    try client.confirmPeer(peerId: paired.hostId, sas: paired.sas)
+  }
+
+  /// Opens a session that names no grant.
+  func connect(skip: Bool = false) throws -> (client: TendrilSession, host: TendrilSession) {
+    final class Accepted: @unchecked Sendable { var session: TendrilSession? }
+    let accepted = Accepted()
+    let host = host
+    let accept = Outcome {
+      accepted.session = try host.acceptSession(timeoutMs: 10_000)
+      return ""
+    }
+    let dialed = try client.connectWithOptions(
+      targetHostId: paired.hostId, endpoint: paired.address, skipHeldGrant: skip)
+    _ = try accept.wait().get()
+    return (dialed, try #require(accepted.session))
+  }
+
+  func close() {
+    host.close()
+    client.close()
+  }
+}
+
+@Suite
+struct GrantTests {
+  private func allows(_ session: TendrilSession) throws -> Bool {
+    try session.authorizePath("fs.read", path: "/photos/a.jpg")
+  }
+
+  @Test
+  func aGrantOnAnOpenSessionIsKeptByTheClient() throws {
+    let pair = try GrantPair()
+    defer { pair.close() }
+    let first = try pair.connect()
+    #expect(try !allows(first.host))
+    let grant = try first.host.grant(capsJson: photoCaps)
+    #expect(grant.contains(pair.paired.peerId))
+    #expect(try allows(first.host))
+    let event = try object(first.client.pollEvent(timeoutMs: 10_000))
+    #expect(event["event"] as? String == "grant_updated")
+    try first.client.close()
+    first.client.free()
+    first.host.free()
+
+    for skip in [false, true, false] {
+      let again = try pair.connect(skip: skip)
+      #expect(try allows(again.host) == !skip, "skip \(skip)")
+      again.client.free()
+      again.host.free()
+    }
+  }
+
+  @Test
+  func grantFailuresCarryStableCodes() throws {
+    let pair = try GrantPair()
+    defer { pair.close() }
+    let (dialed, accepted) = try pair.connect()
+    defer {
+      dialed.free()
+      accepted.free()
+    }
+    // A dialed session grants nothing, and it is not a coded failure.
+    #expect {
+      _ = try dialed.grant(capsJson: photoCaps)
+    } throws: { error in
+      if case TendrilError.ffi = error { return true }
+      return false
+    }
+    let zero = grantCode { _ = try accepted.grant(capsJson: photoCaps, ttlSecs: 0) }
+    #expect(zero == "invalid_timestamp")
+    let bad = grantCode { _ = try accepted.grant(capsJson: #"["no spaces"]"#) }
+    #expect(bad == "invalid_capability")
+    try pair.host.revokePeer(peerId: pair.paired.peerId)
+    let revoked = grantCode { _ = try accepted.grant(capsJson: photoCaps) }
+    #expect(revoked == "peer_revoked")
+
+    accepted.free()
+    #expect(throws: TendrilError.closed) { _ = try accepted.grant(capsJson: photoCaps) }
+  }
+
+  @Test
+  func anEndedSessionIsToldApartFromARevokedPeer() throws {
+    let pair = try GrantPair()
+    defer { pair.close() }
+    let (dialed, accepted) = try pair.connect()
+    defer {
+      dialed.free()
+      accepted.free()
+    }
+    try accepted.close()
+    let ended = grantCode { _ = try accepted.grant(capsJson: photoCaps) }
+    #expect(["closed", "session_closed"].contains(ended))
+  }
+
+  @Test
+  func freeEndsABlockedGrant() throws {
+    let pair = try GrantPair()
+    defer { pair.close() }
+    // The client never polls, so writes to it fill the path and then hold the writer.
+    let (dialed, accepted) = try pair.connect()
+    defer { dialed.free() }
+    final class Written: @unchecked Sendable {
+      private let lock = NSLock()
+      private var value = 0
+      func add() {
+        lock.lock()
+        value += 1
+        lock.unlock()
+      }
+      var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+      }
+    }
+    let written = Written()
+    let writer = Outcome {
+      let chunk = Data(count: 60_000)
+      while written.count < 4096 {
+        try accepted.sendData(chunk)
+        written.add()
+      }
+      return ""
+    }
+    var before = -1
+    while before != written.count {
+      before = written.count
+      Thread.sleep(forTimeInterval: 1)
+    }
+    #expect(!writer.finished, "every write to a peer that reads nothing went through")
+    let granting = Outcome { try accepted.grant(capsJson: photoCaps) }
+    Thread.sleep(forTimeInterval: 1)
+    #expect(!granting.finished, "the grant did not wait for the writer")
+    accepted.free()
+    let result = try granting.wait()
+    // Without the free it fails with `timeout`, by the write limit of 30 s.
+    let code = grantCode { _ = try result.get() }
+    #expect(code == "closed")
+    _ = try writer.wait()
+  }
+}
+
 #endif
