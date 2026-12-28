@@ -65,7 +65,7 @@ public enum TendrilRefusal: Equatable, Sendable {
   /// Retrying cannot help and re-pairing needs a new device identity: offer to forget the host.
   case revoked
   /// The host has not confirmed this device yet (close code 4004, `refused_pending`). Retry with
-  /// backoff.
+  /// backoff. `TendrilConnection` stops there: call `retry()` once the host has confirmed.
   case pending
   /// Another refusal (`refused`), with its close code in 4400...4499. The code is 0 when the
   /// refusal came from a failed call, which reports only the reason.

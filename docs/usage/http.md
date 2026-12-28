@@ -590,7 +590,7 @@ private class TendrilSocket(
 ### Swift client
 
 `URLSession` takes no transport of its own, so there is no sample. A library that lets you supply
-the bytes, as SwiftNIO does, can run over `TendrilStream`; none is tested here.
+the bytes, as SwiftNIO does, can run over `TendrilByteStream`; none is tested here.
 
 ## Limits
 

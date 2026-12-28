@@ -478,7 +478,7 @@ Each binding turns the refusal into its own error type:
 
 A `/v2/relay` mailbox is not served for a revoked peer, so a browser sees a Wire v2 refusal only on a transport that reaches the host directly.
 
-App guidance: `refused_revoked` means the host blocks this device's key permanently; re-pairing needs a new device identity, so offer to forget the host. `refused_pending` means the host has not confirmed this device yet; retry with backoff. A host sends at most one notice per peer in a short window and answers the rest as an unknown peer, so a revoked device can see `refused_revoked` once and a generic failure on a rapid retry. The `tendril` CLI reports the same stable code as `error_code` in its `attempt_failed` line.
+App guidance: `refused_revoked` means the host blocks this device's key permanently; re-pairing needs a new device identity, so offer to forget the host. `refused_pending` means the host has not confirmed this device yet; retry with backoff. The Kotlin and Swift `TendrilConnection` stops there: call `retry()` once the host has confirmed. A host sends at most one notice per peer in a short window and answers the rest as an unknown peer, so a revoked device can see `refused_revoked` once and a generic failure on a rapid retry. The `tendril` CLI reports the same stable code as `error_code` in its `attempt_failed` line.
 
 Swift: `TendrilError.refused(TendrilRefusal)` (`.revoked`, `.pending`, `.other(UInt16)`) comes from `connectV2`, `connectWithOptions` (wire 2), `sendData`, `rekey` and `close`; `TendrilRefusal(closedEventJson:)` reads a `closed` event. `revokePeer(peerId:notify:)`, `setRefusalPolicy(pending:revokedNoticeTtlSecs:)` and `clearRefusalNotice(_:)` wrap the endpoint calls. The new `TendrilError` case is a source break for an exhaustive `switch` before 1.0. See [Web and mobile bindings](web-and-mobile.md#apple-swift-packageswift-and-bindingsswift).
 
@@ -657,8 +657,18 @@ Both bindings call the runtime directly, return the C ABI's JSON strings (pairin
 - **Wake.** A configured wake target applies to Wire v2 connects (both explicit endpoints and stored routes), in `pre_wake` or after-a-wakeable-miss order with exponential backoff capped at `wake_retry_max_delay_ms`, as in [Wake around a connect](../design/wake-providers.md#wake-around-a-connect). Both bindings use the same retry predicate as the CLI and the C ABI.
 - **Empty code.** A `code` option of `""` in the options of `pair_uri` and `pair_v2_uri` (`pairUri`, `pairV2Uri`) is rejected before any dial as `pairing code invalid`; it never falls back to the URI's own code.
 - **Route set verification.** `verify_route_set(payload: bytes, signing_pub: bytes) -> str` (`verifyRouteSet(payload: Buffer, signingPub: Buffer): string`) strictly decodes a `0x0C ROUTE_SET` payload with `RouteSet::decode` and checks its hybrid signature against the 1984-byte `signing_pub` with `RouteSet::verify`. It returns JSON `{"seq", "issued_at", "routes"}` only when both succeed. Failures raise `ValueError` (throw `Error`) with the message `signing key invalid`, `route set decode failed` or `route set signature invalid`. There is deliberately no unverified decode, and binding the key and sequence to a pinned peer stays with the roster. Typings live in `bindings/python/tendril/__init__.pyi` and `bindings/node/index.d.ts`; the conformance vectors in `spec/vectors/routes.json` drive it from `bindings/python/tests/test_routes_vectors.py` and `bindings/node/test/routes_vectors.test.mjs`.
-- **Errors.** Python raises `RuntimeError` for runtime failures and `ValueError` for bad arguments; Node throws `Error` with status `GenericFailure` or `InvalidArg`. An authenticated refusal is a `tendril.RefusedError` in Python and an `Error` with `code` `refused_*` in Node (see [Authenticated refusal](#authenticated-refusal)). Messages are redacted (see [Diagnostics and redaction](#diagnostics-and-redaction)).
-- **Typings.** Node's `bindings/node/index.d.ts` declares every method above, the `RefusedError` interface and `isRefusedError`. Python exposes `Endpoint`, `Group`, `Session`, `Stream`, `RefusedError` and the module functions from `tendril`.
+- **Errors.** Python raises `RuntimeError` for runtime failures and `ValueError` for bad arguments; Node throws `Error` with status `GenericFailure` or `InvalidArg`. Failures with a stable machine code carry it as `code`, which in Node takes the place of the status. Messages are redacted (see [Diagnostics and redaction](#diagnostics-and-redaction)).
+
+  | Failure | Python | Node |
+  |---|---|---|
+  | Authenticated refusal (see [Authenticated refusal](#authenticated-refusal)) | `tendril.RefusedError`, `code` `refused_*` | `Error`, `code` `refused_*` |
+  | Pairing and confirm | `tendril.PairingError` | `Error` with `code` |
+  | Meeting | `tendril.MeetingError` | `Error` with `code` |
+  | `grant` on an accepted session | `RuntimeError` with `code` | `Error` with `code` |
+  | Byte streams: a read, write or close of a stream | the `OSError` subclass of its kind, with `code` | `Error` with `code` |
+  | Byte streams: a connect, a session call or `open_stream` that fails for a stream reason, and an accept over the stream limit (`capacity_exceeded`) | `RuntimeError` with `code` | `Error` with `code` |
+
+- **Typings.** Node's `bindings/node/index.d.ts` declares every method above, the `RefusedError`, `PairingError` and `MeetingError` interfaces and `isRefusedError`. Python exposes `Endpoint`, `Group`, `Session`, `Stream`, `RefusedError`, `PairingError`, `MeetingError` and the module functions from `tendril`.
 
 Full M2M enrollment parity (`addTrustAnchor`, `revokeTrustAnchor`, `mintEnrollmentToken`, and `enroll` / `enrollInitiate`) also extends across browser WebAssembly, Android Kotlin JNI, and Apple Swift; see [Web and mobile bindings](web-and-mobile.md).
 

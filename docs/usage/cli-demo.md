@@ -174,6 +174,9 @@ revoked is only found out by the host, which counts it as no grant: `pipe` then 
   `ssh` stopped with Ctrl-Z or a short sleep survives, and a client that vanished frees its place
   among the 8 of its device after that time. `serve --expose-keepalive-secs` (1 to 3600) changes
   it.
+- A `tendril-relay` also ends a connection that carries nothing for its `--idle-secs` (default
+  300 s): over a relay a stopped `pipe` lives at most about that long, whatever
+  `--expose-keepalive-secs` is.
 - stdout carries only the bytes of the service. Logs and errors go to stderr; `RUST_LOG` sets their
   level. On Windows, stdout is closed only when `pipe` exits.
 
