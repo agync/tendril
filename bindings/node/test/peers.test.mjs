@@ -451,3 +451,68 @@ for (const wire of [1, 2]) {
     assert.equal(deviceId, info(cli).device_id);
   });
 }
+
+async function eventOf(session) {
+  try {
+    return JSON.parse(await session.pollEvent(5000)).event;
+  } catch {
+    return undefined;
+  }
+}
+
+for (const wire of [1, 2]) {
+  test(`a peer revoked while its session waits gets nothing, wire ${wire}`, async (t) => {
+    const s = scope(t);
+    const host = s.endpoint(s.stateDir(), "wait-host");
+    await host.serveDirect("127.0.0.1:0");
+    const clients = new Map();
+    for (let i = 0; i < 3; i += 1) {
+      const cli = s.endpoint(null, null);
+      const { uri } = JSON.parse(await host.issuePairingUri(null));
+      const [accepted, paired] = await Promise.all(
+        wire === 1
+          ? [host.pairAccept(10000), cli.pairUri(uri, "wait-cli", "node", null)]
+          : [host.pairV2Accept(10000), cli.pairV2Uri(uri, "wait-cli", "node", null)],
+      );
+      const { device_id: deviceId } = JSON.parse(accepted);
+      host.confirmPeer(deviceId, JSON.parse(paired).sas);
+      clients.set(deviceId, cli);
+    }
+
+    // One accept call serves all three and returns the first; the other two sessions wait.
+    const connects = [...clients].map(async ([peer, cli]) => {
+      const session = await (wire === 1
+        ? cli.connect(null, "wait-host", null, null)
+        : cli.connectV2(null, "wait-host", null, null));
+      await session.sendData(Buffer.from("hello"));
+      return [peer, session];
+    });
+    await sleep(500);
+    const accept = () => (wire === 1 ? host.acceptSession(20000) : host.acceptV2(20000));
+    const first = await accept();
+    const sessions = new Map(await Promise.all(connects));
+    t.after(() => Promise.all([...sessions.values()].map((c) => c.close().catch(() => {}))));
+    await sleep(300);
+    const [revoked, healthy] = [...clients.keys()].filter((peer) => peer !== first.peerId);
+    host.revokePeer(revoked);
+
+    const accepted = [await accept(), await accept()];
+    assert.deepEqual(accepted.map((c) => c.peerId).sort(), [revoked, healthy].sort());
+    for (const session of accepted) {
+      if (session.peerId === healthy) {
+        assert.equal(await eventOf(session), "data");
+        await session.sendData(Buffer.from("welcome"));
+      } else {
+        await assert.rejects(session.sendData(Buffer.from("secret")), /revoked/);
+        assert.notEqual(await eventOf(session), "data");
+      }
+    }
+
+    assert.equal(await eventOf(sessions.get(healthy)), "data");
+    assert.notEqual(await eventOf(sessions.get(revoked)), "data");
+    const lastRouteSet = async (peer) =>
+      JSON.parse(await clients.get(peer).peerRoutes("wait-host")).last_route_set;
+    assert.equal((await lastRouteSet(healthy)).outcome, "applied");
+    assert.equal(await lastRouteSet(revoked), null);
+  });
+}

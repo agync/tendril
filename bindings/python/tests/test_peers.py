@@ -323,6 +323,75 @@ class ConfirmTest(PeersTestCase):
                     self.assert_repeat_confirm(self.endpoint(cli_dir, None), name, res["sas"])
 
 
+class RevokedWhileWaitingTest(PeersTestCase):
+    """A peer that is revoked while its finished session waits for an accept call."""
+
+    def check(self, wire: int) -> None:
+        host = self.endpoint(self.state_dir(), "wait-host")
+        host.serve_direct("127.0.0.1:0")
+        clients = {}
+        for _ in range(3):
+            cli = self.endpoint(None, None)
+            uri = json.loads(host.issue_pairing_uri())["uri"]
+            accept = Accept(host.pair_accept if wire == 1 else host.pair_v2_accept)
+            pair = cli.pair_uri if wire == 1 else cli.pair_v2_uri
+            sas = json.loads(pair(uri, "wait-cli", "python"))["sas"]
+            device_id = accept.done()["device_id"]
+            host.confirm_peer(device_id, sas)
+            clients[device_id] = cli
+
+        # One accept call serves all three and returns the first; the other two sessions wait.
+        sessions: dict = {}
+
+        def connect(device_id: str) -> None:
+            cli = clients[device_id]
+            session = (cli.connect if wire == 1 else cli.connect_v2)(None, "wait-host")
+            session.send_data(b"hello")
+            sessions[device_id] = session
+
+        threads = [threading.Thread(target=connect, args=(peer,)) for peer in clients]
+        for thread in threads:
+            thread.start()
+        time.sleep(0.5)
+        accept_session = host.accept_session if wire == 1 else host.accept_v2
+        first = accept_session(20000)
+        for thread in threads:
+            thread.join(timeout=20)
+        self.assertEqual(len(sessions), 3)
+        time.sleep(0.3)
+        revoked, healthy = (peer for peer in clients if peer != first.peer_id)
+        host.revoke_peer(revoked)
+
+        accepted = [accept_session(5000), accept_session(5000)]
+        self.assertEqual({s.peer_id for s in accepted}, {revoked, healthy})
+        for session in accepted:
+            if session.peer_id == healthy:
+                self.assertEqual(json.loads(session.poll_event(5000))["event"], "data")
+                session.send_data(b"welcome")
+                continue
+            with self.assertRaisesRegex(RuntimeError, "revoked"):
+                session.send_data(b"secret")
+            self.assertNotEqual(self.event(session), "data")
+
+        self.assertEqual(self.event(sessions[healthy]), "data")
+        self.assertNotEqual(self.event(sessions[revoked]), "data")
+        for peer, outcome in ((healthy, "applied"), (revoked, None)):
+            last = json.loads(clients[peer].peer_routes("wait-host"))["last_route_set"]
+            self.assertEqual(last and last["outcome"], outcome)
+
+    def event(self, session) -> str | None:
+        try:
+            return json.loads(session.poll_event(5000)).get("event")
+        except RuntimeError:
+            return None
+
+    def test_v1_peer_gets_nothing(self) -> None:
+        self.check(1)
+
+    def test_v2_peer_gets_nothing(self) -> None:
+        self.check(2)
+
+
 class BurnedCodeTest(PeersTestCase):
     def test_codes_burned_between_two_calls_are_reported_by_the_next(self) -> None:
         host = self.endpoint(self.state_dir(), "burn-host")

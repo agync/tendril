@@ -15,9 +15,10 @@ use tendril_ffi::{
     tendril_endpoint_confirm_peer, tendril_endpoint_free, tendril_endpoint_info_json,
     tendril_endpoint_issue_pairing_uri, tendril_endpoint_new, tendril_endpoint_pair_accept,
     tendril_endpoint_pair_uri, tendril_endpoint_pair_v2_accept, tendril_endpoint_pair_v2_uri,
-    tendril_endpoint_serve_direct, tendril_last_error, tendril_session_accept,
-    tendril_session_accept_v2, tendril_session_connect, tendril_session_connect_v2,
-    tendril_session_free, tendril_string_free,
+    tendril_endpoint_peer_routes, tendril_endpoint_revoke_peer, tendril_endpoint_serve_direct,
+    tendril_last_error, tendril_session_accept, tendril_session_accept_v2, tendril_session_connect,
+    tendril_session_connect_v2, tendril_session_free, tendril_session_peer_id,
+    tendril_session_poll_event, tendril_session_send_data, tendril_string_free,
 };
 
 mod common;
@@ -164,6 +165,27 @@ unsafe impl Send for Sess {}
 impl Drop for Sess {
     fn drop(&mut self) {
         unsafe { tendril_session_free(self.0) };
+    }
+}
+
+impl Sess {
+    fn peer(&self) -> String {
+        let mut out = ptr::null_mut();
+        let rc = unsafe { tendril_session_peer_id(self.0, &raw mut out) };
+        assert_eq!(rc, TENDRIL_OK, "{}", last_error());
+        take(out)
+    }
+
+    fn send(&self, data: &[u8]) -> bool {
+        let rc = unsafe { tendril_session_send_data(self.0, data.as_ptr(), data.len()) };
+        rc == TENDRIL_OK
+    }
+
+    /// The next event, or `None` on an error or after 5 s.
+    fn event(&self) -> Option<String> {
+        let poll = |out| unsafe { tendril_session_poll_event(self.0, 5_000, out) };
+        let event = json(poll).ok()?;
+        Some(event["event"].as_str()?.to_owned())
     }
 }
 
@@ -342,4 +364,79 @@ fn close_wakes_an_accept_call_in_the_middle_of_a_handshake() {
         assert_eq!(err.expect_err("closed"), "listener closed");
         assert!(took < Duration::from_secs(2), "it took {took:?}");
     }
+}
+
+fn a_peer_revoked_while_its_session_waits(wire: u8) {
+    let host = Host::new();
+    let clients: Vec<_> = (0..3).map(|_| Ep::new("accept-client")).collect();
+    for client in &clients {
+        host.pair(client, wire);
+    }
+    let ids: Vec<_> = clients
+        .iter()
+        .map(|client| client.info()["device_id"].as_str().expect("id").to_owned())
+        .collect();
+
+    // One accept call serves all three and returns the first; the other two sessions wait.
+    let (first, sessions) = thread::scope(|s| {
+        let host = &host;
+        let connects: Vec<_> = clients
+            .iter()
+            .map(|client| {
+                s.spawn(move || {
+                    let session = client.connect(wire, host).expect("connects");
+                    assert!(session.send(b"hello"), "{}", last_error());
+                    session
+                })
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(500));
+        let first = host.ep.accept(wire, 20_000).expect("first").peer();
+        let sessions: Vec<_> = connects.into_iter().map(|c| c.join().unwrap()).collect();
+        (first, sessions)
+    });
+    thread::sleep(Duration::from_millis(300));
+    let mut waiting = (0..3).filter(|i| ids[*i] != first);
+    let (revoked, healthy) = (waiting.next().unwrap(), waiting.next().unwrap());
+    let id = cs(&ids[revoked]);
+    let rc = unsafe { tendril_endpoint_revoke_peer(host.ep.ptr, id.as_ptr()) };
+    assert_eq!(rc, TENDRIL_OK, "{}", last_error());
+
+    // Both are answered without another handshake, in either order.
+    let accepted = [(); 2].map(|()| host.ep.accept(wire, 5_000));
+    let mut healthy_accepted = false;
+    for session in accepted.iter().flatten() {
+        if session.peer() == ids[healthy] {
+            healthy_accepted = true;
+            assert_eq!(session.event().as_deref(), Some("data"));
+            assert!(session.send(b"welcome"), "{}", last_error());
+        } else {
+            assert_eq!(session.peer(), ids[revoked]);
+            assert!(!session.send(b"secret"));
+            assert_ne!(session.event().as_deref(), Some("data"));
+        }
+    }
+    let errors: Vec<_> = accepted.iter().filter_map(|a| a.as_ref().err()).collect();
+    assert!(healthy_accepted, "{errors:?}");
+
+    assert_eq!(sessions[healthy].event().as_deref(), Some("data"));
+    assert_ne!(sessions[revoked].event().as_deref(), Some("data"));
+    let id = cs(&host.id);
+    let last_route_set = |client: &Ep| {
+        json(|out| unsafe { tendril_endpoint_peer_routes(client.ptr, id.as_ptr(), out) })
+            .expect("routes")["last_route_set"]
+            .clone()
+    };
+    assert_eq!(last_route_set(&clients[healthy])["outcome"], "applied");
+    assert_eq!(last_route_set(&clients[revoked]), Value::Null);
+}
+
+#[test]
+fn a_peer_revoked_while_its_v1_session_waits_gets_nothing() {
+    a_peer_revoked_while_its_session_waits(1);
+}
+
+#[test]
+fn a_peer_revoked_while_its_v2_session_waits_gets_nothing() {
+    a_peer_revoked_while_its_session_waits(2);
 }
