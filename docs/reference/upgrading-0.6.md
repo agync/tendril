@@ -141,10 +141,8 @@ Nothing changes until a host sets `accept_streams` in the transport configuratio
 New: `tendril serve --expose NAME=ADDR` offers a loopback TCP service, and `tendril pipe` reaches it,
 for `ssh` for example. See [Run ssh through Tendril](../usage/cli-demo.md#run-ssh-through-tendril).
 
-Without `--expose`, `serve` behaves as before. With it:
-
-- **0.1.0 clients are not served any more**, because the host offers byte streams.
-- A Wire v1 peer that is refused or pending is told so, as on Wire v2.
+Without `--expose`, `serve` behaves as before. With it, **0.1.0 clients are not served any more**,
+because the host offers byte streams.
 
 ## Typed pairing errors in Go, Swift and Kotlin
 

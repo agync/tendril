@@ -124,6 +124,18 @@ ssh -o ProxyCommand='tendril --state-dir /path/to/cli-state pipe --target my-hos
 - `--window-kib` (64 to 16384) and `--write-timeout-ms` tune a slow or a long link.
 - `ssh` still authenticates the user and the server as usual. Tendril decides who may reach the port.
 
+**What `pipe.open:ssh` gives away**
+
+- The **whole TCP port**. Tendril does not look at the bytes, so whatever the service allows on that
+  port is allowed.
+- The service sees the connection come from a **loopback address**, `127.0.0.1` or `::1`. Rules
+  that trust localhost, common in databases and admin pages, apply to every device that holds the
+  grant.
+- **Wildcards cover more names**: `pipe.open:*` opens every exposed service, and `pipe.open:ssh*`
+  also opens `ssh-admin`.
+- To take it back, `tendril revoke-token <nonce>` withdraws **one grant** (the `nonce` is in its
+  JSON) and `tendril revoke <device_id>` withdraws the **device**.
+
 **The service name** is `[a-z0-9][a-z0-9-]{0,31}`. **The address** is a loopback IP address and a
 port: a host name, `0.0.0.0`, `[::]`, port 0 and a name given twice are refused at startup. Without
 `--expose`, `serve` offers no streams.
@@ -139,15 +151,30 @@ port: a host name, `0.0.0.0`, `[::]`, port 0 and a name given twice are refused 
 | 4 | The grant is good, but the host cannot reach the service |
 | 5 | The host offers no streams: it runs without `--expose`, or is older than 0.6 |
 
+A `--grant` that has expired is refused with 3 before anything is dialed. One whose nonce was
+revoked is only found out by the host, which cuts the session: `pipe` then exits 1.
+
 **While a pipe runs**
 
 - A revoke or an expired grant ends it within about 2 s and closes the TCP connection.
 - Each direction ends on its own. `pipe` ends when both have.
+- On `SIGHUP`, which `ssh` sends as it exits, `pipe` goes on for at most 3 s. A stdin that ends in
+  that time gives the normal end. Otherwise the stream is reset and `pipe` exits 1 (Unix).
 - A local side that breaks (the service, stdin or stdout) resets the stream. The other side never
-  takes that for a clean end.
-- `pipe` sends a `PING` every 30 s, so a dead path ends it.
+  takes that for a clean end. When a pipe is cut, the service too gets a TCP reset, so that a cut
+  upload does not look complete.
+- `pipe` sends a `PING` every 30 s, so a dead path ends it. The host sends one every 15 minutes: an
+  `ssh` stopped with Ctrl-Z or a short sleep survives, and a client that vanished frees its place
+  among the 8 of its device after that time. `serve --expose-keepalive-secs` (1 to 3600) changes
+  it.
 - stdout carries only the bytes of the service. Logs and errors go to stderr; `RUST_LOG` sets their
-  level.
+  level. On Windows, stdout is closed only when `pipe` exits.
+
+**What exit code 0 does not prove.** As with any TCP proxy, the host knows that the kernel took the
+bytes, not that the service read them. A service that closes without reading the last bytes is
+reported as an error when its reset is there in time. A later reset stays unseen, and when the last
+bytes and the end of input arrive together, `pipe` can already have exited 0 while the host logs
+the error.
 
 On the wire the client sends `0x01`, the length of the name and the name. The host answers `0x00`
 (connected), `0x01` (denied) or `0x02` (service unreachable), and the bytes of the connection
