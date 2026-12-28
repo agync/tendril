@@ -493,6 +493,24 @@ impl<C: SessionCore> Shared<C> {
     /// Nothing may be sealed after a lost write or a stop. Only an answer under the writer lock
     /// allows a seal.
     fn check_writable(&self) -> Result<(), RuntimeError> {
+        if self.attached.is_shut_down() {
+            return Err(RuntimeError::Closed);
+        }
+        self.check_running()
+    }
+
+    /// [`Self::check_writable`] for a stream frame: the last frames of a stream that both sides
+    /// finished still leave after a `shutdown`.
+    fn check_frame_writable(&self) -> Result<(), RuntimeError> {
+        let finished = |cell: &Arc<StreamCell>| cell.error().is_none();
+        if self.attached.cell().is_some_and(finished) {
+            self.check_running()
+        } else {
+            self.check_writable()
+        }
+    }
+
+    fn check_running(&self) -> Result<(), RuntimeError> {
         if self.is_lost() || *self.stop.borrow() != Stop::Run {
             return Err(RuntimeError::Closed);
         }
@@ -506,10 +524,19 @@ impl<C: SessionCore> Shared<C> {
         authority: impl FnOnce() -> Result<(), RuntimeError>,
         seal: impl FnOnce(&mut C, u64) -> Result<Batch, CoreError>,
     ) -> Result<(), RuntimeError> {
+        self.write_if(Self::check_writable, authority, seal).await
+    }
+
+    async fn write_if(
+        self: &Arc<Self>,
+        writable: impl Fn(&Self) -> Result<(), RuntimeError>,
+        authority: impl FnOnce() -> Result<(), RuntimeError>,
+        seal: impl FnOnce(&mut C, u64) -> Result<Batch, CoreError>,
+    ) -> Result<(), RuntimeError> {
         // A blocked send that nobody polls can keep the writer of a session that has ended.
-        self.check_writable()?;
+        writable(self)?;
         let mut writer = self.writer.lock().await;
-        self.check_writable()?;
+        writable(self)?;
         authority()?;
         let batch = {
             let mut core = lock(&self.core);
@@ -561,7 +588,8 @@ impl<C: SessionCore> Shared<C> {
         roster: &Mutex<Roster>,
     ) -> Result<(), RuntimeError> {
         let sent = self
-            .write(
+            .write_if(
+                Self::check_frame_writable,
                 || Ok(()),
                 |core, now_ms| {
                     core.seal_stream_frame(frame, current_unix_secs(), now_ms, &lock(roster))
@@ -712,7 +740,8 @@ impl<C: SessionCore> Shared<C> {
     /// Ends the session of a stream that both sides finished. Returns when the CLOSE is sent
     /// and a client has stored the grant it holds.
     pub(crate) async fn finish_stream(self: &Arc<Self>) {
-        let _ = self.close_and_store(STREAM_OVER.code, "").await;
+        let _ = self.close_now(STREAM_OVER.code, "", false).await;
+        self.store_at_end().await;
     }
 
     /// Whether the session is closed, or something is about to close it.
@@ -899,16 +928,41 @@ impl<C: SessionCore> Shared<C> {
         reason: &str,
     ) -> Result<(), RuntimeError> {
         let sent = self.send_close(code, reason, false).await;
+        self.store_at_end().await;
+        sent
+    }
+
+    async fn store_at_end(&self) {
         if self.check_open().is_err() {
             self.held.flush().await;
         }
-        sent
     }
 
     /// Sends a CLOSE and ends the transport. After `shutdown` only a `farewell` is still sent.
     /// When another CLOSE is already on its way this waits for that one; a `farewell` then
     /// fails, as its reason is not the one the peer sees.
     pub(crate) async fn send_close(
+        self: &Arc<Self>,
+        code: u16,
+        reason: &str,
+        farewell: bool,
+    ) -> Result<(), RuntimeError> {
+        if !self.attached.is_shut_down() {
+            return self.close_now(code, reason, farewell).await;
+        }
+        // The `shutdown` has given the stream its end already. This only waits for it.
+        if let Some(cell) = self.attached.cell() {
+            if cell.error().is_some() {
+                self.start_close(CloseFrame::Reset(ResetCode::Cancelled));
+            } else {
+                let _ = timeout(DEFAULT_WRITE_TIMEOUT, cell.written()).await;
+            }
+            self.transport_closed().await;
+        }
+        Err(RuntimeError::Closed)
+    }
+
+    async fn close_now(
         self: &Arc<Self>,
         code: u16,
         reason: &str,

@@ -359,6 +359,16 @@ impl StreamCell {
         ended
     }
 
+    fn is_over(&self) -> bool {
+        Phase::of(&lock(&self.state).stream).is_over()
+    }
+
+    /// Waits until the writer task has ended.
+    pub(crate) async fn written(&self) {
+        let mut written = self.written.subscribe();
+        let _ = written.wait_for(|written| *written).await;
+    }
+
     pub(crate) fn error(&self) -> Option<StreamError> {
         lock(&self.state).stream.error()
     }
@@ -523,6 +533,8 @@ struct Events {
 /// The place of the stream in its session.
 pub(crate) struct Attached {
     cell: OnceLock<Arc<StreamCell>>,
+    /// Set by a `shutdown` that found the stream. From then on only its end is sealed.
+    shut_down: AtomicBool,
     handover: watch::Sender<Handover>,
     events: Mutex<Events>,
     arrived: Notify,
@@ -532,6 +544,7 @@ impl Default for Attached {
     fn default() -> Self {
         Self {
             cell: OnceLock::new(),
+            shut_down: AtomicBool::new(false),
             handover: watch::Sender::new(Handover::Free),
             events: Mutex::default(),
             arrived: Notify::new(),
@@ -542,6 +555,10 @@ impl Default for Attached {
 impl Attached {
     pub(crate) fn cell(&self) -> Option<&Arc<StreamCell>> {
         self.cell.get()
+    }
+
+    pub(crate) fn is_shut_down(&self) -> bool {
+        self.shut_down.load(Ordering::Acquire)
     }
 
     /// Call it with `core` locked, once the core has taken the stream.
@@ -715,7 +732,15 @@ pub(crate) async fn open<C: SessionCore>(
     if !shared.is_stream() {
         return Err(StreamError::NotNegotiated.into());
     }
-    let claim = shared.attached.claim()?;
+    let claim = shared.attached.claim().map_err(|err| {
+        let over = shared.attached.cell().is_some_and(|cell| cell.is_over());
+        // The session of a stream that is over ends too.
+        if over || shared.is_ending() {
+            StreamError::Closed
+        } else {
+            err
+        }
+    })?;
     let stream = cfg.byte_stream(from.base)?;
     let accepted = matches!(lock(&shared.core).peer(), Ok(SessionPeer::Device(_)));
     let keepalive = cfg.keepalive_of(accepted);
@@ -801,6 +826,7 @@ pub(crate) fn shut_down<C: SessionCore>(shared: &Arc<Shared<C>>) {
         return;
     };
     cell.abort();
+    shared.attached.shut_down.store(true, Ordering::Release);
     shared.attached.finish(None);
     // The last frames and the CLOSE of a stream that both sides finished still leave.
     if cell.error().is_some() {
@@ -888,8 +914,7 @@ impl<C: SessionCore> Control for Pump<C> {
             if self.cell.error().is_some() {
                 self.shared.reset_stream(ResetCode::Cancelled);
             }
-            let mut written = self.cell.written.subscribe();
-            let _ = written.wait_for(|written| *written).await;
+            self.cell.written().await;
             self.shared.transport_closed().await;
             drop(session);
         });
@@ -1072,8 +1097,18 @@ impl<C: SessionCore> WriterTask<C> {
                     cell.activity.touch();
                     sent
                 }
-                Step::Ping => shared.write_ping().await,
-                Step::Rekey => shared.write_rekey().await,
+                step @ (Step::Ping | Step::Rekey) => {
+                    let sent = if matches!(step, Step::Ping) {
+                        shared.write_ping().await
+                    } else {
+                        shared.write_rekey().await
+                    };
+                    // The last frames of a finished stream still have to leave.
+                    if shared.attached.is_shut_down() {
+                        continue;
+                    }
+                    sent
+                }
                 Step::Finish => {
                     shared.finish_stream().await;
                     return;
@@ -1167,12 +1202,7 @@ impl SessionStream {
         let in_time = timeout(linger, async {
             let _ = phase.wait_for(Phase::is_over).await;
             // An application that exits now has sent its last frames.
-            let _ = self
-                .cell
-                .written
-                .subscribe()
-                .wait_for(|written| *written)
-                .await;
+            self.cell.written().await;
         })
         .await
         .is_ok();

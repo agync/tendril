@@ -1076,6 +1076,35 @@ fn a_revoke_ends_a_blocked_read_and_hides_unread_bytes() {
 }
 
 /// Another endpoint on the same state directory stands for another process.
+/// Not a stream: what the manual says about the messages of a revoked peer.
+#[test]
+fn a_revoke_leaves_a_message_session_until_the_next_rekey() {
+    for wire in WIRES {
+        let world = World::new(wire);
+        let (host, client) = world.sessions(false);
+        let allowed = || {
+            let mut allowed = 9;
+            let cap = cs("notes.sync");
+            let rc = unsafe { tendril_session_authorize(host.0, cap.as_ptr(), &raw mut allowed) };
+            assert_eq!(rc, TENDRIL_OK);
+            allowed
+        };
+        host.grant(&["notes.sync"]);
+        client.event_named("grant_updated");
+        assert_eq!(allowed(), 1);
+        world.host.revoke(&world.client_id);
+        assert_eq!(allowed(), 0);
+        for (from, to) in [(&client, &host), (&host, &client)] {
+            assert_eq!(from.send(b"a message"), is(TENDRIL_OK, ""));
+            to.event_named("data");
+        }
+        assert_eq!(unsafe { tendril_session_rekey(client.0) }, TENDRIL_OK);
+        let ended = host.event();
+        assert!(ended.is_err(), "{ended:?}");
+        assert_ne!(host.send(b"a message").0, TENDRIL_OK);
+    }
+}
+
 #[test]
 fn a_revoke_by_another_process_ends_a_blocked_read() {
     let world = World::new(1);
@@ -1384,6 +1413,8 @@ fn the_end_of_the_session_ends_its_stream() {
             let events: &[&str] = if close { &["closed"] } else { &[] };
             assert_eq!(client_session.events_to_end(), events, "close {close}");
             assert!(start.elapsed() < SOON, "close {close}");
+            let again = client_session.open(&json!({}), LONG).err();
+            assert_eq!(again, Some(is(CLOSED, "stream_closed")), "close {close}");
         }
     }
 }

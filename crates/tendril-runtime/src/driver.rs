@@ -3290,8 +3290,9 @@ impl ConcurrentSession {
     /// session open, and when the stream ends the session ends.
     ///
     /// Fails with [`StreamError::NotNegotiated`] on a message session, with
-    /// [`StreamError::AlreadyOpen`] the second time, with [`StreamError::OpenTimeout`] when the
-    /// peer does not open its side, and with the cause of a session that is over.
+    /// [`StreamError::AlreadyOpen`] while the session has a stream, with
+    /// [`StreamError::OpenTimeout`] when the peer does not open its side, and with the cause of a
+    /// session that is over, or [`StreamError::Closed`] when its stream was opened before.
     pub async fn open_stream(
         self: &Arc<Self>,
         roster: RosterAccess,
@@ -3331,6 +3332,8 @@ impl ConcurrentSession {
     ///
     /// An open byte stream ends as [`SessionStream::abort`] ends it, so the peer is told. An
     /// `open_stream` that still runs fails with [`StreamError::Closed`] and tells the peer too.
+    /// Nothing else is sent any more: a grant that still waits for a write fails, and `send_close`
+    /// waits for that end in place of sending its own.
     pub fn shutdown(&self) {
         crate::session_stream::shut_down(&self.shared);
     }

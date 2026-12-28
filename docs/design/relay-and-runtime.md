@@ -112,7 +112,7 @@ An open stream also looks the peer up once a second, so a change that edits the 
 
 | Call | What it does |
 |---|---|
-| `open_stream(roster, cfg)` | Checks `cfg` and the capability, then waits for the peer to open its side, 10 s by default. Fails on a session that is lost or closing. A value out of its bounds is refused with `stream_invalid_config`, not adjusted |
+| `open_stream(roster, cfg)` | Checks `cfg` and the capability, then waits for the peer to open its side, 10 s by default. Fails on a session that is lost or closing, with `stream_already_open` while the session has a stream and with `stream_closed` after it. A value out of its bounds is refused with `stream_invalid_config`, not adjusted |
 | write | Returns when the bytes are in a local buffer of 256 KiB. They leave as far as the peer has read what came before |
 | `shutdown` | Ends the write side after every accepted byte. Reading goes on |
 | read | Returns 0 only when the peer ended its side. A cut connection is an error. Bytes of a peer that ended its side first stay readable after the session is over, unless the peer is revoked, the capability is lost or `abort` is called before they are read |
@@ -120,7 +120,7 @@ An open stream also looks the peer up once a second, so a change that edits the 
 | `ended` | Waits for the end and changes nothing: `Ok` when both sides have finished, else the first cause, also for a revoke while nobody reads or writes |
 | `abort`, or a drop without `shutdown` | Ends both directions at once: `RESET` 1, then `CLOSE` 1000. A write in progress gets 100 ms, then the path is cut |
 | drop after `shutdown` | Finishes in the background, for 10 s at most, then it is aborted. The tokio runtime that opened the stream has to live that long |
-| `shutdown` of the session | Ends an open stream as `abort` does, also one that finishes in the background, and every waiting `next_event`. An `open_stream` that still runs fails with `stream_closed`, and the peer is told. A stream that both sides finished still sends its last frames. A session whose stream was never opened tells the peer nothing before it is dropped: use `send_close` |
+| `shutdown` of the session | Ends an open stream as `abort` does, also one that finishes in the background, and every waiting `next_event`. An `open_stream` that still runs fails with `stream_closed`, and the peer is told. Nothing else is sent after it: a waiting grant fails, and `send_close` waits for this end. A stream that both sides finished still sends its last frames and its `CLOSE`. A session whose stream was never opened tells the peer nothing before it is dropped: use `send_close` |
 
 - **Sharing.** Reads and writes also work on `&SessionStream`, so one task can call `abort`, `close` or `set_required_cap` while another waits in a read. Any number of tasks can wait in `ended`. One reader and one writer at a time: of two calls that wait in the same direction only the later one is woken.
 - **Windows.** The peer sends at most `window` bytes (1 MiB by default) ahead of what the application has read, so a slow link never holds more than that in front of a write. That is why the write limits above do not cut a stream that a message session of the same speed would lose.

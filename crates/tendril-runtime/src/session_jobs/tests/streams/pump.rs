@@ -1771,6 +1771,125 @@ async fn a_session_shutdown_after_the_stream_keeps_a_clean_end() {
     }
 }
 
+/// A write is in progress when the session is shut down, and others wait for it.
+#[tokio::test]
+async fn only_the_reset_is_sealed_after_a_session_shutdown() {
+    for wire in WIRES {
+        let (host_id, client_id) = identities();
+        let gate = Gate::default();
+        let (mut host, client) = StateHost::new(wire);
+        host.gate = Some(gate.clone());
+        let (host, client) = meet(wire, &host, &client).await;
+        let (mut at_host, mut at_client) = open_both((&host, &client), small()).await;
+        let host = Arc::new(host);
+        gate.set(Writes::Hold);
+        at_host.write_all(b"in progress").await.unwrap();
+        gate.held().await;
+        let ping = {
+            let host = Arc::clone(&host);
+            tokio::spawn(async move { host.session.ping(1).await })
+        };
+        let grant = {
+            let host = Arc::clone(&host);
+            tokio::spawn(async move {
+                let grant = host
+                    .session
+                    .grant(&host.access, &host_id, &["files.read"], 600);
+                grant.await.map(|_| ())
+            })
+        };
+        // Once it is minted it waits for the writer.
+        let minted = || {
+            let roster = lock(host.access.roster());
+            let peer = roster.get(&client_id.device_id()).unwrap();
+            !peer.grants.is_empty()
+        };
+        timeout(HANGS, async {
+            while !minted() {
+                sleep(Duration::from_millis(1)).await;
+            }
+            sleep(Duration::from_millis(50)).await;
+        })
+        .await
+        .unwrap();
+
+        // The clock stands still, so the 100 ms cannot pass before the write is done.
+        tokio::time::pause();
+        host.session.shutdown();
+        gate.set(Writes::Pass);
+        for _ in 0..20 {
+            let_tasks_run().await;
+        }
+        tokio::time::resume();
+        for (what, sent) in [("ping", ping), ("grant", grant)] {
+            let sent = timeout(HANGS, sent).await.expect("an answer").unwrap();
+            assert_eq!(sent.unwrap_err().code(), "closed", "{wire:?} {what}");
+        }
+        let mut got = Vec::new();
+        let read = timeout(HANGS, at_client.read_to_end(&mut got)).await;
+        assert_eq!(code(read.expect("no wait")), "stream_reset", "{wire:?}");
+        assert_eq!(client.events().await, ["closed 1000 "], "{wire:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_close_after_a_session_shutdown_joins_the_reset() {
+    for wire in WIRES {
+        let (host, client) = pair(wire).await;
+        let (_at_host, at_client) = open_both((&host, &client), small()).await;
+        host.session.shutdown();
+        // No other task runs before this one.
+        let closed = host.session.send_close(4000, "own").await;
+        assert_eq!(closed.unwrap_err().code(), "closed", "{wire:?}");
+        let told = timeout(HANGS, at_client.ended()).await.expect("no wait");
+        assert_eq!(told.unwrap_err().code(), "stream_reset", "{wire:?}");
+        assert_eq!(client.events().await, ["closed 1000 "], "{wire:?}");
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Before {
+    ShutDown,
+    Aborted,
+    SessionClosed,
+    ClosedByThePeer,
+    Finished,
+}
+
+#[tokio::test]
+async fn a_second_open_of_a_session_that_is_over_fails_as_closed() {
+    for wire in WIRES {
+        for before in [
+            Before::ShutDown,
+            Before::Aborted,
+            Before::SessionClosed,
+            Before::ClosedByThePeer,
+            Before::Finished,
+        ] {
+            let case = format!("{wire:?} {before:?}");
+            let (host, client) = pair(wire).await;
+            let (at_host, at_client) = open_both((&host, &client), small()).await;
+            assert_eq!(host.refused(small()).await, "stream_already_open", "{case}");
+            match before {
+                Before::ShutDown => host.session.shutdown(),
+                Before::Aborted => at_host.abort(),
+                Before::SessionClosed => host.session.send_close(1000, "").await.unwrap(),
+                Before::ClosedByThePeer => {
+                    client.session.send_close(1000, "").await.unwrap();
+                    until_ended(&host).await;
+                }
+                Before::Finished => {
+                    let both = async { tokio::join!(at_host.close(WAIT), at_client.close(WAIT)) };
+                    let (one, two) = both.await;
+                    one.unwrap();
+                    two.unwrap();
+                }
+            }
+            assert_eq!(host.refused(small()).await, "stream_closed", "{case}");
+        }
+    }
+}
+
 /// Both sides have finished, but the last frames of this one are still to be written.
 #[tokio::test]
 async fn a_session_shutdown_after_both_ends_lets_the_last_frames_leave() {
@@ -1787,9 +1906,24 @@ async fn a_session_shutdown_after_both_ends_lets_the_last_frames_leave() {
         assert_eq!(at_host.read(&mut [0; 1]).await.unwrap(), 0, "{wire:?}");
         gate.held().await;
         at_host.ended().await.unwrap();
+        let host = Arc::new(host);
+        let ping = {
+            let host = Arc::clone(&host);
+            tokio::spawn(async move { host.session.ping(1).await })
+        };
+        let_tasks_run().await;
         host.session.shutdown();
+        let close = {
+            let host = Arc::clone(&host);
+            tokio::spawn(async move { host.session.send_close(4000, "own").await })
+        };
+        let_tasks_run().await;
         assert_eq!(host.next().await, "end", "{wire:?}");
         gate.set(Writes::Pass);
+        for sent in [ping, close] {
+            let sent = timeout(HANGS, sent).await.expect("an answer").unwrap();
+            assert_eq!(sent.unwrap_err().code(), "closed", "{wire:?}");
+        }
         at_client.close(WAIT).await.unwrap();
         assert_eq!(client.events().await, ["closed 1000 "], "{wire:?}");
     }
