@@ -595,8 +595,14 @@ pub(crate) fn format_rfc3339_utc(unix_secs: u64) -> Result<String, CoreError> {
     ))
 }
 
-/// Strictly parses a whole-second UTC timestamp `YYYY-MM-DDTHH:MM:SSZ` into `u64` Unix seconds.
-pub(crate) fn parse_rfc3339_utc(input: &str) -> Result<u64, CoreError> {
+/// Strictly parses a whole-second UTC timestamp `YYYY-MM-DDTHH:MM:SSZ`, the form of the times in
+/// a grant, into `u64` Unix seconds.
+///
+/// # Errors
+///
+/// [`CoreError::InvalidTimestamp`] for any other form, a date that does not exist or a time
+/// before 1970.
+pub fn parse_rfc3339_utc(input: &str) -> Result<u64, CoreError> {
     let b = input.as_bytes();
     if b.len() != 20
         || !input.is_ascii()
