@@ -9,3 +9,6 @@
 
 # The JNI layer also builds this one by name.
 -keep class dev.tendril.TendrilPairingException { *; }
+
+# The JNI layer also builds this one by name.
+-keep class dev.tendril.TendrilGrantException { *; }

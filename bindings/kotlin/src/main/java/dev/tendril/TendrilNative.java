@@ -211,6 +211,12 @@ final class TendrilNative {
 
   public static native boolean sessionAuthorizePath(long ptr, String action, String path);
 
+  /**
+   * Grants on an accepted session and returns the grant JSON. Blocks up to the session write limit;
+   * {@link #sessionShutdown} from another thread ends it. Throws {@link TendrilGrantException}.
+   */
+  public static native String sessionGrant(long ptr, String capsJson, long ttlSecs);
+
   public static native void sessionRekey(long ptr);
 
   public static native void sessionClose(long ptr, int code, String reason);

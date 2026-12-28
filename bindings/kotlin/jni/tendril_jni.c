@@ -196,6 +196,10 @@ static int throw_pairing(JNIEnv *env, const char *code, const char *msg) {
   return throw_coded(env, "dev/tendril/TendrilPairingException", code, msg);
 }
 
+static int throw_grant(JNIEnv *env, const char *code, const char *msg) {
+  return throw_coded(env, "dev/tendril/TendrilGrantException", code, msg);
+}
+
 /* Reads tendril_last_error and tendril_last_error_code back to back, first thing after the
  * failing call and on its thread: any other FFI entry point clears both. */
 static void throw_ffi_error_kind(JNIEnv *env, int32_t rc, const char *fallback, int kind) {
@@ -239,6 +243,8 @@ static void throw_ffi_error_kind(JNIEnv *env, int32_t rc, const char *fallback, 
     threw = throw_group_v2(env, err_code, text);
   } else if (kind == 3 && err_code[0] != '\0') {
     threw = throw_pairing(env, err_code, text);
+  } else if (kind == 4 && err_code[0] != '\0') {
+    threw = throw_grant(env, err_code, text);
   }
   if (!threw) {
     throw_ex(env, class_name, text);
@@ -268,6 +274,12 @@ static void throw_group_v2_error(JNIEnv *env, int32_t rc, const char *fallback) 
  * dev.tendril.TendrilPairingException(code, message). */
 static void throw_pairing_error(JNIEnv *env, int32_t rc, const char *fallback) {
   throw_ffi_error_kind(env, rc, fallback, 3);
+}
+
+/* Like throw_ffi_error, but a failure that carries a stable core code throws
+ * dev.tendril.TendrilGrantException(code, message). */
+static void throw_grant_error(JNIEnv *env, int32_t rc, const char *fallback) {
+  throw_ffi_error_kind(env, rc, fallback, 4);
 }
 
 static int dup_opt_utf8(JNIEnv *env, jstring s, char **out_buf) {
@@ -2117,6 +2129,31 @@ JNIEXPORT jboolean JNICALL Java_dev_tendril_TendrilNative_sessionAuthorize(
     return JNI_FALSE;
   }
   return allowed == 1 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_sessionGrant(
+    JNIEnv *env, jclass cls, jlong ptr, jstring caps_json, jlong ttl_secs) {
+  (void)cls;
+  if (ptr == 0 || caps_json == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid sessionGrant arguments");
+    return NULL;
+  }
+  if (!require_non_negative_jlong(env, ttl_secs, "ttl_secs")) {
+    return NULL;
+  }
+  char *c_caps = NULL;
+  if (!dup_opt_utf8(env, caps_json, &c_caps)) {
+    return NULL;
+  }
+  char *out = NULL;
+  int32_t rc = tendril_session_grant(
+      (TendrilSession *)(uintptr_t)ptr, c_caps, (uint64_t)ttl_secs, &out);
+  zeroize_cstr_free(c_caps);
+  if (rc != TENDRIL_OK) {
+    throw_grant_error(env, rc, "tendril_session_grant failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
 }
 
 JNIEXPORT void JNICALL Java_dev_tendril_TendrilNative_sessionRekey(

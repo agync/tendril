@@ -2424,6 +2424,185 @@ public final class TendrilJniConformanceTest {
     }
   }
 
+  private static final String PHOTO_CAPS = "[\"fs.read:/photos/*\"]";
+
+  /** A host and a client paired over one wire, with nothing granted. */
+  private static RefusalFixture grantFixture(boolean v2) throws Exception {
+    RefusalFixture f = new RefusalFixture();
+    f.host = newEp("tendril-jni-gr-h-", "jni-grant-host-" + (v2 ? "v2" : "v1"));
+    f.client = newEp("tendril-jni-gr-c-", null);
+    TendrilNative.endpointServeDirect(f.host, "127.0.0.1:0");
+    pairViaUri(f.host, f.client, asStr(issue(f.host, null).get("uri")), v2);
+    f.hostId = hostIdOf(f.host);
+    f.clientId = deviceIdOf(f.client);
+    return f;
+  }
+
+  /** Connects with no grant option but skip_held_grant; returns {client, host}. */
+  private static long[] connectHeld(RefusalFixture f, boolean v2, boolean skip) throws Exception {
+    String options = "{\"wire\":" + (v2 ? 2 : 1) + (skip ? ",\"skip_held_grant\":true}" : "}");
+    return connectAndAccept(
+        f.host,
+        v2,
+        10000,
+        () -> TendrilNative.sessionConnectWithOptions(f.client, f.hostId, options));
+  }
+
+  private static void freeAll(long[] sessions) {
+    TendrilNative.sessionFree(sessions[0]);
+    TendrilNative.sessionFree(sessions[1]);
+  }
+
+  private static boolean allowsPhoto(long sess) {
+    return TendrilNative.sessionAuthorizePath(sess, "fs.read", "/photos/a.jpg");
+  }
+
+  private static String grantCodeOf(Runnable call) {
+    try {
+      call.run();
+    } catch (TendrilGrantException e) {
+      return e.getCode();
+    }
+    throw new AssertionError("expected a TendrilGrantException");
+  }
+
+  private static boolean isEnded(String code) {
+    return "closed".equals(code) || "session_closed".equals(code);
+  }
+
+  private static void verifySessionGrant(boolean v2) throws Exception {
+    String wire = v2 ? "v2" : "v1";
+    RefusalFixture f = grantFixture(v2);
+    try {
+      long[] s = connectHeld(f, v2, false);
+      try {
+        check(!allowsPhoto(s[1]), wire + " allowed before any grant");
+        String grant = TendrilNative.sessionGrant(s[1], PHOTO_CAPS, 3600);
+        check(f.clientId.equals(asObj(Json.parse(grant)).get("subject")), wire + " grant: " + grant);
+        check(allowsPhoto(s[1]), wire + " not allowed right after the grant");
+        Map<String, Object> event = asObj(Json.parse(TendrilNative.sessionPollEvent(s[0], 10000)));
+        check("grant_updated".equals(event.get("event")), wire + " client event: " + event);
+
+        // A dialed session grants nothing, and it is not a coded failure.
+        boolean dialedRefused = false;
+        try {
+          TendrilNative.sessionGrant(s[0], PHOTO_CAPS, 60);
+        } catch (TendrilGrantException e) {
+          throw new AssertionError("a dialed session has no grant code", e);
+        } catch (IllegalStateException e) {
+          dialedRefused = true;
+        }
+        check(dialedRefused, wire + " a dialed session granted");
+        boolean negative = false;
+        try {
+          TendrilNative.sessionGrant(s[1], PHOTO_CAPS, -1);
+        } catch (IllegalArgumentException e) {
+          negative = true;
+        }
+        check(negative, wire + " a negative lifetime was accepted");
+        check(
+            "invalid_timestamp"
+                .equals(grantCodeOf(() -> TendrilNative.sessionGrant(s[1], PHOTO_CAPS, 0))),
+            wire + " lifetime of 0");
+        check(
+            "invalid_capability"
+                .equals(
+                    grantCodeOf(
+                        () -> TendrilNative.sessionGrant(s[1], "[\"no spaces\"]", 60))),
+            wire + " bad capability");
+        TendrilNative.sessionClose(s[0], 1000, "done");
+      } finally {
+        freeAll(s);
+      }
+
+      // The client keeps the grant: with no option, without it, and with it again.
+      for (boolean skip : new boolean[] {false, true, false}) {
+        long[] again = connectHeld(f, v2, skip);
+        try {
+          check(allowsPhoto(again[1]) != skip, wire + " reconnect, skip=" + skip);
+        } finally {
+          freeAll(again);
+        }
+      }
+
+      long[] last = connectHeld(f, v2, false);
+      try {
+        TendrilNative.endpointRevokePeer(f.host, f.clientId);
+        check(
+            "peer_revoked"
+                .equals(grantCodeOf(() -> TendrilNative.sessionGrant(last[1], PHOTO_CAPS, 60))),
+            wire + " revoked peer");
+      } finally {
+        freeAll(last);
+      }
+    } finally {
+      closeFixture(f);
+    }
+    RefusalFixture g = grantFixture(v2);
+    try {
+      long[] s = connectHeld(g, v2, false);
+      try {
+        TendrilNative.sessionClose(s[1], 1000, "done");
+        String ended = grantCodeOf(() -> TendrilNative.sessionGrant(s[1], PHOTO_CAPS, 60));
+        check(isEnded(ended), wire + " closed session: " + ended);
+      } finally {
+        freeAll(s);
+      }
+    } finally {
+      closeFixture(g);
+    }
+  }
+
+  /** The order of TendrilSession.close: shutdown ends a blocked grant, then comes the free. */
+  private static void verifyShutdownEndsBlockedGrant() throws Exception {
+    RefusalFixture f = grantFixture(false);
+    try {
+      // The client never polls, so writes to it fill the path and then hold the writer.
+      long[] s = connectHeld(f, false, false);
+      final long host = s[1];
+      java.util.concurrent.atomic.AtomicInteger written =
+          new java.util.concurrent.atomic.AtomicInteger();
+      Thread writer =
+          new Thread(
+              () -> {
+                byte[] chunk = new byte[60000];
+                try {
+                  while (written.get() < 4096) {
+                    TendrilNative.sessionSendData(host, chunk);
+                    written.incrementAndGet();
+                  }
+                } catch (IllegalStateException ended) {
+                  // the shutdown
+                }
+              });
+      writer.setDaemon(true);
+      writer.start();
+      for (int before = -1; before != written.get(); ) {
+        before = written.get();
+        Thread.sleep(1000);
+      }
+      check(writer.isAlive(), "every write to a peer that reads nothing went through");
+      final String[] code = new String[1];
+      Thread granting =
+          new Thread(
+              () ->
+                  code[0] = grantCodeOf(() -> TendrilNative.sessionGrant(host, PHOTO_CAPS, 60)));
+      granting.setDaemon(true);
+      granting.start();
+      granting.join(1000);
+      check(granting.isAlive(), "the grant did not wait for the writer");
+      TendrilNative.sessionShutdown(host);
+      granting.join(10000);
+      writer.join(10000);
+      check(!granting.isAlive() && !writer.isAlive(), "shutdown ends the blocked calls");
+      // Without the shutdown it fails with `timeout`, by the write limit of 30 s.
+      check("closed".equals(code[0]), "grant ended by shutdown: " + code[0]);
+      freeAll(s);
+    } finally {
+      closeFixture(f);
+    }
+  }
+
   private static String failureOf(Runnable call) {
     try {
       call.run();
@@ -2968,6 +3147,10 @@ public final class TendrilJniConformanceTest {
     verifyPeersPathAndPairingCodes();
     verifyCloseEndsWaitingAccept();
     System.out.println("JNI_PEERS_PATH_OK=true");
+    verifySessionGrant(false);
+    verifySessionGrant(true);
+    verifyShutdownEndsBlockedGrant();
+    System.out.println("JNI_GRANT_OK=true");
     verifyConfigureTransportsAndRelayAdmission(root);
     verifyWireV2ConformancePeer(peerBin);
     System.out.println("JNI_V2_RELAY_OK=true");

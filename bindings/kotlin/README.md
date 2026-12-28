@@ -42,8 +42,7 @@ SDK calls are in one file that a desktop JVM also runs, shown in the
 | Open | `TendrilEndpoint.create(stateDir, hostId)` | Keep `stateDir` under `noBackupFilesDir`: the Keystore key that seals it is never backed up |
 | Pair | `pairUri(uri)` | Or `pairInitiate(address, code = code, deviceName = ...)` |
 | Confirm | `confirmPeer(hostId, sas)` | After a typed code only, and after the host confirmed |
-| Get the grant | `connect(targetHostId = hostId)`, `pollEvent` | The host sends it as data |
-| Talk | `connect(targetHostId = hostId, grantJson = grant)`, `sendData`, `pollEvent` | |
+| Talk | `connect(targetHostId = hostId)`, `sendData`, `pollEvent` | Name no grant: the host grants on the session and the client keeps it |
 
 | Also | Call | Note |
 |---|---|---|
@@ -52,6 +51,33 @@ SDK calls are in one file that a desktop JVM also runs, shown in the
 | Check a capability | `authorize(cap)` | The text is matched as it is, with no path rules |
 | Check a path | `authorizePath(action, path)` | Percent-encode spaces and non-ASCII with uppercase hex ([rule](https://github.com/agync/tendril/blob/main/spec/grants-v1.md)) |
 | Handle a failed pairing | `TendrilPairingException.code` | For example `pairing_auth_failed`, `pairing_sas_mismatch` |
+| Handle a failed grant | `TendrilGrantException.code` | `peer_revoked` is not `closed` |
+
+## Granting
+
+A host grants in its accept loop: check, and grant if the check fails. Choose the capabilities by
+the peer id.
+
+```kotlin
+val caps = policy[session.peerId()] // a JSON array, or null: this peer gets nothing
+if (caps != null && !session.authorize("notes.sync")) session.grant(caps, ttlSecs = 3600)
+```
+
+- The client keeps the grant by itself and presents it on every later connect that names none.
+- Only the host's `authorize` decides. On a client it says what the client may ask for: never use
+  it to decide what the host may do.
+- Replacing is not revoking: a client can present an earlier grant until it expires, its nonce is
+  revoked or the peer is revoked. Use short lifetimes. A session ends when its grant expires.
+- `connectWithOptions(hostId, skipHeldGrant = true)` connects without the kept grant and leaves it
+  stored. Set it when a host ends every session right after the connect.
+- `grant` can block for the write limit (30 s), so call it off the main thread; `close` from
+  another thread ends it.
+- `TendrilSession.grant` delivers on an accepted session. `TendrilEndpoint.mintGrant` only signs:
+  use it for a grant you hand over by other means.
+
+The full contract: [granting on an open session](https://github.com/agync/tendril/blob/main/docs/reference/ffi-and-bindings.md#granting-on-an-open-session).
+
+## Pairing and paths
 
 `pairAccept` waits past a bad attempt, so make one long call: with several at once, any of them may
 take the result. After its error `storage` the pairing may exist: read `peers()`.

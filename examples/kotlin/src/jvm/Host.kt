@@ -26,18 +26,15 @@ fun main() {
     println("CONFIRMED")
 
     // grant hand-over: begin
-    // Minting a grant does not send it. Send it over a first session, which holds no
-    // capability. The client keeps it and reconnects presenting it.
-    val grant = host.mintGrant(device, """["notes.sync"]""", ttlSecs = 3600)
-    host.acceptSession(WAIT_MS).use { first ->
-      check(first.peerId() == device) { "another device connected before the one just paired" }
-      first.sendData(grant.toByteArray())
-      nextData(first) // returns null when the client closes
-    }
-    // grant hand-over: end
-
+    // Grant on the open session: the client keeps the grant and presents it on later connects.
+    // Your policy chooses the capabilities by the peer id. Here: the device just paired.
+    val policy = mapOf(device to """["notes.sync"]""")
     host.acceptSession(WAIT_MS).use { session ->
-      check(session.authorize("notes.sync")) { "the client presented no valid grant" }
+      val caps = policy[session.peerId()]
+      if (caps != null && !session.authorize("notes.sync")) session.grant(caps, ttlSecs = 3600)
+      // grant hand-over: end
+
+      check(session.authorize("notes.sync")) { "this device may not sync notes" }
       println("authorize(notes.sync): true")
       println("received: ${nextData(session)?.decodeToString()}")
       session.sendData("hello from the host".toByteArray())

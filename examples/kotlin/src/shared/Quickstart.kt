@@ -43,20 +43,12 @@ fun talk(client: TendrilEndpoint, paired: Paired): String {
   if (paired.address != null) client.confirmPeer(paired.hostId, paired.sas)
 
   // grant hand-over: begin
-  val grant =
-    client.connect(endpoint = paired.address, targetHostId = paired.hostId).use { first ->
-      val received = checkNotNull(nextData(first)) { "no grant" }.decodeToString()
-      first.closeSession()
-      received
-    }
-  // grant hand-over: end
-
-  client
-    .connect(endpoint = paired.address, targetHostId = paired.hostId, grantJson = grant)
-    .use { session ->
-      session.sendData("hello from the client".toByteArray())
-      val reply = checkNotNull(nextData(session)) { "no reply" }.decodeToString()
-      session.closeSession()
-      return reply
-    }
+  // Name no grant: the host grants on the session, and the client keeps the grant.
+  client.connect(endpoint = paired.address, targetHostId = paired.hostId).use { session ->
+    // grant hand-over: end
+    session.sendData("hello from the client".toByteArray())
+    val reply = checkNotNull(nextData(session)) { "no reply" }.decodeToString()
+    session.closeSession()
+    return reply
+  }
 }

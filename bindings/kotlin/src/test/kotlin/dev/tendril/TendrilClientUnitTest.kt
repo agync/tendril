@@ -3,6 +3,7 @@ package dev.tendril
 import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -12,6 +13,17 @@ class TendrilClientUnitTest {
     val err: IllegalStateException = TendrilPairingException("pairing_auth_failed", "refused")
     assertEquals("pairing_auth_failed", (err as TendrilPairingException).code)
     assertEquals("refused", err.message)
+  }
+
+  // Neither call reaches the native library, which a unit test does not load.
+  @Test
+  fun grantRefusesANegativeLifetimeAndAClosedSession() {
+    val closed = TendrilSession(0L)
+    assertThrows(IllegalArgumentException::class.java) { closed.grant("[]", -1) }
+    val err = assertThrows(TendrilGrantException::class.java) { closed.grant("[]") }
+    assertEquals("closed", err.code)
+    val asState: IllegalStateException = err
+    assertEquals("TendrilSession is closed", asState.message)
   }
 
   @Test

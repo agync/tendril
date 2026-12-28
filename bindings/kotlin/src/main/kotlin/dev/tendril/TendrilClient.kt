@@ -721,6 +721,10 @@ class TendrilEndpoint private constructor(handle: Long) : Closeable {
    */
   fun peers(): String = withHandle { TendrilNative.endpointPeers(it) }
 
+  /**
+   * Signs and stores a grant for [peerId] without sending it. Use it for a grant that you hand over
+   * by other means; on an open session use [TendrilSession.grant].
+   */
   fun mintGrant(peerId: String, capsJson: String, ttlSecs: Long = 3600): String =
     withHandle { TendrilNative.endpointMintGrant(it, peerId, capsJson, ttlSecs) }
 
@@ -805,7 +809,8 @@ class TendrilEndpoint private constructor(handle: Long) : Closeable {
   /**
    * Connects to [targetHostId] over Wire v1. A null or empty [endpoint] dials the peer's stored
    * routes; a non-empty one is an explicit operator endpoint dialed alone. Route sets from the
-   * host are ingested under the endpoint's route policy.
+   * host are ingested under the endpoint's route policy. A null [grantJson] presents the grant kept
+   * from the host, if there is a usable one (see [TendrilSession.grant]).
    */
   fun connect(
     endpoint: String? = null,
@@ -822,6 +827,9 @@ class TendrilEndpoint private constructor(handle: Long) : Closeable {
    * before the session handshake; a signed one replaces the stored `signed` routes when its `rq`
    * is newer, or always with [replaceRoutes]. A null [wire] means Wire v1. [relayHost] is the
    * expected relay host of an explicit [endpoint] (the Iroh relay mode for `iroh://`).
+   *
+   * A null [grantJson] presents the grant kept from the host. [skipHeldGrant] leaves it out and
+   * stored: set it when a host ends every session right after the connect.
    */
   fun connectWithOptions(
     targetHostId: String,
@@ -833,6 +841,7 @@ class TendrilEndpoint private constructor(handle: Long) : Closeable {
     routePolicy: RoutePolicy? = null,
     relayHost: String? = null,
     idleTimeoutMs: Long? = null,
+    skipHeldGrant: Boolean = false,
   ): TendrilSession {
     val options =
       optionsJson(
@@ -844,6 +853,7 @@ class TendrilEndpoint private constructor(handle: Long) : Closeable {
         "route_policy" to routePolicy?.wire,
         "relay_host" to relayHost,
         "idle_timeout_ms" to idleTimeoutMs,
+        "skip_held_grant" to skipHeldGrant.takeIf { it },
       )
     return withHandle {
       TendrilSession(TendrilNative.sessionConnectWithOptions(it, targetHostId, options))
@@ -1229,6 +1239,41 @@ class TendrilSession internal constructor(handle: Long) : Closeable {
 
   fun pollEvent(timeoutMs: Long): String =
     withHandle { TendrilNative.sessionPollEvent(it, timeoutMs) }
+
+  /**
+   * Mints a grant of [capsJson] (a JSON array of strings) for the peer of an accepted session,
+   * valid for [ttlSecs], saves it, makes it the grant of this session and sends it. Returns the
+   * grant JSON. [authorize] allows the capabilities as soon as it returns. The client gets a
+   * `grant_updated` event, keeps the grant by itself and presents it on its later connects, so
+   * nothing is copied by hand.
+   *
+   * A host grants in its accept loop, with the capabilities chosen by the peer id:
+   *
+   * ```
+   * val caps = policy[session.peerId()]
+   * if (caps != null && !session.authorize("notes.sync")) session.grant(caps)
+   * ```
+   *
+   * Only an accepted session grants. [authorize] on a dialed session says what that client may ask
+   * the host for: never use it to decide what the host may do.
+   *
+   * A new grant replaces the one of the session, but replacing is not revoking: a client can
+   * present an earlier grant until it expires, its nonce is revoked or the peer is revoked. Use
+   * short lifetimes. A session ends when its grant expires, so grant again before then to keep it
+   * open.
+   *
+   * The call can block for the session write limit (30 s by default), so call it off the main
+   * thread. [close] from another thread ends it. A failure with a stable code is a
+   * [TendrilGrantException]. A negative [ttlSecs] is an [IllegalArgumentException].
+   */
+  fun grant(capsJson: String, ttlSecs: Long = 3600): String {
+    require(ttlSecs >= 0) { "ttlSecs must not be negative" }
+    return lock.read {
+      val ptr = handleValue
+      if (ptr == 0L) throw TendrilGrantException("closed", "TendrilSession is closed")
+      TendrilNative.sessionGrant(ptr, capsJson, ttlSecs)
+    }
+  }
 
   /**
    * Default-deny check of capability text such as `shell.exec`. The text is matched as it is, with
