@@ -536,7 +536,12 @@ class Endpoint:
     ) -> Session:
         """`connect` with every option in one JSON object. The keys `skip_held_grant` and
         `stream` in it are the same as the keywords."""
-    def accept_session(self, timeout_ms: int = 5000) -> Session: ...
+    def accept_session(self, timeout_ms: int = 5000) -> Session:
+        """The next peer whose handshake finishes.
+
+        Peers are answered side by side, so one that stalls delays nobody else. A session that no
+        call takes within 10 s is dropped.
+        """
     def accept_v2(self, timeout_ms: int = 5000) -> Session: ...
     def close(self) -> None: ...
     def group_create(

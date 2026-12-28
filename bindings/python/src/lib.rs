@@ -57,14 +57,16 @@ use tendril_runtime::providers::hints::{
 use tendril_runtime::redact::{redact_error, redact_hint, redact_json_error, redact_text};
 use tendril_runtime::v2_driver::drive_v2_pair_initiator_with_policy;
 use tendril_runtime::{
-    ApnsPushMode, BroadcastReport, BrokerDialer, BurnExit, ConcurrentSession, ConcurrentV2Session,
-    DEFAULT_PRE_AUTH_TIMEOUT, DEFAULT_WRITE_TIMEOUT, DirectDialer, DirectListener, GroupEvent,
-    GroupFrameKind, GroupFrameOutcome, GroupPool, GroupPoolConfig, GroupPoolV2, InboundRouter,
-    LocalDialer, LocalReachability, M2mEnrollOptions, MAX_OUTER_FRAME_LEN, OverlayDialer,
-    P2pDialer, P2pListener, P2pOptions, P2pRelayAuth, P2pRelayMode, P2pV2RosterSync, PairAccepted,
-    PairAttempt, PathDialer, PathListener, PathStream, PowerProfile, RelayClientAuth, RelayDialer,
-    RelayListener, RelayListenerConfig, RelayV2Dialer, RelayV2Listener, RelayV2ListenerConfig,
-    RuntimeError, SessionDriver, SessionEvent, SessionStream, SessionStreamConfig, StateStore,
+    AcceptPump, ApnsPushMode, BroadcastReport, BrokerDialer, BurnExit, ConcurrentSession,
+    ConcurrentV2Session, DEFAULT_PRE_AUTH_TIMEOUT, DEFAULT_WRITE_TIMEOUT, DirectDialer,
+    DirectListener, GroupEvent, GroupFrameKind, GroupFrameOutcome, GroupPool, GroupPoolConfig,
+    GroupPoolV2, HalfOpenGuard, InboundRouter, LocalDialer, LocalReachability, M2mEnrollOptions,
+    MAX_OUTER_FRAME_LEN, OverlayDialer, P2pDialer, P2pListener, P2pOptions, P2pRelayAuth,
+    P2pRelayMode, P2pV2RosterSync, PairAccepted, PairAttempt, PairDriveResult, PairPump,
+    PairStream, PathDialer, PathListener, PathStream, PowerProfile, PreAuthRateLimiter, PumpNext,
+    RelayClientAuth, RelayDialer, RelayListener, RelayListenerConfig, RelayV2Dialer,
+    RelayV2Listener, RelayV2ListenerConfig, RoutedInbound, RuntimeError, SessionDriver,
+    SessionEvent, SessionStream, SessionStreamConfig, StateStore, V2PairDriveResult,
     V2ResponderState, V2SessionDriver, WakeAdapterKind, WakeConfigSpec, WakeTag,
     WakeTransportSettings, accept_pair_until, active_v2_mailbox_secrets, build_wake_provider,
     connect_with_wake_policy, default_p2p_dialer_port_mapping, default_p2p_listener_port_mapping,
@@ -76,7 +78,7 @@ use tendril_runtime::{
     group_add_member as rt_group_add_member, group_create as rt_group_create,
     group_ingest_manifest as rt_group_ingest_manifest,
     group_remove_member as rt_group_remove_member, handle_session_group_frame,
-    lookup_v2_mailbox_secret_for_pair, lookup_v2_mailbox_secret_for_target, pair_inbound,
+    lookup_v2_mailbox_secret_for_pair, lookup_v2_mailbox_secret_for_target,
     pairing_path_kind_for_stream, parse_p2p_relay_mode, parse_p2p_relay_modes,
     pinned_pairing_floor, probe_p2p_v2_endpoint, usable_v2_mailbox_map,
     verify_epoch_wake_tag_window,
@@ -332,6 +334,15 @@ async fn sync_roster_async(
     };
     p2p_v2_sync.stop_unusable_with(|| usable_v2_mailbox_map(&lock_roster(roster)));
     res
+}
+
+fn accepted_driver<T>(next: PumpNext<T, PyErr>, timed_out: &'static str) -> PyResult<T> {
+    match next {
+        PumpNext::Ready(driver) => Ok(driver),
+        PumpNext::Failed(err) => Err(err),
+        PumpNext::TimedOut => Err(PyRuntimeError::new_err(timed_out)),
+        PumpNext::Closed => Err(PyRuntimeError::new_err("listener closed")),
+    }
 }
 
 fn now_unix() -> u64 {
@@ -1549,6 +1560,204 @@ struct Endpoint {
     announce: Arc<AnnouncerSlot>,
     p2p_v2_sync: Arc<P2pV2RosterSync>,
     meetings: MeetingState,
+    v1_pairs: Arc<PairPump<PairDriveResult>>,
+    v2_pairs: Arc<PairPump<V2PairDriveResult>>,
+    v1_sessions: Arc<AcceptPump<SessionDriver, PyErr>>,
+    v2_sessions: Arc<AcceptPump<V2SessionDriver, PyErr>>,
+}
+
+/// What one inbound handshake needs. It runs as a task and may be the last to hold these, so it
+/// holds no `Runtime`: one that drops inside a task panics.
+#[derive(Clone)]
+struct Responder {
+    store: Option<Arc<StateStore>>,
+    store_lock: Arc<AsyncMutex<()>>,
+    identity: Arc<EndpointIdentity>,
+    roster: Arc<StdMutex<Roster>>,
+    pair_mgr: Arc<StdMutex<PairingManager>>,
+    v2_state: Arc<V2ResponderState>,
+    self_m2m: Arc<AtomicBool>,
+    m2m: Arc<AtomicBool>,
+    p2p_v2_sync: Arc<P2pV2RosterSync>,
+}
+
+impl Responder {
+    /// The store-backed drivers read the stored roster, so held revocations are committed before
+    /// each handshake. One that a handshake adds is committed after it.
+    async fn sync(&self) -> Result<(), RuntimeError> {
+        sync_roster_async(
+            self.store.as_ref(),
+            &self.store_lock,
+            &self.roster,
+            &self.identity,
+            &self.p2p_v2_sync,
+        )
+        .await
+    }
+
+    async fn pair_v1(
+        self,
+        mut stream: PairStream,
+        guard: HalfOpenGuard,
+        limiter: PreAuthRateLimiter,
+    ) -> PairAttempt<PairDriveResult> {
+        let path_kind = pairing_path_kind_for_stream(&stream);
+        if let Err(err) = self.sync().await {
+            return PairAttempt::Local(RuntimeError::Storage(err.to_string()));
+        }
+        // Read when the stream arrives: anchors can change while the call waits.
+        refresh_m2m_flags(&self.self_m2m, &self.m2m, &lock_roster(&self.roster));
+        let policy = if self.m2m.load(Ordering::Acquire) {
+            EnrollmentPolicy::enabled_default()
+        } else {
+            EnrollmentPolicy::default()
+        };
+        let driven = if let Some(store) = &self.store {
+            drive_pair_responder_with_store(
+                &mut stream,
+                &self.identity,
+                &self.pair_mgr,
+                store,
+                &self.store_lock,
+                path_kind,
+                now_unix(),
+                policy,
+                Some(&limiter),
+                Some(guard),
+                DEFAULT_PRE_AUTH_TIMEOUT,
+            )
+            .await
+        } else {
+            drive_pair_responder_with_policy_and_store(
+                &mut stream,
+                &self.identity,
+                &self.pair_mgr,
+                &self.roster,
+                None,
+                path_kind,
+                now_unix(),
+                policy,
+                Some(&limiter),
+                Some(guard),
+                DEFAULT_PRE_AUTH_TIMEOUT,
+            )
+            .await
+        };
+        // The accept call reports a store that fails.
+        let _ = self.sync().await;
+        stream.classify(driven)
+    }
+
+    async fn pair_v2(
+        self,
+        mut stream: PairStream,
+        guard: HalfOpenGuard,
+        limiter: PreAuthRateLimiter,
+    ) -> PairAttempt<V2PairDriveResult> {
+        let path_kind = pairing_path_kind_for_stream(&stream);
+        if let Err(err) = self.sync().await {
+            return PairAttempt::Local(RuntimeError::Storage(err.to_string()));
+        }
+        let driven = if let Some(store) = &self.store {
+            drive_v2_pake_pair_responder_with_store(
+                &mut stream,
+                &self.identity,
+                &self.pair_mgr,
+                store,
+                &self.store_lock,
+                path_kind,
+                now_unix(),
+                &self.v2_state,
+                Some(&limiter),
+                Some(guard),
+                DEFAULT_PRE_AUTH_TIMEOUT,
+            )
+            .await
+        } else {
+            drive_v2_pake_pair_responder_with_options(
+                &mut stream,
+                &self.identity,
+                &self.pair_mgr,
+                &self.roster,
+                path_kind,
+                now_unix(),
+                &self.v2_state,
+                Some(&limiter),
+                Some(guard),
+                DEFAULT_PRE_AUTH_TIMEOUT,
+            )
+            .await
+        };
+        // The accept call reports a store that fails.
+        let _ = self.sync().await;
+        stream.classify(driven)
+    }
+
+    async fn session_v1(
+        self,
+        (stream, guard): RoutedInbound,
+        limiter: PreAuthRateLimiter,
+    ) -> PyResult<SessionDriver> {
+        self.sync().await.map_err(py_err)?;
+        // The one v1 accept that can offer a stream; it refuses as `accept_locked` does.
+        let accepted = SessionDriver::accept_locked_with_state(
+            stream,
+            &self.identity,
+            &self.roster,
+            now_unix(),
+            &self.v2_state,
+            Some(&limiter),
+            Some(guard),
+            DEFAULT_PRE_AUTH_TIMEOUT,
+            Vec::new(),
+            Some(limiter.refusal_state()),
+        )
+        .await
+        .map_err(accept_err);
+        let synced = self.sync().await;
+        let driver = accepted?;
+        synced.map_err(py_err)?;
+        Ok(driver)
+    }
+
+    async fn session_v2(
+        self,
+        (stream, guard): RoutedInbound,
+        limiter: PreAuthRateLimiter,
+    ) -> PyResult<V2SessionDriver> {
+        self.sync().await.map_err(py_err)?;
+        let accepted = if let Some(store) = &self.store {
+            V2SessionDriver::accept_with_store(
+                stream,
+                &self.identity,
+                store,
+                &self.store_lock,
+                now_unix(),
+                &self.v2_state,
+                Some(&limiter),
+                Some(guard),
+                DEFAULT_PRE_AUTH_TIMEOUT,
+            )
+            .await
+        } else {
+            V2SessionDriver::accept_locked(
+                stream,
+                &self.identity,
+                &self.roster,
+                now_unix(),
+                &self.v2_state,
+                Some(&limiter),
+                Some(guard),
+                DEFAULT_PRE_AUTH_TIMEOUT,
+            )
+            .await
+        }
+        .map_err(accept_err);
+        let synced = self.sync().await;
+        let driver = accepted?;
+        synced.map_err(py_err)?;
+        Ok(driver)
+    }
 }
 
 impl Drop for Endpoint {
@@ -1558,6 +1767,20 @@ impl Drop for Endpoint {
 }
 
 impl Endpoint {
+    fn responder(&self) -> Responder {
+        Responder {
+            store: self.store.clone(),
+            store_lock: Arc::clone(&self.store_lock),
+            identity: Arc::clone(&self.identity),
+            roster: Arc::clone(&self.roster),
+            pair_mgr: Arc::clone(&self.pair_mgr),
+            v2_state: Arc::clone(&self.v2_state),
+            self_m2m: Arc::clone(&self.self_m2m_enabled),
+            m2m: Arc::clone(&self.m2m_enabled),
+            p2p_v2_sync: Arc::clone(&self.p2p_v2_sync),
+        }
+    }
+
     fn v2_sync_ctx(&self) -> P2pV2SyncCtx {
         P2pV2SyncCtx {
             rt: Arc::clone(&self.rt),
@@ -1945,7 +2168,14 @@ impl Endpoint {
             });
             let p2p_v2_roster = Arc::clone(&roster);
             let stream_access = session_access(store.as_ref(), &roster, &identity);
+            let router = Arc::new(InboundRouter::new());
+            let (v1_pairs, v1_sessions) = router.split_queues();
+            let (v2_pairs, v2_sessions) = router.split_v2_queues();
             Ok(Self {
+                v1_pairs: Arc::new(PairPump::pairings(v1_pairs)),
+                v2_pairs: Arc::new(PairPump::pairings(v2_pairs)),
+                v1_sessions: Arc::new(AcceptPump::sessions(v1_sessions)),
+                v2_sessions: Arc::new(AcceptPump::sessions(v2_sessions)),
                 stream_access,
                 rt,
                 store,
@@ -1953,7 +2183,7 @@ impl Endpoint {
                 identity,
                 roster,
                 pair_mgr: Arc::new(StdMutex::new(PairingManager::new(PairingConfig::default()))),
-                router: Arc::new(InboundRouter::new()),
+                router,
                 v2_state: Arc::new(V2ResponderState::with_config(
                     tendril_runtime::V2ResponderConfig {
                         jitter: PowerProfile::platform_default().v2_jitter(),
@@ -2859,104 +3089,49 @@ impl Endpoint {
     #[pyo3(signature = (timeout_ms=5000))]
     fn pair_accept(&self, py: Python<'_>, timeout_ms: u64) -> PyResult<String> {
         let rt = Arc::clone(&self.rt);
-        let router = Arc::clone(&self.router);
-        let identity = Arc::clone(&self.identity);
-        let pair_mgr = Arc::clone(&self.pair_mgr);
-        let roster_arc = Arc::clone(&self.roster);
-        let store = self.store.clone();
-        let store_lock = Arc::clone(&self.store_lock);
-        let self_m2m = Arc::clone(&self.self_m2m_enabled);
-        let m2m = Arc::clone(&self.m2m_enabled);
+        let pump = Arc::clone(&self.v1_pairs);
+        let limiter = self.router.rate_limiter().clone();
+        let responder = self.responder();
         let sync_ctx = self.v2_sync_ctx();
         let wait = Duration::from_millis(timeout_ms);
 
         py.detach(move || {
+            let Responder {
+                store,
+                store_lock,
+                identity,
+                roster: roster_arc,
+                pair_mgr,
+                self_m2m,
+                m2m,
+                ..
+            } = &responder;
             sync_roster_blocking(
                 store.as_ref(),
-                &store_lock,
-                &roster_arc,
-                &identity,
+                store_lock,
+                roster_arc,
+                identity,
                 &sync_ctx.sync,
             )?;
-            refresh_m2m_flags(&self_m2m, &m2m, &lock_roster(&roster_arc));
+            refresh_m2m_flags(self_m2m, m2m, &lock_roster(roster_arc));
             let accepted = Cell::new(false);
-            let res = {
-                let accepted = &accepted;
-                let router = &router;
-                let identity = &identity;
-                let pair_mgr = &pair_mgr;
-                let roster = &roster_arc;
-                let store = store.as_ref();
-                let store_lock = &store_lock;
-                let (self_m2m, m2m) = (&self_m2m, &m2m);
-                let p2p_v2_sync = &sync_ctx.sync;
-                rt.block_on(accept_pair_until(
-                    wait,
-                    pair_mgr,
-                    BurnExit::UnlessEnrolling(&|| m2m.load(Ordering::Acquire)),
-                    |left| async move {
-                        let (mut stream, guard) = match pair_inbound(router.recv_pair(left).await) {
-                            Ok(inbound) => inbound,
-                            Err(end) => return end,
-                        };
+            let res = rt.block_on(accept_pair_until(
+                wait,
+                pair_mgr,
+                BurnExit::UnlessEnrolling(&|| m2m.load(Ordering::Acquire)),
+                |left| {
+                    pump.next_attempt(left, |stream, guard| {
                         accepted.set(true);
-                        let path_kind = pairing_path_kind_for_stream(&stream);
-                        // The store-backed driver reads the stored roster: commit held
-                        // revocations first.
-                        if let Err(err) =
-                            sync_roster_async(store, store_lock, roster, identity, p2p_v2_sync)
-                                .await
-                        {
-                            return PairAttempt::Local(RuntimeError::Storage(err.to_string()));
-                        }
-                        // Read when the stream arrives: anchors can change while the call waits.
-                        refresh_m2m_flags(self_m2m, m2m, &lock_roster(roster));
-                        let policy = if m2m.load(Ordering::Acquire) {
-                            EnrollmentPolicy::enabled_default()
-                        } else {
-                            EnrollmentPolicy::default()
-                        };
-                        let driven = if let Some(s) = store {
-                            drive_pair_responder_with_store(
-                                &mut stream,
-                                identity,
-                                pair_mgr,
-                                s,
-                                store_lock,
-                                path_kind,
-                                now_unix(),
-                                policy,
-                                Some(router.rate_limiter()),
-                                Some(guard),
-                                DEFAULT_PRE_AUTH_TIMEOUT,
-                            )
-                            .await
-                        } else {
-                            drive_pair_responder_with_policy_and_store(
-                                &mut stream,
-                                identity,
-                                pair_mgr,
-                                roster,
-                                None,
-                                path_kind,
-                                now_unix(),
-                                policy,
-                                Some(router.rate_limiter()),
-                                Some(guard),
-                                DEFAULT_PRE_AUTH_TIMEOUT,
-                            )
-                            .await
-                        };
-                        stream.classify(driven)
-                    },
-                ))
-            };
+                        responder.clone().pair_v1(stream, guard, limiter.clone())
+                    })
+                },
+            ));
             let synced = if accepted.get() {
                 commit_held_blocking(
                     store.as_ref(),
-                    &store_lock,
-                    &roster_arc,
-                    &identity,
+                    store_lock,
+                    roster_arc,
+                    identity,
                     &sync_ctx.sync,
                 )
             } else {
@@ -3680,89 +3855,31 @@ impl Endpoint {
     #[pyo3(signature = (timeout_ms=5000))]
     fn pair_v2_accept(&self, py: Python<'_>, timeout_ms: u64) -> PyResult<String> {
         let rt = Arc::clone(&self.rt);
-        let router = Arc::clone(&self.router);
-        let identity = Arc::clone(&self.identity);
-        let pair_mgr = Arc::clone(&self.pair_mgr);
-        let roster_arc = Arc::clone(&self.roster);
-        let store = self.store.clone();
-        let store_lock = Arc::clone(&self.store_lock);
-        let v2_state = Arc::clone(&self.v2_state);
-        let p2p_v2_sync = Arc::clone(&self.p2p_v2_sync);
+        let pump = Arc::clone(&self.v2_pairs);
+        let limiter = self.router.v2_pair_rate_limiter().clone();
+        let responder = self.responder();
         let wait = Duration::from_millis(timeout_ms);
 
         py.detach(move || {
             let accepted = Cell::new(false);
-            let res = {
-                let accepted = &accepted;
-                let router = &router;
-                let identity = &identity;
-                let pair_mgr = &pair_mgr;
-                let roster = &roster_arc;
-                let store = store.as_ref();
-                let store_lock = &store_lock;
-                let v2_state = &v2_state;
-                let p2p_v2_sync = &p2p_v2_sync;
-                rt.block_on(accept_pair_until(
-                    wait,
-                    pair_mgr,
-                    BurnExit::Never,
-                    |left| async move {
-                        let (mut stream, guard) =
-                            match pair_inbound(router.recv_v2_pair(left).await) {
-                                Ok(inbound) => inbound,
-                                Err(end) => return end,
-                            };
+            let res = rt.block_on(accept_pair_until(
+                wait,
+                &responder.pair_mgr,
+                BurnExit::Never,
+                |left| {
+                    pump.next_attempt(left, |stream, guard| {
                         accepted.set(true);
-                        let path_kind = pairing_path_kind_for_stream(&stream);
-                        // The store-backed driver reads the stored roster: commit held
-                        // revocations first.
-                        if let Err(err) =
-                            sync_roster_async(store, store_lock, roster, identity, p2p_v2_sync)
-                                .await
-                        {
-                            return PairAttempt::Local(RuntimeError::Storage(err.to_string()));
-                        }
-                        let driven = if let Some(s) = store {
-                            drive_v2_pake_pair_responder_with_store(
-                                &mut stream,
-                                identity,
-                                pair_mgr,
-                                s,
-                                store_lock,
-                                path_kind,
-                                now_unix(),
-                                v2_state,
-                                Some(router.v2_pair_rate_limiter()),
-                                Some(guard),
-                                DEFAULT_PRE_AUTH_TIMEOUT,
-                            )
-                            .await
-                        } else {
-                            drive_v2_pake_pair_responder_with_options(
-                                &mut stream,
-                                identity,
-                                pair_mgr,
-                                roster,
-                                path_kind,
-                                now_unix(),
-                                v2_state,
-                                Some(router.v2_pair_rate_limiter()),
-                                Some(guard),
-                                DEFAULT_PRE_AUTH_TIMEOUT,
-                            )
-                            .await
-                        };
-                        stream.classify(driven)
-                    },
-                ))
-            };
+                        responder.clone().pair_v2(stream, guard, limiter.clone())
+                    })
+                },
+            ));
             let synced = if accepted.get() {
                 commit_held_blocking(
-                    store.as_ref(),
-                    &store_lock,
-                    &roster_arc,
-                    &identity,
-                    &p2p_v2_sync,
+                    responder.store.as_ref(),
+                    &responder.store_lock,
+                    &responder.roster,
+                    &responder.identity,
+                    &responder.p2p_v2_sync,
                 )
             } else {
                 Ok(())
@@ -4156,142 +4273,37 @@ impl Endpoint {
     #[pyo3(signature = (timeout_ms=5000))]
     fn accept_session(&self, py: Python<'_>, timeout_ms: u64) -> PyResult<Session> {
         let rt = Arc::clone(&self.rt);
-        let router = Arc::clone(&self.router);
-        let identity = Arc::clone(&self.identity);
-        let roster = Arc::clone(&self.roster);
-        let store = self.store.clone();
-        let store_lock = Arc::clone(&self.store_lock);
-        let p2p_v2_sync = Arc::clone(&self.p2p_v2_sync);
-        let v2_state = Arc::clone(&self.v2_state);
+        let pump = Arc::clone(&self.v1_sessions);
+        let limiter = self.router.rate_limiter().clone();
+        let responder = self.responder();
         let wait = Duration::from_millis(timeout_ms);
 
-        let driver = py.detach(move || {
-            rt.block_on(async move {
-                let (stream, guard) = match router.recv_session(wait).await {
-                    Ok(Some(pair)) => pair,
-                    Ok(None) => return Err(PyRuntimeError::new_err("listener closed")),
-                    Err(()) => return Err(PyRuntimeError::new_err("timed out accepting session")),
-                };
-                sync_roster_async(
-                    store.as_ref(),
-                    &store_lock,
-                    &roster,
-                    &identity,
-                    &p2p_v2_sync,
-                )
-                .await
-                .map_err(py_err)?;
-                // The one v1 accept that can offer a stream; it refuses as `accept_locked` does.
-                let accepted = SessionDriver::accept_locked_with_state(
-                    stream,
-                    &identity,
-                    &roster,
-                    now_unix(),
-                    &v2_state,
-                    Some(router.rate_limiter()),
-                    Some(guard),
-                    DEFAULT_PRE_AUTH_TIMEOUT,
-                    Vec::new(),
-                    Some(router.rate_limiter().refusal_state()),
-                )
-                .await
-                .map_err(accept_err);
-                let persisted = sync_roster_async(
-                    store.as_ref(),
-                    &store_lock,
-                    &roster,
-                    &identity,
-                    &p2p_v2_sync,
-                )
-                .await;
-                let driver = accepted?;
-                persisted.map_err(py_err)?;
-                Ok(driver)
-            })
-        })?;
+        let next = py.detach(move || {
+            rt.block_on(pump.next(wait, |inbound| {
+                let accepting = responder.clone().session_v1(inbound, limiter.clone());
+                async { Some(accepting.await) }
+            }))
+        });
+        let driver = accepted_driver(next, "timed out accepting session")?;
 
         self.accepted_session(py, SessionBackend::V1(Arc::new(driver.into_concurrent())))
     }
 
     #[pyo3(signature = (timeout_ms=5000))]
     fn accept_v2(&self, py: Python<'_>, timeout_ms: u64) -> PyResult<Session> {
-        let identity_sync = Arc::clone(&self.identity);
         let rt = Arc::clone(&self.rt);
-        let router = Arc::clone(&self.router);
-        let identity = Arc::clone(&self.identity);
-        let roster = Arc::clone(&self.roster);
-        let store = self.store.clone();
-        let store_lock = Arc::clone(&self.store_lock);
-        let v2_state = Arc::clone(&self.v2_state);
+        let pump = Arc::clone(&self.v2_sessions);
+        let limiter = self.router.v2_session_rate_limiter().clone();
+        let responder = self.responder();
         let wait = Duration::from_millis(timeout_ms);
 
-        let p2p_v2_sync = Arc::clone(&self.p2p_v2_sync);
-        let driver = py.detach(move || {
-            let roster_in = Arc::clone(&roster);
-            let store_in = store.clone();
-            let store_lock_in = Arc::clone(&store_lock);
-            let p2p_v2_sync_in = Arc::clone(&p2p_v2_sync);
-            let res = rt.block_on(async move {
-                let (stream, guard) = match router.recv_v2_session(wait).await {
-                    Ok(Some(pair)) => pair,
-                    Ok(None) => return Err(PyRuntimeError::new_err("listener closed")),
-                    Err(()) => {
-                        return Err(PyRuntimeError::new_err("timed out accepting v2 session"));
-                    }
-                };
-                // The store-backed driver reads the stored roster: commit held revocations first.
-                sync_roster_async(
-                    store_in.as_ref(),
-                    &store_lock_in,
-                    &roster_in,
-                    &identity,
-                    &p2p_v2_sync_in,
-                )
-                .await
-                .map_err(py_err)?;
-                if let Some(ref s) = store_in {
-                    V2SessionDriver::accept_with_store(
-                        stream,
-                        &identity,
-                        s,
-                        &store_lock_in,
-                        now_unix(),
-                        &v2_state,
-                        Some(router.v2_session_rate_limiter()),
-                        Some(guard),
-                        DEFAULT_PRE_AUTH_TIMEOUT,
-                    )
-                    .await
-                } else {
-                    V2SessionDriver::accept_locked(
-                        stream,
-                        &identity,
-                        &roster_in,
-                        now_unix(),
-                        &v2_state,
-                        Some(router.v2_session_rate_limiter()),
-                        Some(guard),
-                        DEFAULT_PRE_AUTH_TIMEOUT,
-                    )
-                    .await
-                }
-                .map_err(accept_err)
-            });
-            let synced = sync_roster_blocking(
-                store.as_ref(),
-                &store_lock,
-                &roster,
-                &identity_sync,
-                &p2p_v2_sync,
-            );
-            match res {
-                Ok(drv) => {
-                    synced?;
-                    Ok(drv)
-                }
-                Err(err) => Err(err),
-            }
-        })?;
+        let next = py.detach(move || {
+            rt.block_on(pump.next(wait, |inbound| {
+                let accepting = responder.clone().session_v2(inbound, limiter.clone());
+                async { Some(accepting.await) }
+            }))
+        });
+        let driver = accepted_driver(next, "timed out accepting v2 session")?;
 
         self.accepted_session(py, SessionBackend::V2(Arc::new(driver.into_concurrent())))
     }

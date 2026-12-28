@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import socket
 import tempfile
 import threading
 import time
@@ -322,6 +323,46 @@ class ConfirmTest(PeersTestCase):
                     self.assert_repeat_confirm(self.endpoint(cli_dir, None), name, res["sas"])
 
 
+class BurnedCodeTest(PeersTestCase):
+    def test_codes_burned_between_two_calls_are_reported_by_the_next(self) -> None:
+        host = self.endpoint(self.state_dir(), "burn-host")
+        addr = host.serve_direct("127.0.0.1:0")
+        gate = ClaimGate(addr)
+        self.addCleanup(gate.listener.close)
+        self.addCleanup(gate.release.set)
+        used, burned = host.issue_code("lan"), host.issue_code("lan")
+        errors: list = []
+
+        def guess() -> None:
+            cli = tendril.Endpoint(None, None)
+            try:
+                cli.pair_initiate(gate.addr, wrong(burned))
+            except tendril.PairingError as err:
+                errors.append(err.code)
+            finally:
+                cli.close()
+
+        accept = Accept(host.pair_accept)
+        guesses = [threading.Thread(target=guess) for _ in range(5)]
+        for thread in guesses:
+            thread.start()
+        for _ in guesses:
+            self.assertTrue(gate.held.acquire(timeout=10))
+        # The call returns with this pairing while the five guesses are under way.
+        self.endpoint(None, "burn-cli").pair_initiate(addr, used)
+        accept.done()
+        gate.release.set()
+        for thread in guesses:
+            thread.join(timeout=30)
+        self.assertEqual(errors, ["pairing_auth_failed"] * 5)
+
+        started = time.monotonic()
+        self.assert_code("pairing_code_burned", host.pair_accept, 15000)
+        self.assertLess(time.monotonic() - started, 5)
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            host.pair_accept(100)
+
+
 class EnrollmentPolicyTest(PeersTestCase):
     def test_the_policy_is_read_for_each_attempt_of_a_waiting_call(self) -> None:
         host = self.endpoint(self.state_dir(), "m2m-host")
@@ -400,6 +441,111 @@ class WriteLimitTest(PeersTestCase):
                             session.send_data(chunk)
                     # The default limit of 30 s would still be waiting here.
                     self.assertLess(time.monotonic() - started, 10)
+
+
+class ClaimGate:
+    """A TCP hop to a host that holds back what a client sends after the host's first reply:
+    over Wire v1 that is its claim."""
+
+    def __init__(self, addr: str) -> None:
+        host, port = addr.removeprefix("direct:").rsplit(":", 1)
+        self.target = (host, int(port))
+        self.held = threading.Semaphore(0)
+        self.release = threading.Event()
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.addr = f"127.0.0.1:{self.listener.getsockname()[1]}"
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self) -> None:
+        while True:
+            try:
+                client, _ = self.listener.accept()
+                host = socket.create_connection(self.target)
+            except OSError:
+                return
+            threading.Thread(target=self.relay, args=(client, host), daemon=True).start()
+
+    def relay(self, client, host) -> None:
+        with client, host:
+            replied = threading.Event()
+            args = (host, client, replied, False)
+            replies = threading.Thread(target=self.forward, args=args, daemon=True)
+            replies.start()
+            self.forward(client, host, replied, True)
+            replies.join()
+
+    def forward(self, src, dst, replied: threading.Event, claims: bool) -> None:
+        try:
+            while data := src.recv(65536):
+                if not claims:
+                    replied.set()
+                elif replied.is_set() and not self.release.is_set():
+                    self.held.release()
+                    self.release.wait(30)
+                dst.sendall(data)
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+class StalledPeerTest(PeersTestCase):
+    """Peers that open a connection and then send nothing delay nobody else."""
+
+    def stall(self, addr: str, wire: int, pairing: bool) -> None:
+        host, port = addr.removeprefix("direct:").rsplit(":", 1)
+        hello = b"TND" + bytes([wire, 2 if pairing else 1, int(pairing and wire == 2)])
+        for _ in range(4):
+            peer = socket.create_connection((host, int(port)))
+            self.addCleanup(peer.close)
+            peer.sendall(hello)
+        # They are first in line.
+        time.sleep(0.3)
+
+    def assert_prompt(self, call, *args):
+        """A handshake that stalls takes 10 s to time out."""
+        started = time.monotonic()
+        result = call(*args)
+        self.assertLess(time.monotonic() - started, 4)
+        return result
+
+    def check_session(self, wire: int) -> None:
+        host = self.endpoint(self.state_dir(), "stall-host")
+        cli = self.endpoint(None, "stall-cli")
+        addr = host.serve_direct("127.0.0.1:0")
+        device_id, sas = self.pair(host, cli, addr, wire)
+        host.confirm_peer(device_id, sas)
+        cli.confirm_peer("stall-host", sas)
+        self.stall(addr, wire, pairing=False)
+        accept = host.accept_session if wire == 1 else host.accept_v2
+        connect = cli.connect if wire == 1 else cli.connect_v2
+        holder: dict = {}
+        thread = threading.Thread(target=lambda: holder.update(sess=accept(20000)))
+        thread.start()
+        try:
+            self.assert_prompt(connect, addr, "stall-host").close()
+        finally:
+            thread.join(timeout=30)
+        self.assertEqual(holder["sess"].path, "direct")
+
+    def check_pairing(self, wire: int) -> None:
+        host = self.endpoint(self.state_dir(), "stall-host")
+        cli = self.endpoint(None, "stall-cli")
+        addr = host.serve_direct("127.0.0.1:0")
+        self.stall(addr, wire, pairing=True)
+        device_id, _ = self.assert_prompt(self.pair, host, cli, addr, wire)
+        self.assertEqual(device_id, info(cli)["device_id"])
+
+    def test_v1_session(self) -> None:
+        self.check_session(1)
+
+    def test_v2_session(self) -> None:
+        self.check_session(2)
+
+    def test_v1_pairing(self) -> None:
+        self.check_pairing(1)
+
+    def test_v2_pairing(self) -> None:
+        self.check_pairing(2)
 
 
 if __name__ == "__main__":
