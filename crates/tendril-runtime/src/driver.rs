@@ -5430,10 +5430,20 @@ fn warn_entries_left_behind(
             && !roster.revokes_peer(id)
             && logged.insert((target.to_owned(), id.clone()))
         {
+            // The peer can have kept its static key: a revoke of the old entry then takes both.
+            let mut after = roster.clone();
+            let keeps_target = after.revoke_peer(id).is_ok() && !after.revokes_peer(target);
+            let advice = if keeps_target {
+                format!(
+                    "revoke {id} to refuse the old key, or both {id} and {target} to block the \
+                     device"
+                )
+            } else {
+                format!("revoking {id} also blocks {target}, so do it only to block the device")
+            };
             let text = format!(
                 "roster entry {id} has a signing key that {target} replaced and may be left over \
-                 from that peer: revoke {id} to refuse the old key, or both {id} and {target} to \
-                 block the device"
+                 from that peer: {advice}"
             );
             tracing::warn!(peer = target, entry = %id, "{text}");
             new.push(text);
@@ -6622,39 +6632,40 @@ mod tests {
 
     #[test]
     fn an_entry_left_with_an_old_key_is_logged_once() {
-        let mut peer = identity(0x6A).with_host_id("left-behind");
-        let old = peer.clone();
-        let new_keys = identity(0x6B);
-        peer.rotate(
-            new_keys.static_key().clone(),
-            new_keys.signing_key().clone(),
-            1_795_564_800,
-        )
-        .expect("rotate");
-        let mut roster = Roster::new();
-        for (id, keys) in [
-            ("left-behind", &peer),
-            ("old-entry", &old),
-            ("else", &new_keys),
-        ] {
-            let signing = Some(keys.signing_key().public_key().clone());
-            let key = *keys.static_key().public_bytes();
-            roster
-                .insert_pinned_host(id.into(), "p".into(), key, signing, 0, vec![])
-                .expect("pin");
+        for (label, kept_static) in [("left-behind", false), ("same-static", true)] {
+            let mut peer = identity(0x6A).with_host_id(label);
+            let old = peer.clone();
+            let next = identity(0x6B);
+            let static_from = if kept_static { &old } else { &next };
+            peer.rotate(
+                static_from.static_key().clone(),
+                next.signing_key().clone(),
+                1_795_564_800,
+            )
+            .expect("rotate");
+            let mut roster = Roster::new();
+            for (id, keys) in [(label, &peer), ("old-entry", &old), ("else", &next)] {
+                let signing = Some(keys.signing_key().public_key().clone());
+                let key = *keys.static_key().public_bytes();
+                roster
+                    .insert_pinned_host(id.into(), "p".into(), key, signing, 0, vec![])
+                    .expect("pin");
+            }
+            let mut revoked = roster.clone();
+            revoked.revoke_peer("old-entry").expect("revoke");
+            assert_eq!(revoked.revokes_peer(label), kept_static, "{label}");
+
+            let chain = peer.rotation_chain();
+            let warn = |roster: &Roster, chain| warn_entries_left_behind(roster, label, chain);
+            assert!(warn(&revoked, chain).is_empty(), "{label}");
+            assert!(warn(&roster, &[]).is_empty(), "{label}");
+            let logged = warn(&roster, chain);
+            assert_eq!(logged.len(), 1, "{logged:?}");
+            let refuse = logged[0].contains("revoke old-entry to refuse the old key");
+            let blocks = logged[0].contains(&format!("revoking old-entry also blocks {label}"));
+            assert_eq!((refuse, blocks), (!kept_static, kept_static), "{logged:?}");
+            assert!(warn(&roster, chain).is_empty(), "{label}");
         }
-        let chain = peer.rotation_chain();
-        let mut revoked = roster.clone();
-        revoked.revoke_peer("old-entry").expect("revoke");
-        let warn = |roster: &Roster, chain| warn_entries_left_behind(roster, "left-behind", chain);
-        assert!(warn(&revoked, chain).is_empty());
-        assert!(warn(&roster, &[]).is_empty());
-        let logged = warn(&roster, chain);
-        assert_eq!(logged.len(), 1, "{logged:?}");
-        for advice in ["revoke old-entry to", "both old-entry and left-behind to"] {
-            assert!(logged[0].contains(advice), "{logged:?}");
-        }
-        assert!(warn(&roster, chain).is_empty());
     }
 
     #[tokio::test(start_paused = true)]

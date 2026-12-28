@@ -530,15 +530,17 @@ A device has two entries when you paired it in both directions under a host id o
 ```bash
 jq -r '.entries | to_entries[] | [.key, .value.state, .value.name, .value.kind, .value.rotation_seq, (.value.static_pub[:6] | join("-")), (.value.signing_pub // "-")[:16]] | @tsv' \
   ./host-state/roster.json
-tendril --state-dir ./host-state revoke <peer_id>   # once for each entry of the device
+tendril --state-dir ./host-state revoke <peer_id>   # to block the device: once for each entry
 ```
+
+A revoke is permanent. **To keep the device** and drop only an old key, first connect to the device once (`tendril dial`). The entry you connected to then has the current key. Revoke only an entry that shares neither `static_pub` nor `signing_pub` with it: revoking any other one blocks the device.
 
 | Field | What it tells you |
 |---|---|
 | `static_pub`, `signing_pub` | Entries that share either one count as one device; the command prints the start of each key. Revoking one of them blocks all of them |
 | `name`, `kind` | The name and kind the device gave when it paired. After a rotation and a new pairing the two entries share no key, so these are the only hint. An entry you made by pairing with a host has the kind `host` |
-| `rotation_seq` | The key rotation this entry has followed. A new entry of a device that paired with this host starts at `0`, also when the device rotated before. Of two entries that 0.5 left apart, the one with the lower number has the old key |
-| `state` | `active` entries still work. Go on until every entry of the device is `revoked` |
+| `rotation_seq` | The key rotation this entry has followed. A new entry of a device that paired with this host starts at `0`, also when the device rotated before. So a low number does not mean an old key |
+| `state` | `active` entries still work. To block the device, go on until every entry of it is `revoked` |
 | `grants` | The grants of the entry. `tendril revoke-token <nonce>` withdraws one by its `nonce` and keeps the device |
 
 Only read the file. Use the commands to change it.

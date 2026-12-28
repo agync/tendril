@@ -1487,3 +1487,76 @@ fn a_claimed_signing_key_opens_no_group() {
         assert!(allowed(&root.device_id()).is_ok(), "{case}");
     });
 }
+
+/// How a user drops an old key and keeps the device: after a connect the dialed entry has the
+/// current key, and only a revoke of an entry that shares a key with it blocks the device. The
+/// rotation number does not tell: a device that paired again starts at 0.
+#[test]
+fn only_an_entry_that_shares_no_key_with_the_dialed_one_can_go() {
+    for (name, peer) in peers() {
+        for (wire, kept_static) in [(1, false), (2, false), (1, true), (2, true)] {
+            let case = format!("{name}, wire {wire}, kept static key {kept_static}");
+            let mut rotated = rotate(&peer, 0x24);
+            if kept_static {
+                rotated = peer.clone();
+                let signing = SigningKeypair::from_seed([0x64; 32]);
+                let static_key = rotated.static_key().clone();
+                rotated.rotate(static_key, signing, NOW).unwrap();
+            }
+            let mut world = split_world(&peer, &rotated);
+            if !kept_static {
+                let paired = world.hosts.record_pending_pair(
+                    *rotated.static_key().public_bytes(),
+                    Some(rotated.signing_key().public_key().clone()),
+                    "Peer".into(),
+                    "cli".into(),
+                    "again".into(),
+                );
+                assert_eq!(paired.unwrap().rotation_seq, 0, "{case}");
+                let id = rotated.device_id();
+                world.hosts.confirm_peer(&id, Some("again")).unwrap();
+            }
+            world.dial(&rotated, wire).unwrap();
+
+            let dialed = world.hosts.get(peer.host_id()).unwrap().clone();
+            assert_eq!(&dialed.static_pub, rotated.static_key().public_bytes());
+            let mut kept = 0;
+            for (id, entry) in world.hosts.entries() {
+                let shares = entry.static_pub == dialed.static_pub
+                    || entry.signing_pub == dialed.signing_pub;
+                let mut after = world.copy();
+                after.hosts.revoke_peer(id).unwrap();
+                let key = rotated.static_key().public_bytes();
+                let served = after.hosts.lookup_active_by_static(key).is_ok();
+                assert_eq!(served, !shares, "{case}: {id}");
+                assert_eq!(after.dial(&rotated, wire).is_ok(), !shares, "{case}: {id}");
+                kept += usize::from(!shares);
+            }
+            let apart = !kept_static && name != "default id";
+            assert_eq!(kept, usize::from(apart), "{case}");
+        }
+    }
+}
+
+/// A device that is refused for a revoked key in its chain can come back under another host id.
+#[test]
+fn a_device_refused_for_a_key_in_its_chain_pairs_again_under_another_host_id() {
+    for wire in [1, 2] {
+        let mut world = World::new("laptop");
+        let middle = rotate(&world.peer.clone(), 0x24);
+        let rotated = rotate(&middle, 0x26);
+        store_crl(&mut world, &middle.device_id());
+        let refused = Err(CoreError::PeerRevoked("laptop".into()));
+        assert_eq!(world.dial(&rotated, wire), refused, "wire {wire}");
+
+        world.hosts.revoke_peer("laptop").unwrap();
+        let renamed = rotated.with_host_id("laptop-2");
+        pin(&mut world.hosts, &renamed);
+        let secrets = V2PeerSecrets::new(DIALED, [0x55; 32]);
+        world
+            .hosts
+            .set_peer_v2_secrets("laptop-2", secrets)
+            .unwrap();
+        world.dial(&renamed, wire).unwrap();
+    }
+}
