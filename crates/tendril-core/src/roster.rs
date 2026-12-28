@@ -3866,7 +3866,11 @@ impl Roster {
             // leaves those with another signing key. `held` may not have that list any more.
             let left_active =
                 |e: &RosterEntry| e.state != PeerState::Revoked && e.static_pub == h.static_pub;
-            if held.entries.values().any(left_active) || held.signed_its_own_revocation(h) {
+            // What `record_revoked_static` filed reaches that static key only.
+            if *key == Self::static_record_key(&h.static_pub)
+                || held.entries.values().any(left_active)
+                || held.signed_its_own_revocation(h)
+            {
                 self.absorb_held_sender(key, h);
                 continue;
             }
@@ -3893,11 +3897,14 @@ impl Roster {
         }
         replaced.sort_by_key(|claim| claim.signing_pub.is_none());
         for claim in replaced {
+            // A record of the static key alone does not cover the claim: it reaches less in the
+            // next copy.
+            let narrow = Self::static_record_key(&claim.static_pub);
             let covered = claim.signing_pub.is_none()
                 && self
                     .entries
-                    .values()
-                    .any(|e| e.static_pub == claim.static_pub);
+                    .iter()
+                    .any(|(k, e)| e.static_pub == claim.static_pub && *k != narrow);
             if covered {
                 self.revoke_siblings_by_keys(claim.static_pub, None, true);
             } else {
@@ -3911,12 +3918,15 @@ impl Roster {
     /// key: the record is revoked without it, by its static key only.
     ///
     /// Another peer can have the label here. It stays as it is, and the sender goes beside it.
+    ///
+    /// The static key of `h` is refused from then on, also when no entry here has it.
     fn absorb_held_sender(&mut self, key: &str, h: &RosterEntry) {
         if self.holds_another_peer(key, h) {
             if h.signing_pub.is_some() {
                 self.record_revoked_keys(Self::sanitized_revoked(h));
             }
             self.revoke_sender_keys(&h.static_pub, h.signing_pub.as_ref());
+            self.record_revoked_static(h);
             return;
         }
         let disk = self.entries.entry(key.to_owned());
@@ -3925,7 +3935,7 @@ impl Roster {
             (&disk.signing_pub, &h.signing_pub),
             (Some(a), Some(b)) if signing_keys_share_identity(a, b)
         );
-        // A held record without a signing key has a keyed sibling that keeps the static key.
+        // A held record without a signing key is left to `record_revoked_static`.
         let replaced =
             h.signing_pub.is_some() && !(same_signing && disk.static_pub == h.static_pub);
         if disk.state != PeerState::Revoked {
@@ -3940,6 +3950,34 @@ impl Roster {
             self.record_revoked_keys(Self::sanitized_revoked(h));
         }
         self.revoke_sender_keys(&h.static_pub, h.signing_pub.as_ref());
+        self.record_revoked_static(h);
+    }
+
+    /// The key, which no `host_id` can take, of a record that revokes a static key alone. It is
+    /// never a key of [`Self::record_revoked_keys`], whose records reach every entry with the
+    /// static key. It has the whole static key, because two can share a `device_id`.
+    fn static_record_key(static_pub: &[u8; 32]) -> String {
+        format!(
+            "{}#revoked-static-{}",
+            device_id(static_pub),
+            hex::encode(static_pub)
+        )
+    }
+
+    /// Keeps the static key of the revoked record `h` refused when no `Revoked` entry here has it.
+    /// The record names no signing key, and an entry that has the static key with another signing
+    /// key is not marked: that key can belong to another peer.
+    fn record_revoked_static(&mut self, h: &RosterEntry) {
+        let refused =
+            |e: &RosterEntry| e.state == PeerState::Revoked && e.static_pub == h.static_pub;
+        if self.entries.values().any(refused) {
+            return;
+        }
+        let key = Self::static_record_key(&h.static_pub);
+        let mut record = Self::sanitized_revoked(h);
+        record.device_id.clone_from(&key);
+        record.signing_pub = None;
+        self.entries.insert(key, record);
     }
 
     /// Whether the entry under `key` belongs to another peer than the held record `h`: it has

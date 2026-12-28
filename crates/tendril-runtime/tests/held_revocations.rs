@@ -646,6 +646,51 @@ fn a_revoke_by_the_user_after_the_list_of_the_peer_keeps_its_reach() {
     }
 }
 
+/// Two processes, a peer that rotates, its list signed with the old key, and a revoke by the user.
+/// Then an older `roster.json` comes back and the peer pairs again there with its rotated key: the
+/// process that holds the revoke refuses it, in memory and on disk.
+#[test]
+fn a_revoke_holds_for_a_rotated_key_after_an_older_state_file_comes_back() {
+    let mut paired = Roster::new();
+    pin(&mut paired, "peer-v", 0x22, 0x23);
+    pin(&mut paired, "first", 0x61, 0x62);
+    let dir = tempdir().unwrap();
+    let a = access_to(dir.path(), &paired);
+    let b = access_with_signer(&store_in(dir.path()));
+    let (key, to_static, to_signing) = (sk_of(0x62), static_of(0x63), sk_of(0x64));
+    let to_signing = to_signing.public_key().clone();
+    let record = sign_rotation(1, &key, &to_signing, &to_static, 1_795_000_000).unwrap();
+    a.update(|r| {
+        r.apply_verified_rotation("first", &[record], &to_static, &to_signing)?;
+        Ok(())
+    })
+    .unwrap();
+    lock(b.roster())
+        .ingest_received_crl(crl("first", 1, &key, &["first"]), "first", key.public_key())
+        .unwrap();
+    b.commit_held_revocations().unwrap();
+    b.update(|r| Ok(r.revoke_peer("first")?)).unwrap();
+
+    let store = store_in(dir.path());
+    store.save_roster(&paired).unwrap();
+    store
+        .update_roster(|r| {
+            let (name, kind, sas) = ("P".to_owned(), "cli".to_owned(), "s".to_owned());
+            r.record_pending_pair(to_static, Some(to_signing.clone()), name, kind, sas)?;
+            r.confirm_peer(&device_id(&to_static), Some("s"))?;
+            Ok(())
+        })
+        .unwrap();
+    b.commit_held_revocations().unwrap();
+    let stored = store.load_roster().unwrap();
+    for roster in [&stored, &*lock(b.roster())] {
+        assert!(is_revoked(roster, &static_of(0x61)));
+        assert!(is_revoked(roster, &to_static));
+        assert!(!is_revoked(roster, &static_of(0x22)));
+    }
+    assert!(!b.commit_held_revocations().unwrap());
+}
+
 // ---------------------------------------------------------------------------------------------
 // Property round trip
 // ---------------------------------------------------------------------------------------------

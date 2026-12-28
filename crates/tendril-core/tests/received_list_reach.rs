@@ -11,8 +11,9 @@ use tendril_core::pairing::{
     PairAction, PairOutcome, PairingCodeKind, PairingConfig, PairingInitiator, PairingManager,
     PairingPathKind, PairingResponder, PairingUri,
 };
-use tendril_core::roster::{PeerState, Roster};
-use tendril_core::session::SessionPeer;
+use tendril_core::roster::{PeerState, Roster, V2PeerSecrets};
+use tendril_core::session::{SessionAction, SessionMachine, SessionPeer};
+use tendril_core::v2::{V2SessionAction, V2SessionInitiator, V2SessionResponder};
 
 const NOW: u64 = 1_795_564_800;
 
@@ -927,4 +928,629 @@ fn a_revoke_here_is_not_taken_for_the_list_of_the_peer() {
             assert_eq!(state, PeerState::Revoked, "merge {turn}: {label}");
         }
     }
+}
+
+/// Merges `held` into a copy of `disk` as a process does before it writes: twice changes nothing,
+/// and every static key either side refused is still refused.
+fn merge(disk: &Roster, held: &Roster, case: &str) -> Roster {
+    let mut merged = disk.clone();
+    merged.absorb_held_revocations(held, None);
+    assert!(!merged.absorb_held_revocations(held, None), "{case}");
+    let merged = reload(&merged);
+    let revoked = |r: &Roster| -> BTreeSet<[u8; 32]> {
+        let marked = r.entries().filter(|(_, e)| e.state == PeerState::Revoked);
+        marked.map(|(_, e)| e.static_pub).collect()
+    };
+    let refused = revoked(&merged);
+    for (what, roster) in [("disk", disk), ("held", held)] {
+        let lost: Vec<String> = revoked(roster)
+            .difference(&refused)
+            .map(device_id)
+            .collect();
+        assert!(lost.is_empty(), "{case}: lost {lost:?} of {what}");
+    }
+    merged
+}
+
+/// `peer` pairs with this device and gets the secrets a dial on wire v2 needs.
+fn serve_v2(roster: &mut Roster, peer: &EndpointIdentity) {
+    let id = peer.device_id();
+    let key = peer.signing_key().public_key().clone();
+    let static_pub = *peer.static_key().public_bytes();
+    roster
+        .record_pending_pair(static_pub, Some(key), "P".into(), "cli".into(), "s".into())
+        .unwrap();
+    roster.confirm_peer(&id, Some("s")).unwrap();
+    let secrets = V2PeerSecrets::new([0x66; 32], [0x55; 32]);
+    roster.set_peer_v2_secrets(&id, secrets).unwrap();
+}
+
+/// `peer` dials this device with a real session on `wire`.
+fn dials(roster: &Roster, peer: &EndpointIdentity, wire: u8) -> Result<(), CoreError> {
+    let v1 = |actions: Vec<SessionAction>| -> Vec<u8> {
+        let sent = actions.into_iter().filter_map(|a| match a {
+            SessionAction::WriteBytes(b) => Some(b),
+            _ => None,
+        });
+        sent.flatten().collect()
+    };
+    let v2 = |actions: Vec<V2SessionAction>| -> Vec<u8> {
+        let sent = actions.into_iter().filter_map(|a| match a {
+            V2SessionAction::WriteBytes(b) => Some(b),
+            _ => None,
+        });
+        sent.flatten().collect()
+    };
+    let us = identity(0x11, 0x12);
+    let (mut ours, mut theirs, id) = (roster.clone(), Roster::new(), us.host_id());
+    let key = us.signing_key().public_key().clone();
+    let static_pub = *us.static_key().public_bytes();
+    theirs.insert_pinned_host(id.into(), "Us".into(), static_pub, Some(key), 0, vec![])?;
+    if wire == 1 {
+        let mut i = SessionMachine::new_initiator(peer, id, None, None, None)?;
+        let mut r = SessionMachine::new_responder(&us, None)?;
+        let m1 = v1(i.start()?);
+        let m2 = v1(r.feed_bytes(&m1, NOW, 1, &mut ours)?);
+        let m3 = v1(i.feed_bytes(&m2, NOW, 2, &mut theirs)?);
+        r.feed_bytes(&m3, NOW, 3, &mut ours)?;
+        assert!(r.is_established());
+    } else {
+        let mut i = V2SessionInitiator::new(peer, id, [0x66; 32], None, None)?;
+        let mut r = V2SessionResponder::new(&us)?;
+        let m1 = v2(i.start(NOW)?);
+        let m2 = v2(r.feed_bytes(&m1, NOW, 1, &mut ours)?);
+        let m3 = v2(i.feed_bytes(&m2, NOW, 2, &mut theirs)?);
+        r.feed_bytes(&m3, NOW, 3, &mut ours)?;
+        assert!(r.is_established());
+    }
+    Ok(())
+}
+
+/// The sender under `first` after its rotation, revoked by a list of its old key and then by the
+/// user: that merge left the entry without a signing key. Returns that roster and the rotated
+/// sender.
+fn revoked_after_a_rotation(us: &Us, before: &Roster) -> (Roster, EndpointIdentity) {
+    let own = other(Some("first")).0;
+    let mut next = own.clone();
+    next.rotate(
+        StaticKeypair::from_scalar([0x63; 32]),
+        SigningKeypair::from_seed([0x64; 32]),
+        NOW,
+    )
+    .unwrap();
+    let mut disk = before.clone();
+    disk.apply_verified_rotation(
+        "first",
+        next.rotation_chain(),
+        next.static_key().public_bytes(),
+        next.signing_key().public_key(),
+    )
+    .unwrap();
+    // An app can drop an entry that is not the one it dials.
+    disk.retain_active(|label, _| label != next.device_id());
+    let mut stale = before.clone();
+    let key = own.signing_key().public_key();
+    stale
+        .ingest_received_crl(sent(&own, 1, "first"), "first", key)
+        .unwrap();
+    let mut held = merge(&disk, &stale, "list");
+    assert_eq!(held.get("first").unwrap().signing_pub, None);
+    held.revoke_peer("first").unwrap();
+    assert_genuine_admitted(&held, &us.genuine, "list");
+    (held, next)
+}
+
+/// An older copy of the stored roster comes back after a revoke, and a process that still holds
+/// the revoke merges it in. The peer has its rotated key in the older copy, or pairs again there.
+#[test]
+fn a_revoke_holds_for_the_rotated_key_when_an_older_roster_comes_back() {
+    let mut us = Us::new();
+    let empty = us.roster.clone();
+    us.pair_with(&other(Some("first")).0, true).unwrap();
+    let paired = us.roster.clone();
+    let own = other(Some("first")).0;
+
+    let mut both_keys = paired.clone();
+    let rotated = revoked_after_a_rotation(&us, &paired).1;
+    serve_v2(&mut both_keys, &rotated);
+
+    let third = identity(0x41, 0x42).with_host_id("first");
+    let mut taken = empty;
+    write_entry(
+        &mut taken,
+        "first",
+        *third.static_key().public_bytes(),
+        Some(third.signing_key().public_key().clone()),
+    );
+    edit(&mut taken, |j| {
+        j["entries"]["first"]["rotation_seq"] = 1.into()
+    });
+    serve_v2(&mut taken, &rotated);
+
+    let cases = [
+        ("pairs again", &paired, both_keys.clone()),
+        ("was paired with both keys", &both_keys, both_keys.clone()),
+        ("another peer has the label", &paired, taken),
+    ];
+    for (case, before, older) in cases {
+        for has_key in [true, false] {
+            let mut older = older.clone();
+            if !has_key {
+                let id = rotated.device_id();
+                edit(&mut older, |j| {
+                    j["entries"][id]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("signing_pub");
+                });
+            }
+            let case = format!("{case}, key {has_key}");
+            let (mut held, next) = revoked_after_a_rotation(&us, before);
+            for wire in [1, 2] {
+                dials(&older, &next, wire).unwrap_or_else(|e| panic!("{case}, wire {wire}: {e}"));
+            }
+            for turn in 0..3 {
+                let case = format!("{case}, merge {turn}");
+                let mut merged = older.clone();
+                merged.absorb_held_revocations(&held, None);
+                for sender in [&own, &next] {
+                    let s = sender.static_key().public_bytes();
+                    let found = merged.lookup_active_by_static(s).map(drop);
+                    assert!(matches!(found, Err(CoreError::PeerRevoked(_))), "{case}");
+                    let again = merged
+                        .clone()
+                        .record_pending_pair(*s, None, "P".into(), "cli".into(), "s".into())
+                        .map(drop);
+                    assert!(matches!(again, Err(CoreError::PeerRevoked(_))), "{case}");
+                }
+                for wire in [1, 2] {
+                    // Without its v2 secrets a revoked peer reads as an unknown one on wire v2.
+                    let dialed = dials(&merged, &next, wire);
+                    assert!(
+                        matches!(
+                            dialed,
+                            Err(CoreError::PeerRevoked(_) | CoreError::HostKeyUnverified)
+                        ),
+                        "{case}, wire {wire}: {dialed:?}"
+                    );
+                }
+                let other_peer = merged.get("first").unwrap();
+                if other_peer.static_pub == *third.static_key().public_bytes() {
+                    assert_eq!(other_peer.state, PeerState::Active, "{case}");
+                    assert!(!merged.revokes_peer("first"), "{case}");
+                }
+                assert_genuine_admitted(&merged, &us.genuine, &case);
+                held = merge(&older, &held, &case);
+            }
+        }
+    }
+}
+
+/// The sender has no signing key under its label, and a second entry names the key of the genuine
+/// peer. Another peer has the label in the stored copy. The static key of the sender is refused
+/// from then on, and nothing is held against the key it named, however often copies are merged.
+#[test]
+fn a_sender_without_a_signing_key_stays_refused_beside_another_peer() {
+    let us = Us::new();
+    let own = other(Some("first")).0;
+    let sender = *own.static_key().public_bytes();
+    let key = own.signing_key().public_key();
+    let named = us.genuine.signing_key().public_key().clone();
+    let mut before = us.roster.clone();
+    write_entry(&mut before, "first", sender, None);
+    write_entry(&mut before, "second", sender, Some(named));
+    let mut held = before.clone();
+    held.ingest_received_crl(sent(&own, 1, "first"), "first", key)
+        .unwrap();
+    assert_eq!(held.get("second").unwrap().state, PeerState::Active);
+
+    let peer = identity(0x41, 0x42);
+    let mut taken = without(&before, "first");
+    write_entry(
+        &mut taken,
+        "first",
+        *peer.static_key().public_bytes(),
+        Some(peer.signing_key().public_key().clone()),
+    );
+    let disks = [
+        ("taken", taken.clone()),
+        ("taken, no second", without(&taken, "second")),
+        ("all", before),
+    ];
+    let mut seen = BTreeSet::new();
+    let mut copies = vec![("list".to_owned(), held)];
+    while let Some((case, held)) = copies.pop() {
+        for (what, disk) in &disks {
+            let case = format!("{case}, {what}");
+            let merged = merge(disk, &held, &case);
+            if !seen.insert(serde_json::to_string(&merged).unwrap()) {
+                continue;
+            }
+            let found = merged.lookup_active_by_static(&sender).map(drop);
+            assert!(matches!(found, Err(CoreError::PeerRevoked(_))), "{case}");
+            assert_genuine_admitted(&merged, &us.genuine, &case);
+            if what.starts_with("taken") {
+                assert!(!merged.revokes_peer("first"), "{case}");
+            }
+            copies.push((case, merged));
+        }
+    }
+}
+
+/// The revoked records of `static_pub` without a signing key: from a revoke here, and from a list
+/// of the peer.
+fn keyless_records(roster: &Roster, static_pub: &[u8; 32]) -> (bool, bool) {
+    let id = device_id(static_pub);
+    let whole: String = static_pub.iter().map(|b| format!("{b:02x}")).collect();
+    let has = |key: String| {
+        roster.get(&key).is_some_and(|e| {
+            e.state == PeerState::Revoked && e.static_pub == *static_pub && e.signing_pub.is_none()
+        })
+    };
+    (
+        has(format!("{id}#revoked-none")),
+        has(format!("{id}#revoked-static-{whole}")),
+    )
+}
+
+/// Copies around a peer with the entry "first" and no signing key.
+struct Keyless {
+    sender: [u8; 32],
+    /// The entry of the same static key with another signing key.
+    id: String,
+    /// Another peer has "first" by now.
+    taken: Roster,
+    /// The same, and `id` is active with a grant and the secrets of wire v2.
+    active: Roster,
+    /// The user revoked "first".
+    by_user: Roster,
+    /// A list of the peer itself revoked "first". This copy also has the static key with another
+    /// signing key under "second", which tells the list from a revoke of the user.
+    by_list: Roster,
+}
+
+fn keyless_copies() -> Keyless {
+    let us = Us::new();
+    let own = other(Some("first")).0;
+    let sender = *own.static_key().public_bytes();
+    let mut before = us.roster.clone();
+    write_entry(&mut before, "first", sender, None);
+    let mut by_user = before.clone();
+    by_user.revoke_peer("first").unwrap();
+    let second = identity(0x61, 0x74);
+    let mut by_list = before;
+    let named = second.signing_key().public_key().clone();
+    write_entry(&mut by_list, "second", sender, Some(named));
+    let key = own.signing_key().public_key();
+    by_list
+        .ingest_received_crl(sent(&own, 1, "first"), "first", key)
+        .unwrap();
+
+    let peer = identity(0x41, 0x42);
+    let mut taken = us.roster.clone();
+    write_entry(
+        &mut taken,
+        "first",
+        *peer.static_key().public_bytes(),
+        Some(peer.signing_key().public_key().clone()),
+    );
+    let id = second.device_id();
+    let mut active = taken.clone();
+    serve_v2(&mut active, &second);
+    active
+        .mint_grant(
+            &us.me,
+            &id,
+            vec!["notes.sync".into()],
+            NOW,
+            NOW + 60,
+            [7; 16],
+        )
+        .unwrap();
+    Keyless {
+        sender,
+        id,
+        taken,
+        active,
+        by_user,
+        by_list,
+    }
+}
+
+impl Keyless {
+    fn assert_reached(&self, roster: &Roster, case: &str) {
+        let entry = roster.get(&self.id).unwrap();
+        assert_eq!(entry.state, PeerState::Revoked, "{case}");
+        assert!(entry.grants.is_empty(), "{case}");
+        assert!(entry.v2_secrets.is_none(), "{case}");
+        self.assert_refused(roster, case);
+    }
+
+    fn assert_refused(&self, roster: &Roster, case: &str) {
+        let found = roster.lookup_active_by_static(&self.sender).map(drop);
+        assert!(matches!(found, Err(CoreError::PeerRevoked(_))), "{case}");
+    }
+}
+
+/// The user revokes an entry without a signing key, and another host has its label in the next
+/// copy. The record there still reaches an entry with the same static key and any signing key.
+#[test]
+fn a_revoke_of_an_entry_without_a_signing_key_keeps_its_reach() {
+    let c = keyless_copies();
+    let kept = merge(&c.taken, &c.by_user, "revoke");
+    assert_eq!(keyless_records(&kept, &c.sender), (true, false));
+    c.assert_reached(&merge(&c.active, &kept, "next copy"), "next copy");
+}
+
+/// The same over three copies, where the second has the record that a list of the peer left.
+#[test]
+fn a_record_of_a_list_does_not_stand_in_for_a_revoke_here() {
+    let c = keyless_copies();
+    let listed = merge(&c.taken, &c.by_list, "list");
+    assert_eq!(keyless_records(&listed, &c.sender), (false, true));
+    let both = merge(&listed, &c.by_user, "revoke");
+    assert_eq!(keyless_records(&both, &c.sender), (true, true));
+    c.assert_reached(&merge(&c.active, &both, "third copy"), "third copy");
+}
+
+/// Both records side by side, in both directions. The one of a list alone marks no entry with
+/// another signing key, but the static key is refused.
+#[test]
+fn records_of_a_revoke_here_and_of_a_list_stay_apart() {
+    let c = keyless_copies();
+    let user = merge(&c.taken, &c.by_user, "revoke");
+    let list = merge(&c.taken, &c.by_list, "list");
+    let beside = merge(&c.active, &list, "list alone");
+    assert_eq!(beside.get(&c.id).unwrap().state, PeerState::Active);
+    assert!(!beside.get(&c.id).unwrap().grants.is_empty());
+    c.assert_refused(&beside, "list alone");
+
+    let there = merge(&user, &list, "list into revoke");
+    let back = merge(&list, &user, "revoke into list");
+    for (case, both) in [("there", &there), ("back", &back)] {
+        assert_eq!(keyless_records(both, &c.sender), (true, true), "{case}");
+        assert_eq!(both.entries().count(), user.entries().count() + 1, "{case}");
+        for (disk, what) in [(&c.active, "active"), (&beside, "beside")] {
+            let case = format!("{case}, {what}");
+            let reached = merge(disk, both, &case);
+            c.assert_reached(&reached, &case);
+            c.assert_reached(&merge(&reached, &list, &case), &case);
+        }
+        let again = merge(&merge(both, &user, case), &list, case);
+        assert_eq!(again.entries().count(), both.entries().count(), "{case}");
+    }
+    c.assert_reached(&merge(&beside, &user, "revoke"), "revoke after the list");
+}
+
+/// A roster that version 0.5.0 wrote, with other line breaks: the user revoked "first", which had
+/// no signing key, while another process gave that label to another host without one.
+const WRITTEN_BY_0_5_0: &str = r#"{
+  "entries": {
+    "dev_21469e52ecee69ca#revoked-none": {
+      "device_id": "dev_21469e52ecee69ca#revoked-none",
+      "name": "Host", "kind": "host",
+      "static_pub": [
+        64, 73, 80, 45, 185, 44, 162, 52, 44, 63, 146, 218, 197, 214, 222,
+        124, 133, 219, 93, 245, 64, 122, 91, 73, 150, 206, 57, 242, 239, 183,
+        232, 39
+      ],
+      "rotation_seq": 0, "state": "revoked", "min_wire_version": 1
+    },
+    "first": {
+      "device_id": "first",
+      "name": "Host", "kind": "host",
+      "static_pub": [
+        122, 26, 78, 112, 155, 240, 133, 172, 73, 74, 186, 4, 105, 185, 177,
+        237, 160, 171, 31, 120, 177, 106, 171, 183, 159, 254, 218, 144, 98,
+        62, 133, 34
+      ],
+      "rotation_seq": 0, "state": "revoked", "min_wire_version": 1
+    }
+  },
+  "crls": {}
+}"#;
+
+/// The record of that revoke, from an older file, beside the one of a list, in both directions.
+#[test]
+fn a_revoke_in_a_file_of_version_0_5_0_keeps_its_reach() {
+    let c = keyless_copies();
+    let old: Roster = serde_json::from_str(WRITTEN_BY_0_5_0).unwrap();
+    assert_eq!(keyless_records(&old, &c.sender), (true, false));
+    c.assert_refused(&old, "loaded");
+    c.assert_reached(&merge(&c.active, &old, "old file"), "old file");
+    let list = merge(&c.taken, &c.by_list, "list");
+    let there = merge(&old, &list, "list into old file");
+    let back = merge(&list, &old, "old file into list");
+    for (case, both) in [("there", there), ("back", back)] {
+        assert_eq!(keyless_records(&both, &c.sender), (true, true), "{case}");
+        c.assert_refused(&both, case);
+        c.assert_reached(&merge(&c.active, &both, case), case);
+    }
+}
+
+/// A peer that rotates and lists itself again and again leaves one record for each static key the
+/// user paired, however often the copies are merged.
+#[test]
+fn rotations_and_lists_do_not_make_the_roster_grow() {
+    let us = Us::new();
+    let mut peer = other(Some("first")).0;
+    let mut disk = us.roster.clone();
+    write_entry(
+        &mut disk,
+        "first",
+        *peer.static_key().public_bytes(),
+        Some(peer.signing_key().public_key().clone()),
+    );
+    let follow = |r: &mut Roster, peer: &EndpointIdentity| {
+        r.apply_verified_rotation(
+            "first",
+            peer.rotation_chain(),
+            peer.static_key().public_bytes(),
+            peer.signing_key().public_key(),
+        )
+    };
+    let size = |r: &Roster| r.entries().count();
+    let paired = size(&disk);
+    let mut stale = disk.clone();
+    for n in 0..20u8 {
+        stale = disk.clone();
+        peer.rotate(
+            StaticKeypair::from_scalar([0x80 + n; 32]),
+            SigningKeypair::from_seed([0xa0 + n; 32]),
+            NOW,
+        )
+        .unwrap();
+        follow(&mut disk, &peer).unwrap();
+        assert_eq!(size(&disk), paired, "rotation {n}");
+    }
+    let old = stale.get("first").unwrap().signing_pub.clone().unwrap();
+    let signer = SigningKeypair::from_seed([0xa0 + 18; 32]);
+    assert_eq!(&old, signer.public_key());
+    for seq in 1..=20u64 {
+        let list = RevocationListUnsigned {
+            v: 1,
+            issuer: "first".into(),
+            seq,
+            revoked_devices: vec!["first".into()],
+            revoked_nonces: vec![],
+            ts: "2026-11-20T00:00:00Z".into(),
+        };
+        let taken = stale.ingest_received_crl(sign_crl(list, &signer).unwrap(), "first", &old);
+        assert_eq!(taken, Ok(true));
+        disk = merge(&disk, &stale, &format!("list {seq}"));
+        assert!(follow(&mut disk, &peer).is_err());
+        // The entry, and beside it the key from before the last rotation.
+        assert_eq!(size(&disk), paired + 1, "list {seq}");
+    }
+    assert_genuine_admitted(&disk, &us.genuine, "lists");
+}
+
+/// Two processes share one stored roster, and any older copy of it can come back. A merge never
+/// drops a revoked static key ([`merge`] checks each one). The seeds reach merges in which only a
+/// record without a signing key has the static key.
+#[test]
+fn a_merge_never_drops_a_revoked_static_key() {
+    for seed in [125, 126, 152, 225] {
+        random_merges(seed, 7);
+    }
+}
+
+fn random_merges(seed: u64, runs: usize) {
+    let mut state = seed;
+    let mut below = move |n: usize| {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        usize::try_from((z ^ (z >> 31)) % n as u64).unwrap()
+    };
+    let start = other(Some("first")).0;
+    let mut chain = vec![start.clone()];
+    for n in 0..2u8 {
+        let mut next = chain[usize::from(n)].clone();
+        next.rotate(
+            StaticKeypair::from_scalar([0x63 + n; 32]),
+            SigningKeypair::from_seed([0x73 + n; 32]),
+            NOW,
+        )
+        .unwrap();
+        chain.push(next);
+    }
+    let bystander = identity(0x41, 0x42);
+    let labels = ["first".to_owned(), "second".to_owned()]
+        .into_iter()
+        .chain(chain.iter().map(EndpointIdentity::device_id))
+        .collect::<Vec<_>>();
+    let mut merges = 0;
+    for run in 0..runs {
+        let mut disk = Roster::new();
+        let mut memory = [Roster::new(), Roster::new()];
+        let mut older = vec![disk.clone()];
+        for step in 0..16 {
+            let case = format!("history {run}, step {step}");
+            let label = &labels[below(labels.len())];
+            let at = below(chain.len());
+            let sender = &chain[at];
+            let process = below(2);
+            let key = |i: &EndpointIdentity| Some(i.signing_key().public_key().clone());
+            let what = below(12);
+            // A session takes a list in memory, everything else starts from the merged roster.
+            if what < 3 {
+                let r = &mut memory[process];
+                if let Some(signer) = r.lookup_active_signing_key(label)
+                    && let Some(from) = chain
+                        .iter()
+                        .find(|i| *i.signing_key().public_key() == signer)
+                {
+                    let named = [label.clone(), sender.device_id()];
+                    let from = from.clone().with_host_id(label.clone());
+                    let list = sent(&from, 1 + below(2) as u64, &named[below(2)]);
+                    let _ = r.ingest_received_crl(list, label, &signer);
+                }
+                continue;
+            }
+            match what {
+                3 | 4 => disk = older[below(older.len())].clone(),
+                _ => {
+                    let mut r = merge(&disk, &memory[process], &case);
+                    merges += 1;
+                    let pub_of = |i: &EndpointIdentity| *i.static_key().public_bytes();
+                    let _ = match what {
+                        5 | 6 => {
+                            let who = if below(4) == 0 { &bystander } else { sender };
+                            let pin = if below(5) == 0 { None } else { key(who) };
+                            let seq = at as u64;
+                            r.insert_pinned_host(
+                                label.clone(),
+                                "H".into(),
+                                pub_of(who),
+                                pin,
+                                seq,
+                                vec![],
+                            )
+                            .map(drop)
+                        }
+                        7 => {
+                            r.record_pending_pair(
+                                pub_of(sender),
+                                key(sender),
+                                "D".into(),
+                                "cli".into(),
+                                "s".into(),
+                            )
+                            .map(drop)
+                            .and_then(|()| r.confirm_peer(&sender.device_id(), Some("s")).map(drop))
+                        }
+                        8 | 9 => r
+                            .apply_verified_rotation(
+                                label,
+                                sender.rotation_chain(),
+                                &pub_of(sender),
+                                sender.signing_key().public_key(),
+                            )
+                            .map(drop),
+                        10 => r.revoke_peer(label),
+                        _ => {
+                            r.retain_active(|l, _| l != label);
+                            Ok(())
+                        }
+                    };
+                    memory[process] = merge(&r, &memory[process], &case);
+                    disk = r;
+                    older.push(disk.clone());
+                }
+            }
+        }
+        for (process, held) in memory.iter().enumerate() {
+            for (at, disk) in older.iter().enumerate() {
+                merge(
+                    disk,
+                    held,
+                    &format!("history {run}, process {process}, copy {at}"),
+                );
+                merges += 1;
+            }
+        }
+    }
+    assert!(merges > 10 * runs, "{merges}");
 }
