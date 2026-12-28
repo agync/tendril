@@ -244,6 +244,38 @@ A value out of its bounds, also of the open `timeout_ms`, fails with `stream_inv
 
 The first cause stays: every later call reports it.
 
+#### Per-language stream surface
+
+The host turns streams on once, the client asks on its connect, and both open:
+
+| Binding | Host accepts | Client asks | Open |
+|---|---|---|---|
+| Go | `RouteConfig.AcceptStreams`, `MaxStreams`, `MaxStreamsPerPeer` of `ConfigureRoutes` | `ConnectOptions.Stream` | `(*Session) OpenStream(ctx, *StreamOptions) (*Stream, error)`, `IsStream()` |
+| Kotlin | `configureStreams(acceptStreams, maxStreams, maxStreamsPerPeer)` | `connectWithOptions(..., stream = true)` | `openStream(window, maxSendWindow, requiredCap, keepaliveMs, openTimeoutMs): TendrilByteStream`, `isStream` |
+| Swift | `configureStreams(acceptStreams:maxStreams:maxStreamsPerPeer:)` | `connectWithOptions(..., stream: true)` | `openStream(options:timeoutMs:) -> TendrilByteStream`, `isStream()` |
+
+| | Go | Kotlin | Swift |
+|---|---|---|---|
+| Stream type | `*Stream`: a `net.Conn` with `CloseWrite` and `Abort` | `TendrilByteStream : Closeable` with `inputStream`, `outputStream` | `TendrilByteStream` with `read(maxLength:timeoutMs:)`, `write(_:timeoutMs:)` |
+| End of the peer's side | `io.EOF` | `read` returns -1 | `TendrilError.eof` |
+| Time limit | `SetDeadline`, `SetReadDeadline`, `SetWriteDeadline`, also while a call is blocked | `soTimeout`, `writeTimeout` (milliseconds, from the next call) | `timeoutMs` of each call |
+| Error of a time limit | `os.ErrDeadlineExceeded`, a `net.Error` with `Timeout()` | `SocketTimeoutException` | `TendrilError.wouldBlock` |
+| Accepted count of a write | the `n` of `Write` | `bytesTransferred` | `TendrilStreamWriteError.bytesAccepted` |
+| Half close | `CloseWrite()` | `shutdownOutput()` | `shutdownWrite()` |
+| Close | `Close()`, waits `StreamOptions.Linger` (10 s); returns at once with `BackgroundClose` | `close()` (10 s) or `close(lingerMs)` | `close(lingerMs:)` (10 s) |
+| Abort | `Abort()` | `abort()` | `abort()` |
+| Coded failure | `*StreamError{Code, Message}`; `stream_closed` matches `net.ErrClosed` | `TendrilStreamException : IOException`, `code` | `TendrilError.stream(code:message:)` |
+| Coded failure of a session call (`stream_unsupported`, `stream_session`) | `*StreamError` | `TendrilStreamStateException : IllegalStateException`, `code` | `TendrilError.stream` |
+
+- **A time limit leaves the stream as it was:** no byte is lost, repeated or reordered, in any of the three.
+- **Close what you open.** `Close` or `Abort`. Go and Swift free a dropped stream, which may lose bytes the peer has not read; Kotlin never frees it.
+- **A close ends cleanly:** the peer reads a normal end. After a failure of your own that left the data incomplete, abort, or the peer takes the part for the whole. A deferred `Close` (Go), `use {}` and try-with-resources (Kotlin, Java) and a `close` in a `defer` (Swift) close: abort first on the failure path.
+- **A close that returns proves less than it seems:** the peer has read or discarded everything. Only an answer of its application proves that it read it.
+- **Session first.** Close the stream before its session: `Session.Close` (Go), `TendrilSession.close` (Kotlin) and `free` (Swift) end an open stream as an abort does, and also end a blocked open. A Go or Swift stream keeps its session alive.
+- **Go.** `ctx` ends `OpenStream`, and the session with it. `LocalAddr` is `tendril` and `RemoteAddr` the peer id, both of the network `tendril`. `net/http` runs over a stream with a listener that returns it once and a `DialContext` that returns it. Open such a stream with `StreamOptions.BackgroundClose`: `net/http` closes a connection while it holds a lock, and a close that waits for the peer would stall a cancelled request or `Server.Close`. `Close` then says nothing about delivery, and a program that exits, or closes the session, too early may lose the last bytes. `RequiredCap` is a `*string`: nil asks for no capability.
+- **Kotlin.** A refusal of a stream call is a `TendrilStreamException` with a `refused_*` code, not a `TendrilRefusedException`. There is no `Socket` subclass, and `Thread.interrupt` does not end a blocked read: use `close` or `abort`.
+- **Swift.** `readAsync`, `writeAsync` and `closeAsync` each run on a thread of their own, off the cooperative pool and the dispatch queues. A waiting call costs that thread, so a pool of idle streams should wait in as few reads as possible. Task cancellation ends a waiting read with `CancellationError`, and a write with a `TendrilStreamWriteError` whose `underlying` is one; bytes already read are returned, so none is lost.
+
 ### Pairing calls and failure codes
 
 `tendril_endpoint_pair_accept` and `tendril_endpoint_pair_v2_accept` wait up to `timeout_ms` for a pairing that succeeds. A wrong code, bad frame, hang-up, handshake timeout or rate limit is logged and the call keeps waiting. Once a claim is accepted the call returns it, even if the reply to the peer cannot be sent. Use one long accept call: with several at once, any of them may take the result. The call also ends:
@@ -544,6 +576,7 @@ Kotlin `TendrilEndpoint.create(stateDir)` and Swift `TendrilEndpoint(stateDir:)`
 - Routes: `IssuePairingURI`, `PairURI`, `PairV2URI`, `ConnectWithOptions`, `SetPeerRoutes`, `PeerRoutes`, `ClearPeerRoutes`, `ApplyRouteURI`, `RefreshRoutes` (taking a `NetworkSnapshot`) and `ConfigureRoutes(RouteConfig)`, with typed option and result structs (`IssuedPairingURI`, `PairURIResult`, `PeerRoutes`, `ApplyRouteURIResult`, `RefreshRoutesResult`). `Connect` and `ConnectV2` dial the stored routes when `endpoint` is empty. See [Per-language route surface](#per-language-route-surface).
 - Guards `Endpoint` with `sync.RWMutex` (so `Close()` signals `tendril_endpoint_close` while releasing in-flight calls before taking exclusive `Lock()` to free), guards `Session` with `sync.RWMutex` + `tendril_session_shutdown` (allowing concurrent full-duplex `SendData`/`Rekey`/`PollEvent`/`PeerID`/`Close`), validates strings against embedded NUL bytes, pairs pointer and byte-slice reads with `runtime.KeepAlive`, and pins OS threads via `runtime.LockOSThread()` / `runtime.UnlockOSThread()` around cgo calls and the `tendril_last_error()` and `tendril_last_error_code()` reads under `go test -race`. The binding reads both error values inside the same `LockOSThread` scope as the failing call, because the error state is thread-local and every other FFI call on the thread clears it.
 
+- Byte streams: `Session.OpenStream`, see [Per-language stream surface](#per-language-stream-surface).
 - Meetings: `OpenMeeting`, `WaitMeeting`, `CloseMeeting`, `PairMeeting`, `MeetingMailboxPub` and `MeetingMailboxPubForURL`, with `MeetingOptions`, `OpenedMeeting`, `MeetingEvent`, `PairMeetingOptions`, `PairMeetingResult` and `*MeetingError`. See [Meeting mailboxes](#meeting-mailboxes).
 
 ### Python (`bindings/python`)
@@ -562,6 +595,7 @@ Kotlin `TendrilEndpoint.create(stateDir)` and Swift `TendrilEndpoint(stateDir:)`
 
 ### Kotlin (`bindings/kotlin`)
 
+- Byte streams: `TendrilSession.openStream` returns `dev.tendril.TendrilByteStream`, a Java class in `src/main/java` like the exception classes. See [Per-language stream surface](#per-language-stream-surface).
 - Meetings: `TendrilEndpoint.openMeeting`, `waitMeeting`, `closeMeeting` and `pairMeeting` return the JSON of the C ABI, and `TendrilNative.meetingMailboxPub` and `meetingMailboxPubForUrl` return the 32-byte public key. A failure that carries a stable meeting code throws `dev.tendril.TendrilMeetingException`, a Java subclass of `IllegalStateException` in `src/main/java`, built by the JNI layer by name and kept by `consumer-rules.pro`; `getCode()` is the code. See [Meeting mailboxes](#meeting-mailboxes).
 - Refusals: the JNI layer reads `tendril_last_error` and `tendril_last_error_code` back to back on the failing thread, and when the code is exactly `refused_revoked`, `refused_pending` or `refused` it throws `dev.tendril.TendrilRefusedException`, a subclass of `IllegalStateException`, so existing catches keep working. Every `TendrilNative` call that can fail this way throws it, which covers `connectV2`, `connectWithOptions` with `wire` 2 and, on a session the host ended, `sendData`, `rekey` and `closeSession`. `getReason()` is `Reason.REVOKED`, `Reason.PENDING` or `Reason.OTHER`, `getCloseCode()` is `4001` for `REVOKED` and `4004` for `PENDING`, and for `OTHER` it is the close code of a `closed` event (`4400` to `4499`) or `0` when a failing call reports only the reason, and `getCode()` is `refused_revoked`, `refused_pending` or `refused`. The message of an exception thrown from a failing call reads `tendril ffi error (-8): ...`, including a refused connect.
 - A Wire v1 connect returns before the refusal arrives. `TendrilSession.pollEvent` delivers a `closed` event whose `refusal` is `"revoked"`, `"pending"` or `"other"`, `closedEventRefusal(eventJson)` turns it into the same exception (or `null`) with the message `refused by peer (<reason>)`, followed by `: <detail>` when the event carries a `reason` text, and the next poll reports end of stream.

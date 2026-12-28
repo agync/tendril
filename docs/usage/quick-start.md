@@ -554,6 +554,46 @@ func main() {
 }
 ```
 
+### A byte stream
+
+A session can carry one byte stream in place of messages, for example to forward a TCP connection.
+The host turns streams on, the client asks for one on its connect, and both open it. The stream is a
+`net.Conn`:
+
+```go
+// Host, before it accepts.
+accept := true
+err := host.ConfigureRoutes(tendril.RouteConfig{AcceptStreams: &accept})
+
+// Client.
+session, err := client.ConnectWithOptions(hostID, &tendril.ConnectOptions{Stream: true})
+
+// Both sides, on their session.
+stream, err := session.OpenStream(ctx, nil)
+if err != nil {
+	return err
+}
+defer stream.Abort() // after a failure; does nothing after Close
+if _, err := stream.Write(message); err != nil {
+	return err
+}
+if err := stream.CloseWrite(); err != nil { // the peer takes what it got for complete
+	return err
+}
+received, err := io.ReadAll(stream) // ends when the peer has ended its side
+if err != nil {
+	return err
+}
+return stream.Close() // nil: the peer has read or discarded everything
+```
+
+A close ends the write side cleanly, so abort after a failure of your own: a deferred `Close` would
+let the peer take a part for the whole. For `net/http` over a stream, set
+`StreamOptions.BackgroundClose`, or a cancelled request waits for the peer.
+
+The limits, the errors and each language's calls:
+[Per-language stream surface](../reference/ffi-and-bindings.md#per-language-stream-surface).
+
 ## Rust
 
 Rust 1.91 or later. The SDKs above wrap these two crates. Rust is the lower-level API: you hold the
@@ -1066,6 +1106,37 @@ fun main() {
 }
 ```
 
+### A byte stream
+
+A session can carry one byte stream in place of messages, for example to forward a TCP connection.
+The host turns streams on, the client asks for one on its connect, and both open it. These calls
+block, so keep them off the main thread.
+
+```kotlin
+// Host, before it accepts.
+host.configureStreams(acceptStreams = true)
+
+// Client.
+val session = client.connectWithOptions(hostId, stream = true)
+
+// Both sides, on their session.
+val stream = session.openStream()
+try {
+  stream.outputStream.write(message)
+  stream.shutdownOutput()
+  val received = stream.inputStream.readBytes() // ends when the peer has ended its side
+  stream.close() // returns: the peer has read or discarded everything
+} finally {
+  stream.abort() // after a failure; does nothing after close
+}
+```
+
+A close ends the write side cleanly, so abort after a failure of your own: `use {}` and
+try-with-resources alone would let the peer take a part for the whole.
+
+The limits, the errors and each language's calls:
+[Per-language stream surface](../reference/ffi-and-bindings.md#per-language-stream-surface).
+
 ### The Android app
 
 It needs a JDK, Gradle, the Android SDK and NDK, and the Rust targets:
@@ -1224,6 +1295,41 @@ let reply = try nextData(session) ?? Data()
 print("received:", String(decoding: reply, as: UTF8.self))
 try session.close()
 ```
+
+### A byte stream
+
+A session can carry one byte stream in place of messages, for example to forward a TCP connection.
+The host turns streams on, the client asks for one on its connect, and both open it. Inside Swift
+concurrency use `readAsync`, `writeAsync` and `closeAsync` in place of the blocking calls.
+
+```swift
+// Host, before it accepts.
+try host.configureStreams(acceptStreams: true)
+
+// Client.
+let session = try client.connectWithOptions(targetHostId: hostId, stream: true)
+
+// Both sides, on their session.
+let stream = try session.openStream()
+defer { stream.abort() }  // after a failure; does nothing after close
+try stream.write(message)
+try stream.shutdownWrite()
+var received = Data()
+do {
+  while true {
+    received += try stream.read(maxLength: 65_536)
+  }
+} catch TendrilError.eof {
+  // The peer has ended its side.
+}
+try stream.close()  // returns: the peer has read or discarded everything
+```
+
+A close ends the write side cleanly, so abort after a failure of your own: a `close` in a `defer`
+would let the peer take a part for the whole.
+
+The limits, the errors and each language's calls:
+[Per-language stream surface](../reference/ffi-and-bindings.md#per-language-stream-surface).
 
 ## Browser
 

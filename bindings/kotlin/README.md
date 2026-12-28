@@ -77,6 +77,21 @@ if (caps != null && !session.authorize("notes.sync")) session.grant(caps, ttlSec
 
 The full contract: [granting on an open session](https://github.com/agync/tendril/blob/main/docs/reference/ffi-and-bindings.md#granting-on-an-open-session).
 
+## Byte streams
+
+A session can carry one byte stream in place of messages. The host calls
+`configureStreams(acceptStreams = true)`, the client connects with `stream = true`, and both call
+`openStream()`, which returns a `TendrilByteStream` with an `inputStream` and an `outputStream`.
+
+- End every stream with `close` or `abort`, and before its session: nothing else frees it.
+- `close` ends it cleanly, also from `use {}` or try-with-resources. After a failure that left your
+  data incomplete, call `abort`: else the peer takes the part for the whole.
+- The calls block: keep them off the main thread.
+- A time limit (`soTimeout`, `writeTimeout`) leaves the stream as it was: no byte is lost.
+
+The calls: [byte streams per language](https://github.com/agync/tendril/blob/main/docs/reference/ffi-and-bindings.md#per-language-stream-surface). An example:
+[quick starts](https://github.com/agync/tendril/blob/main/docs/usage/quick-start.md).
+
 ## Pairing and paths
 
 `pairAccept` waits past a bad attempt, so make one long call: with several at once, any of them may

@@ -118,6 +118,16 @@ New calls: `tendril_session_open_stream` and the `tendril_stream_*` functions ([
 - **An open stream keeps an external ML-DSA-65 signer,** as an open session does. `drop_ctx` comes after the last stream is freed too.
 - `TENDRIL_ERR_REFUSED` can now also mean `stream_denied`, but only from a stream call. Tell the two apart by `tendril_last_error_code`.
 
+## Byte streams in Go, Kotlin and Swift
+
+New: `OpenStream` (Go) and `openStream` (Kotlin, Swift) on a session, and the options to accept and to ask for streams ([per language](ffi-and-bindings.md#per-language-stream-surface)). Nothing changes on the wire until a host turns streams on.
+
+| Change | What to do |
+|---|---|
+| Swift `TendrilError` gains `stream(code:message:)` | **Breaking:** add the case to an exhaustive `switch` |
+| Kotlin `connectWithOptions` has a new last parameter, `stream` | **Breaking** for code compiled against the old AAR: compile it again. Source that names its arguments needs no change |
+| A host that accepts streams cannot serve 0.1.0 clients | Turn it on only when every client is newer |
+
 ## Typed pairing errors in Go, Swift and Kotlin
 
 The pair, enroll and confirm calls now raise a typed error when the failure has a stable code. A failure without a code is raised as before. The new session grant call has its own typed error, and Swift `TendrilError` gains `grant(code:message:)` for it: **breaking** for an exhaustive `switch`.
