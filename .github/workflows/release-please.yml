@@ -158,15 +158,21 @@ jobs:
       needs.release-please.outputs.prs_created == 'true'
       && needs.release-please.outputs.pr_branch != ''
       && needs.release-please.outputs.version != ''
-    runs-on: macos-15
+    # The same Xcode as `build-apple` in release.yml, but another provider: on a tag that job runs
+    # on a GitHub Mac and must give the checksum of this one.
+    runs-on: ${{ vars.CI_RUNNERS != 'github' && 'avrea-macos-26-8-vcpu' || 'macos-15' }}
     timeout-minutes: 35
     permissions:
       contents: read
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release-please.outputs.pr_branch }}
           persist-credentials: false
+      - id: sources
+        uses: ./.github/actions/official-sources
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
@@ -196,6 +202,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/apple-checksum"
           printf '%s\n' "$swift_sha" > "$RUNNER_TEMP/apple-checksum/checksum.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        env:
+          NODE_EXTRA_CA_CERTS: ${{ steps.sources.outputs.upload-ca }}
         with:
           name: apple-checksum
           path: ${{ runner.temp }}/apple-checksum/checksum.txt

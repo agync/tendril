@@ -10,6 +10,11 @@ on:
         required: false
         type: string
         default: ""
+      github-macs:
+        description: "Without a tag: build on GitHub's Macs, as a real release does"
+        required: false
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -33,6 +38,13 @@ jobs:
       ref: ${{ steps.plan.outputs.ref }}
       tag: ${{ steps.plan.outputs.tag }}
       version: ${{ steps.plan.outputs.version }}
+      # Every job of a run can upload artifacts, so one bad machine reaches each file that is
+      # signed. A rented Mac therefore builds only a trial: started by hand and without a tag.
+      # Everything else gets a Mac of GitHub, also when a new kind of start is added.
+      mac-runner: >-
+        ${{ github.event_name == 'workflow_dispatch' && github.ref_type != 'tag' && inputs.tag == ''
+        && !inputs.github-macs && vars.CI_RUNNERS != 'github'
+        && 'avrea-macos-26-8-vcpu' || 'macos-15' }}
     steps:
       - id: plan
         env:
@@ -104,7 +116,7 @@ jobs:
             libname: libtendril_ffi.so
             exe: ""
             implib: ""
-          - runner: macos-15
+          - runner: macos
             label: darwin-arm64
             target: aarch64-apple-darwin
             libname: libtendril_ffi.dylib
@@ -116,15 +128,25 @@ jobs:
             libname: tendril_ffi.dll
             exe: .exe
             implib: tendril_ffi.dll.lib
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner == 'macos' && needs.plan.outputs.mac-runner || matrix.runner }}
     timeout-minutes: 45
     permissions:
       contents: read
+    outputs:
+      linux-x86_64: ${{ matrix.label == 'linux-x86_64' && runner.environment || '' }}
+      linux-arm64: ${{ matrix.label == 'linux-arm64' && runner.environment || '' }}
+      darwin-arm64: ${{ matrix.label == 'darwin-arm64' && runner.environment || '' }}
+      windows-x86_64: ${{ matrix.label == 'windows-x86_64' && runner.environment || '' }}
+    env:
+      DEVELOPER_DIR: ${{ matrix.runner == 'macos' && '/Applications/Xcode_26.3.app/Contents/Developer' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.ref }}
           persist-credentials: false
+      - if: matrix.runner == 'macos'
+        id: sources
+        uses: ./.github/actions/official-sources
       - uses: ./.github/actions/rust-toolchain
         with:
           targets: ${{ matrix.target }}
@@ -154,6 +176,8 @@ jobs:
           tar -czf "dist-bin/tendril-${VERSION}-${LABEL}.tar.gz" -C stage-bin .
           tar -czf "dist-bin/tendril-ffi-${VERSION}-${LABEL}.tar.gz" -C stage-ffi .
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        env:
+          NODE_EXTRA_CA_CERTS: ${{ steps.sources.outputs.upload-ca }}
         with:
           name: dist-bin-${{ matrix.label }}
           path: dist-bin/*
@@ -173,7 +197,7 @@ jobs:
             label: linux-arm64
             target: aarch64-unknown-linux-gnu
             libname: libtendril_node.so
-          - runner: macos-15
+          - runner: macos
             label: darwin-arm64
             target: aarch64-apple-darwin
             libname: libtendril_node.dylib
@@ -181,15 +205,25 @@ jobs:
             label: windows-x86_64
             target: x86_64-pc-windows-msvc
             libname: tendril_node.dll
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner == 'macos' && needs.plan.outputs.mac-runner || matrix.runner }}
     timeout-minutes: 45
     permissions:
       contents: read
+    outputs:
+      linux-x86_64: ${{ matrix.label == 'linux-x86_64' && runner.environment || '' }}
+      linux-arm64: ${{ matrix.label == 'linux-arm64' && runner.environment || '' }}
+      darwin-arm64: ${{ matrix.label == 'darwin-arm64' && runner.environment || '' }}
+      windows-x86_64: ${{ matrix.label == 'windows-x86_64' && runner.environment || '' }}
+    env:
+      DEVELOPER_DIR: ${{ matrix.runner == 'macos' && '/Applications/Xcode_26.3.app/Contents/Developer' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.ref }}
           persist-credentials: false
+      - if: matrix.runner == 'macos'
+        id: sources
+        uses: ./.github/actions/official-sources
       - uses: ./.github/actions/rust-toolchain
         with:
           targets: ${{ matrix.target }}
@@ -208,6 +242,8 @@ jobs:
           cp bindings/node/index.js bindings/node/index.d.ts bindings/node/package.json bindings/node/README.md LICENSE stage-node/package/
           tar -czf "dist-node/tendril-node-${VERSION}-${LABEL}.tar.gz" -C stage-node package
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        env:
+          NODE_EXTRA_CA_CERTS: ${{ steps.sources.outputs.upload-ca }}
         with:
           name: dist-node-${{ matrix.label }}
           path: dist-node/*
@@ -227,7 +263,7 @@ jobs:
             label: linux-arm64
             target: aarch64
             manylinux: 2_28
-          - runner: macos-15
+          - runner: macos
             label: darwin-arm64
             target: aarch64-apple-darwin
             manylinux: ""
@@ -235,27 +271,58 @@ jobs:
             label: windows-x86_64
             target: x86_64-pc-windows-msvc
             manylinux: ""
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner == 'macos' && needs.plan.outputs.mac-runner || matrix.runner }}
     timeout-minutes: 45
     permissions:
       contents: read
+    outputs:
+      linux-x86_64: ${{ matrix.label == 'linux-x86_64' && runner.environment || '' }}
+      linux-arm64: ${{ matrix.label == 'linux-arm64' && runner.environment || '' }}
+      darwin-arm64: ${{ matrix.label == 'darwin-arm64' && runner.environment || '' }}
+      windows-x86_64: ${{ matrix.label == 'windows-x86_64' && runner.environment || '' }}
+    env:
+      DEVELOPER_DIR: ${{ matrix.runner == 'macos' && '/Applications/Xcode_26.3.app/Contents/Developer' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.ref }}
           persist-credentials: false
+      - if: matrix.runner == 'macos'
+        id: sources
+        uses: ./.github/actions/official-sources
       - uses: ./.github/actions/rust-toolchain
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      - uses: pyo3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+      # A rented runner sits behind the download, so the tool is checked before it runs.
+      - name: Build the macOS wheel with a verified maturin
+        if: matrix.runner == 'macos'
+        env:
+          MATURIN_VERSION: "1.17.1"
+          MATURIN_SHA256: "2be50c3691d7f3f04cc399829c47d3b134e0888d6fc3bbef5868b2ff159f91b1"
+          TARGET: ${{ matrix.target }}
+          LABEL: ${{ matrix.label }}
+        run: |
+          set -euo pipefail
+          tgz="$RUNNER_TEMP/maturin.tar.gz"
+          curl -fsSL --retry 3 -o "$tgz" \
+            "https://github.com/PyO3/maturin/releases/download/v${MATURIN_VERSION}/maturin-aarch64-apple-darwin.tar.gz"
+          echo "${MATURIN_SHA256}  $tgz" | shasum -a 256 --check --status -
+          tar -xzf "$tgz" -C "$RUNNER_TEMP" maturin
+          cd bindings/python
+          "$RUNNER_TEMP/maturin" build --release --locked --target "$TARGET" --out "../../dist-py-$LABEL"
+      - if: matrix.runner != 'macos'
+        uses: pyo3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
+          maturin-version: v1.17.1
           command: build
           working-directory: bindings/python
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}
           args: --release --locked --out ../../dist-py-${{ matrix.label }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        env:
+          NODE_EXTRA_CA_CERTS: ${{ steps.sources.outputs.upload-ca }}
         with:
           name: dist-py-${{ matrix.label }}
           path: dist-py-${{ matrix.label }}/*
@@ -267,6 +334,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    outputs:
+      machine: ${{ runner.environment }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -301,6 +370,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+    outputs:
+      machine: ${{ runner.environment }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -344,6 +415,8 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+    outputs:
+      machine: ${{ runner.environment }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -385,15 +458,21 @@ jobs:
   build-apple:
     name: Apple XCFramework
     needs: plan
-    runs-on: macos-15
+    runs-on: ${{ needs.plan.outputs.mac-runner }}
     timeout-minutes: 35
     permissions:
       contents: read
+    outputs:
+      machine: ${{ runner.environment }}
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.ref }}
           persist-credentials: false
+      - id: sources
+        uses: ./.github/actions/official-sources
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
@@ -408,6 +487,7 @@ jobs:
           set -euo pipefail
           zip_path="dist-apple/TendrilFFI.xcframework-${VERSION}.zip"
           actual_sha=$(scripts/build-xcframework.sh "$VERSION" "$zip_path")
+          echo "SHA-256: $actual_sha"
           swift_sha=$(swift package compute-checksum "$zip_path")
           if [ "$actual_sha" != "$swift_sha" ]; then
             echo "checksum mismatch between packer ($actual_sha) and SwiftPM ($swift_sha)" >&2
@@ -433,9 +513,53 @@ jobs:
           PY
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        env:
+          NODE_EXTRA_CA_CERTS: ${{ steps.sources.outputs.upload-ca }}
         with:
           name: dist-apple
           path: dist-apple/*.zip
+
+  # Signing needs this job, so a tag with a build from a rented machine is not signed.
+  check-machines:
+    name: release files come from GitHub's machines
+    needs:
+      - plan
+      - build-binaries
+      - build-node
+      - pack-node-npm
+      - build-python-wheels
+      - build-web
+      - build-android
+      - build-apple
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check the machine of every build
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          GITHUB_MACS: ${{ inputs.github-macs }}
+        run: |
+          set -euo pipefail
+          machines=$(jq -r '
+            (.["build-binaries", "build-node", "build-python-wheels"].outputs
+              | .["linux-x86_64", "linux-arm64", "darwin-arm64", "windows-x86_64"]),
+            (.["build-web", "pack-node-npm", "build-android", "build-apple"].outputs.machine)
+            | if . == null or . == "" then "unknown" else . end' <<< "$NEEDS")
+          sort <<< "$machines" | uniq -c
+          if grep -qx unknown <<< "$machines"; then
+            echo "::error::a build did not name its machine" >&2
+            exit 1
+          fi
+          if [ -z "$TAG" ] && [ "$GITHUB_MACS" != true ]; then
+            echo "trial run: nothing is signed or published"
+            exit 0
+          fi
+          if grep -qvx github-hosted <<< "$machines"; then
+            echo "::error::a build ran outside of GitHub's machines" >&2
+            exit 1
+          fi
 
   sign-and-attest:
     name: checksums, Cosign, and SLSA provenance
@@ -448,6 +572,7 @@ jobs:
       - build-web
       - build-android
       - build-apple
+      - check-machines
     if: needs.plan.outputs.tag != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 20
