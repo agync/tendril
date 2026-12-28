@@ -413,7 +413,7 @@ Do not open `serve --webtransport` to a public network yet. Use it on a LAN or a
 | Memory for these | About 200 KiB each at most, so about 50 MiB |
 | Sessions of paired devices | Not counted. They go on when the listener is full |
 | Other listeners (TCP, P2P, relay) | Not affected. They have their own limits |
-| **Not limited:** how long a stranger can keep the places | A stranger with about 6 addresses can take all 256 and so keep every new `wt://` client out. One IPv6 network larger than a /64 has that many |
+| **Not limited:** how long a stranger can keep the places | A stranger with about 6 addresses can take all 256 and so keep every new `wt://` client out. One IPv6 network larger than a /64 has that many. A sender that can forge source addresses needs only one host |
 
 When the listener is full, the host logs one warning. Restart the host, or connect over another transport.
 

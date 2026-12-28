@@ -219,8 +219,9 @@ fn format_host_port(host: &str, port: u16) -> String {
 /// for as long as its client wants.
 ///
 /// The listener keeps at most 256 connections whose peer is not authenticated, 48 of them from one
-/// address (IPv6: one /64), and refuses more. Clients with about 6 addresses can take all of them
-/// and so keep every new WebTransport client out until they leave or the listener is restarted.
+/// address (IPv6: one /64), and refuses more. A stranger with about 6 addresses, or one that can
+/// forge source addresses, can take all of them and so keep every new WebTransport client out
+/// until it stops or the listener is restarted.
 /// Sessions that called [`PathStream::peer_authenticated`] do not count and go on, and other
 /// listeners are not affected. Clients behind a proxy or NAT that hides their addresses share the
 /// 48. [`WtDialer`] does not try again after a refusal, so the application has to.
