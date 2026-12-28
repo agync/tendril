@@ -160,9 +160,15 @@ revoked is only found out by the host, which cuts the session: `pipe` then exits
 - Each direction ends on its own. `pipe` ends when both have.
 - On `SIGHUP`, which `ssh` sends as it exits, `pipe` goes on for at most 3 s. A stdin that ends in
   that time gives the normal end. Otherwise the stream is reset and `pipe` exits 1 (Unix).
+  `nohup` does not keep a closing terminal from `pipe`; start it with `setsid` for that.
 - A local side that breaks (the service, stdin or stdout) resets the stream. The other side never
-  takes that for a clean end. When a pipe is cut, the service too gets a TCP reset, so that a cut
-  upload does not look complete.
+  takes that for a clean end.
+- When a pipe is cut, the service too gets a TCP reset, so that a cut upload does not look
+  complete. That holds when `serve` is stopped or killed. A power loss of the host sends nothing:
+  a service that runs elsewhere, behind the local port, sees a silent connection until its own
+  keepalive or timeout.
+- A service that has ended its side has 10 s to take the last bytes once the stream is over. Then
+  the connection is reset.
 - `pipe` sends a `PING` every 30 s, so a dead path ends it. The host sends one every 15 minutes: an
   `ssh` stopped with Ctrl-Z or a short sleep survives, and a client that vanished frees its place
   among the 8 of its device after that time. `serve --expose-keepalive-secs` (1 to 3600) changes
