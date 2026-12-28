@@ -20,10 +20,14 @@ private const val MIN_GAP_MS = 1_000L
  * retries: [retryInitialMs], doubled up to [retryMaxMs] and multiplied by a random 0.5 to 1.0,
  * and never less than a second from one start to the next. `stream_busy` starts at
  * [busyRetryInitialMs]. The attempt count starts again once a session has lasted [stableAfterMs].
+ *
+ * Set [skipHeldGrant] when the host drops each session right after the connect because of the
+ * grant kept from it, as a 0.5 host does once it has revoked that grant.
  */
 class TendrilConnectionOptions(
   val wire: Int? = null,
   val grantJson: String? = null,
+  val skipHeldGrant: Boolean = false,
   val routePolicy: RoutePolicy? = null,
   val relayHost: String? = null,
   val endpoint: String? = null,
@@ -232,6 +236,7 @@ internal constructor(
         targetHostId,
         wire = options.wire,
         grantJson = options.grantJson,
+        skipHeldGrant = options.skipHeldGrant,
         endpoint = options.endpoint,
         routePolicy = options.routePolicy,
         relayHost = options.relayHost,

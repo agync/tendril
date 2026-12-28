@@ -11,6 +11,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.concurrent.thread
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertThrows
@@ -103,6 +104,10 @@ private class Host(private val wire: Int, private val streams: Boolean = false) 
     }
   }
 
+  /** The sessions accepted since the last start, the newest last. */
+  val accepted: List<TendrilSession>
+    get() = sessions
+
   /** Ends the live sessions. */
   fun drop() = sessions.forEach { it.close() }
 
@@ -165,9 +170,10 @@ private fun await(what: String, done: () -> Boolean) {
 }
 
 class TendrilConnectionHostTest {
-  private fun options(host: Host, wire: Int, stream: Boolean = false) =
+  private fun options(host: Host, wire: Int, stream: Boolean = false, skip: Boolean = false) =
     TendrilConnectionOptions(
       wire = wire,
+      skipHeldGrant = skip,
       endpoint = host.address,
       stream = stream,
       retryInitialMs = 200,
@@ -329,6 +335,34 @@ class TendrilConnectionHostTest {
           assertTrue(runCatching { connection.session() }.isFailure)
           assertEquals(TendrilConnectionState.GaveUp("version_downgrade", null), connection.state)
         }
+      }
+    }
+  }
+
+  @Test
+  fun skipHeldGrantReachesTheConnect() {
+    Host(1).use { host ->
+      TendrilEndpoint.create().use { client ->
+        val hostId = host.pair(client)
+        host.accept()
+        fun connect(skip: Boolean, use: (TendrilSession, TendrilSession) -> Unit) {
+          val before = host.accepted.size
+          TendrilConnection(client, hostId, options(host, 1, skip = skip)).use { connection ->
+            val mine = connection.session()
+            await("the host did not accept") { host.accepted.size > before }
+            // An echo: the host has read what the connect sent.
+            echo(mine)
+            use(mine, host.accepted.last())
+          }
+        }
+        connect(skip = false) { mine, theirs ->
+          theirs.grant("""["notes.sync"]""")
+          await("no grant came") {
+            JSONObject(mine.pollEvent(200)).optString("event") == "grant_updated"
+          }
+        }
+        connect(skip = false) { _, theirs -> assertTrue(theirs.authorize("notes.sync")) }
+        connect(skip = true) { _, theirs -> assertFalse(theirs.authorize("notes.sync")) }
       }
     }
   }

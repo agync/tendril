@@ -12,9 +12,13 @@ private let minGapMs: Int64 = 1_000
 /// and never less than a second from one start to the next. `stream_busy` starts at
 /// `busyRetryInitialMs`. The attempt count starts again once a session has lasted
 /// `stableAfterMs`.
+///
+/// Set `skipHeldGrant` when the host drops each session right after the connect because of the
+/// grant kept from it, as a 0.5 host does once it has revoked that grant.
 public struct TendrilConnectionOptions: Sendable, Equatable {
   public var wire: Int
   public var grantJson: String?
+  public var skipHeldGrant: Bool
   public var routePolicy: String?
   public var relayHost: String?
   public var endpoint: String?
@@ -28,6 +32,7 @@ public struct TendrilConnectionOptions: Sendable, Equatable {
   public init(
     wire: Int = 1,
     grantJson: String? = nil,
+    skipHeldGrant: Bool = false,
     routePolicy: String? = nil,
     relayHost: String? = nil,
     endpoint: String? = nil,
@@ -40,6 +45,7 @@ public struct TendrilConnectionOptions: Sendable, Equatable {
   ) {
     self.wire = wire
     self.grantJson = grantJson
+    self.skipHeldGrant = skipHeldGrant
     self.routePolicy = routePolicy
     self.relayHost = relayHost
     self.endpoint = endpoint
@@ -670,7 +676,7 @@ public final class TendrilConnection: Sendable {
             routePolicy: options.routePolicy,
             relayHost: options.relayHost,
             idleTimeoutMs: options.idleTimeoutMs,
-            skipHeldGrant: false,
+            skipHeldGrant: options.skipHeldGrant,
             stream: options.stream
           )
         } catch TendrilError.closed {

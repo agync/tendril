@@ -1273,6 +1273,13 @@ private final class Host: @unchecked Sendable {
     }
   }
 
+  /// The sessions accepted since the last start, the newest last.
+  var accepted: [TendrilSession] {
+    lock.lock()
+    defer { lock.unlock() }
+    return sessions
+  }
+
   /// Ends the live sessions.
   func drop() {
     lock.lock()
@@ -1520,6 +1527,42 @@ struct ConnectionHostTests {
     defer { connection.close() }
     #expect(throws: (any Error).self) { try connection.session() }
     #expect(connection.state == .gaveUp(code: "version_downgrade", refusal: nil))
+  }
+
+  @Test func skipHeldGrantReachesTheConnect() throws {
+    let host = try Host(wire: 1)
+    defer { host.close() }
+    let client = try TendrilEndpoint(hostId: "swift-connection-client")
+    defer { client.close() }
+    let hostId = try host.pair(client)
+    host.accept()
+    func connect(skip: Bool, _ use: (TendrilSession, TendrilSession) throws -> Void) throws {
+      let before = host.accepted.count
+      var chosen = options(host)
+      chosen.skipHeldGrant = skip
+      let connection = try TendrilConnection(
+        endpoint: client, targetHostId: hostId, options: chosen)
+      defer { connection.close() }
+      let mine = try connection.session()
+      try waitUntil("the host did not accept") { host.accepted.count > before }
+      // An echo: the host has read what the connect sent.
+      try echo(mine)
+      try use(mine, try #require(host.accepted.last))
+    }
+    try connect(skip: false) { mine, theirs in
+      _ = try theirs.grant(capsJson: #"["notes.sync"]"#)
+      try waitUntil("no grant came") {
+        (try? next(mine))?.contains("grant_updated") == true
+      }
+    }
+    try connect(skip: false) { _, theirs in
+      let allowed = try theirs.authorize("notes.sync")
+      #expect(allowed)
+    }
+    try connect(skip: true) { _, theirs in
+      let allowed = try theirs.authorize("notes.sync")
+      #expect(!allowed)
+    }
   }
 
   @Test func aBadAnswerFromTheNetworkIsRetried() throws {

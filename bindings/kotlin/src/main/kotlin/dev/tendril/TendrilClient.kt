@@ -187,15 +187,6 @@ private class StrictJson(private val s: String) {
   }
 }
 
-/**
- * The last full transport configuration a binding sent. The C ABI replaces the whole
- * configuration on every call, so [merge] layers keys over this cache and sends the result. The
- * cache changes only after the send succeeds.
- *
- * The cache holds the configuration as plain JVM objects, secrets included (`relay_auth_secret`,
- * `p2p_api_secret`, `wake_secret_b64`, `relay_ticket`). The JVM cannot zeroize them, so the
- * endpoint [clear]s the cache on close and the copy lives no longer than the endpoint.
- */
 /** The transport keys [TendrilEndpoint.configureRoutes] sends; a null argument is left out. */
 internal fun routeKeys(
   advertisedEndpoints: List<String>? = null,
@@ -216,6 +207,15 @@ internal fun routeKeys(
     .mapNotNull { (k, v) -> v?.let { k to it } }
     .toMap()
 
+/**
+ * The last full transport configuration a binding sent. The C ABI replaces the whole
+ * configuration on every call, so [merge] layers keys over this cache and sends the result. The
+ * cache changes only after the send succeeds.
+ *
+ * The cache holds the configuration as plain JVM objects, secrets included (`relay_auth_secret`,
+ * `p2p_api_secret`, `wake_secret_b64`, `relay_ticket`). The JVM cannot zeroize them, so the
+ * endpoint [clear]s the cache on close and the copy lives no longer than the endpoint.
+ */
 internal class TransportConfigCache {
   private val lock = Any()
   private var config: JSONObject? = null
