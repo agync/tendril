@@ -153,7 +153,7 @@ port: a host name, `0.0.0.0`, `[::]`, port 0 and a name given twice are refused 
 | 5 | The host offers no streams: it runs without `--expose`, or is older than 0.6 |
 
 A `--grant` that has expired is refused with 3 before anything is dialed. One whose nonce was
-revoked is only found out by the host, which cuts the session: `pipe` then exits 1.
+revoked is only found out by the host, which counts it as no grant: `pipe` then exits 3 too.
 
 **While a pipe runs**
 
@@ -328,7 +328,7 @@ Jobs that run at the same time share one device, which has 8 pipes at most.
 
 ```bash
 tendril --state-dir /path/to/host-state revoke <device_id>   # the device: its pipes exit 3
-tendril --state-dir /path/to/host-state revoke-token <nonce> # one grant, from grant.json: exit 1
+tendril --state-dir /path/to/host-state revoke-token <nonce> # one grant, from grant.json: its pipes exit 3
 ```
 
 Those are the exit codes of `pipe`. `ssh` and `rsync` report them as a failure of their own (255),

@@ -505,8 +505,9 @@ int32_t tendril_session_close(TendrilSession *sess, uint16_t code, const char *r
  *
  * On a stream session tendril_session_send_data fails with stream_session.
  * tendril_session_grant works, and tendril_session_poll_event returns everything but data: grants,
- * revocation lists and one closed event. Nobody has to poll, and the last 64 events are kept. A
- * received revocation list counts at once, but it may only be saved when its event is polled.
+ * grant_rejected, revocation lists and one closed event. Nobody has to poll, and the last 64
+ * events are kept. A received revocation list counts at once, but it may only be saved when its
+ * event is polled.
  *
  * Ending the session:
  *   tendril_session_close     ends the stream with its close code; a poll returns the closed event,

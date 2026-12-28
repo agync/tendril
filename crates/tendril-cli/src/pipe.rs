@@ -588,7 +588,7 @@ async fn client(store: Arc<StateStore>, args: PipeArgs) -> Result<(), Failure> {
         .map(load_grant_arg)
         .transpose()
         .map_err(|err| Failure::usage(format!("--grant: {err}")))?;
-    // The host would cut the session without a word of why.
+    // The host would count it as no grant, and only say that the pipe is denied.
     if let Some(grant) = &grant
         && parse_rfc3339_utc(&grant.not_after).is_ok_and(|end| now_unix() >= end)
     {

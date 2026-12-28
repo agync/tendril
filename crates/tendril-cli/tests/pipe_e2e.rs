@@ -911,6 +911,38 @@ fn a_revoke_ends_a_pipe_that_waits_on_its_local_ends(v2: bool) {
     }
 }
 
+/// The host takes a grant that fails its check for no grant: the open pipe ends, and a new one is
+/// denied before anything reaches the service.
+fn a_grant_that_fails_ends_its_pipe_and_opens_no_other(v2: bool) {
+    let world = World::paired(v2);
+    let (addr, ends) = Service::start().echo();
+    let unused = Service::start();
+    let host = world.expose(&[("echo", addr), ("unused", unused.addr)]);
+    let grant = world.mint(&["pipe.open:echo", "pipe.open:unused"], 600);
+    let nonce = json(&grant)["nonce"].as_str().expect("nonce").to_owned();
+    let mut pipe = open_echo(&world, &host, &["--grant", &grant, "echo"]);
+    ok(world.host.path(), &["revoke-token", &nonce]);
+    let revoked = Instant::now();
+    pipe.finish().expect(3);
+    cut_in_time(revoked);
+    assert_eq!(ends.recv_timeout(GUARD), Ok(4));
+    let done = world
+        .pipe(&host, &["--grant", &grant, "unused"], b"no")
+        .expect(3);
+    assert!(done.stderr.contains("denied"), "{}", tail(&done.stderr));
+
+    // `pipe` itself refuses an expired grant, so this one goes to the host by hand.
+    let expired = world.mint(&["pipe.open:unused"], 1);
+    thread::sleep(Duration::from_millis(2100));
+    runtime().block_on(async {
+        let mut stream = world.raw(&host.endpoint, Some(&expired)).await;
+        stream.write_all(&named("unused")).await.expect("request");
+        assert_eq!(reply(&mut stream).await, DENIED);
+        let _ = stream.close(GUARD).await;
+    });
+    assert_eq!(unused.connections(), 0);
+}
+
 on_both_wires! {
     refused_requests_never_open_a_connection =>
         refused_requests_never_open_a_connection_v1, refused_requests_never_open_a_connection_v2;
@@ -925,6 +957,9 @@ on_both_wires! {
         message_sessions_work_beside_expose_v1, message_sessions_work_beside_expose_v2;
     a_revoke_ends_an_idle_pipe =>
         a_revoke_ends_an_idle_pipe_v1, a_revoke_ends_an_idle_pipe_v2;
+    a_grant_that_fails_ends_its_pipe_and_opens_no_other =>
+        a_grant_that_fails_ends_its_pipe_and_opens_no_other_v1,
+        a_grant_that_fails_ends_its_pipe_and_opens_no_other_v2;
     a_revoke_frees_a_service_that_reads_nothing =>
         a_revoke_frees_a_service_that_reads_nothing_v1,
         a_revoke_frees_a_service_that_reads_nothing_v2;
