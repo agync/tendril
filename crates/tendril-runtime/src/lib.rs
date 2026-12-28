@@ -19,6 +19,7 @@ pub mod rate_limit;
 pub mod redact;
 pub mod router;
 mod session_jobs;
+mod session_stream;
 pub mod store;
 mod stream_slots;
 pub mod v2_driver;
@@ -119,6 +120,7 @@ pub use rate_limit::{
     RefusalAudit, RefusalState,
 };
 pub use router::{InboundQueue, InboundRouter, RoutedInbound, recv_routed};
+pub use session_stream::{SessionStream, SessionStreamConfig};
 pub use store::{
     RosterStamp, StateStore, deserialize_identity_json, deserialize_identity_json_with_signer,
     serialize_identity_json, store_change_notifier, store_change_seq,

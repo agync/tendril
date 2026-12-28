@@ -490,11 +490,14 @@ fn a_cut_connection_is_eof_only_after_fin() {
         if with_fin {
             s.on_payload(&FIN).unwrap();
         }
+        assert!(s.has_buffered_input());
         s.disconnect(StreamError::Reset);
         assert_eq!(s.error(), Some(StreamError::Reset));
         assert_eq!(s.write(b"x"), Err(StreamError::Reset));
         assert_eq!(next(&mut s), None);
+        assert_eq!(s.has_buffered_input(), with_fin);
         let (data, end) = read_all(&mut s);
+        assert!(!s.has_buffered_input());
         if with_fin {
             assert_eq!((data.len(), end), (10, Ok(ReadOutcome::Eof)));
         } else {
@@ -520,6 +523,9 @@ fn a_local_abort_or_revoke_drops_input_that_was_draining() {
     s.reset(ResetCode::Cancelled);
     assert_eq!(s.read(&mut [0; 9]), Err(StreamError::Reset));
     assert_eq!(next(&mut s), None);
+    let mut s = draining();
+    s.discard_reads();
+    assert!(!s.has_buffered_input());
     let mut s = draining();
     s.fail(StreamError::PeerRevoked);
     assert_eq!(s.read(&mut [0; 9]), Err(StreamError::Reset));

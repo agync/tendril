@@ -131,6 +131,19 @@ pub struct RosterAccess {
     /// The local host id and signing key, the only key that verifies the host's own CRL.
     local: Option<(String, HybridSigningPublicKey)>,
     last_stamp: Arc<StdMutex<CachedLocalRoutes>>,
+    stored: Arc<StoreView>,
+}
+
+/// What the clones of a [`RosterAccess`] share about its store.
+#[derive(Default)]
+struct StoreView {
+    /// The stamp of the stored roster that the in-memory copy was taken from last. `last_stamp`
+    /// can be ahead of it, as a load does not replace that copy.
+    published: StdMutex<Option<Option<RosterStamp>>>,
+    /// The last look at the store failed.
+    failing: AtomicBool,
+    #[cfg(test)]
+    followed: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for RosterAccess {
@@ -151,6 +164,7 @@ impl RosterAccess {
             route_status: Arc::default(),
             local: None,
             last_stamp: Arc::default(),
+            stored: Arc::default(),
         }
     }
 
@@ -176,13 +190,14 @@ impl RosterAccess {
         disk.absorb_held_revocations(&lock(&self.roster), self.local_signer())
     }
 
-    /// Publishes `committed` as the in-memory roster, after folding in what the in-memory copy
-    /// learned meanwhile. Called inside the roster file lock.
-    fn publish(&self, mut committed: Roster) {
+    /// Publishes `committed`, stored under `stamp`, as the in-memory roster, after folding in
+    /// what the in-memory copy learned meanwhile. Called inside the roster file lock.
+    fn publish(&self, mut committed: Roster, stamp: Option<RosterStamp>) {
         let mut guard = lock(&self.roster);
         committed.absorb_held_revocations(&guard, self.local_signer());
         *guard = committed;
         drop(guard);
+        *lock(&self.stored.published) = Some(stamp);
         note_roster_change();
     }
 
@@ -190,12 +205,17 @@ impl RosterAccess {
     pub fn from_store(store: Arc<StateStore>) -> Result<Self, RuntimeError> {
         let (roster, stamp) = store.load_roster_with_stamp()?;
         let routes = roster.local_routes().cloned();
+        let stored = StoreView {
+            published: StdMutex::new(Some(stamp.clone())),
+            ..StoreView::default()
+        };
         Ok(Self {
             store: Some(store),
             roster: Arc::new(StdMutex::new(roster)),
             route_status: Arc::default(),
             local: None,
             last_stamp: Arc::new(StdMutex::new(Some((stamp, routes)))),
+            stored: Arc::new(stored),
         })
     }
 
@@ -207,10 +227,10 @@ impl RosterAccess {
         &self,
         store: &StateStore,
         roster: &Roster,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<Option<RosterStamp>, RuntimeError> {
         let stamp = store.roster_stamp()?;
-        self.record_cached_routes(stamp, roster.local_routes().cloned());
-        Ok(())
+        self.record_cached_routes(stamp.clone(), roster.local_routes().cloned());
+        Ok(stamp)
     }
 
     /// A store-less handle; updates stay in memory.
@@ -284,8 +304,8 @@ impl RosterAccess {
                 self.fold_held_into(&mut roster);
                 let out = f(&mut roster)?;
                 store.save_roster_unlocked(&roster)?;
-                self.record_stamp_unlocked(store, &roster)?;
-                self.publish(roster);
+                let stamp = self.record_stamp_unlocked(store, &roster)?;
+                self.publish(roster, stamp);
                 Ok(out)
             }),
             None => {
@@ -314,8 +334,8 @@ impl RosterAccess {
                 let (out, changed) = f(&mut roster)?;
                 if changed || folded {
                     store.save_roster_unlocked(&roster)?;
-                    self.record_stamp_unlocked(store, &roster)?;
-                    self.publish(roster);
+                    let stamp = self.record_stamp_unlocked(store, &roster)?;
+                    self.publish(roster, stamp);
                 }
                 Ok(out)
             }),
@@ -351,8 +371,8 @@ impl RosterAccess {
             if changed {
                 store.save_roster_unlocked(&roster)?;
             }
-            self.record_stamp_unlocked(store, &roster)?;
-            self.publish(roster);
+            let stamp = self.record_stamp_unlocked(store, &roster)?;
+            self.publish(roster, stamp);
             Ok(changed)
         })
     }
@@ -363,12 +383,50 @@ impl RosterAccess {
         let Some(store) = &self.store else {
             return Ok(());
         };
-        store.with_roster_lock(|store| {
-            let roster = store.load_roster_unlocked()?;
-            self.record_stamp_unlocked(store, &roster)?;
-            self.publish(roster);
-            Ok(())
-        })
+        store.with_roster_lock(|store| self.reload_unlocked(store))
+    }
+
+    fn reload_unlocked(&self, store: &StateStore) -> Result<(), RuntimeError> {
+        let roster = store.load_roster_unlocked()?;
+        let stamp = self.record_stamp_unlocked(store, &roster)?;
+        self.publish(roster, stamp);
+        Ok(())
+    }
+
+    /// [`Self::reload`] when another process has changed the stored roster since the in-memory
+    /// copy was taken from it. The clones of a handle load one change once, and log a store that
+    /// cannot be read once. Blocks on the disk.
+    pub(crate) fn follow_store(&self) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let is_known = |stamp| *lock(&self.stored.published) == Some(stamp);
+        let followed = store.roster_stamp().and_then(|stamp| {
+            if is_known(stamp) {
+                return Ok(());
+            }
+            store.with_roster_lock(|store| {
+                // A clone can have loaded it during the wait for the lock.
+                if is_known(store.roster_stamp()?) {
+                    return Ok(());
+                }
+                #[cfg(test)]
+                self.stored.followed.fetch_add(1, Ordering::AcqRel);
+                self.reload_unlocked(store)
+            })
+        });
+        let failed = followed.is_err();
+        if !self.stored.failing.swap(failed, Ordering::AcqRel)
+            && let Err(err) = followed
+        {
+            tracing::warn!(error = %err, "stored roster not read, streams go on with the last one");
+        }
+    }
+
+    /// How often [`Self::follow_store`] tried to load the roster.
+    #[cfg(test)]
+    pub(crate) fn times_followed(&self) -> usize {
+        self.stored.followed.load(Ordering::Acquire)
     }
 
     /// The last route set outcome [`ingest_route_sets`] recorded for `peer_id`.

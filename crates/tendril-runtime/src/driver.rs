@@ -37,7 +37,7 @@ use tendril_core::session::{
     GrantRestore, RekeyDirection, RouteExpectation, SessionAction, SessionCloseCode,
     SessionMachine, SessionPeer, StreamClose, check_peer_allows_wire_v1,
 };
-use tendril_core::stream::{ByteStream, StreamError};
+use tendril_core::stream::{ByteStream, ByteStreamConfig, ResetCode, StreamError};
 use tendril_core::wire::{Intent, PathUpgradeMsg, Preamble};
 use tendril_core::{MAX_FRAME_LEN, PREAMBLE_LEN};
 use tendril_core::{RefusalMode, RefusalReason};
@@ -66,8 +66,9 @@ use crate::providers::webrtc::WebRtcUpgradeHandle;
 use crate::rate_limit::{HalfOpenGuard, PreAuthRateLimiter, RefusalState};
 use crate::session_jobs::{
     Batch, Fed, PollContext, ReadHalf, RosterView, SessionCore, Shared, SplitFrom, Stop,
-    seal_stream_refusal,
+    seal_stream_reset,
 };
+use crate::session_stream::{self, Opener, SessionStream, SessionStreamConfig};
 use crate::store::StateStore;
 use crate::stream_slots::{
     StreamPermit, StreamSlots, asks_for_stream, offered_caps, path_caps, stream_caps,
@@ -225,8 +226,8 @@ impl SessionCore for SessionMachine {
         self.send_next_pong(now_ms).map(into_batch)
     }
 
-    fn close_is_pending(&self) -> bool {
-        self.pending_close().is_some()
+    fn pending_close(&self) -> Option<StreamClose> {
+        Self::pending_close(self)
     }
 
     fn seal_pending_close(&mut self) -> Result<Batch, CoreError> {
@@ -285,6 +286,27 @@ impl SessionCore for SessionMachine {
         self.tick(now_unix, now_ms, roster).map(into_batch)
     }
 
+    fn seal_rekey(&mut self, now_ms: u64) -> Result<Batch, CoreError> {
+        self.send_rekey(now_ms).map(into_batch)
+    }
+
+    fn seal_ping(&mut self, cookie: u64, now_ms: u64) -> Result<Batch, CoreError> {
+        self.send_ping(cookie, now_ms).map(into_batch)
+    }
+
+    fn authorize(&self, cap: &str, now_unix: u64, roster: &Roster) -> Result<(), CoreError> {
+        Self::authorize(self, cap, now_unix, roster).0
+    }
+
+    fn check_grant_for_received_input(
+        &self,
+        cap: &str,
+        now_unix: u64,
+        roster: &Roster,
+    ) -> Result<(), CoreError> {
+        Self::check_grant_for_received_input(self, cap, now_unix, roster)
+    }
+
     /// An initiator keeps a peer close as [`RuntimeError::InitiatorClosed`] so a refusal close is
     /// classifiable ([`RuntimeError::refusal`]); a responder keeps the plain error.
     fn runtime_error(&self, err: CoreError) -> RuntimeError {
@@ -308,6 +330,11 @@ impl SessionCore for SessionMachine {
 
     fn attach_stream(&mut self, stream: &mut ByteStream) -> Result<(), StreamError> {
         Self::attach_stream(self, stream)
+    }
+
+    fn drain_stream(&mut self, stream: &mut ByteStream) {
+        // The stream holds the error.
+        let _ = Self::drain_stream(self, stream);
     }
 
     fn fail_stream(&mut self, err: StreamError) {
@@ -2335,7 +2362,8 @@ impl SessionDriver {
     /// the peer reads the frames.
     async fn refuse_stream(mut self, now_unix: u64, roster: &RosterRef<'_>) -> RuntimeError {
         let now_ms = self.elapsed_ms();
-        let records = roster.read(|r| seal_stream_refusal(&mut self.machine, now_unix, now_ms, r));
+        let (records, _) = roster
+            .read(|r| seal_stream_reset(&mut self.machine, ResetCode::Busy, now_unix, now_ms, r));
         if self.write_records(&records).await.is_ok()
             && let Some(refusal) = &self.refusal
         {
@@ -3248,6 +3276,41 @@ impl ConcurrentSession {
         self.shared.is_stream()
     }
 
+    /// Opens the byte stream of a session that negotiated `stream/v1`, once. Both sides call
+    /// this, and it returns when both have.
+    ///
+    /// `roster` is the roster of this endpoint: a peer that is revoked in it loses the stream at
+    /// once, and one that another process revokes in its store within about 2 s. The options of
+    /// `cfg`, its capability included, are checked before anything changes; the capability is
+    /// checked again every second.
+    ///
+    /// From then on the stream reads the session, and `next_event_*` returns what is not data:
+    /// grants, revocation lists and, when the session closes, one [`SessionEvent::Closed`]. A
+    /// `next_event_*` that waits already goes on. Nobody has to call it. The stream keeps the
+    /// session open, and when the stream ends the session ends.
+    ///
+    /// Fails with [`StreamError::NotNegotiated`] on a message session, with
+    /// [`StreamError::AlreadyOpen`] the second time, with [`StreamError::OpenTimeout`] when the
+    /// peer does not open its side, and with the cause of a session that is over.
+    pub async fn open_stream(
+        self: &Arc<Self>,
+        roster: RosterAccess,
+        cfg: SessionStreamConfig,
+    ) -> Result<SessionStream, RuntimeError> {
+        let from = Opener {
+            shared: Arc::clone(&self.shared),
+            reader: Arc::clone(&self.reader),
+            activity: self.activity.clone(),
+            ingest: self.route_ingest.clone(),
+            store: None,
+            peer_id: self.peer_device_id().unwrap_or_default(),
+            jitter: None,
+            base: ByteStreamConfig::default(),
+            session: Arc::clone(self) as Arc<dyn Send + Sync>,
+        };
+        session_stream::open(from, roster, cfg).await
+    }
+
     /// Sets the limit of one write from now on, clamped to 1..=120 s (default 30 s).
     pub fn set_write_timeout(&self, limit: Duration) {
         self.set_write_timeout_exact(clamp_session_write_timeout(limit));
@@ -3265,11 +3328,18 @@ impl ConcurrentSession {
 
     /// Signals any parked `next_event_*` callers to exit immediately with `Ok(None)` and aborts
     /// a blocked write, which closes the session.
+    ///
+    /// An open byte stream ends as [`SessionStream::abort`] ends it, so the peer is told. An
+    /// `open_stream` that still runs fails with [`StreamError::Closed`] and tells the peer too.
     pub fn shutdown(&self) {
-        self.shared.stop(Stop::Shutdown);
+        crate::session_stream::shut_down(&self.shared);
     }
 
     /// Evaluates default-deny capability authorization without waiting on session I/O.
+    ///
+    /// Do not hold the lock of a roster that this session shares: the session locks itself first
+    /// and the roster second, so the other order can deadlock with it. Use
+    /// [`Self::authorize_locked`] or [`Self::authorize_path_locked`] for such a roster.
     pub fn authorize(
         &self,
         requested_cap: &str,
@@ -3658,7 +3728,6 @@ impl ConcurrentSession {
         roster: &Mutex<Roster>,
         now_fn: impl FnMut() -> u64,
     ) -> Result<Option<SessionEvent>, RuntimeError> {
-        let mut read = self.reader.lock().await;
         let ctx = PollContext {
             activity: &self.activity,
             ingest: &self.route_ingest,
@@ -3666,6 +3735,11 @@ impl ConcurrentSession {
             #[cfg(feature = "webrtc")]
             webrtc: &self.webrtc_upgrade_handle,
         };
+        if self.is_stream() {
+            return session_stream::next_event(&self.shared, &self.reader, &ctx, roster, now_fn)
+                .await;
+        }
+        let mut read = self.reader.lock().await;
         self.shared
             .next_event(&mut read, &ctx, roster, now_fn)
             .await

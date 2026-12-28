@@ -1766,6 +1766,30 @@ impl SessionMachine {
         self.authorize_inner(action, Some(raw_path), now_unix, roster)
     }
 
+    /// Whether the session's grant allows `cap`, only for input that was received while the
+    /// session was open. It works on a closed session too.
+    ///
+    /// This is no [`Self::authorize`]: it does not say that the peer is still admitted. Check the
+    /// peer on `roster` first. Without a grant nothing is allowed.
+    pub fn check_grant_for_received_input(
+        &self,
+        cap: &str,
+        now_unix: u64,
+        roster: &Roster,
+    ) -> Result<(), CoreError> {
+        let root_id = self.authoritative_root_id()?;
+        authorize_grant(
+            self.active_grant.as_ref(),
+            self.incoming_grant_subject()?,
+            root_id,
+            cap,
+            now_unix,
+            roster.crl(root_id),
+            |issuer| self.lookup_issuer_key(roster, issuer),
+        )
+        .0
+    }
+
     fn authorize_inner(
         &self,
         action_or_cap: &str,
@@ -2593,6 +2617,67 @@ mod tests {
 
     fn feed(m: &mut SessionMachine, bytes: &[u8]) -> Result<Vec<SessionAction>, CoreError> {
         m.feed_bytes(bytes, 1_795_564_800, 10, &mut Roster::new())
+    }
+
+    #[test]
+    fn a_grant_is_checked_for_received_input_after_the_close() {
+        const NOW: u64 = 1_795_564_800;
+        let host = host_identity();
+        let key = |seed| StaticKeypair::from_scalar([seed; 32]);
+        let cli = EndpointIdentity::from_keys(key(0x53), SigningKeypair::from_seed([0x54; 32]));
+        let delegate =
+            EndpointIdentity::from_keys(key(0x55), SigningKeypair::from_seed([0x56; 32]));
+        let mut roster = Roster::new();
+        for peer in [&cli, &delegate] {
+            roster
+                .record_pending_pair(
+                    *peer.static_key().public_bytes(),
+                    Some(peer.signing_key().public_key().clone()),
+                    "Peer".into(),
+                    "cli".into(),
+                    "sas".into(),
+                )
+                .unwrap();
+            roster.confirm_peer(&peer.device_id(), Some("sas")).unwrap();
+        }
+        let parent = roster
+            .mint_grant(
+                &host,
+                &delegate.device_id(),
+                vec!["pair.mint".into(), "notes.sync".into()],
+                NOW,
+                NOW + 600,
+                [4; 16],
+            )
+            .unwrap();
+        let child = crate::grants::sign_grant(
+            crate::grants::GrantUnsigned {
+                issuer: delegate.host_id().to_string(),
+                subject: cli.device_id(),
+                caps: vec!["notes.sync".into()],
+                nonce: crate::crypto::b64url_encode(&[5; 16]),
+                delegated_from: vec![parent.clone()],
+                ..parent.unsigned()
+            },
+            delegate.signing_key(),
+        )
+        .unwrap();
+
+        let (_, mut session) = established_pair();
+        session.mark_closed();
+        let check = |session: &SessionMachine, cap, now, roster: &Roster| {
+            session
+                .check_grant_for_received_input(cap, now, roster)
+                .is_ok()
+        };
+        assert!(!check(&session, "notes.sync", NOW, &roster), "no grant");
+        session.active_grant = Some(child);
+        assert!(session.authorize("notes.sync", NOW, &roster).0.is_err());
+        assert!(check(&session, "notes.sync", NOW, &roster));
+        assert!(!check(&session, "pair.mint", NOW, &roster));
+        assert!(!check(&session, "notes.sync", NOW + 100_000, &roster));
+        roster.revoke_nonce(&host, &parent.nonce, NOW).unwrap();
+        assert!(!check(&session, "notes.sync", NOW, &roster), "revoked");
     }
 
     #[test]

@@ -905,9 +905,20 @@ impl StateHost {
         client: &RosterAccess,
         ask: &[&str],
     ) -> (Result<Driver, RuntimeError>, Result<Driver, RuntimeError>) {
+        self.meet_with_grant(wire, client, ask, None).await
+    }
+
+    /// [`Self::meet`] with a client that presents `grant`.
+    pub async fn meet_with_grant(
+        &self,
+        wire: Wire,
+        client: &RosterAccess,
+        ask: &[&str],
+        grant: Option<&Grant>,
+    ) -> (Result<Driver, RuntimeError>, Result<Driver, RuntimeError>) {
         let (mut listener, stream) = direct_pair().await;
         let accept = async { self.accept(wire, accept_tendril(&mut listener).await).await };
-        tokio::join!(accept, dial_asking(wire, stream, client, ask))
+        tokio::join!(accept, dial_presenting(wire, stream, client, ask, grant))
     }
 }
 
@@ -931,6 +942,17 @@ pub async fn dial_asking(
     client: &RosterAccess,
     ask: &[&str],
 ) -> Result<Driver, RuntimeError> {
+    dial_presenting(wire, stream, client, ask, None).await
+}
+
+async fn dial_presenting(
+    wire: Wire,
+    stream: Box<dyn PathStream>,
+    client: &RosterAccess,
+    ask: &[&str],
+    grant: Option<&Grant>,
+) -> Result<Driver, RuntimeError> {
+    let grant = grant.cloned();
     let (host_id, cli_id) = identities();
     let (host_id, roster) = (host_id.host_id(), client.roster());
     let caps = ask.iter().map(|cap| (*cap).to_owned()).collect();
@@ -939,7 +961,7 @@ pub async fn dial_asking(
             stream,
             &cli_id,
             host_id,
-            None,
+            grant,
             roster,
             now(),
             caps,
@@ -950,7 +972,7 @@ pub async fn dial_asking(
             stream,
             &cli_id,
             host_id,
-            None,
+            grant,
             roster,
             now(),
             caps,

@@ -34,6 +34,8 @@ macro_rules! with_end {
     };
 }
 
+mod pump;
+
 impl End {
     fn new(driver: Result<Driver, RuntimeError>, access: &RosterAccess) -> Self {
         let driver = driver.unwrap_or_else(|err| panic!("no session: {err}"));

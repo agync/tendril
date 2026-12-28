@@ -547,6 +547,13 @@ impl ByteStream {
         Ok(ReadOutcome::Data(n))
     }
 
+    /// Whether [`Self::read`] would give at least one byte now.
+    #[must_use]
+    pub fn has_buffered_input(&self) -> bool {
+        let readable = !self.discard && (self.failed.is_none() || self.drain);
+        readable && !self.recv_buf.is_empty()
+    }
+
     /// Ends the local side: accepted bytes still leave, then `FIN`.
     pub fn shutdown_write(&mut self) {
         self.send_shut = true;
