@@ -156,7 +156,7 @@ Choose the capabilities by the peer id. Fixed ones for every admitted peer give 
 |---|---|---|---|
 | Go | `(*Session) Grant(caps []string, ttlSecs uint64) (string, error)` | `ConnectOptions.SkipHeldGrant` | `*GrantError{Code, Message string}` |
 | Python | `Session.grant(caps: list[str], ttl_secs: int = 3600) -> str` | `skip_held_grant=True` | `RuntimeError` with `.code` |
-| Node | `grant(caps: string[], ttlSecs?: number \| null): Promise<string>` | `skipHeldGrant: true` | `Error` with `.code` |
+| Node | `grant(caps: string[], ttlSecs?: number \| null): Promise<string>` | `"skipHeldGrant": true` in the options of `connectWithOptions` | `Error` with `.code` |
 | Kotlin | `fun grant(capsJson: String, ttlSecs: Long = 3600): String` | `connectWithOptions(..., skipHeldGrant = true)` | `TendrilGrantException : IllegalStateException`, `getCode()` |
 | Swift | `func grant(capsJson: String, ttlSecs: UInt64 = 3600) throws -> String` | `connectWithOptions(..., skipHeldGrant: true)` | `TendrilError.grant(code: String, message: String)` |
 | Web | none: a browser never hosts | `skipHeldGrant: true` | none |
