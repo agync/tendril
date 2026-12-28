@@ -223,6 +223,14 @@ impl WtListener {
 
     /// Binds a WebTransport listener at `addr` with explicit certificate SANs.
     pub async fn bind_with_san(addr: SocketAddr, sans: Vec<String>) -> Result<Self, RuntimeError> {
+        Self::bind_inner(addr, sans, ACCEPT_HANDSHAKE_TIMEOUT).await
+    }
+
+    async fn bind_inner(
+        addr: SocketAddr,
+        sans: Vec<String>,
+        handshake_timeout: Duration,
+    ) -> Result<Self, RuntimeError> {
         super::egress::check_bind_addr(addr)?;
         ensure_rustls_ring_provider();
         let not_before = OffsetDateTime::now_utc() - TimeDuration::hours(1);
@@ -266,9 +274,11 @@ impl WtListener {
                     let _permit = permit;
                     let handshake_and_enqueue = async {
                         let req = incoming.await.ok()?;
-                        let conn = req.accept().await.ok()?;
-                        let peer_ip = conn.remote_address().ip();
-                        let (send, recv) = conn.accept_bi().await.ok()?;
+                        // Dropping a `Connection` leaves it open while a stream header is
+                        // half read, so from here on every way out closes it.
+                        let conn = WtConnGuard(req.accept().await.ok()?);
+                        let peer_ip = conn.0.remote_address().ip();
+                        let (send, recv) = conn.0.accept_bi().await.ok()?;
                         let stream = WtPathStream::new(
                             conn,
                             send,
@@ -279,7 +289,7 @@ impl WtListener {
                         let _ = tx_c.send(Box::new(stream)).await;
                         Some(())
                     };
-                    let _ = timeout(ACCEPT_HANDSHAKE_TIMEOUT, handshake_and_enqueue).await;
+                    let _ = timeout(handshake_timeout, handshake_and_enqueue).await;
                 });
             }
         });
@@ -441,7 +451,7 @@ impl WtDialer {
                 })?;
             let peer_ip = conn.remote_address().ip();
             Ok::<_, RuntimeError>(WtPathStream::new(
-                conn,
+                WtConnGuard(conn),
                 send,
                 recv,
                 Some(peer_ip),
@@ -501,14 +511,14 @@ pub struct WtPathStream {
 
 impl WtPathStream {
     fn new(
-        conn: Connection,
+        conn: WtConnGuard,
         send: SendStream,
         recv: RecvStream,
         peer_ip: Option<IpAddr>,
         write_timeout: Duration,
     ) -> Self {
         Self {
-            conn: Arc::new(WtConnGuard(conn)),
+            conn: Arc::new(conn),
             send,
             recv,
             peer_ip,
@@ -744,5 +754,146 @@ mod tests {
         let n = reader.recv_chunk(&mut buf).await.expect("recv pong");
         assert_eq!(&buf[..n], b"pong-after-fin");
         server_task.await.expect("server task");
+    }
+}
+
+/// A connection is closed on the wire at every end, whatever the peer leaves half open.
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+
+    /// A stream type or a frame type of which only the first byte is sent.
+    const HALF: [u8; 1] = [0x40];
+    const WAIT: Duration = Duration::from_secs(10);
+
+    type Streams = Vec<(quinn::SendStream, Option<quinn::RecvStream>)>;
+
+    async fn half_headers(conn: &quinn::Connection) -> Streams {
+        let mut uni = conn.open_uni().await.expect("open uni");
+        uni.write_all(&HALF).await.expect("half a stream type");
+        let (mut bi, recv) = conn.open_bi().await.expect("open bi");
+        bi.write_all(&HALF).await.expect("half a frame type");
+        vec![(uni, None), (bi, Some(recv))]
+    }
+
+    fn localhost() -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], 0))
+    }
+
+    fn client_config(certhash: &str) -> ClientConfig {
+        let digest = b64url_decode_array::<32>(certhash).expect("certhash");
+        ClientConfig::builder()
+            .with_bind_config(IpBindConfig::InAddrAnyV4)
+            .with_server_certificate_hashes([Sha256Digest::new(digest)])
+            .keep_alive_interval(Some(KEEP_ALIVE_INTERVAL))
+            .build()
+    }
+
+    /// A QUIC server with none of HTTP/3 behind it.
+    fn raw_server() -> (quinn::Endpoint, String) {
+        let identity = Identity::self_signed(["127.0.0.1"]).expect("identity");
+        let certhash = b64url_encode(identity.certificate_chain().as_slice()[0].hash().as_ref());
+        let config = ServerConfig::builder()
+            .with_bind_address(localhost())
+            .with_identity(identity)
+            .build();
+        let server = quinn::Endpoint::server(config.quic_config().clone(), localhost());
+        (server.expect("server"), certhash)
+    }
+
+    /// The `SETTINGS` and `CONNECT` bytes of the library's client, to send by hand.
+    async fn client_bytes() -> (Vec<u8>, Vec<u8>) {
+        let (server, certhash) = raw_server();
+        let url = format!("https://{}", server.local_addr().expect("addr"));
+        let client = Endpoint::client(client_config(&certhash)).expect("client");
+        let dial = tokio::spawn(async move {
+            let _ = client.connect(&url).await;
+        });
+        let conn = server
+            .accept()
+            .await
+            .expect("incoming")
+            .await
+            .expect("quic");
+        let mut control = conn.accept_uni().await.expect("control");
+        let settings = control.read_chunk(1024, true).await.expect("read");
+        let settings = settings.expect("settings").bytes.to_vec();
+        // The client only asks once it has the server's settings, which are the same.
+        let mut own = conn.open_uni().await.expect("open uni");
+        own.write_all(&settings).await.expect("settings");
+        let (_send, mut recv) = conn.accept_bi().await.expect("connect stream");
+        let request = recv.read_chunk(1024, true).await.expect("read");
+        let request = request.expect("request").bytes.to_vec();
+        dial.abort();
+        (settings, request)
+    }
+
+    async fn closed(count: impl Fn() -> usize) -> bool {
+        timeout(WAIT, async {
+            while count() > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_listener_closes_a_connection_that_opens_no_session_stream() {
+        ensure_rustls_ring_provider();
+        let (settings, request) = client_bytes().await;
+        let listener = WtListener::bind_inner(
+            localhost(),
+            default_sans_for(localhost()),
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("bind");
+
+        // The library's own client would close by itself, so this one is driven by hand.
+        let mut endpoint = quinn::Endpoint::client(localhost()).expect("client");
+        endpoint
+            .set_default_client_config(client_config(listener.certhash()).quic_config().clone());
+        let conn = endpoint
+            .connect(listener.local_addr(), "127.0.0.1")
+            .expect("connect")
+            .await
+            .expect("quic");
+        let mut control = conn.open_uni().await.expect("control");
+        control.write_all(&settings).await.expect("settings");
+        let (mut send, mut recv) = conn.open_bi().await.expect("connect stream");
+        send.write_all(&request).await.expect("request");
+        recv.read_chunk(1024, true)
+            .await
+            .expect("read")
+            .expect("response");
+        let _streams = half_headers(&conn).await;
+        assert_eq!(listener.endpoint.open_connections(), 1);
+
+        assert!(
+            closed(|| listener.endpoint.open_connections()).await,
+            "the listener kept the connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_session_closes_its_connection() {
+        let mut listener = WtListener::bind(localhost()).await.expect("bind");
+        let endpoint = Endpoint::client(client_config(listener.certhash())).expect("client");
+        let url = format!("https://{}", listener.local_addr());
+        let conn = endpoint.connect(&url).await.expect("connect");
+        let (_first, _recv) = conn.open_bi().await.expect("open").await.expect("stream");
+        let stream = listener.accept().await.expect("accept");
+        // The session stream takes the last bidirectional one.
+        let mut uni = conn.quic_connection().open_uni().await.expect("open uni");
+        uni.write_all(&HALF).await.expect("half a stream type");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        drop(stream);
+
+        assert!(
+            closed(|| listener.endpoint.open_connections()).await,
+            "the listener kept the connection"
+        );
     }
 }

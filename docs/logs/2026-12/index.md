@@ -27,3 +27,4 @@ Entries from December 2026.
 - [Limit what a P2P peer can make the other side buffer before it is authenticated](27-limit-what-a-p2p-peer-can.md)
 - [Drop connection attempts on P2P endpoints that accept no more](27-drop-connection-attempts-on-p2p-endpoints.md)
 - [Limit what a WebTransport peer can make a listener buffer before it is authenticated](27-limit-what-a-webtransport-peer-can.md)
+- [Close a WebTransport connection when its handshake times out](28-close-a-webtransport-connection-when-its.md)
