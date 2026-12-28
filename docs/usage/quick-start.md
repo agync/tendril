@@ -221,7 +221,7 @@ Node 18 or later. The package is a release tarball. Verify it before you install
 <!-- x-release-please-start-version -->
 ```bash
 cd examples/node
-v=0.5.0 p=linux-x86_64              # or linux-arm64, darwin-arm64
+v=0.6.0 p=linux-x86_64              # or linux-arm64, darwin-arm64
 curl -fsSLO https://github.com/agync/tendril/releases/download/v$v/tendril-node-$v-$p.tar.gz
 gh attestation verify tendril-node-$v-$p.tar.gz --repo agync/tendril \
   --signer-workflow agync/tendril/.github/workflows/release.yml --source-ref refs/tags/v$v &&
@@ -350,7 +350,7 @@ tag of the version you use; with 0.5.0, from `main`.
 ```bash
 mkdir ../tendril-go && cd ../tendril-go
 go mod init example.com/quickstart
-go get github.com/agync/tendril/bindings/go@v0.5.0
+go get github.com/agync/tendril/bindings/go@v0.6.0
 cp -R ../tendril/examples/go/host ../tendril/examples/go/client ../tendril/examples/go/fetch-ffi.sh .
 eval "$(sh fetch-ffi.sh ./tendril-ffi)"
 go run ./host
@@ -955,7 +955,7 @@ process, ends the stream. The limits, the errors and how a stream ends:
 
 ## Kotlin
 
-On Android, add `implementation("dev.agync:tendril-android:0.5.0")` and call the functions of <!-- x-release-please-version -->
+On Android, add `implementation("dev.agync:tendril-android:0.6.0")` and call the functions of <!-- x-release-please-version -->
 `Quickstart.kt` off the main thread. `examples/android` is a small app that does this: the host
 prints a QR code, the phone scans or pastes the URI and shows the host's message.
 
@@ -1157,7 +1157,7 @@ app.
 
 ## Swift
 
-Add `.package(url: "https://github.com/agync/tendril", from: "0.5.0")` to your app. From the <!-- x-release-please-version -->
+Add `.package(url: "https://github.com/agync/tendril", from: "0.6.0")` to your app. From the <!-- x-release-please-version -->
 checkout, on macOS, `examples/swift/quickstart` builds against the local library:
 
 ```bash
