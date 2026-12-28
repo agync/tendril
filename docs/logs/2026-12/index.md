@@ -37,3 +37,4 @@ Entries from December 2026.
 - [Close a WebTransport connection when its handshake times out or a dial fails](28-close-a-webtransport-connection-when-its.md)
 - [Limit the unauthenticated connections of a WebTransport listener](28-limit-the-unauthenticated-connections-of-a.md)
 - [Say that forged source addresses can fill a WebTransport listener](28-say-that-forged-source-addresses-can.md)
+- [Completed the upgrade notes for 0.6: relay caps, burned pairing codes, web host pins and lapsed group members.](28-completed-the-upgrade-notes-for-0.md)

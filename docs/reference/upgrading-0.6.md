@@ -93,6 +93,7 @@ The session and pairing accept calls of the C ABI, Python and Node run the hands
 | Confirming an already `active` peer without a SAS succeeds | Do not rely on that call failing |
 | Minting a grant and changing routes refuse a peer revoked as a sibling, a trust anchor or by a revocation list, with `peer_revoked` | Expect the refusal; pair the device again if it should work |
 | A connect to a peer whose static key is revoked under another entry fails with `peer_revoked` before anything is sent, on Wire v1 and v2 | Expect the refusal; pair the device again if it should work |
+| Over Wire v1 with M2M enrollment off, the next pairing accept call of the C ABI, Go, Python or Node fails with `pairing_code_burned`, once, when wrong guesses burned the last code while no call was waiting | Issue a new code, then accept again |
 | `CoreError::pair_error_code()`, the reason a refused client is told, is `unauthorized` for an expired or burned code | Do not tell these apart from a wrong code |
 | A peer paired in both directions, one of them under a custom host id, is reported to the host by its device id (`dev_...`), in session events and as the grant subject | Mint grants and keep allowlists under the device id. A grant minted for the host id no longer authorizes that peer |
 | A dialed Wire v2 session ends when the host shares its signing identity with a revoked entry of the client's roster, as a Wire v1 session does | Expect `peer_revoked`; pair the host again if it should work |
@@ -124,6 +125,7 @@ The session and pairing accept calls of the C ABI, Python and Node run the hands
 |---|---|
 | New commands: `tendril group renew`, `tendril group v2 renew` and `tendril group v2 pending-proposal` | [Renew a group](../design/groups.md#renewal) before it expires |
 | `GroupPoolV2::open`, `GroupHub::sync_v2` and `tendril serve` succeed for an expired v2 group and fetch its renewal from a member. `accept` still refuses until then | Read `expires_at` instead of relying on the error |
+| A member whose v2 group has expired drops group data until it has the renewal. A device it asks for the renewal can still report data sent to it as delivered | Do not read `delivered` as proof for such a member. Renew before the expiry, or send the data again after the renewal |
 | A v2 pool drops incoming frames while the roster or group file cannot be read | Watch the log for the read error |
 | A signature over a group counter that jumps too far ahead is refused | Nothing for groups changed with these tools |
 | `SigningGuardV2` has a new public field, `pending_body` | Add it to a struct literal that names every field |
@@ -135,20 +137,21 @@ The session and pairing accept calls of the C ABI, Python and Node run the hands
 |---|---|
 | A v1 `RelayListener` registers again after a lost connection. `accept` returns `Closed` only after a final refusal or a takeover | To supervise it yourself, use `RelayListenerConfig::without_reconnect`. A struct literal needs the new field `reconnect` |
 | `tendril serve` keeps running when a relay is away, and names the route in `pending_endpoints` of the `listening` line. That line can come up to 10 s later. `serve --meeting` still exits | Do not take a running process as proof that every relay is reached |
-| A relay ticket is sent only to the relay it names | Mint one ticket for each relay |
+| A relay ticket is sent only to the relay it names | Nothing if each relay has its own ticket, which 0.5 needed too |
 | P2P attempts no longer count in `active_half_open()` | Do not read P2P load from it |
-| On Fly, Render and Railway a relay applies its per-client limits to the address in the platform's header | For raw TCP there, set `TENDRIL_RELAY_CLIENT_IP_HEADER=none`. `RelayConfig` has the new public field `client_ip_header` |
+| On Fly, Render and Railway a relay applies its per-client limits to the address in the platform's header. An over-limit request gets HTTP `429`. A request without exactly one IP address in that header has no per-client limit | For raw TCP there, set `TENDRIL_RELAY_CLIENT_IP_HEADER=none`. `RelayConfig` has the new public field `client_ip_header` |
+| With admission on (a secret, an issuer or an allowlist), `tendril-relay` no longer counts an admitted `register` or `standby` socket toward the cap of 64 per client address | If you relied on that cap to limit one address, check `--max-mailboxes`, which limits all addresses together. `--max-conns-per-ip` or `TENDRIL_RELAY_MAX_CONNS_PER_IP` now sets the cap for the sockets that still count |
 | The Cloudflare relay refuses blank admission settings and closes a stream whose reader falls too far behind | Remove a blank setting, or give it a value |
 | A host name with both permitted and blocked addresses connects to the permitted ones | Nothing |
 | The text of `HostKeyUnverified` names the clocks as a possible cause | Match on `host_key_unverified`, not on the text |
 | `--pairing-out` works with `serve --meeting` | Nothing |
-| Web `pair` and `pairV2` check `pinnedHost` against the pairing URI | Expect `invalid_pairing_uri` when they differ |
+| Web `pair` and `pairV2` check `pinnedHost` against the pairing URI. 0.5 ignored it in `pair`, and in `pairV2` when a URI was given | Expect `invalid_pairing_uri` when they differ, and a `TypeError` for a value that is not a pin object or its JSON string. `pair` also needs both keys in it |
 
 ## P2P and WebTransport connections
 
 | Change | What to do |
 |---|---|
-| A P2P connection carries one stream and no datagrams | Dial again for a second stream |
+| A P2P connection carries one stream and no datagrams | Nothing for the SDKs: a 0.5 listener took only one stream too. Dial again for a second stream |
 | A `wt://` listener grants 2 bidirectional and 5 unidirectional streams, those of HTTP/3 included | Use one stream for each session, as the SDKs do |
 | Until a session driver accepts the client, a listener takes at most 64 KiB from it. More waits for the accept | Accept promptly. A `PathStream` that wraps another must forward `peer_authenticated` |
 | A `wt://` listener keeps at most 256 connections whose peer is not authenticated, 48 of them from one address (IPv6: one /64), and refuses more | Try again after a refusal: `WtDialer` and the web client do not. Sessions of paired devices do not count. Do not open the listener to a public network yet, see [WebTransport on public networks](../usage/cli-demo.md#webtransport-on-public-networks) |
