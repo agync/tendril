@@ -60,7 +60,7 @@ for example `192.168.1.20:7000`. A code and a URI expire after 15 minutes and wo
 
 | Limit | What to do |
 |---|---|
-| One message holds at most 65,499 bytes, on either wire version | [Split larger payloads](layering-sync-engines.md#2-frame-or-chunk-sync-messages-within-data-limits) in your own protocol |
+| One message holds at most 65,499 bytes, on either wire version | [Split larger payloads](layering-sync-engines.md#2-frame-or-chunk-sync-messages-within-data-limits) in your own protocol, or use a [byte stream](../reference/ffi-and-bindings.md#per-language-stream-surface) |
 | An M2M enrollment token is too large for a QR code, because it carries a hybrid signature | To pair by something short, use a [typed meeting code](seamless-pairing.md#pairing-with-a-typed-code), which needs a relay |
 | A browser cannot listen or dial TCP | It is always the client, through a relay ([private relay hosting](relay-hosting.md)) |
 | Grants expire. The samples use one hour | The client leaves an expired one out and the host grants again. A session ends when its grant expires |
@@ -590,6 +590,8 @@ return stream.Close() // nil: the peer has read or discarded everything
 A close ends the write side cleanly, so abort after a failure of your own: a deferred `Close` would
 let the peer take a part for the whole. For `net/http` over a stream, set
 `StreamOptions.BackgroundClose`, or a cancelled request waits for the peer.
+
+To serve an HTTP app you already have over streams: [HTTP over a paired session](http.md).
 
 The limits, the errors and each language's calls:
 [Per-language stream surface](../reference/ffi-and-bindings.md#per-language-stream-surface).

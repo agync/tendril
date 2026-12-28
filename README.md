@@ -92,6 +92,7 @@ make help     # list all targets
 The [documentation bundle](docs/index.md) is kept as an OKF v0.2 wiki:
 
 - [Quick starts](docs/usage/quick-start.md): pairing, grants and messages in each language
+- [HTTP over a paired session](docs/usage/http.md): serve an HTTP app you already have to a paired device
 - [Overview](docs/overview.md): goals, non-goals, and design boundaries
 - [Architecture](docs/architecture/index.md): layered trust boundary and module responsibilities
 - [Private relay hosting](docs/usage/relay-hosting.md): one-click Cloudflare Workers, PaaS containers, Always Free VMs, and home tunnels

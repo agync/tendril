@@ -292,11 +292,14 @@ A session can carry one byte stream, a `net.Conn` with `CloseWrite`, in place of
 sets `RouteConfig.AcceptStreams`, the client connects with `ConnectOptions.Stream`, and both call
 `Session.OpenStream`.
 
-- End every stream with `Close` or `Abort`, and before its session.
+- End every stream with `Close` or `Abort`, and before its session: `Session.Close` cuts what is
+  still on its way. Without `BackgroundClose` the session stays yours: close it after the stream.
 - `Close` ends it cleanly, also a deferred one. After a failure that left your data incomplete,
   call `Abort`: else the peer takes the part for the whole.
 - For `net/http`, set `StreamOptions.BackgroundClose`: it closes connections under a lock, and a
   close that waits for the peer stalls it.
+- With `BackgroundClose` the stream closes its session when it is over, also after `Abort`. Do not
+  close that session yourself. Close it only when `OpenStream` failed.
 - A deadline leaves the stream as it was: no byte is lost.
 - `Close` returns nil only when the peer has read or discarded everything.
 

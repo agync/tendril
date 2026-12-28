@@ -49,6 +49,8 @@ Tendril `DATA` (`0x01`) frames are discrete, AEAD-authenticated records rather t
 | Wire v1 (`0x01`) | `65,519 B` | `65,503 B` | `65,502 B` | `<= 65,499 B` (e.g. `32,768 B` or `65,490 B` + header) |
 | Wire v2 (`0x02`, `PADDED`) | `65,519 B` | `65,503 B` | `65,499 B` (`65,503 - 4`) | `<= 65,499 B` (fits single `65,503 B` bucket) |
 
+A transfer that needs no message boundaries can use a [byte stream session](../reference/ffi-and-bindings.md#per-language-stream-surface) in place of chunks. To stay with messages, chunk them.
+
 CRDT snapshots, off-chain attachment bodies, and initial operation-log catchup batches routinely exceed `64 KiB`. Add a thin length-prefix or chunk envelope above `send_data` / `poll_event` capped at or below `65,499` bytes total per `send_data` call so the same framing works identically across v1 and v2 sessions:
 
 ```python
