@@ -148,6 +148,10 @@ A host can now [grant on an open session](ffi-and-bindings.md#granting-on-an-ope
 - **Two events moved.** A WebRTC offer event arrives before the answer is sent, and a `PONG` can leave after data that is sent right after its `PING` was read. A `PONG` still owed may be dropped when the application closes the session right after an event.
 - **`send_close` and `tick` return within about 4 s.** They no longer wait for a blocked send whose future is not polled: beside one they return after about 2 s. The link stays open until that future is polled or dropped.
 
+## Group links
+
+- **A version 2 group link that this device dialed stays up when the other side renews its key.** It used to end at the first renewal that arrived, after about 15 minutes in use, and was dialed again. Nothing to do.
+
 ## Byte stream sessions
 
 For Rust callers of `tendril-runtime`. Nothing changes on the wire until a host turns streams on.

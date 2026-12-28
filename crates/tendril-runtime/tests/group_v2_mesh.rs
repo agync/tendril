@@ -2709,3 +2709,101 @@ async fn an_unreadable_roster_ends_a_group_stream_with_an_error() {
     pool_a.close();
     pool_c.close();
 }
+
+/// A pool dials a root that is driven by hand. The link stays up when that root renews its key.
+async fn a_dialed_link_survives_a_rekey(seeds: (u8, u8), wire: u8) {
+    let now = now_secs();
+    let mut root = Node::new(seeds.0).await;
+    let member = Node::new(seeds.1).await;
+    let rv = [0x5A; 32];
+    let (_, gid, m1) = build_genesis(
+        &[(&root, 1)],
+        1,
+        &[
+            (&root, GroupMemberMode::Root),
+            (&member, GroupMemberMode::Mesh),
+        ],
+        [seeds.0; 16],
+        rv,
+        wire,
+        now,
+    );
+    for n in [&root, &member] {
+        install_m_and_rv(n, &m1, rv, now);
+    }
+    let secrets = (wire == 2).then(|| V2PeerSecrets::new([0x5B; 32], [0x5C; 32]));
+    pair_ordinary(&root, &member, secrets);
+    let pool = open_pool(&member, &gid);
+    let id = root.id();
+    let mut listener = root.listener.take().unwrap();
+    let roster = Mutex::new(root.store.load_roster().unwrap());
+    let state = V2ResponderState::new();
+    let accept = async {
+        // A stray connection on the loopback listener is skipped.
+        loop {
+            let stream = listener.accept().await.unwrap();
+            let me = &root.identity;
+            let wait = Duration::from_secs(5);
+            if wire == 1 {
+                let accepted =
+                    SessionDriver::accept_locked(stream, me, &roster, now, None, None, wait);
+                if let Ok(session) = accepted.await {
+                    return HandDriven::V1(session);
+                }
+            } else {
+                let accepted = V2SessionDriver::accept_locked(
+                    stream, me, &roster, now, &state, None, None, wait,
+                );
+                if let Ok(session) = accepted.await {
+                    return HandDriven::V2(session);
+                }
+            }
+        }
+    };
+    let (mut session, sent) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(accept, pool.send_to(&id, None, b"open"))
+    })
+    .await
+    .unwrap();
+    sent.unwrap();
+
+    session.send(b"before").await;
+    let wait = Duration::from_secs(5);
+    assert_eq!(wait_app_data(&pool, wait).await.1, b"before");
+    session.rekey().await;
+    session.send(b"after").await;
+    assert_eq!(wait_app_data(&pool, wait).await.1, b"after");
+    assert_eq!(pool.connected_peers(), vec![id]);
+    pool.close();
+}
+
+enum HandDriven {
+    V1(SessionDriver),
+    V2(V2SessionDriver),
+}
+
+impl HandDriven {
+    async fn send(&mut self, data: &[u8]) {
+        match self {
+            Self::V1(s) => s.send_data(data).await.unwrap(),
+            Self::V2(s) => s.send_data(data).await.unwrap(),
+        }
+    }
+
+    async fn rekey(&mut self) {
+        match self {
+            Self::V1(s) => s.send_rekey().await.unwrap(),
+            Self::V2(s) => s.send_rekey().await.unwrap(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_dialed_wire_1_link_survives_a_rekey_of_its_peer() {
+    a_dialed_link_survives_a_rekey((0x61, 0x62), 1).await;
+}
+
+#[tokio::test]
+async fn a_dialed_wire_2_link_survives_a_rekey_of_its_peer() {
+    a_dialed_link_survives_a_rekey((0x63, 0x64), 2).await;
+}

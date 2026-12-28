@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use subtle::ConstantTimeEq;
 use tendril_core::PREAMBLE_LEN;
-use tendril_core::crypto::{b64url_decode_array, b64url_encode};
+use tendril_core::crypto::{HybridSigningPublicKey, b64url_decode_array, b64url_encode};
 use tendril_core::error::CoreError;
 use tendril_core::grants::AuditEvent;
 use tendril_core::group::{GroupBook, derive_group_mailbox_secret, derive_pair_bootstrap};
@@ -132,6 +132,18 @@ pub(crate) struct AcceptedV2 {
     pub(crate) has_v1_grant: bool,
     pub(crate) exported: Option<V2PeerSecrets>,
     pub(crate) matched: Option<Zeroizing<[u8; 32]>>,
+    /// On a session this side dialed: the host id it dialed and the signing key the host proved.
+    pub(crate) dialed_host: Option<(String, HybridSigningPublicKey)>,
+}
+
+/// The signing key that a finished handshake pinned for `host_id` in the roster it dialed with.
+fn proven_signing_key(
+    roster: &Mutex<Roster>,
+    host_id: &str,
+) -> Option<(String, HybridSigningPublicKey)> {
+    let roster = roster.lock().expect("dial roster lock poisoned");
+    let signing_pub = roster.get(host_id)?.signing_pub.clone()?;
+    Some((host_id.to_owned(), signing_pub))
 }
 
 impl AcceptedV2 {
@@ -3663,6 +3675,7 @@ impl InnerV2 {
                                     exported: driver.exported_v2_secrets().cloned(),
                                     matched: Some(Zeroizing::new(secret)),
                                     io: AcceptedV2Io::V2(driver),
+                                    dialed_host: proven_signing_key(&roster, &target),
                                 })
                             }
                         },
@@ -3716,6 +3729,7 @@ impl InnerV2 {
                                     exported: None,
                                     matched: None,
                                     io: AcceptedV2Io::V1(driver),
+                                    dialed_host: proven_signing_key(&roster, &target),
                                 })
                             }
                         },
@@ -3929,6 +3943,7 @@ impl InnerV2 {
                 exported: driver.exported_v2_secrets().cloned(),
                 matched: Some(matched),
                 io: AcceptedV2Io::V2(driver),
+                dialed_host: None,
             };
             (accepted, kind)
         } else {
@@ -3977,6 +3992,7 @@ impl InnerV2 {
                 exported: None,
                 matched: None,
                 io: AcceptedV2Io::V1(driver),
+                dialed_host: None,
             };
             (accepted, kind)
         };
@@ -4513,15 +4529,15 @@ impl InnerV2 {
         };
 
         let mut link_roster = Roster::new();
-        let roster_alias = match (&is_local_initiator, &kind) {
-            (true, V2AdmitKind::WireV2OrdinaryRoster { roster_key, .. }) => roster_key.as_str(),
-            _ => accepted.peer_id.as_str(),
+        let (roster_alias, signing_pub) = match &accepted.dialed_host {
+            Some((host_id, signing_pub)) => (host_id.as_str(), Some(signing_pub.clone())),
+            None => (accepted.peer_id.as_str(), None),
         };
         let _ = link_roster.insert_pinned_host(
             roster_alias.to_owned(),
             accepted.peer_id.clone(),
             accepted.peer_static,
-            None,
+            signing_pub,
             0,
             Vec::new(),
         );
@@ -6304,6 +6320,7 @@ mod round1_tests {
             has_v1_grant: false,
             exported: None,
             matched: Some(Zeroizing::new(secret)),
+            dialed_host: None,
         };
         let kind = V2AdmitKind::WireV2InlinePairwise {
             peer_device_id: id_a.device_id(),
@@ -6498,6 +6515,7 @@ mod round1_tests {
             has_v1_grant: false,
             exported: Some(exported_other.clone()),
             matched: Some(Zeroizing::new(*cached_s.reconnect_secret())),
+            dialed_host: None,
         };
         let (_link, kept) = pool
             .inner
@@ -6631,6 +6649,7 @@ mod round1_tests {
             has_v1_grant: false,
             exported: Some(V2PeerSecrets::new([0xC1; 32], [0xC2; 32])),
             matched: Some(Zeroizing::new(edge_key)),
+            dialed_host: None,
         };
         let (link, kept) = pool
             .inner
@@ -6788,6 +6807,7 @@ mod round1_tests {
                     has_v1_grant: false,
                     exported: Some(sec_high.clone()),
                     matched: Some(pair_sec.clone()),
+                    dialed_host: None,
                 },
                 high.clone(),
                 false,
@@ -6814,6 +6834,7 @@ mod round1_tests {
                     has_v1_grant: false,
                     exported: Some(sec_low.clone()),
                     matched: Some(pair_sec.clone()),
+                    dialed_host: None,
                 },
                 low.clone(),
                 false,
@@ -6851,6 +6872,7 @@ mod round1_tests {
                     has_v1_grant: false,
                     exported: Some(sec_high),
                     matched: Some(pair_sec),
+                    dialed_host: None,
                 },
                 high,
                 false,
@@ -7055,6 +7077,7 @@ mod round1_tests {
             has_v1_grant: false,
             exported: None,
             matched: Some(Zeroizing::new(edge_key)),
+            dialed_host: None,
         };
         let (link, kept) = pool_b
             .inner
@@ -7262,6 +7285,7 @@ mod round1_tests {
                     has_v1_grant: false,
                     exported: None,
                     matched: Some(Zeroizing::new(edge_key)),
+                    dialed_host: None,
                 },
                 id_b.device_id(),
                 false,
@@ -7286,6 +7310,7 @@ mod round1_tests {
                     has_v1_grant: false,
                     exported: None,
                     matched: Some(Zeroizing::new(edge_key)),
+                    dialed_host: None,
                 },
                 id_b.device_id(),
                 true,
@@ -7452,6 +7477,7 @@ mod round1_tests {
             has_v1_grant: false,
             exported: None,
             matched: Some(Zeroizing::new(secret)),
+            dialed_host: None,
         };
         let pool_c = Arc::clone(&pool_a.inner);
         let peer_c = id_b.device_id();
@@ -7511,6 +7537,7 @@ mod round1_tests {
             has_v1_grant: false,
             exported: None,
             matched: Some(Zeroizing::new(secret)),
+            dialed_host: None,
         };
         let pool_c2 = Arc::clone(&pool_a.inner);
         let guard2 = pool_a.inner.lock_state();
@@ -7606,6 +7633,7 @@ mod round1_tests {
                     has_v1_grant: false,
                     exported: None,
                     matched: Some(pair_secret),
+                    dialed_host: None,
                 },
                 id_b.device_id(),
                 false,
@@ -7747,6 +7775,7 @@ mod round1_tests {
                     has_v1_grant: false,
                     exported: None,
                     matched: Some(Zeroizing::new(edge_key)),
+                    dialed_host: None,
                 },
                 id_b.device_id(),
                 true,
@@ -8408,6 +8437,7 @@ mod round1_tests {
                     has_v1_grant: false,
                     exported: None,
                     matched: Some(Zeroizing::new(edge_key)),
+                    dialed_host: None,
                 },
                 id_b.device_id(),
                 false,

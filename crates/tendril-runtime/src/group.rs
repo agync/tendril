@@ -2311,6 +2311,7 @@ impl GroupHub {
                 has_v1_grant: accepted.has_v1_grant,
                 exported: accepted.exported,
                 matched: accepted.matched,
+                dialed_host: None,
             };
             pool.install_routed_inbound(accepted_v2, admit_kind, only_seq, peer_grant)
                 .await?;
