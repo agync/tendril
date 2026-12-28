@@ -80,7 +80,7 @@ pub use meeting::{
     MeetingPairOptions, MeetingPairResult, OpenedMeeting, pair_meeting, validate_meeting_relay_url,
 };
 pub use pair_accept::{
-    BurnExit, PairAccepted, PairAttempt, PairDrive, PairStream, accept_pair_until, pair_inbound,
+    BurnExit, PairAccepted, PairAttempt, PairDrive, PairStream, accept_pair_until,
 };
 pub use power::{
     HOST_BOOK_WATCH_FALLBACK, LOW_POWER_EPOCH_OVERLAP_SECS, LOW_POWER_P2P_IDLE_TIMEOUT,

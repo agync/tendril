@@ -330,6 +330,10 @@ export class Endpoint {
     grantJson?: string | null,
     relayHost?: string | null
   ): Promise<Session>;
+  /**
+   * The next peer whose handshake finishes. Peers are answered side by side, so one that stalls
+   * delays nobody else. A session that no call takes within 10 s is dropped.
+   */
   acceptSession(timeoutMs?: number | null): Promise<Session>;
   /**
    * Every key is accepted in snake_case (`relay_auth_secret`, `wake_pre_wake`, `wake_coalesce_secs`,

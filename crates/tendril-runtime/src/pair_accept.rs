@@ -20,8 +20,6 @@ use tokio::time::Instant;
 use crate::driver::PairDriveResult;
 use crate::error::RuntimeError;
 use crate::provider::{PathReader, PathStream, PathWriter};
-use crate::rate_limit::HalfOpenGuard;
-use crate::router::RoutedInbound;
 use crate::v2_driver::V2PairDriveResult;
 
 /// How one pairing accept attempt ended.
@@ -141,18 +139,6 @@ impl PathStream for PairStream {
 
     fn into_split(self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>) {
         self.inner.into_split()
-    }
-}
-
-/// Turns the result of `InboundRouter::recv_pair` or `recv_v2_pair` into a stream to drive, or
-/// the attempt's outcome when none arrived.
-pub fn pair_inbound<T>(
-    received: Result<Option<RoutedInbound>, ()>,
-) -> Result<(PairStream, HalfOpenGuard), PairAttempt<T>> {
-    match received {
-        Ok(Some((stream, guard))) => Ok((PairStream::new(stream), guard)),
-        Ok(None) => Err(PairAttempt::ListenerClosed),
-        Err(()) => Err(PairAttempt::Idle),
     }
 }
 

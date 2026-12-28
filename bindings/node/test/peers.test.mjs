@@ -1,6 +1,7 @@
 // The peers list, session path, path checks, pairing error codes and the accept call.
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -397,5 +398,56 @@ for (const wire of [1, 2]) {
     // The attempt is over; the commit at the end of the call now fails.
     fs.writeFileSync(path.join(hostDir, "roster.json"), "not a roster");
     await assert.rejects(accept.result, { code: "storage" });
+  });
+}
+
+/** Opens connections that send only the first bytes of a handshake. */
+async function stall(t, addr, wire, pairing) {
+  const [host, port] = addr.replace(/^direct:/, "").split(":");
+  for (let i = 0; i < 4; i += 1) {
+    const peer = net.connect(Number(port), host);
+    peer.on("error", () => {});
+    t.after(() => peer.destroy());
+    peer.write(Buffer.from([0x54, 0x4e, 0x44, wire, pairing ? 2 : 1, pairing && wire === 2 ? 1 : 0]));
+  }
+  // They are first in line.
+  await sleep(300);
+}
+
+/** A handshake that stalls takes 10 s to time out. */
+async function prompt(call) {
+  const started = Date.now();
+  const result = await call;
+  const took = Date.now() - started;
+  assert.ok(took < 4000, `it took ${took} ms`);
+  return result;
+}
+
+for (const wire of [1, 2]) {
+  test(`stalled peers do not delay a session, wire ${wire}`, async (t) => {
+    const s = scope(t);
+    const host = s.endpoint(s.stateDir(), "stall-host");
+    const cli = s.endpoint(null, "stall-cli");
+    const addr = await host.serveDirect("127.0.0.1:0");
+    const { deviceId, sas } = await pair(host, cli, addr, wire);
+    host.confirmPeer(deviceId, sas);
+    cli.confirmPeer("stall-host", sas);
+    await stall(t, addr, wire, false);
+    const accepted = wire === 1 ? host.acceptSession(20000) : host.acceptV2(20000);
+    accepted.catch(() => {});
+    const connect = wire === 1 ? cli.connect.bind(cli) : cli.connectV2.bind(cli);
+    const session = await prompt(connect(addr, "stall-host", null, null));
+    t.after(() => session.close().catch(() => {}));
+    assert.equal((await accepted).path, "direct");
+  });
+
+  test(`stalled peers do not delay a pairing, wire ${wire}`, async (t) => {
+    const s = scope(t);
+    const host = s.endpoint(s.stateDir(), "stall-host");
+    const cli = s.endpoint(null, "stall-cli");
+    const addr = await host.serveDirect("127.0.0.1:0");
+    await stall(t, addr, wire, true);
+    const { deviceId } = await prompt(pair(host, cli, addr, wire));
+    assert.equal(deviceId, info(cli).device_id);
   });
 }

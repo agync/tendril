@@ -71,6 +71,18 @@ A host can now [grant on an open session](ffi-and-bindings.md#granting-on-an-ope
 - A rejected attempt is no longer the call's error. The call returns `TENDRIL_WOULD_BLOCK` when its time is used up, or, over Wire v1, `pairing_code_burned` once wrong guesses have left no live code (with M2M enrollment off).
 - A storage failure ends the call with `TENDRIL_ERR_INTERNAL`.
 
+## Accept calls answer peers side by side
+
+The session and pairing accept calls of the C ABI, Python and Node run the handshakes of waiting peers together. No signature changes.
+
+| Case | 0.5 | 0.6 |
+|---|---|---|
+| A peer connects and then stalls | Every other peer waits, up to 10 s for each one that stalls | The others get in at once |
+| A session handshake fails | The accept call that took the stream fails | The same, or the next call fails if that one has already returned |
+| The app takes more than 10 s to accept again | A peer that connects meanwhile times out in its handshake | A peer may connect and then lose the session after 10 s |
+| `close` while a handshake runs | The call waits for the handshake, up to 10 s | The call ends at once. A pairing that was just stored is pending in the peers list |
+| C endpoint with groups, nobody accepts | 16 sessions wait without limit | Up to 16 wait, 10 s each |
+
 ## Pairing and peer errors
 
 | Change | What to do |
