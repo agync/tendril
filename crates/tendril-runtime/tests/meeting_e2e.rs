@@ -283,6 +283,7 @@ async fn n4_n8_no_standby_no_fast_open_one_dial_without_init_frame() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn n6_open_relay_reports_open_admission_and_displacement_fails_the_meeting() {
+    clear_of_epoch_edges().await;
     let relay = open_relay().await;
     let host_identity = identity();
     let host = new_host(
@@ -358,6 +359,24 @@ async fn n10_require_relay_admission_refuses_an_open_relay_before_any_register()
     relay.stop().await.expect("stop relay");
 }
 
+/// Call this before the `open` of a test that counts keys, or that needs the re-registration of
+/// one. 120 s into an epoch the host gives up the key of the epoch before: a retry then neither
+/// succeeds nor fails the meeting. 120 s before the end of an epoch a new meeting gets one key
+/// more. This waits past such a moment when it is less than 15 s away.
+async fn clear_of_epoch_edges() {
+    use tendril_core::meeting::{MEETING_EPOCH_SECS, MEETING_SKEW_COVER_SECS};
+
+    let into = meeting_common::now() % MEETING_EPOCH_SECS;
+    for edge in [
+        MEETING_SKEW_COVER_SECS,
+        MEETING_EPOCH_SECS - MEETING_SKEW_COVER_SECS,
+    ] {
+        if let Some(left) = edge.checked_sub(into).filter(|left| *left < 15) {
+            tokio::time::sleep(Duration::from_secs(left + 1)).await;
+        }
+    }
+}
+
 fn span_now() -> usize {
     let issued = meeting_common::now();
     tendril_core::meeting::meeting_registration_epochs(issued, issued + 900)
@@ -377,6 +396,7 @@ fn first_key_times(registers: &Mutex<Vec<(usize, std::time::Instant)>>) -> Vec<s
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn n9_rate_limited_reregistration_is_retried_and_the_meeting_stays_live() {
+    clear_of_epoch_edges().await;
     let registers = Arc::new(Mutex::new(Vec::new()));
     let span = span_now();
     let relay = ScriptedRelay::start(
@@ -422,6 +442,7 @@ async fn n9_rate_limited_reregistration_is_retried_and_the_meeting_stays_live() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn n9_a_reregistration_refused_after_every_retry_fails_the_meeting() {
+    clear_of_epoch_edges().await;
     let registers = Arc::new(Mutex::new(Vec::new()));
     let relay = ScriptedRelay::start(
         Some(vec!["register".to_owned()]),
@@ -764,6 +785,7 @@ async fn n17_an_open_dropped_while_registering_closes_its_registrations() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn n18_a_protocol_error_on_reregistration_fails_the_meeting_at_once() {
+    clear_of_epoch_edges().await;
     let registers = Arc::new(Mutex::new(Vec::new()));
     let relay = ScriptedRelay::start(
         Some(vec!["register".to_owned()]),
@@ -784,6 +806,7 @@ async fn n18_a_protocol_error_on_reregistration_fails_the_meeting_at_once() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn n19_a_stream_then_a_tight_relay_quota_leaves_the_meeting_live() {
+    clear_of_epoch_edges().await;
     let host_identity = identity();
     let issued = meeting_common::now();
     let span = tendril_core::meeting::meeting_registration_epochs(issued, issued + 900)
@@ -849,6 +872,7 @@ async fn n20_a_relay_outage_during_reregistration_does_not_fail_the_meeting() {
     use meeting_common::UpgradeMode;
 
     for outage in [UpgradeMode::ServiceUnavailable, UpgradeMode::Reset] {
+        clear_of_epoch_edges().await;
         let registers = Arc::new(Mutex::new(Vec::new()));
         let relay = ScriptedRelay::start(
             Some(vec!["register".to_owned()]),
