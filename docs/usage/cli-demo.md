@@ -535,6 +535,16 @@ tendril --state-dir ./host-state revoke <peer_id>   # to block the device: once 
 
 A revoke is permanent. **To keep the device** and drop only an old key, first connect to the device once (`tendril dial`). The entry you connected to then has the current key. Revoke only an entry that shares neither `static_pub` nor `signing_pub` with it: revoking any other one blocks the device.
 
+**Before you revoke a peer that shares a signing key with another entry:** two entries can share a signing key and still belong to different peers. Revoking one then blocks the other as well. To see it, compare the start of `signing_pub` that the command prints, not the whole value in the file. To keep the other device, give it new keys first:
+
+1. On that device, run `tendril rotate` and restart `tendril serve`.
+2. Dial it once from this host (`tendril dial --target <peer_id>`). If it only connects to this host, pair it again.
+3. Run the command above again. Revoke the other peer (`tendril revoke <peer_id>`) only when an entry of the device shares no key with it.
+
+After the rotation, hosts that the device dials must pair it again, and grants must be minted again for its new `dev_...` id. The bindings have no rotate call, so a device that uses them needs a new identity.
+
+If the other peer is revoked already, the device is refused too. It comes back only if it rotates **and** pairs again; a device that you dial as a host needs a new identity. The device sees no reason when it connects, and `revoked` when it pairs.
+
 | Field | What it tells you |
 |---|---|
 | `static_pub`, `signing_pub` | Entries that share either one count as one device; the command prints the start of each key. Revoking one of them blocks all of them |
