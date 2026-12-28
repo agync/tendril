@@ -5407,14 +5407,18 @@ fn apply_recovery_routes(
 }
 
 /// Logs, once in this process, each other entry that still pins a signing key the `chain` of
-/// `target` replaced, and returns how many are new. 0.5 left such an entry behind when it followed
+/// `target` replaced, and returns the new messages. 0.5 left such an entry behind when it followed
 /// a rotation. The chain does not prove that it is the same device, so only the user can tell.
-fn warn_entries_left_behind(roster: &Roster, target: &str, chain: &[RotationRecord]) -> usize {
+fn warn_entries_left_behind(
+    roster: &Roster,
+    target: &str,
+    chain: &[RotationRecord],
+) -> Vec<String> {
     static LOGGED: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
     let mut logged = LOGGED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut new = 0;
+    let mut new = Vec::new();
     for (id, entry) in roster.entries() {
         let replaced = entry.signing_pub.as_ref().is_some_and(|key| {
             let key = key.to_b64url();
@@ -5426,12 +5430,13 @@ fn warn_entries_left_behind(roster: &Roster, target: &str, chain: &[RotationReco
             && !roster.revokes_peer(id)
             && logged.insert((target.to_owned(), id.clone()))
         {
-            new += 1;
-            tracing::warn!(
-                peer = target,
-                entry = %id,
-                "another roster entry has an old signing key of this peer; if it is the same device, revoke that entry too"
+            let text = format!(
+                "roster entry {id} has a signing key that {target} replaced and may be left over \
+                 from that peer: revoke {id} to refuse the old key, or both {id} and {target} to \
+                 block the device"
             );
+            tracing::warn!(peer = target, entry = %id, "{text}");
+            new.push(text);
         }
     }
     new
@@ -6641,10 +6646,15 @@ mod tests {
         let chain = peer.rotation_chain();
         let mut revoked = roster.clone();
         revoked.revoke_peer("old-entry").expect("revoke");
-        assert_eq!(warn_entries_left_behind(&revoked, "left-behind", chain), 0);
-        assert_eq!(warn_entries_left_behind(&roster, "left-behind", &[]), 0);
-        assert_eq!(warn_entries_left_behind(&roster, "left-behind", chain), 1);
-        assert_eq!(warn_entries_left_behind(&roster, "left-behind", chain), 0);
+        let warn = |roster: &Roster, chain| warn_entries_left_behind(roster, "left-behind", chain);
+        assert!(warn(&revoked, chain).is_empty());
+        assert!(warn(&roster, &[]).is_empty());
+        let logged = warn(&roster, chain);
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        for advice in ["revoke old-entry to", "both old-entry and left-behind to"] {
+            assert!(logged[0].contains(advice), "{logged:?}");
+        }
+        assert!(warn(&roster, chain).is_empty());
     }
 
     #[tokio::test(start_paused = true)]

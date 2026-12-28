@@ -708,16 +708,24 @@ fn split(roster: &Roster, before: &Roster, id: &str) -> Roster {
     edited(roster, |json| json["entries"][id] = old)
 }
 
+/// A roster that 0.5 split: it followed the rotation of `peer` to `rotated` with the entry under
+/// the host id only, and the entry under the device id still has the old keys.
+fn split_world(peer: &EndpointIdentity, rotated: &EndpointIdentity) -> World {
+    let mut world = World::with_peer(peer.clone());
+    let before = world.hosts.clone();
+    world.apply(rotated).unwrap();
+    world.hosts = split(&world.hosts, &before, &peer.device_id());
+    world
+}
+
 #[test]
 fn the_next_dial_joins_a_split_roster_only_when_the_chain_shows_both_old_keys() {
     for wire in [1, 2] {
         for (name, peer) in peers() {
             let case = format!("{name}, wire {wire}");
-            let mut world = World::with_peer(peer.clone());
-            let before = world.hosts.clone();
             let device = peer.device_id();
             let rotated = rotate(&peer, 0x24);
-            world.apply(&rotated).unwrap();
+            let mut world = split_world(&peer, &rotated);
             let old = peer.static_key().public_bytes();
             let revoke_host_entry = |hosts: &Roster| {
                 let mut hosts = hosts.clone();
@@ -725,7 +733,6 @@ fn the_next_dial_joins_a_split_roster_only_when_the_chain_shows_both_old_keys() 
                 hosts.lookup_active_by_static(old).is_err()
             };
 
-            world.hosts = split(&world.hosts, &before, &device);
             assert!(!revoke_host_entry(&world.hosts), "{case}: split");
             // Pairing the device again adds an entry for the new key and joins nothing.
             world
@@ -753,9 +760,7 @@ fn the_next_dial_joins_a_split_roster_only_when_the_chain_shows_both_old_keys() 
             assert_eq!(moved, shown, "{case}");
 
             // An entry the user revoked while it was apart stays revoked, and the host in use.
-            let mut world = World::with_peer(peer.clone());
-            world.apply(&rotated).unwrap();
-            world.hosts = split(&world.hosts, &before, &device);
+            let mut world = split_world(&peer, &rotated);
             world.hosts.revoke_peer(&device).unwrap();
             let revoked = world.json();
             world.dial(&rotated, wire).unwrap();
@@ -1070,10 +1075,7 @@ fn a_split_roster_with_a_revoked_half_is_not_joined() {
     for (name, peer) in peers() {
         let rotated = rotate(&peer, 0x24);
         let (device, label) = (peer.device_id(), peer.host_id());
-        let mut world = World::with_peer(peer.clone());
-        let before = world.hosts.clone();
-        world.apply(&rotated).unwrap();
-        world.hosts = split(&world.hosts, &before, &device);
+        let world = split_world(&peer, &rotated);
         for (half, how, wire) in [
             (device.as_str(), Revoke::Entry, 1),
             (device.as_str(), Revoke::Entry, 2),
