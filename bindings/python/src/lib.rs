@@ -192,6 +192,20 @@ fn rt_err(err: RuntimeError) -> PyErr {
     PyRuntimeError::new_err(redact_error(&err))
 }
 
+/// The error of a failed `grant`: a `RuntimeError` with the stable `code`. The refusal of a
+/// dialed session has none.
+fn grant_err(err: &RuntimeError) -> PyErr {
+    if matches!(err, RuntimeError::Core(CoreError::NotReady(_))) {
+        return PyRuntimeError::new_err("only an accepted session grants");
+    }
+    let out = PyRuntimeError::new_err(redact_error(err));
+    Python::attach(|py| {
+        // A fresh exception instance has a dict, so the attribute cannot fail to set.
+        let _ = out.value(py).setattr("code", err.code());
+    });
+    out
+}
+
 fn rt_value_err(err: RuntimeError) -> PyErr {
     PyValueError::new_err(redact_error(&err))
 }
@@ -1057,6 +1071,7 @@ struct ConnectArgs {
     policy: Option<RoutePolicy>,
     relay_host: Option<String>,
     idle_timeout: Option<Duration>,
+    skip_held_grant: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -1064,6 +1079,7 @@ struct ConnectArgs {
 struct ConnectOptionsInput {
     wire: Option<u8>,
     grant: Option<Grant>,
+    skip_held_grant: Option<bool>,
     endpoint: Option<String>,
     recovery_uri: Option<String>,
     replace_routes: Option<bool>,
@@ -1519,6 +1535,7 @@ impl Endpoint {
             identity: Arc::clone(&self.identity),
             roster: Arc::clone(&self.roster),
             p2p_v2_sync: Arc::clone(&self.p2p_v2_sync),
+            access: self.access.clone(),
             session: Arc::new(backend),
         }
     }
@@ -1631,7 +1648,8 @@ impl Endpoint {
         let mut opts = ConnectOpts::new(dialers)
             .with_power_profile(cfg.power_profile)
             .with_idle_timeout(args.idle_timeout)
-            .with_write_timeout(cfg.session_write_timeout);
+            .with_write_timeout(cfg.session_write_timeout)
+            .with_skip_held_grant(args.skip_held_grant);
         opts.grant = args.grant;
         opts.recovery_uri = args.recovery_uri;
         opts.replace_routes = args.replace_routes;
@@ -3725,8 +3743,9 @@ impl Endpoint {
     }
 
     /// Wire v1 Day-2 connect. An empty or `None` `endpoint` dials the stored routes of the target.
-    /// A non-empty one is normalized and dialed alone.
-    #[pyo3(signature = (endpoint, target_host_id, grant_json=None, relay_host=None))]
+    /// A non-empty one is normalized and dialed alone. Without `grant_json` the grant kept from
+    /// the host is presented, unless `skip_held_grant`.
+    #[pyo3(signature = (endpoint, target_host_id, grant_json=None, relay_host=None, *, skip_held_grant=false))]
     fn connect(
         &self,
         py: Python<'_>,
@@ -3734,12 +3753,14 @@ impl Endpoint {
         target_host_id: &str,
         grant_json: Option<&str>,
         relay_host: Option<&str>,
+        skip_held_grant: bool,
     ) -> PyResult<Session> {
         let args = ConnectArgs {
             wire: 1,
             endpoint: endpoint.filter(|e| !e.is_empty()).map(ToOwned::to_owned),
             grant: parse_grant(grant_json)?,
             relay_host: relay_host.map(ToOwned::to_owned),
+            skip_held_grant,
             ..ConnectArgs::default()
         };
         self.connect_policy(py, target_host_id, args)
@@ -3747,7 +3768,7 @@ impl Endpoint {
 
     /// Wire v2 Day-2 connect; `endpoint` as in [`Self::connect`]. A configured wake target with an
     /// explicit endpoint wakes the host first, then connects through the same policy path.
-    #[pyo3(signature = (endpoint, target_host_id, grant_json=None, relay_host=None))]
+    #[pyo3(signature = (endpoint, target_host_id, grant_json=None, relay_host=None, *, skip_held_grant=false))]
     fn connect_v2(
         &self,
         py: Python<'_>,
@@ -3755,6 +3776,7 @@ impl Endpoint {
         target_host_id: &str,
         grant_json: Option<&str>,
         relay_host: Option<&str>,
+        skip_held_grant: bool,
     ) -> PyResult<Session> {
         let endpoint = endpoint.filter(|e| !e.is_empty());
         let args = ConnectArgs {
@@ -3762,19 +3784,23 @@ impl Endpoint {
             endpoint: endpoint.map(ToOwned::to_owned),
             grant: parse_grant(grant_json)?,
             relay_host: relay_host.map(ToOwned::to_owned),
+            skip_held_grant,
             ..ConnectArgs::default()
         };
         self.connect_policy(py, target_host_id, args)
     }
 
     /// Day-2 connect with every option in one JSON object: `wire` (`1` or `2`),
-    /// `grant` (object), `endpoint`, `recovery_uri`, `replace_routes`, `route_policy` and
-    /// `relay_host` (the expected relay challenge host of an explicit relay endpoint).
+    /// `grant` (object), `skip_held_grant`, `endpoint`, `recovery_uri`, `replace_routes`,
+    /// `route_policy` and `relay_host` (the expected relay challenge host of an explicit relay
+    /// endpoint). The keyword `skip_held_grant` is the same as that key.
+    #[pyo3(signature = (target_host_id, options_json, *, skip_held_grant=false))]
     fn connect_with_options(
         &self,
         py: Python<'_>,
         target_host_id: &str,
         options_json: &str,
+        skip_held_grant: bool,
     ) -> PyResult<Session> {
         let opts: ConnectOptionsInput = parse_options(Some(options_json), "options_json")?;
         let wire = opts.wire.unwrap_or(1);
@@ -3797,6 +3823,7 @@ impl Endpoint {
             policy: Some(policy),
             relay_host: opts.relay_host,
             idle_timeout: opts.idle_timeout_ms.map(Duration::from_millis),
+            skip_held_grant: skip_held_grant || opts.skip_held_grant.unwrap_or(false),
         };
         self.connect_policy(py, target_host_id, args)
     }
@@ -4402,6 +4429,19 @@ impl SessionBackend {
         }
     }
 
+    async fn grant(
+        &self,
+        access: &RosterAccess,
+        identity: &EndpointIdentity,
+        caps: Vec<String>,
+        ttl_secs: u64,
+    ) -> Result<Grant, RuntimeError> {
+        match self {
+            Self::V1(s) => s.grant(access, identity, caps, ttl_secs).await,
+            Self::V2(s) => s.grant(access, identity, caps, ttl_secs).await,
+        }
+    }
+
     async fn send_rekey(&self) -> Result<(), RuntimeError> {
         match self {
             Self::V1(s) => s.send_rekey().await,
@@ -4425,6 +4465,7 @@ struct Session {
     identity: Arc<EndpointIdentity>,
     roster: Arc<StdMutex<Roster>>,
     p2p_v2_sync: Arc<P2pV2RosterSync>,
+    access: RosterAccess,
     session: Arc<SessionBackend>,
     /// `true` for a session this endpoint dialed: only an initiator maps a refusal close.
     initiator: bool,
@@ -4589,6 +4630,31 @@ impl Session {
         let roster = Arc::clone(&self.roster);
         let cap = requested_cap.to_owned();
         py.detach(move || sess.authorize_locked(&cap, now_unix(), &roster).0.is_ok())
+    }
+
+    /// Grants `caps` to the peer of this accepted session and returns the grant JSON. The grant
+    /// is saved, made the grant of this session and sent, so `authorize` allows `caps` when the
+    /// call returns. The client keeps it and presents it on later connects by itself.
+    ///
+    /// Call it in the accept loop when `authorize` says no, with capabilities chosen by
+    /// `peer_id`. A new grant revokes nothing: use short lifetimes. A client's `authorize` is no
+    /// decision for the host. For a grant handed over by other means, use `mint_grant`.
+    ///
+    /// Raises `RuntimeError` with `code` `peer_revoked`, `peer_pending`, `peer_not_found`,
+    /// `invalid_capability`, `invalid_timestamp`, `frame_too_large`, `storage`, `closed`,
+    /// `timeout` or `io`. A dialed session raises without a code and mints nothing.
+    #[pyo3(signature = (caps, ttl_secs=3600))]
+    fn grant(&self, py: Python<'_>, caps: Vec<String>, ttl_secs: u64) -> PyResult<String> {
+        let rt = Arc::clone(&self.rt);
+        let sess = Arc::clone(&self.session);
+        let access = self.access.clone();
+        let identity = Arc::clone(&self.identity);
+        py.detach(move || {
+            let grant = rt
+                .block_on(sess.grant(&access, &identity, caps, ttl_secs))
+                .map_err(|e| grant_err(&e))?;
+            serde_json::to_string(&grant).map_err(py_err)
+        })
     }
 
     fn rekey(&self, py: Python<'_>) -> PyResult<()> {

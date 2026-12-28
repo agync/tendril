@@ -136,6 +136,32 @@ class Session:
         `urllib.parse.unquote(path, errors="strict")` on the checked text, once, after this
         check. Never parse the path as a URL.
         """
+    def grant(self, caps: list[str], ttl_secs: int = 3600) -> str:
+        """Grants `caps` to the peer of this accepted session and returns the grant JSON.
+
+        The grant is saved, made the grant of this session and sent, so `authorize` allows
+        `caps` when the call returns. The client keeps it and presents it on later connects
+        by itself. The host loop, with the capabilities chosen by the peer id:
+
+            session = host.accept_session()
+            caps = caps_by_peer.get(session.peer_id)
+            if caps and not session.authorize("notes.sync"):
+                session.grant(caps, ttl_secs=86400)
+
+        A client's `authorize` is no decision for the host: it answers from a grant that the
+        other side signed. A new grant replaces the grant of this session but revokes nothing:
+        the client can present the earlier one until it expires or its nonce is revoked, so
+        use short lifetimes. Use `Endpoint.mint_grant` only for a grant that reaches the client
+        by other means, such as a file or a QR code.
+
+        Raises `RuntimeError` with `code` `peer_revoked`, `peer_pending`, `peer_not_found`
+        (also a peer known only as a host under a custom host id: pair it as a device),
+        `invalid_capability`, `invalid_timestamp` (a lifetime of 0), `frame_too_large` (over
+        32 KiB of grant JSON), `storage`, `closed`, `timeout` or `io`. After `closed`,
+        `timeout` or `io` the grant may be saved and not delivered: grant again on the next
+        session. A dialed session raises without a `code` and mints nothing. The call can
+        block for the session write limit; Ctrl-C is raised when it returns.
+        """
     def rekey(self) -> None: ...
     def close(self, code: int = 1000, reason: str = "normal") -> None: ...
 
@@ -333,7 +359,12 @@ class Endpoint:
         """`pair_accept` for Wire v2."""
     def confirm_peer(self, peer_id: str, sas: str | None = None) -> None: ...
     def mint_grant(self, peer_id: str, caps: list[str], ttl_secs: int = 3600) -> str:
-        """A signed grant. It stays on this host until the application delivers it."""
+        """A signed grant. It stays on this host until the application delivers it.
+
+        For a grant handed over by other means: a file, a QR code, or a client that is not
+        connected. The client passes it as `grant_json`. On an accepted session use
+        `Session.grant`, which sends it and lets the client keep it.
+        """
     def revoke_peer(self, peer_id: str, notify: bool | None = None) -> None: ...
     def set_refusal_policy(
         self, pending: bool | None = None, revoked_notice_ttl_secs: int | None = None
@@ -381,18 +412,36 @@ class Endpoint:
         target_host_id: str,
         grant_json: str | None = None,
         relay_host: str | None = None,
+        *,
+        skip_held_grant: bool = False,
     ) -> Session:
-        """Opens a session. `endpoint` `None` uses the stored routes of the host."""
+        """Opens a session. `endpoint` `None` uses the stored routes of the host.
+
+        Without `grant_json` the grant that the host delivered earlier is presented, if it is
+        still usable: it is kept in the state directory, or in memory without one.
+        `skip_held_grant` leaves it out of this connect and keeps it stored. Set it when a host
+        ends every session over that grant (the connect succeeds and the session then ends
+        before any event), for example a 0.5 host that revoked it.
+        """
     def connect_v2(
         self,
         endpoint: str | None,
         target_host_id: str,
         grant_json: str | None = None,
         relay_host: str | None = None,
-    ) -> Session: ...
+        *,
+        skip_held_grant: bool = False,
+    ) -> Session:
+        """`connect` over Wire v2."""
     def connect_with_options(
-        self, target_host_id: str, options_json: str
-    ) -> Session: ...
+        self,
+        target_host_id: str,
+        options_json: str,
+        *,
+        skip_held_grant: bool = False,
+    ) -> Session:
+        """`connect` with every option in one JSON object. The key `skip_held_grant` in it is
+        the same as the keyword."""
     def accept_session(self, timeout_ms: int = 5000) -> Session: ...
     def accept_v2(self, timeout_ms: int = 5000) -> Session: ...
     def close(self) -> None: ...
