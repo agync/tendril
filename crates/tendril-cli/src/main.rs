@@ -26,7 +26,7 @@ use tendril_core::meeting::MeetingCode;
 use tendril_core::pairing::{
     DEFAULT_ENROLLMENT_TTL_SECS, EnrollmentPolicy, IssueOptions, PairOutcome, PairingCodeKind,
     PairingConfig, PairingManager, PairingUri, PersistOpts, PinnedHost, RoutePolicy,
-    mint_enrollment_token,
+    check_host_id_is_not_local, mint_enrollment_token,
 };
 use tendril_core::policy::ProviderId;
 use tendril_core::relay_auth::{RelayAuthRole, RelayAuthSecret, RelayTicket, origin_allowed};
@@ -2991,21 +2991,26 @@ async fn sync_v2_p2p_listeners(
 }
 
 /// `tendril confirm`: the core refuses a missing, wrong or bypassed SAS for a `sas_required`
-/// entry, so a meeting pairing never confirms on a fingerprint alone.
+/// entry, so a meeting pairing never confirms on a fingerprint alone. A host named like this
+/// device, which only an older version stored, is refused.
 fn confirm_peer_in_store(
     store: &StateStore,
     peer_id: &str,
     sas: Option<&str>,
     allow_no_sas: bool,
 ) -> Result<(), RuntimeError> {
+    // A store without a readable identity, such as one with an external signer, still confirms.
+    let local_device_id = store.load_identity().ok().map(|id| id.device_id());
     store.update_roster(|roster| {
-        if allow_no_sas {
+        let peer = if allow_no_sas {
             roster.confirm_peer_without_sas(peer_id)
         } else {
             roster.confirm_peer(peer_id, sas)
+        }?;
+        if let Some(local) = &local_device_id {
+            check_host_id_is_not_local(&peer.device_id, local)?;
         }
-        .map(|_| ())
-        .map_err(Into::into)
+        Ok(())
     })
 }
 
@@ -5868,6 +5873,43 @@ mod tests {
             panic!("expected Confirm");
         };
         assert!(allow_no_sas);
+    }
+
+    #[test]
+    fn confirm_refuses_a_stored_host_named_like_this_device() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = StateStore::open_or_create(dir.path()).expect("store");
+        let own_id = store
+            .load_or_generate_identity(None)
+            .expect("id")
+            .device_id();
+        let host = tendril_core::identity::EndpointIdentity::generate().expect("host");
+        for name in [own_id.as_str(), "studio"] {
+            store
+                .update_roster(|r| {
+                    r.record_pending_host(
+                        name.to_owned(),
+                        "Studio".to_owned(),
+                        *host.static_key().public_bytes(),
+                        host.signing_key().public_key().clone(),
+                        1,
+                        "123456".to_owned(),
+                        Vec::new(),
+                    )?;
+                    Ok(())
+                })
+                .expect("claim");
+        }
+        for (sas, bypass) in [(Some("123456"), false), (None, true)] {
+            let err = confirm_peer_in_store(&store, &own_id, sas, bypass).expect_err("refused");
+            assert!(err.to_string().contains("own device id"), "{err}");
+            let roster = store.load_roster().expect("roster");
+            assert_eq!(roster.entries().count(), 0, "nothing is stored");
+        }
+        std::fs::remove_file(store.identity_path()).expect("remove the identity");
+        assert!(store.load_identity().is_err());
+        confirm_peer_in_store(&store, "studio", Some("123456"), false)
+            .expect("another name, and no readable identity");
     }
 
     #[cfg(unix)]

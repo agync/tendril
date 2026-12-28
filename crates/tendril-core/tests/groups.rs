@@ -3601,6 +3601,64 @@ fn root_crl_local_root_fails_closed_under_a_colliding_active_pin_list() {
     assert!(unauthorized_msg(&err).contains("group root key"), "{err}");
 }
 
+/// A local root reads no peer entry: a host that took the root's `device_id` as its name and has
+/// rotated keys neither closes the group nor hides or replaces the root's own list, whether the
+/// entry is `Active` or `Revoked`.
+#[test]
+fn root_crl_local_root_reads_no_peer_entry() {
+    for revoked in [false, true] {
+        let root = runtime_identity(0x3A);
+        let root_dev = root.device_id();
+        let c = Dev::new(58);
+        let (root_pub, manifest) = identity_group(&root, &c);
+        let gid = manifest.group_id.clone();
+        let mut book = GroupBook::new();
+        ingest(&mut book, &manifest).unwrap();
+        let send = Capability::parse(&format!("group.send:{gid}")).unwrap();
+
+        let host = Dev::new(59);
+        let mut roster = Roster::new();
+        roster
+            .insert_pinned_host(
+                root_dev.clone(),
+                "host".to_owned(),
+                *host.st.public_bytes(),
+                Some(host.sk.public_key().clone()),
+                1,
+                Vec::new(),
+            )
+            .unwrap();
+        if revoked {
+            roster.revoke_peer(&root_dev).unwrap();
+        }
+        let resolve = |roster: &Roster| root_crl(roster, &root_dev, &root_pub, Some(&root_dev));
+        assert_eq!(resolve(&roster).unwrap(), None);
+        book.authorize_group(&gid, &c.id(), &send, NOW, None)
+            .unwrap();
+        // A member resolves the same roster without the local label and stays closed.
+        assert!(root_crl(&roster, &root_dev, &root_pub, None).is_err());
+
+        let list = root_list(&root_dev, 1, vec![c.id()], vec![], root.signing_key());
+        store_list(&mut roster, list.clone(), root.signing_key());
+        let crl = resolve(&roster).unwrap();
+        assert_eq!(crl, Some(list));
+        assert!(matches!(
+            book.authorize_group(&gid, &c.id(), &send, NOW, crl.as_ref()),
+            Err(CoreError::GroupMemberRevoked(_))
+        ));
+
+        store_list(
+            &mut roster,
+            root_list(&root_dev, 2, vec![c.id()], vec![], &host.sk),
+            &host.sk,
+        );
+        assert!(matches!(
+            resolve(&roster),
+            Err(CoreError::GroupUnauthorized(_))
+        ));
+    }
+}
+
 /// A member that knows its root under a host label keeps the root list when an unconfirmed,
 /// rotated host pin claims the root `device_id` as its label.
 #[test]
@@ -3701,6 +3759,45 @@ fn root_crl_fails_closed_on_a_rotated_entry_of_unknown_lineage() {
         assert!(unauthorized_msg(&err).contains("group root key"), "{err}");
     }
     assert_eq!(member.get(&root_dev).unwrap().rotation_seq, 2);
+}
+
+/// An older version moved only the entry it dialed when the root rotated, so an entry the root had
+/// under another name can still pin its first keys. The group stays closed: the roster is the same
+/// as when another host took the name of the root.
+#[test]
+fn root_crl_stays_closed_when_an_entry_of_the_rotated_root_kept_the_old_key() {
+    let mut root = runtime_identity(0x3B);
+    let (root_dev, root_static) = (root.device_id(), *root.static_key().public_bytes());
+    let root_pub = root.signing_key().public_key().clone();
+    root.rotate(
+        StaticKeypair::from_scalar([0xE9; 32]),
+        SigningKeypair::from_seed([0xEA; 32]),
+        NOW,
+    )
+    .unwrap();
+    let mut member = Roster::new();
+    for (label, static_pub, signing_pub, seq) in [
+        ("studio", root_static, root_pub.clone(), 0),
+        (
+            root_dev.as_str(),
+            *root.static_key().public_bytes(),
+            root.signing_key().public_key().clone(),
+            1,
+        ),
+    ] {
+        member
+            .insert_pinned_host(
+                label.to_owned(),
+                "root".to_owned(),
+                static_pub,
+                Some(signing_pub),
+                seq,
+                Vec::new(),
+            )
+            .unwrap();
+    }
+    let err = root_crl(&member, &root_dev, &root_pub, None).unwrap_err();
+    assert!(unauthorized_msg(&err).contains("group root key"), "{err}");
 }
 
 // Per-peer quota for first-contact group pins.

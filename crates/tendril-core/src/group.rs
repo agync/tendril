@@ -1803,15 +1803,16 @@ pub fn resolve_group_peer<'a>(
 /// fails closed: the entry keyed `root_device_id` is not `Pending`, has rotated keys
 /// (`rotation_seq > 0`), and its pinned signing key is no longer `root_pub`, whether or not a
 /// re-signed list has arrived; or the list stored under `root_device_id` does not verify under
-/// `root_pub` and either this endpoint is the root (`local_host_id` equals `root_device_id`), no
-/// entry is keyed `root_device_id`, or that entry is not `Pending` and has rotated keys. A local
-/// root holds the authoritative list under its own label, so it fails closed whenever that list
-/// does not verify, whatever entry a peer pinned under the label. A roster entry does not record where its key lineage started,
-/// so any such rotated entry counts as the root's, whether `Active` or `Revoked`, including a
-/// never-confirmed pin later revoked locally. A `Pending` entry, such as an unconfirmed host pin
-/// whose `host_id` the remote chose, counts as no entry in both rules, so a local root that holds
-/// one under its own `device_id` still fails closed once its re-signed list replaces the founding
-/// one.
+/// `root_pub` and either no entry is keyed `root_device_id`, or that entry is not `Pending` and
+/// has rotated keys. A roster entry does not record where its key lineage started, so any such
+/// rotated entry counts as the root's, whether `Active` or `Revoked`. A `Pending` entry, such as
+/// an unconfirmed host pin whose `host_id` the remote chose, counts as no entry in both rules.
+///
+/// When this endpoint is the root (`local_host_id` equals `root_device_id`), an entry under that
+/// label is a peer that chose the name, so it counts as no entry in any state. The local root
+/// holds its authoritative list under its own label and fails closed whenever that list does not
+/// verify. A caller that takes part in groups passes its own `device_id` as `local_host_id`, never
+/// a custom `host_id`: another root could have that name.
 pub fn root_crl(
     roster: &Roster,
     root_device_id: &str,
@@ -1820,15 +1821,15 @@ pub fn root_crl(
 ) -> Result<Option<RevocationList>, CoreError> {
     let authoritative =
         |list: &RevocationList| list.v == 1 && verify_crl_signature(list, root_pub).is_ok();
+    let local_root = local_host_id == Some(root_device_id);
     let held = roster
         .get(root_device_id)
-        .filter(|e| e.state != PeerState::Pending);
+        .filter(|e| !local_root && e.state != PeerState::Pending);
     let rotated_root = held.filter(|e| e.rotation_seq > 0);
     let rotated_away = rotated_root.is_some_and(|e| e.signing_pub.as_ref() != Some(root_pub));
-    let local_root = local_host_id == Some(root_device_id);
-    let foreign_root_list = roster.crl(root_device_id).is_some_and(|list| {
-        !authoritative(list) && (local_root || held.is_none() || rotated_root.is_some())
-    });
+    let foreign_root_list = roster
+        .crl(root_device_id)
+        .is_some_and(|list| !authoritative(list) && (held.is_none() || rotated_root.is_some()));
     if rotated_away || foreign_root_list {
         return Err(CoreError::GroupUnauthorized(
             "root revocation list does not verify under the group root key".to_owned(),

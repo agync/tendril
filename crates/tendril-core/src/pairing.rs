@@ -3425,6 +3425,23 @@ pub struct PairingInitiator {
     key_claim_tamper: Option<KeyClaimTamper>,
 }
 
+/// Refuses a host whose self-chosen `host_id` is `local_device_id`, the `device_id` of this
+/// device. Pairing initiators check it at `msg2`; a caller of
+/// [`Roster::confirm_peer`] can check the entry it returns.
+///
+/// # Errors
+///
+/// Returns [`CoreError::ProtocolViolation`] when the two are equal.
+pub fn check_host_id_is_not_local(host_id: &str, local_device_id: &str) -> Result<(), CoreError> {
+    if host_id == local_device_id {
+        return Err(CoreError::ProtocolViolation(
+            "the host uses this device's own device id as its host_id; give the host another \
+             host_id or a new identity, then pair again",
+        ));
+    }
+    Ok(())
+}
+
 /// Host identity a pairing initiator verified from `HostHello`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedHost {
@@ -3984,6 +4001,10 @@ impl PairingInitiator {
                 if !is_valid_host_id(&host_hello.host_id) {
                     return Err(CoreError::ProtocolViolation("invalid host_id in HostHello"));
                 }
+                check_host_id_is_not_local(
+                    &host_hello.host_id,
+                    &device_id(&self.local_static_pub),
+                )?;
                 if !host_hello.upgrade.is_empty() {
                     return Err(CoreError::ProtocolViolation(
                         "upgrade capabilities not allowed in pairing",

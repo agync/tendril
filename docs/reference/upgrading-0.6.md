@@ -96,6 +96,7 @@ The session and pairing accept calls of the C ABI, Python and Node run the hands
 | `CoreError::pair_error_code()`, the reason a refused client is told, is `unauthorized` for an expired or burned code | Do not tell these apart from a wrong code |
 | A peer paired in both directions, one of them under a custom host id, is reported to the host by its device id (`dev_...`), in session events and as the grant subject | Mint grants and keep allowlists under the device id. A grant minted for the host id no longer authorizes that peer |
 | A dialed Wire v2 session ends when the host shares its signing identity with a revoked entry of the client's roster, as a Wire v1 session does | Expect `peer_revoked`; pair the host again if it should work |
+| Pairing refuses a host whose `host_id` is the device id of this device, with `protocol_violation`. A roster that already has such an entry no longer stops the v1 groups this device is the root of | Give that host another `host_id` or a new identity |
 
 ## Revocation lists and revoked devices
 

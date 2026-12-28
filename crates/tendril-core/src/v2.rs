@@ -49,8 +49,8 @@ use crate::noise::{MSG1_LEN, NoiseHfsHandshake, NoiseHfsHandshakeBuilder, NoiseT
 use crate::pairing::KeyClaimTamper;
 use crate::pairing::{
     PairRouteBinding, PairRouteVerdict, PairingManager, PairingPathKind, PairingUri, PersistPlan,
-    PinnedHost, VerifiedHost, VerifiedRouteStatement, claim_route_seq, human_key_claim,
-    verify_human_key_claim,
+    PinnedHost, VerifiedHost, VerifiedRouteStatement, check_host_id_is_not_local, claim_route_seq,
+    human_key_claim, verify_human_key_claim,
 };
 use crate::refusal::{RefusalLimiter, RefusalMode, RefusalReplayCache};
 use crate::roster::{
@@ -6616,6 +6616,10 @@ impl V2PakePairInitiator {
                 if !is_valid_host_id(&host_hello.host_id) {
                     return Err(CoreError::ProtocolViolation("invalid host_id in HostHello"));
                 }
+                check_host_id_is_not_local(
+                    &host_hello.host_id,
+                    &device_id(&self.local_static_pub),
+                )?;
                 if !host_hello.upgrade.is_empty() {
                     return Err(CoreError::ProtocolViolation(
                         "upgrade capabilities not allowed in pairing",
