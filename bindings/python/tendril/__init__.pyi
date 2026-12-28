@@ -510,7 +510,7 @@ class Endpoint:
         still usable: it is kept in the state directory, or in memory without one.
         `skip_held_grant` leaves it out of this connect and keeps it stored. Set it when a host
         ends every session over that grant (the connect succeeds and the session then ends
-        before any event), for example a 0.5 host that revoked it.
+        before any event), for example because it revoked the grant.
 
         `stream` asks for a byte stream in place of messages (`Session.open_stream`). A host
         that does not accept streams fails the connect with the code `stream_unsupported`.

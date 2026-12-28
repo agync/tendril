@@ -159,6 +159,21 @@ for (const wire of [1, 2]) {
     await reload();
     live = await open();
     assert.equal(live.server.authorize("notes.last"), true, "the stored one is presented");
+
+    // A grant that expires ends its capabilities and not the session.
+    await live.server.grant(["notes.short"], 2);
+    await nextGrant(live.session);
+    assert.equal(live.session.authorize("notes.short"), true);
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    await live.session.tick();
+    assert.deepEqual(await live.session.pollEvent(1000), {
+      status: "event",
+      event: "grant_rejected",
+      reason: "grant_denied",
+    });
+    assert.equal(live.session.authorize("notes.short"), false);
+    await live.session.sendData("still open");
+    assert.equal(await nextServerData(live.server), "still open");
     await close(live);
   });
 }

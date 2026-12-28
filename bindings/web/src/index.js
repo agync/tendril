@@ -4676,6 +4676,10 @@ export class TendrilWebSession {
         () => this.#session.tick(nowUnixSecs(), this.#elapsedMs(), this.#roster),
         { readOnly: true }
       );
+      const reason = this.#session.take_rejected_grant_code();
+      if (reason) {
+        this.#queue.push({ event: "grant_rejected", reason });
+      }
       await sendProtocolBytes(this.#stream, out);
     });
   }

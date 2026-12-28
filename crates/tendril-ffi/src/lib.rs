@@ -5089,6 +5089,10 @@ pub unsafe extern "C" fn tendril_session_poll_event(
                         "event": "grant_updated",
                         "grant": g,
                     }),
+                    SessionEvent::GrantRejected { reason } => serde_json::json!({
+                        "event": "grant_rejected",
+                        "reason": reason,
+                    }),
                     SessionEvent::RevocationUpdated { issuer, seq } => {
                         if let Err(e) = sess.sync_held_revocations(&issuer) {
                             set_last_error(e);

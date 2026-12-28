@@ -4322,6 +4322,11 @@ impl Session {
                         "event": "grant_updated",
                         "grant": g,
                     }),
+                    SessionEvent::GrantRejected { reason } => serde_json::json!({
+                        "status": "event",
+                        "event": "grant_rejected",
+                        "reason": reason,
+                    }),
                     SessionEvent::RevocationUpdated { issuer, seq } => {
                         sync_roster_async(
                             self.store.as_ref(),

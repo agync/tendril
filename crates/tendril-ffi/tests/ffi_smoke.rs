@@ -898,7 +898,9 @@ fn ffi_persists_session_terminating_crl_across_restart() {
     let crl_ts = grant.not_before.clone();
     let revoked_nonce = grant.nonce.clone();
     let expected_nonce = revoked_nonce.clone();
-    // Bring up raw runtime host listener so we can push a signed 0x03 REVOCATION revoking the active grant.
+    let client_id = grant.subject.clone();
+    // Bring up raw runtime host listener so we can push a signed 0x03 REVOCATION that ends the session:
+    // it names the client and its grant.
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (ep_str, accept_handle) = rt.block_on(async {
         let mut listener = DirectListener::bind("127.0.0.1:0".parse().unwrap(), None)
@@ -917,7 +919,7 @@ fn ffi_persists_session_terminating_crl_across_restart() {
                     v: 1,
                     issuer: h_id.host_id().to_owned(),
                     seq: 1,
-                    revoked_devices: Vec::new(),
+                    revoked_devices: vec![client_id],
                     revoked_nonces: vec![revoked_nonce],
                     ts: crl_ts,
                 },
@@ -1193,8 +1195,12 @@ fn sealed_endpoint_persists_crl_and_v2_floor_without_binding_save() {
     let mut ev_p: *mut c_char = ptr::null_mut();
     assert_eq!(
         unsafe { tendril_session_poll_event(sess, 2_000, &raw mut ev_p) },
-        TENDRIL_ERR_PROTOCOL
+        TENDRIL_OK,
+        "{}",
+        read_last_err()
     );
+    let event: Value = serde_json::from_str(&unsafe { take_cstr(ev_p) }).unwrap();
+    assert_eq!(event["event"], "revocation_updated");
     unsafe {
         tendril_session_free(sess);
         tendril_endpoint_free(cli_ep);
@@ -1872,7 +1878,8 @@ fn batch2b_sec08_sec17_sec32_sec37_ffi_hardening() {
     assert_eq!(poll_thr.join().unwrap(), TENDRIL_EOF);
     assert!(conc_t0.elapsed() < Duration::from_secs(1));
 
-    // SEC-31: grant expiring while tendril_session_poll_event is parked must reject incoming REKEY.
+    // A grant that expires while tendril_session_poll_event is parked: the check at the incoming
+    // REKEY drops the grant and the session goes on.
     let exp_host_info: Value = {
         let mut info_p: *mut c_char = ptr::null_mut();
         assert_eq!(
@@ -1959,11 +1966,12 @@ fn batch2b_sec08_sec17_sec32_sec37_ffi_hardening() {
                 &raw mut ev_p,
             )
         };
-        let err = read_last_err();
-        if !ev_p.is_null() {
-            unsafe { tendril_string_free(ev_p) };
-        }
-        (rc, err, entered)
+        let event = if ev_p.is_null() {
+            read_last_err()
+        } else {
+            unsafe { take_cstr(ev_p) }
+        };
+        (rc, event, entered)
     });
     let give_up = Instant::now() + EXPIRY_WAIT_MAX;
     while current_unix() < not_after {
@@ -1981,12 +1989,26 @@ fn batch2b_sec08_sec17_sec32_sec37_ffi_hardening() {
         "poll returned before the rekey: minted_unix={minted_unix} not_after={not_after}"
     );
     assert_eq!(unsafe { tendril_session_rekey(cli_sess2) }, TENDRIL_OK);
-    let (rc, err, entered) = poll2_thr.join().unwrap();
-    assert_eq!(rc, TENDRIL_ERR_PROTOCOL, "poll error: {err}");
-    assert!(
-        err.contains("grant outside validity window"),
-        "poll failed for another reason: {err}"
+    let (rc, event, entered) = poll2_thr.join().unwrap();
+    assert_eq!(rc, TENDRIL_OK, "poll error: {event}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&event).unwrap(),
+        serde_json::json!({"event": "grant_rejected", "reason": "grant_denied"})
     );
+    let mut rekeyed_p: *mut c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe { tendril_session_poll_event(host_sess2, 2_000, &raw mut rekeyed_p) },
+        TENDRIL_OK
+    );
+    let rekeyed: Value = serde_json::from_str(&unsafe { take_cstr(rekeyed_p) }).unwrap();
+    assert_eq!(rekeyed["event"], "rekeyed");
+    let mut allowed = 1u8;
+    let cap_c = CString::new("fs.read").unwrap();
+    assert_eq!(
+        unsafe { tendril_session_authorize(host_sess2, cap_c.as_ptr(), &raw mut allowed) },
+        TENDRIL_OK
+    );
+    assert_eq!(allowed, 0);
     assert!(
         entered < not_after,
         "poll entered after expiry: entered={entered} not_after={not_after}"
@@ -3708,12 +3730,18 @@ fn ffi_v2_pinned_pair_wrong_code_and_mid_session_crl_revocation() {
     );
     let drv_host = rt.block_on(accept_handle).unwrap();
 
-    let mut ev_p: *mut c_char = ptr::null_mut();
+    // The list names only the grant, so the session goes on without it.
+    let poll = || {
+        let mut ev_p: *mut c_char = ptr::null_mut();
+        let rc = unsafe { tendril_session_poll_event(cli_sess, 2_000, &raw mut ev_p) };
+        assert_eq!(rc, TENDRIL_OK, "{}", read_last_err());
+        serde_json::from_str::<Value>(&unsafe { take_cstr(ev_p) }).unwrap()
+    };
+    assert_eq!(poll()["event"], "revocation_updated");
     assert_eq!(
-        unsafe { tendril_session_poll_event(cli_sess, 2_000, &raw mut ev_p) },
-        TENDRIL_ERR_PROTOCOL
+        poll(),
+        serde_json::json!({"event": "grant_rejected", "reason": "grant_denied"})
     );
-    assert!(ev_p.is_null());
 
     // Reopen cli_ep from disk and verify the CRL persisted across restart and rejects the revoked nonce.
     unsafe {

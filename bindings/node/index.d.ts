@@ -422,9 +422,9 @@ export class Endpoint {
    * "idle_timeout_ms" | "idleTimeoutMs": number}`.
    *
    * Without `grant` the grant kept from the host is presented. `skipHeldGrant` (or
-   * `skip_held_grant`) leaves it out of this connect and keeps it stored. Set it when a host
+   * `skip_held_grant`) leaves it out of this connect and keeps it stored. Set it when a 0.5 host
    * ends every session over that grant (the connect resolves and the session then ends before
-   * any event), for example a 0.5 host that revoked it.
+   * any event), for example because it revoked the grant.
    *
    * `"stream": true` asks for a byte stream in place of messages (`Session.openStream`). A host
    * that does not accept streams rejects the connect with `code` `stream_unsupported`.

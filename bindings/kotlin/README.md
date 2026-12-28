@@ -67,9 +67,11 @@ if (caps != null && !session.authorize("notes.sync")) session.grant(caps, ttlSec
 - Only the host's `authorize` decides. On a client it says what the client may ask for: never use
   it to decide what the host may do.
 - Replacing is not revoking: a client can present an earlier grant until it expires, its nonce is
-  revoked or the peer is revoked. Use short lifetimes. A session ends when its grant expires.
+  revoked or the peer is revoked. Use short lifetimes.
+- When a grant expires or is revoked, the session stays open and `authorize` denies. The event
+  `grant_rejected` reports it once. Grant again to restore access.
 - `connectWithOptions(hostId, skipHeldGrant = true)` connects without the kept grant and leaves it
-  stored. Set it when a host ends every session right after the connect.
+  stored. Set it when a 0.5 host ends every session right after the connect.
 - `grant` can block for the write limit (30 s), so call it off the main thread; `close` from
   another thread ends it.
 - `TendrilSession.grant` delivers on an accepted session. `TendrilEndpoint.mintGrant` only signs:

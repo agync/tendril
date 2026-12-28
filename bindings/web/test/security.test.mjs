@@ -1564,7 +1564,7 @@ test("WasmV2PakePairInitiator emits v2 PAKE preamble and connectV2 fails closed 
   }
 });
 
-test("TendrilWebSession v2 tick() self-terminates when grant expires", async () => {
+test("TendrilWebSession v2 tick() drops an expired grant and the session goes on", async () => {
   await ensureWasm();
   const relay = await spawnRelay();
   const peer = spawnPeer();
@@ -1609,10 +1609,20 @@ test("TendrilWebSession v2 tick() self-terminates when grant expires", async () 
     assert.match(sess.peerDeviceId, /^dev_/);
 
     await new Promise((r) => setTimeout(r, 1500));
-    await assert.rejects(() => sess.tick(), /expired|grant|closed/i);
-    assert.equal(sess.isClosed(), true);
+    assert.equal((await sess.pollEvent(1000)).event, "established");
+    await sess.tick();
+    await sess.tick();
+    assert.equal(sess.isClosed(), false);
     assert.equal(sess.authorize("fs.read"), false);
-    await assert.rejects(() => sess.sendData("late"), /closed/i);
+    assert.deepEqual(await sess.pollEvent(1000), {
+      status: "event",
+      event: "grant_rejected",
+      reason: "grant_denied",
+    });
+    assert.equal((await sess.pollEvent(200)).status, "would_block");
+    await sess.sendData("still open");
+    const received = await peer.call({ op: "recv", timeout_ms: 5000 });
+    assert.equal(received.data_utf8, "still open", JSON.stringify(received));
   } finally {
     if (sess && !sess.isClosed()) {
       await sess.close(1000, "done").catch(() => {});

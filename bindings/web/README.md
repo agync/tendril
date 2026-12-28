@@ -105,7 +105,8 @@ A browser is always the client, so it never grants. The host grants on the open 
 - A kept grant survives a reload only when the roster does: pass `onPersistRosterBytes`, as in [Keeping the identity](#keeping-the-identity). A failed write is logged and the session goes on.
 - `session.authorize` says what this client may ask of the host. It is no decision for the host.
 - A new grant replaces the kept one but revokes nothing, so hosts should use short lifetimes.
-- `connect({ targetHostId, skipHeldGrant: true })` leaves the kept grant out and keeps it stored. Set it when a host ends every session over that grant: the connect resolves and the session then ends before any event.
+- When a grant expires or is revoked, the session stays open and `authorize` returns `false`. The next `tick()`, rekey or revocation list reports `{ event: "grant_rejected", reason }` once.
+- `connect({ targetHostId, skipHeldGrant: true })` leaves the kept grant out and keeps it stored. Set it when a 0.5 host ends every session over that grant: the connect resolves and the session then ends before any event.
 - `grantJson` is for a grant handed over by other means, such as a QR code.
 
 All rules: [granting on an open session](https://github.com/agync/tendril/blob/main/docs/reference/ffi-and-bindings.md#granting-on-an-open-session).

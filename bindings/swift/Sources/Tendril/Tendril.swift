@@ -2187,7 +2187,7 @@ public final class TendrilEndpoint: @unchecked Sendable {
   /// expected relay host of an explicit `endpoint` (the Iroh relay mode for `iroh://`).
   ///
   /// A `nil` `grantJson` presents the grant kept from the host. `skipHeldGrant` leaves it out and
-  /// stored: set it when a host ends every session right after the connect.
+  /// stored: set it when a 0.5 host ends every session right after the connect.
   ///
   /// `stream` asks for a session with one byte stream and no messages: see
   /// `TendrilSession.openStream`. A host that does not accept streams makes the connect throw
@@ -2883,8 +2883,8 @@ public final class TendrilSession: @unchecked Sendable {
   ///
   /// A new grant replaces the one of the session, but replacing is not revoking: a client can
   /// present an earlier grant until it expires, its nonce is revoked or the peer is revoked. Use
-  /// short lifetimes. A session ends when its grant expires, so grant again before then to keep it
-  /// open.
+  /// short lifetimes. After the expiry the session stays open and `authorize` denies: grant again
+  /// to restore access.
   ///
   /// The call can block for the session write limit (30 s by default). `free()` from another
   /// thread ends it. A failure with a stable code is `TendrilError.grant(code:message:)`.

@@ -276,9 +276,11 @@ if caps := policy[peer]; caps != nil && !allowed {
 - Only the host's `Authorize` decides. On a client it says what the client may ask for: never use
   it to decide what the host may do.
 - Replacing is not revoking: a client can present an earlier grant until it expires, its nonce is
-  revoked or the peer is revoked. Use short lifetimes. A session ends when its grant expires.
+  revoked or the peer is revoked. Use short lifetimes.
+- When a grant expires or is revoked, the session stays open and `Authorize` denies. The event
+  `grant_rejected` reports it once. Grant again to restore access.
 - `ConnectOptions.SkipHeldGrant` connects without the kept grant and leaves it stored. Set it when
-  a host ends every session right after the connect.
+  a 0.5 host ends every session right after the connect.
 - `Grant` can block for the write limit (30 s); `Close` from another goroutine ends it. A coded
   failure is a `*GrantError`: `peer_revoked` is not `closed`.
 - `Session.Grant` delivers on an accepted session. `Endpoint.MintGrant` only signs: use it for a

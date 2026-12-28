@@ -3316,6 +3316,10 @@ impl WasmSessionClient {
                     "event": "grant_updated",
                     "grant": g,
                 })),
+                SessionAction::GrantRejected { reason } => events.push(json!({
+                    "event": "grant_rejected",
+                    "reason": reason,
+                })),
                 SessionAction::RevocationUpdated { issuer, seq } => events.push(json!({
                     "event": "revocation_updated",
                     "issuer": issuer,
@@ -3608,6 +3612,14 @@ impl WasmSessionClient {
     pub fn take_ignored_grant_code(&mut self) -> Option<String> {
         let ignored = self.inner.as_mut()?.take_ignored_grant()?;
         Some(ignored.code().to_owned())
+    }
+
+    /// The code of the grant that the last `tick` dropped because it no longer verifies, once.
+    /// A grant dropped by `feed_bytes` is a `grant_rejected` event instead.
+    #[wasm_bindgen]
+    pub fn take_rejected_grant_code(&mut self) -> Option<String> {
+        let reason = self.inner.as_mut()?.take_rejected_grant()?;
+        Some(reason.to_owned())
     }
 
     #[wasm_bindgen]
@@ -4540,6 +4552,12 @@ impl WasmV2SessionInitiator {
                     "grant": g,
                 }));
             }
+            V2SessionAction::GrantRejected { reason } => {
+                self.pending_events.push(json!({
+                    "event": "grant_rejected",
+                    "reason": reason,
+                }));
+            }
             V2SessionAction::RevocationUpdated { issuer, seq } => {
                 let seq_f64 = u64_to_f64(seq)?;
                 self.pending_events.push(json!({
@@ -4935,6 +4953,15 @@ impl WasmV2SessionInitiator {
             return None;
         };
         Some(machine.take_ignored_grant()?.code().to_owned())
+    }
+
+    /// As `WasmSessionClient.take_rejected_grant_code`.
+    #[wasm_bindgen]
+    pub fn take_rejected_grant_code(&mut self) -> Option<String> {
+        let V2WasmSessionPhase::Active(ref mut machine) = self.phase else {
+            return None;
+        };
+        Some(machine.take_rejected_grant()?.to_owned())
     }
 
     /// Sets what the connect expects of the host, checked against `HostHello` before `msg3`.
@@ -9172,6 +9199,116 @@ mod route_tests {
         let on_skipped = skipped_of(&wt_on);
         assert!(on_skipped.contains(&(blocked_wt_meta.to_owned(), "blocked_address".to_owned())));
         assert!(on_skipped.contains(&(blocked_wt_res.to_owned(), "blocked_address".to_owned())));
+    }
+
+    /// Dropped by `tick`, the grant is reported by the take method; dropped by `feed_bytes`, by
+    /// an event.
+    #[test]
+    fn a_grant_that_fails_later_is_reported_once_and_the_session_goes_on() {
+        use tendril_core::v2::V2SessionResponder;
+
+        let host = identity(0x31).with_host_id("grant-host");
+        let cli = wasm_identity(0x41);
+        let mut hosts = Roster::new();
+        hosts
+            .record_pending_pair(
+                *cli.inner.static_key().public_bytes(),
+                Some(cli.inner.signing_key().public_key().clone()),
+                "Web".into(),
+                "browser".into(),
+                "1234".into(),
+            )
+            .unwrap();
+        let cli_id = cli.inner.device_id();
+        hosts.confirm_peer(&cli_id, Some("1234")).unwrap();
+        let caps = vec!["notes.sync".to_owned()];
+        let grant = hosts
+            .mint_grant(&host, &cli_id, caps, NOW, NOW + 600, [7; 16])
+            .unwrap();
+        let grant_json = serde_json::to_string(&grant).unwrap();
+        let list = hosts
+            .clone()
+            .revoke_nonce(&host, &grant.nonce, NOW)
+            .unwrap();
+        let mut clients = Roster::new();
+        clients
+            .insert_pinned_host(
+                "grant-host".into(),
+                "Host".into(),
+                *host.static_key().public_bytes(),
+                Some(host.signing_key().public_key().clone()),
+                0,
+                vec![],
+            )
+            .unwrap();
+        let rejected = json!({"event": "grant_rejected", "reason": "grant_denied"});
+
+        for by_tick in [true, false] {
+            let mut roster = WasmRoster::new();
+            roster.inner = clients.clone();
+            let mut peer = hosts.clone();
+            let mut client =
+                WasmSessionClient::new_inner(&cli, "grant-host", Some(&grant_json), None).unwrap();
+            let mut server = SessionMachine::new_responder(&host, None).unwrap();
+            let m1 = client.start().unwrap();
+            let m2 = server.feed_bytes(&m1, NOW, 0, &mut peer).unwrap();
+            let m2 = collect_session_writes(m2);
+            let step = to_json(&client.step_bytes(&m2, NOWF, 0.0, &mut roster).unwrap());
+            let m3 = b64url_decode(step["write_b64"].as_str().unwrap()).unwrap();
+            server.feed_bytes(&m3, NOW, 0, &mut peer).unwrap();
+            assert!(client.authorize("notes.sync", NOWF, &roster));
+            if by_tick {
+                client.tick(NOWF + 7200.0, 0.0, &roster).unwrap();
+                let code = client.take_rejected_grant_code();
+                assert_eq!(code.as_deref(), Some("grant_denied"));
+            } else {
+                let list = collect_session_writes(server.send_revocation(&list, 0).unwrap());
+                let step = client.step_bytes(&list, NOWF, 0.0, &mut roster);
+                let step = to_json(&step.unwrap());
+                assert!(step["events"].as_array().unwrap().contains(&rejected));
+            }
+            assert_eq!(client.take_rejected_grant_code(), None);
+            assert!(!client.authorize("notes.sync", NOWF, &roster));
+            assert!(client.is_established() && !client.is_closed());
+
+            let mut roster = WasmRoster::new();
+            roster.inner = clients.clone();
+            let mut peer = hosts.clone();
+            roster
+                .inner
+                .upgrade_peer_to_v2("grant-host", secrets())
+                .unwrap();
+            peer.upgrade_peer_to_v2(&cli_id, secrets()).unwrap();
+            let mut client = WasmV2SessionInitiator::new_inner(
+                &cli,
+                "grant-host",
+                &roster,
+                Some(&grant_json),
+                None,
+            )
+            .unwrap();
+            let mut server = V2SessionResponder::new(&host).unwrap();
+            let m1 = client.start(NOWF).unwrap();
+            let m2 = collect_v2_writes(server.feed_bytes(&m1, NOW, 0, &mut peer).unwrap());
+            client.step_bytes(&m2, NOWF, 0.0, &mut roster).unwrap();
+            server
+                .feed_bytes(&client.poll_write(), NOW, 0, &mut peer)
+                .unwrap();
+            assert!(client.authorize("notes.sync", NOWF, &roster));
+            if by_tick {
+                client.tick(NOWF + 7200.0, 0.0, &roster).unwrap();
+                let code = client.take_rejected_grant_code();
+                assert_eq!(code.as_deref(), Some("grant_denied"));
+            } else {
+                let list = collect_v2_writes(server.seal_revocation(&list, 0).unwrap());
+                client.step_bytes(&list, NOWF, 0.0, &mut roster).unwrap();
+                let events = to_json(&client.drain_events_json());
+                assert!(events.as_array().unwrap().contains(&rejected));
+            }
+            assert_eq!(client.take_rejected_grant_code(), None);
+            assert!(!client.authorize("notes.sync", NOWF, &roster));
+            assert!(client.is_established() && !client.is_closed());
+        }
     }
 }
 

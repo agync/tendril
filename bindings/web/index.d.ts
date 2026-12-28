@@ -1154,8 +1154,8 @@ export class TendrilWebClient {
          * Without `grantJson`, the grant that the host delivered earlier is presented, if it is
          * still usable: the client keeps it in its roster, so it survives a reload only with a
          * persist callback. `true` leaves it out of this connect and keeps it stored. Set it when
-         * a host ends every session over that grant (the connect resolves and the session then
-         * ends before any event), for example a 0.5 host that revoked it.
+         * a 0.5 host ends every session over that grant (the connect resolves and the session then
+         * ends before any event), for example because it revoked the grant.
          */
         skipHeldGrant?: boolean;
         crlSeq?: number | null;
@@ -1207,7 +1207,8 @@ export class TendrilWebSession {
    * Whether the grant of this session allows `requestedCap`. The capability is matched as opaque
    * text and no path is checked: use `authorizePath` for paths. Only the host's answer is a gate:
    * here it says what this client may ask of the host, from a grant the host signed. A delivered
-   * grant arrives as a `grant_updated` event; the client keeps it by itself.
+   * grant arrives as a `grant_updated` event; the client keeps it by itself. A grant that has
+   * expired or is revoked is dropped with a `grant_rejected` event, and the session goes on.
    */
   authorize(requestedCap: string): boolean;
   /**

@@ -547,16 +547,23 @@ test("Node binding validates safe integers and runs full-duplex session ops conc
     assert.equal(hostEv.event, "data");
     assert.ok(Date.now() - t0 < 1500, "full-duplex Node ops stalled behind pollEvent");
 
-    // SEC-31: grant expiring while hostSess.pollEvent(6000) is awaiting rejects incoming rekey.
+    // A grant that expires while hostSess.pollEvent(6000) is awaiting is dropped at the incoming
+    // rekey, and the session goes on.
     const shortGrant = hostEp.mintGrant(acc.device_id, ["fs.read"], 3);
     const [cliSess2, hostSess2] = await Promise.all([
       cliEp.connect(addr, "node-sec07-host", shortGrant),
       hostEp.acceptSession(5000),
     ]);
-    const expPollCheck = assert.rejects(hostSess2.pollEvent(6000));
+    const expPoll = hostSess2.pollEvent(6000);
     await new Promise((r) => setTimeout(r, 3500));
     await cliSess2.rekey();
-    await expPollCheck;
+    assert.deepEqual(JSON.parse(await expPoll), {
+      status: "event",
+      event: "grant_rejected",
+      reason: "grant_denied",
+    });
+    assert.equal(JSON.parse(await hostSess2.pollEvent(2000)).event, "rekeyed");
+    assert.equal(hostSess2.authorize("fs.read"), false);
     await cliSess2.close(1000, "done");
     await cliSess.close(1000, "done");
   } finally {

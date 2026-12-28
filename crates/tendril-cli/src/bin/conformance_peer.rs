@@ -2374,6 +2374,14 @@ async fn dispatch_cmd(state: &mut PeerState, cmd: PeerCmd) -> (serde_json::Value
                     }),
                     false,
                 ),
+                Ok(Ok(Some(SessionEvent::GrantRejected { reason }))) => (
+                    serde_json::json!({
+                        "ok": true,
+                        "event": "grant_rejected",
+                        "reason": reason,
+                    }),
+                    false,
+                ),
                 Ok(Ok(Some(SessionEvent::RevocationUpdated { issuer, seq }))) => {
                     let _ = state.persist_roster();
                     (

@@ -405,8 +405,8 @@ TendrilSession *tendril_session_accept(TendrilEndpoint *ep, uint64_t timeout_ms)
  * (tendril_session_open_stream). A host without accept_streams makes the connect fail with
  * stream_unsupported.
  * Without "grant" the grant kept from the host (tendril_session_grant) is presented. With
- * "skip_held_grant": true it is left out and stays stored: use it when a host drops every session
- * right after the connect. A "grant" given beside it is presented.
+ * "skip_held_grant": true it is left out and stays stored: use it when a 0.5 host drops every
+ * session right after the connect. A "grant" given beside it is presented.
  * "relay_host" is the expected relay host of an explicit "endpoint" (the Iroh relay mode for
  * iroh://), as in tendril_session_connect. */
 TendrilSession *tendril_session_connect_with_options(
@@ -436,6 +436,9 @@ int32_t tendril_session_poll_event(
  * present the earlier grant again until it expires, its nonce is revoked (tendril revoke-token) or
  * the peer is revoked. Before you revoke a nonce, stop granting those capabilities to that peer:
  * a host that grants on connect hands them out again.
+ *
+ * When the grant expires or is revoked, the session stays open, tendril_session_authorize denies
+ * and one {"event":"grant_rejected","reason":code} event reports it. Grant again to restore access.
  *
  * It can block for the session write limit (30 s by default, "session_write_timeout_ms").
  * Another thread may call tendril_session_close or tendril_session_shutdown meanwhile, which ends

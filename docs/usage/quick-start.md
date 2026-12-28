@@ -63,7 +63,7 @@ for example `192.168.1.20:7000`. A code and a URI expire after 15 minutes and wo
 | One message holds at most 65,499 bytes, on either wire version | [Split larger payloads](layering-sync-engines.md#2-frame-or-chunk-sync-messages-within-data-limits) in your own protocol, or use a [byte stream](../reference/ffi-and-bindings.md#per-language-stream-surface) |
 | An M2M enrollment token is too large for a QR code, because it carries a hybrid signature | To pair by something short, use a [typed meeting code](seamless-pairing.md#pairing-with-a-typed-code), which needs a relay |
 | A browser cannot listen or dial TCP | It is always the client, through a relay ([private relay hosting](relay-hosting.md)) |
-| Grants expire. The samples use one hour | The client leaves an expired one out and the host grants again. A session ends when its grant expires |
+| Grants expire. The samples use one hour | The client leaves an expired one out and the host grants again. On an open session `authorize` denies after the expiry until the host grants again |
 | The state directory holds the device's private key | Do not commit or share it |
 
 ## Getting the files

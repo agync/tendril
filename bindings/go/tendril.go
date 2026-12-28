@@ -1693,7 +1693,8 @@ func (s *Session) PeerID() (string, error) {
 //
 // A new grant replaces the one of the session, but replacing is not revoking: a client can present
 // an earlier grant until it expires, its nonce is revoked or the peer is revoked. Use short
-// lifetimes. A session ends when its grant expires, so grant again before then to keep it open.
+// lifetimes. After the expiry the session stays open and Authorize denies: grant again to restore
+// access.
 //
 // The call can block for the session write limit (30 s by default). Close from another goroutine
 // ends it. A failure with a stable code is a *GrantError.
@@ -2420,7 +2421,7 @@ type ConnectOptions struct {
 	// Grant is a grant JSON object. Without it the grant kept from the host is presented.
 	Grant json.RawMessage `json:"grant,omitempty"`
 	// SkipHeldGrant leaves out the grant kept from the host, which stays stored. Use it when a
-	// host ends every session right after the connect, then leave it false again. A Grant given
+	// 0.5 host ends every session right after the connect, then leave it false again. A Grant given
 	// beside it is presented.
 	SkipHeldGrant bool `json:"skip_held_grant,omitempty"`
 	// Endpoint is dialed alone as an operator endpoint; empty dials the stored routes.

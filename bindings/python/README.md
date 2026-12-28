@@ -157,9 +157,9 @@ if caps and not session.authorize("notes.sync"):
 
 - Only the host's `authorize` is a gate. A client's answers from a grant the other side signed: it is no decision for the host.
 - A new grant replaces the grant of the session but revokes nothing. Use short lifetimes. To take access away, change the policy, then revoke the peer.
-- A session ends when its grant expires.
+- When a grant expires or is revoked, the session stays open and `authorize` denies. The event `grant_rejected`, with a `reason`, reports it once. Grant again to restore access.
 - `grant` raises `RuntimeError` with a `code` (`peer_revoked`, `invalid_capability`, ...). After `closed`, `timeout` or `io` the grant may be saved and not delivered: grant again on the next session. `peer_not_found` also means a peer known only as a host under a custom host id: pair it as a device.
-- `skip_held_grant=True` on a connect leaves the kept grant out and keeps it stored. Set it when a host ends every session over that grant.
+- `skip_held_grant=True` on a connect leaves the kept grant out and keeps it stored. Set it when a 0.5 host ends every session over that grant.
 - `mint_grant` is for a grant handed over by other means, such as a file, a QR code or a client that is not connected. The client passes it as `grant_json`.
 
 All rules: [granting on an open session](https://github.com/agync/tendril/blob/main/docs/reference/ffi-and-bindings.md#granting-on-an-open-session).

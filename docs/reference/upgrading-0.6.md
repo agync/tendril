@@ -48,10 +48,14 @@ A `%` in a path is now checked strictly, in grants and in checks alike. The rule
 A host can now [grant on an open session](ffi-and-bindings.md#granting-on-an-open-session) with `tendril_session_grant` in C, or `grant` on a Rust session, and the client keeps the grant. The rules are in `spec/grants-v1.md`.
 
 - **A connect that names no grant can present one.** `ConnectOpts.grant = None`, a `NULL` grant in the C ABI and `tendril dial` without `--grant` now present the grant kept from that host, if it is still usable. Nothing changes until a host delivers one. Low-level connects with an `initial_grant` present only what they are given.
-- **A host can drop a session over the kept grant,** as a 0.5 host does when it revoked the nonce. The connect then succeeds and the session ends before any event. Connect with [`skip_held_grant`](ffi-and-bindings.md#granting-on-an-open-session) to leave the grant out. `ConnectOpts` has this as a new public field.
+- **A 0.5 host can drop a session over the kept grant,** for example when it revoked the nonce. The connect then succeeds and the session ends before any event. Connect with [`skip_held_grant`](ffi-and-bindings.md#granting-on-an-open-session) to leave the grant out. `ConnectOpts` has this as a new public field.
 - **A client stores the grants it receives.** A client that connects through `connect_with_policy_and_store` or the C ABI writes a delivered grant to its roster.
 - **A 0.5 client gets no lasting grant.** It uses a delivered grant for the session and keeps nothing, so the host grants again on each session.
-- **A session ends when its grant expires,** as before. This now also reaches a session that was opened without naming a grant, once the host has delivered one or the client has presented the one it kept. Grant again before the expiry to keep it open.
+- **A grant that fails its check no longer costs the peer its session.** A grant that has expired, is not valid yet, is revoked or has a bad signature now counts as no grant. A connect that presents one succeeds, and an open session goes on without it. In 0.5 the host refused such a connect and either side closed such a session.
+  - `authorize` denies as for a peer without a grant. **An application that relied on the session closing at the expiry must check `authorize` before it acts,** or close the session itself.
+  - A peer that is revoked, pending or not on the roster is refused and closed as before, with the same codes.
+  - Some checks of the host ran only when the session had a grant, and now always run. A client leaves a host whose signing or static key it has revoked under another name, or that a revocation list names, and a host whose own list names itself ends its sessions.
+  - New event: `SessionEvent::GrantRejected { reason }` in Rust, `grant_rejected` with a `reason` in the bindings. It is reported once per grant. **Breaking** for an exhaustive Rust `match` on `SessionEvent`, `SessionAction` or `V2SessionAction`: add an arm.
 - **A client no longer ends the session on a delivered grant that does not verify.** It keeps the grant it had. A 0.5 client still ends the session, for example when its clock is more than 30 s behind the host's.
 - **Replacing a grant does not revoke the earlier one.** To narrow what a peer may do before the earlier grant expires, revoke its nonce. A grant sent with `send_grant` still does not change what the sending host authorizes: use `grant` or `deliver_grant`.
 - **A peer known only as a host under a custom host id takes no grant.** `grant`, `deliver_grant` and `tendril_session_grant` refuse it with `peer_not_found` and mint nothing. Pair it as a device first. A host id that is the device id, the default, keeps working.
@@ -171,7 +175,7 @@ The pair, enroll and confirm calls now raise a typed error when the failure has 
 
 | Change | What to do |
 |---|---|
-| A `connect`, `connectV2` or `connectWithOptions` with no grant presents the one kept from the host (Go: an empty `grantJSON`) | Nothing, unless the host drops every session: then set `SkipHeldGrant` or `skipHeldGrant` on a connect with options |
+| A `connect`, `connectV2` or `connectWithOptions` with no grant presents the one kept from the host (Go: an empty `grantJSON`) | Nothing, unless a 0.5 host drops every session: then set `SkipHeldGrant` or `skipHeldGrant` on a connect with options |
 | An open session keeps an external ML-DSA-65 signer, because a host signs grants on it | `drop_ctx` (Swift: the release of your provider) comes after the last session is freed, no longer with the endpoint alone. Free the sessions too |
 | Kotlin `connectWithOptions` has a new last parameter, `skipHeldGrant` | **Breaking** for code compiled against the old AAR: compile it again. Source that names its arguments needs no change |
 
@@ -188,7 +192,7 @@ The pair, enroll and confirm calls now raise a typed error when the failure has 
 | The web client records the check string of a Wire v1 pairing whose host key a pairing URI pinned | `confirmPeer` with that SAS now succeeds; before, it failed with `pairing_sas_mismatch` |
 | `session.authorize` matches a capability as text and checks no path | Use `authorize_path` (Python) or `authorizePath` (Node, web) for paths, and write each segment as `encodeURIComponent` does (Python: `quote(segment, safe="!'()")`). A `*` has no accepted form in a path |
 | Python `Session.grant` and Node `Session.grant` are new: they [deliver a grant on an accepted session](ffi-and-bindings.md#granting-on-an-open-session), and the client keeps it | Replace a hand-over of the grant by the host loop. `mint_grant` and `mintGrant` stay for grants handed over by other means |
-| A Python, Node or web connect that names no grant presents the one kept from the host | Nothing, unless the host ends every session over it: then set `skip_held_grant` (Python), or `skipHeldGrant` (Node `connectWithOptions`, web `connect` and `connectV2`) |
+| A Python, Node or web connect that names no grant presents the one kept from the host | Nothing, unless a 0.5 host ends every session over it: then set `skip_held_grant` (Python), or `skipHeldGrant` (Node `connectWithOptions`, web `connect` and `connectV2`) |
 | The web client persists the roster when a grant arrives | Nothing. A persist callback runs for it too, and a failed write is logged without locking the client |
 | A web connect to a host whose key the roster revokes under another entry fails with `peer_revoked` before anything is sent | Nothing: native connects do the same |
 | Python and Node sessions wait up to 30 s for one write (see Write limits above) | Set `session_write_timeout_ms` in `configure_transports_json`, from 1000 to 120000. The call replaces the whole configuration: pass every key you use, and without this key the limit is 30 s again. The web transports set no write limit |

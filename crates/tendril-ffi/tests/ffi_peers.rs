@@ -13,7 +13,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tendril_core::grants::{GrantUnsigned, sign_grant};
 use tendril_ffi::{
-    TENDRIL_EOF, TENDRIL_ERR_INVALID_ARG, TENDRIL_ERR_NOT_FOUND, TENDRIL_ERR_PROTOCOL, TENDRIL_OK,
+    TENDRIL_ERR_INVALID_ARG, TENDRIL_ERR_NOT_FOUND, TENDRIL_ERR_PROTOCOL, TENDRIL_OK,
     TendrilEndpoint, TendrilSession, tendril_endpoint_close,
     tendril_endpoint_configure_transports_json, tendril_endpoint_confirm_peer,
     tendril_endpoint_export_identity_json, tendril_endpoint_free, tendril_endpoint_info_json,
@@ -697,7 +697,7 @@ fn a_connect_to_an_endpoint_presents_the_held_grant_or_leaves_it_out() {
 }
 
 #[test]
-fn a_connect_can_leave_out_a_grant_that_the_host_drops() {
+fn a_held_grant_that_fails_on_the_host_counts_as_no_grant() {
     for wire in [1, 2] {
         let (host, client) = paired(wire);
         let (client_sess, host_sess) = connect(&host, &client, None, None, wire);
@@ -716,21 +716,21 @@ fn a_connect_can_leave_out_a_grant_that_the_host_drops() {
             .update_roster(|r| Ok(r.revoke_nonce(&identity, nonce, 1_750_000_000)?))
             .unwrap();
 
-        // The connect succeeds, then the session ends before any event.
         let (client_sess, host_sess) =
             connect_with_options(&host, &client, &serde_json::json!({"wire": wire}));
-        assert!(host_sess.is_none(), "wire {wire}");
-        let mut out = ptr::null_mut();
-        let rc = unsafe { tendril_session_poll_event(client_sess.0, 8_000, &raw mut out) };
-        assert!(
-            rc == TENDRIL_EOF || (rc == TENDRIL_ERR_PROTOCOL && last_code() == "io"),
-            "wire {wire}: {rc} {}",
-            last_error()
+        let host_sess = host_sess.expect("a failed grant is no grant");
+        assert_eq!(
+            host_sess.next_event(),
+            serde_json::json!({"event": "grant_rejected", "reason": "grant_denied"}),
+            "wire {wire}"
         );
+        assert!(!host_sess.allows("fs.read", "/photos/a.jpg"));
+        client_sess.close();
+        drop((client_sess, host_sess));
 
         let skip = serde_json::json!({"wire": wire, "skip_held_grant": true});
         let (client_sess, host_sess) = connect_with_options(&host, &client, &skip);
-        let host_sess = host_sess.expect("no grant to refuse");
+        let host_sess = host_sess.expect("no grant to check");
         assert!(!host_sess.allows("fs.read", "/photos/a.jpg"));
         host_sess.grant(READ_PHOTOS, 3600).expect("granted again");
         client_sess.next_event();
