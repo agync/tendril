@@ -95,7 +95,8 @@ tendril --state-dir ./host-state revoke <client_device_id>
 `tendril pipe` connects stdin and stdout to a TCP service that a paired host offers, so `ssh` can
 use it as its `ProxyCommand`. Only a device whose grant holds `pipe.open:ssh` reaches the service.
 Pair and confirm the two endpoints first, as in
-[Endpoint lifecycle with `tendril`](#endpoint-lifecycle-with-tendril).
+[Endpoint lifecycle with `tendril`](#endpoint-lifecycle-with-tendril). For a job with no person at
+it, see [From a CI job](#from-a-ci-job).
 
 **Host side**
 
@@ -185,6 +186,153 @@ the error.
 On the wire the client sends `0x01`, the length of the name and the name. The host answers `0x00`
 (connected), `0x01` (denied) or `0x02` (service unreachable), and the bytes of the connection
 follow. A denied request and an unknown name get the same answer, and open no connection.
+
+## From a CI job
+
+A job with no person at it cannot compare a code, so it
+[enrolls with a token](#headless-m2m-enrollment-and-log-redaction). Enrollment alone opens nothing:
+`pipe` also needs a grant, which only the host mints, for a device that is already enrolled.
+
+| Pattern | With no person | Use it |
+|---|---|---|
+| **Enroll once**, keep the state directory and the grant as CI secrets | Yes | For a pipeline that deploys to a host |
+| **Enroll in each job** with a single-use token | **No** | Not for `pipe` yet: the token only enrolls, and the grant can be minted only on the host once the job's new device exists |
+
+**Host side.** Both ends need `tendril` 0.6 or later (`cargo install --locked tendril-cli`).
+`--allow-enroll` is needed only while you run the setup script.
+
+```bash
+tendril --state-dir /path/to/host-state serve --listen 0.0.0.0:7000 \
+  --allow-enroll --expose ssh=127.0.0.1:22
+```
+
+**Set up once, on the host**, as the user that runs `serve`
+(`HOST_STATE=/path/to/host-state sh tendril-ci-setup.sh`):
+
+```sh
+# tendril-ci-setup.sh
+set -eu
+umask 077
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+field() { sed 's/.*"'"$1"'":"\([^"]*\)".*/\1/' "$2"; }
+
+# The host's public keys, which the new device pins.
+tendril --state-dir "$HOST_STATE" init >"$work/host.json"
+host=$(field host_id "$work/host.json")
+
+# A device for the job, enrolled with a token that works once.
+tendril --state-dir "$HOST_STATE" enroll-token --target-host "$host" --ttl-secs 900 \
+  --out "$work/token.json" >/dev/null
+tendril --state-dir "$work/state" enroll --endpoint "${ENROLL_ENDPOINT:-127.0.0.1:7000}" \
+  --host-id "$host" \
+  --host-static-pub "$(field static_pub "$work/host.json")" \
+  --host-signing-pub "$(field signing_pub_hash "$work/host.json")" \
+  --token-file "$work/token.json" --route-policy none >"$work/enrolled.json"
+device=$(field device_id "$work/enrolled.json")
+
+# The right to open the service "ssh", for 30 days.
+tendril --state-dir "$HOST_STATE" mint "$device" --cap pipe.open:ssh --ttl-secs 2592000 \
+  >grant.json
+tar -C "$work/state" -czf - . | base64 | tr -d '\n' >state.b64
+echo "device: $device"
+```
+
+Store the two files as CI secrets, note the device id, and delete the files. With the GitHub CLI:
+
+```bash
+gh secret set TENDRIL_STATE < state.b64
+gh secret set TENDRIL_GRANT < grant.json
+rm state.b64 grant.json
+```
+
+| Name | Kind | Value |
+|---|---|---|
+| `TENDRIL_STATE` | secret | `state.b64` |
+| `TENDRIL_GRANT` | secret | `grant.json` |
+| `DEPLOY_SSH_KEY` | secret | the private `ssh` key of the deploy user |
+| `DEPLOY_KNOWN_HOSTS` | variable | one line: the host id, then the host's `ssh` key, as in `my-host ssh-ed25519 AAAA...` |
+| `TENDRIL_HOST_ID`, `TENDRIL_ENDPOINT`, `DEPLOY_USER` | variable | the host id, `HOST:7000` as the job reaches it, the user on the host |
+
+**The job**, for any CI system with a POSIX shell. Secrets come in through the environment and go
+to files that only the job can read, never into a command line (`printf` is part of the shell):
+
+```sh
+# tendril-ci-job.sh
+set -eu
+umask 077
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+trap 'exit 1' HUP INT TERM
+mkdir "$dir/state"
+printf '%s' "$TENDRIL_STATE" | base64 -d | tar -xzf - -C "$dir/state"
+printf '%s\n' "$TENDRIL_GRANT" >"$dir/grant.json"
+printf '%s\n' "$DEPLOY_SSH_KEY" >"$dir/key"
+printf '%s\n' "$DEPLOY_KNOWN_HOSTS" >"$dir/known_hosts"
+cat >"$dir/ssh_config" <<END
+Host target
+  User $DEPLOY_USER
+  IdentityFile $dir/key
+  IdentitiesOnly yes
+  HostKeyAlias $TENDRIL_HOST_ID
+  UserKnownHostsFile $dir/known_hosts
+  StrictHostKeyChecking yes
+  ProxyCommand tendril --state-dir $dir/state pipe --target $TENDRIL_HOST_ID --endpoint $TENDRIL_ENDPOINT --grant @$dir/grant.json ssh
+END
+# deploy
+rsync -az -e "ssh -F $dir/ssh_config" ./site/ target:/srv/site/
+ssh -F "$dir/ssh_config" target 'echo deployed'
+```
+
+In GitHub Actions:
+
+```yaml
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo install --locked tendril-cli
+      - run: sh tendril-ci-job.sh
+        env:
+          TENDRIL_STATE: ${{ secrets.TENDRIL_STATE }}
+          TENDRIL_GRANT: ${{ secrets.TENDRIL_GRANT }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ vars.DEPLOY_KNOWN_HOSTS }}
+          TENDRIL_HOST_ID: ${{ vars.TENDRIL_HOST_ID }}
+          TENDRIL_ENDPOINT: ${{ vars.TENDRIL_ENDPOINT }}
+          DEPLOY_USER: ${{ vars.DEPLOY_USER }}
+```
+
+**What the secrets give away.** Whoever holds `TENDRIL_STATE` and `TENDRIL_GRANT` can open the
+host's `ssh` port from any machine that reaches the endpoint, until the grant ends or is revoked.
+With `DEPLOY_SSH_KEY` too, they log in as the deploy user. Every step of the job can read them, a
+third party's action or build script included, so give them only to jobs on protected branches.
+The state alone opens nothing, and the grant works only for that device.
+
+**How long things live**
+
+| Thing | Lives |
+|---|---|
+| Enrollment token | one use, within `--ttl-secs` (default 900, at most 86400) |
+| The job's device | until you revoke it |
+| The grant | `mint --ttl-secs` (default 3600); at its end running pipes are cut and new ones exit 3 |
+| The files in the job | the job: the `trap` removes them, also when the job is cancelled, but not when it is killed (`SIGKILL`) |
+
+Before the grant ends, mint a new one with the same `mint` command and replace `TENDRIL_GRANT`.
+Jobs that run at the same time share one device, which has 8 pipes at most.
+
+**Take the access back**, on the host:
+
+```bash
+tendril --state-dir /path/to/host-state revoke <device_id>   # the device: its pipes exit 3
+tendril --state-dir /path/to/host-state revoke-token <nonce> # one grant, from grant.json: exit 1
+```
+
+Those are the exit codes of `pipe`. `ssh` and `rsync` report them as a failure of their own (255),
+with the message of `pipe` on stderr.
 
 ## Pairing from a typed meeting code
 
