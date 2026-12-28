@@ -12,6 +12,7 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use clap::Args;
+use socket2::SockRef;
 use tendril_core::error::CoreError;
 use tendril_core::identity::{EndpointIdentity, parse_rfc3339_utc};
 use tendril_core::roster::Roster;
@@ -71,6 +72,8 @@ const DELIVER: Duration = Duration::from_secs(10);
 /// How long `pipe` goes on after a `SIGHUP`.
 #[cfg(unix)]
 const HANGUP_GRACE: Duration = Duration::from_secs(3);
+/// How long a service may take the last bytes of a stream that is over.
+const LAST_WRITE: Duration = Duration::from_secs(10);
 /// Bytes per write to a service.
 const CHUNK: usize = 32 * 1024;
 /// How long the close of a session may take.
@@ -343,19 +346,32 @@ impl Host {
         stream
             .set_required_cap(cap)
             .map_err(|err| redact_error(&err))?;
-        let Ok(Ok(mut tcp)) = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await else {
+        let Ok(Ok(tcp)) = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await else {
             report_refused(peer, "unreachable");
             return refuse(stream, UNREACHABLE).await;
         };
         // An interactive session sends single keys.
         let _ = tcp.set_nodelay(true);
-        let carried = forward(stream, &mut tcp, peer, service).await;
-        if carried.is_err() {
-            // The service must not take what it got for all of it: a reset, not an end.
-            let _ = tcp.set_zero_linger();
-        }
-        carried
+        carry_to_service(stream, tcp, peer, service).await
     }
+}
+
+/// Carries the stream over the connection to its service, and closes the connection. A close
+/// resets it, also the one that the end of this process makes, unless the whole upload has been
+/// handed to the kernel: the service must never take a part for all of it.
+async fn carry_to_service(
+    stream: SessionStream,
+    mut tcp: TcpStream,
+    peer: &str,
+    service: &str,
+) -> Result<(), String> {
+    tcp.set_zero_linger().map_err(|err| err.to_string())?;
+    let carried = forward(stream, &mut tcp, peer, service).await;
+    if carried.is_err() {
+        // `deliver` may have ended the upload and taken the reset back.
+        let _ = tcp.set_zero_linger();
+    }
+    carried
 }
 
 /// Tells the peer that it is connected, then carries the connection to the service.
@@ -380,7 +396,13 @@ async fn forward(
         tokio::io::copy(&mut from, &mut theirs).await?;
         theirs.shutdown().await
     };
-    transfer(&stream, deliver(&stream, &mut to), outbound)
+    let inbound = async {
+        tokio::select! {
+            done = deliver(&stream, &mut to) => done,
+            err = not_taken(&stream) => Err(err),
+        }
+    };
+    transfer(&stream, inbound, outbound)
         .await
         .map_err(|err| err.to_string())
 }
@@ -400,9 +422,26 @@ async fn deliver(mut stream: &SessionStream, to: &mut WriteHalf<'_>) -> io::Resu
         to.write_all(&chunk[..n]).await?;
         pending_error(to.as_ref())?;
     }
+    // The upload is complete, so from here a close keeps what the kernel holds. Before the
+    // shutdown: macOS takes no option on a connection that is shut down in both directions.
+    SockRef::from(to.as_ref()).set_linger(None)?;
     // Tokio takes the `ENOTCONN` of a reset connection for success.
     to.shutdown().await?;
     pending_error(to.as_ref())
+}
+
+/// Returns [`LAST_WRITE`] after the stream is over. All that is left then is in one write to the
+/// service, and no revoke and no keepalive can end it.
+async fn not_taken(stream: &SessionStream) -> io::Error {
+    if stream.ended().await.is_err() {
+        // `transfer` sees to a stream that failed.
+        std::future::pending::<()>().await;
+    }
+    tokio::time::sleep(LAST_WRITE).await;
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "the service did not take the last bytes",
+    )
 }
 
 fn pending_error(tcp: &TcpStream) -> io::Result<()> {
@@ -783,6 +822,16 @@ const fn close_stdout() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use socket2::SockRef;
+    use std::net::IpAddr;
+    use tendril_core::UPGRADE_CAP_STREAM_V1;
+    use tendril_core::crypto::{SigningKeypair, StaticKeypair};
+    use tendril_core::policy::ProviderId;
+    use tendril_runtime::{PathReader, PathWriter};
+    use tokio::io::{DuplexStream, ReadHalf};
+    use tokio::net::TcpSocket;
+    use tokio::time::sleep;
 
     #[test]
     fn the_exit_codes_of_stream_errors() {
@@ -798,5 +847,281 @@ mod tests {
     #[test]
     fn the_host_pings_every_15_minutes() {
         assert_eq!(HOST_KEEPALIVE_SECS, 900);
+    }
+
+    /// One end of a path in memory, so that a paused clock can pass any timer.
+    struct Memory(DuplexStream);
+    struct MemoryRead(ReadHalf<DuplexStream>);
+    struct MemoryWrite(tokio::io::WriteHalf<DuplexStream>);
+
+    #[async_trait]
+    impl PathStream for Memory {
+        fn provider_id(&self) -> ProviderId {
+            ProviderId::Direct
+        }
+
+        fn peer_ip(&self) -> Option<IpAddr> {
+            None
+        }
+
+        async fn send_chunk(&mut self, bytes: &[u8]) -> Result<(), RuntimeError> {
+            Ok(self.0.write_all(bytes).await?)
+        }
+
+        async fn recv_chunk(&mut self, buf: &mut [u8]) -> Result<usize, RuntimeError> {
+            Ok(self.0.read(buf).await?)
+        }
+
+        async fn close(&mut self) -> Result<(), RuntimeError> {
+            Ok(self.0.shutdown().await?)
+        }
+
+        fn into_split(self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>) {
+            let (read, write) = tokio::io::split(self.0);
+            (Box::new(MemoryRead(read)), Box::new(MemoryWrite(write)))
+        }
+    }
+
+    #[async_trait]
+    impl PathReader for MemoryRead {
+        async fn recv_chunk(&mut self, buf: &mut [u8]) -> Result<usize, RuntimeError> {
+            Ok(self.0.read(buf).await?)
+        }
+    }
+
+    #[async_trait]
+    impl PathWriter for MemoryWrite {
+        async fn send_chunk(&mut self, bytes: &[u8]) -> Result<(), RuntimeError> {
+            Ok(self.0.write_all(bytes).await?)
+        }
+
+        async fn close(&mut self) -> Result<(), RuntimeError> {
+            Ok(self.0.shutdown().await?)
+        }
+    }
+
+    /// A stream between two paired endpoints: the client's end, then the host's.
+    async fn stream_pair() -> (SessionStream, SessionStream) {
+        let identity = |scalar, seed| {
+            EndpointIdentity::from_keys(
+                StaticKeypair::from_scalar([scalar; 32]),
+                SigningKeypair::from_seed([seed; 32]),
+            )
+        };
+        let (host, client) = (identity(1, 2), identity(3, 4));
+        let mut theirs = Roster::new();
+        theirs
+            .record_pending_pair(
+                *client.static_key().public_bytes(),
+                Some(client.signing_key().public_key().clone()),
+                "client".into(),
+                "cli".into(),
+                "1234".into(),
+            )
+            .expect("pending pair");
+        theirs
+            .confirm_peer(&client.device_id(), Some("1234"))
+            .expect("confirm");
+        let mut ours = Roster::new();
+        ours.insert_pinned_host(
+            host.host_id().into(),
+            "host".into(),
+            *host.static_key().public_bytes(),
+            Some(host.signing_key().public_key().clone()),
+            host.rotation_seq(),
+            vec![],
+        )
+        .expect("pin");
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let state = V2ResponderState::new();
+        state.set_accept_streams(true);
+        let refusal = RefusalState::new();
+        let theirs = Mutex::new(theirs);
+        let (dialed, accepted) = tokio::join!(
+            SessionDriver::connect_with_upgrade_caps(
+                Box::new(Memory(near)),
+                &client,
+                host.host_id(),
+                None,
+                &mut ours,
+                now_unix(),
+                vec![UPGRADE_CAP_STREAM_V1.to_owned()],
+            ),
+            SessionDriver::accept_locked_with_state(
+                Box::new(Memory(far)),
+                &host,
+                &theirs,
+                now_unix(),
+                &state,
+                None,
+                None,
+                DEFAULT_PRE_AUTH_TIMEOUT,
+                Vec::new(),
+                Some(&refusal),
+            ),
+        );
+        let dialed = Arc::new(dialed.expect("dialed").into_concurrent());
+        let accepted = Arc::new(accepted.expect("accepted").into_concurrent());
+        let theirs = theirs.into_inner().expect("roster");
+        let (near, far) = tokio::join!(
+            dialed.open_stream(
+                RosterAccess::memory(ours),
+                SessionStreamConfig::new().keepalive(KEEPALIVE)
+            ),
+            accepted.open_stream(RosterAccess::memory(theirs), SessionStreamConfig::new()),
+        );
+        (near.expect("our stream"), far.expect("their stream"))
+    }
+
+    /// Nothing ends a transfer because its peer reads late: not after two minutes, nor after ten,
+    /// while the keepalives go on.
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_stalled_for_minutes_is_not_cut() {
+        let (near, far) = stream_pair().await;
+        let data = vec![7; 32 * 1024];
+        let outbound = async {
+            let mut writer = &near;
+            writer.write_all(&data).await?;
+            writer.shutdown().await
+        };
+        let inbound = async {
+            let mut reader = &near;
+            tokio::io::copy(&mut reader, &mut tokio::io::sink())
+                .await
+                .map(drop)
+        };
+        let carried = transfer(&near, inbound, outbound);
+        tokio::pin!(carried);
+        let (mut reader, mut writer) = (&far, &far);
+        writer.shutdown().await.expect("their end");
+        tokio::select! {
+            done = &mut carried => panic!("over before the peer has read: {done:?}"),
+            () = sleep(Duration::from_secs(600)) => {}
+        }
+        let mut got = Vec::new();
+        let (carried, read) = tokio::join!(carried, reader.read_to_end(&mut got));
+        carried.expect("the transfer");
+        read.expect("their read");
+        assert_eq!(got, data);
+    }
+
+    /// A service and the host's connection to it, which takes no byte more: the service reads
+    /// nothing and both buffers are small and full. Also returns the number of bytes in them.
+    async fn full_connection() -> (TcpStream, TcpStream, usize) {
+        let listener = TcpSocket::new_v4().expect("socket");
+        SockRef::from(&listener)
+            .set_recv_buffer_size(16 * 1024)
+            .expect("receive buffer");
+        listener
+            .bind("127.0.0.1:0".parse().expect("addr"))
+            .expect("bind");
+        let listener = listener.listen(1).expect("listen");
+        let host = TcpStream::connect(listener.local_addr().expect("addr"))
+            .await
+            .expect("connect");
+        SockRef::from(&host)
+            .set_send_buffer_size(16 * 1024)
+            .expect("send buffer");
+        let (service, _) = listener.accept().await.expect("accept");
+        let mut filled = 0;
+        loop {
+            match host.try_write(&[0; 4096]) {
+                Ok(n) => filled += n,
+                Err(err) => {
+                    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+                    // The kernel may still move a little.
+                    if timeout(Duration::from_millis(200), host.writable())
+                        .await
+                        .is_err()
+                    {
+                        return (host, service, filled);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads the service's end until it ends, and returns how.
+    async fn drain(service: &mut TcpStream) -> (usize, io::Result<()>) {
+        let (mut got, mut chunk) = (0, [0; 4096]);
+        loop {
+            match service.read(&mut chunk).await {
+                Ok(0) => return (got, Ok(())),
+                Ok(n) => got += n,
+                Err(err) => return (got, Err(err)),
+            }
+        }
+    }
+
+    /// The service ends its side and then takes nothing, so the last bytes block while the stream
+    /// is over: no revoke and no keepalive reaches the task any more.
+    #[tokio::test]
+    async fn a_service_that_takes_nothing_after_the_end_is_reset() {
+        let (near, far) = stream_pair().await;
+        let (host, mut service, _) = full_connection().await;
+        service.shutdown().await.expect("the service's end");
+        let carried = carry_to_service(far, host, "peer", "stuck");
+        let client = async {
+            let (mut reader, mut writer) = (&near, &near);
+            assert_eq!(reader.read_u8().await.expect("reply"), ACCEPTED);
+            writer.write_all(b"last").await.expect("write");
+            writer.shutdown().await.expect("end");
+            reader
+                .read_to_end(&mut Vec::new())
+                .await
+                .expect("their end");
+            near.ended().await.expect("over");
+        };
+        tokio::pin!(carried, client);
+        tokio::select! {
+            done = &mut carried => panic!("the host ended first: {done:?}"),
+            () = &mut client => {}
+        }
+        tokio::time::pause();
+        let carried = timeout(Duration::from_secs(60), carried)
+            .await
+            .expect("the host gives the service up");
+        assert!(carried.is_err(), "{carried:?}");
+        tokio::time::resume();
+        let (_, end) = drain(&mut service).await;
+        assert_eq!(
+            end.expect_err("a reset").kind(),
+            io::ErrorKind::ConnectionReset
+        );
+    }
+
+    /// A service may take as long as it likes while the stream lives.
+    #[tokio::test]
+    async fn a_slow_service_is_not_cut_while_the_stream_lives() {
+        let (near, far) = stream_pair().await;
+        let (host, mut service, filled) = full_connection().await;
+        service.shutdown().await.expect("the service's end");
+        let carried = carry_to_service(far, host, "peer", "slow");
+        tokio::pin!(carried);
+        let (mut reader, mut writer) = (&near, &near);
+        tokio::select! {
+            done = &mut carried => panic!("the host ended first: {done:?}"),
+            read = async {
+                assert_eq!(reader.read_u8().await.expect("reply"), ACCEPTED);
+                writer.write_all(b"last").await
+            } => read.expect("write"),
+        }
+        tokio::time::pause();
+        tokio::select! {
+            done = &mut carried => panic!("cut while the stream lives: {done:?}"),
+            () = sleep(Duration::from_secs(600)) => {}
+        }
+        tokio::time::resume();
+        let client = async {
+            writer.shutdown().await.expect("end");
+            reader
+                .read_to_end(&mut Vec::new())
+                .await
+                .expect("their end");
+        };
+        let (carried, (), (got, end)) = tokio::join!(carried, client, drain(&mut service));
+        carried.expect("a clean end");
+        end.expect("an end, not a reset");
+        assert_eq!(got, filled + 4);
     }
 }

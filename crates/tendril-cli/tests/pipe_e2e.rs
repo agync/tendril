@@ -1777,3 +1777,52 @@ fn a_hang_up_with_stdin_open_cuts_the_pipe() {
     pipe.finish().expect(1);
     assert!(host.event("pipe_closed")["error"].is_string());
 }
+
+/// `serve` may stop at any time. The service must not take a cut upload for a complete one.
+#[cfg(unix)]
+#[test]
+fn a_serve_that_stops_during_an_upload_resets_the_service() {
+    let world = World::paired(false);
+    let service = Service::start();
+    let grant = world.mint(&["pipe.open:sink"], 600);
+    let signals = ["-INT", "-TERM", "-KILL"];
+    let read = signals.map(|signal| {
+        let host = world.expose(&[("sink", service.addr)]);
+        let args = ["--grant", &grant, "sink"];
+        let mut pipe = Pipe::spawn(world.pipe_command(&host.endpoint, &args));
+        pipe.send(b"part");
+        let mut source = service.next_from_host();
+        source.read_exact(&mut [0; 4]).expect("the first part");
+        let sent = Command::new("kill")
+            .args([signal, &host.child.id().to_string()])
+            .status()
+            .expect("kill");
+        assert!(sent.success());
+        source.read(&mut [0; 16]).map_err(|err| err.kind())
+    });
+    // A reset for each, never the `Ok(0)` of an end.
+    let reset = Err(std::io::ErrorKind::ConnectionReset);
+    assert_eq!(read, [reset; 3], "{signals:?}");
+}
+
+/// The reset of a host that stops must cost a clean end nothing: the service reads late, after
+/// the host has closed its socket, and gets every byte and then the end.
+#[test]
+fn a_complete_upload_arrives_whole_after_the_host_has_closed() {
+    let world = World::paired(false);
+    let service = Service::start();
+    let host = world.expose(&[("late", service.addr)]);
+    let grant = world.mint(&["pipe.open:late"], 600);
+    let upload = pattern(512 * 1024, 3);
+    let mut pipe = Pipe::spawn(world.pipe_command(&host.endpoint, &["--grant", &grant, "late"]));
+    pipe.send(&upload);
+    pipe.stdin = None;
+    let mut source = service.next_from_host();
+    source.shutdown(Shutdown::Write).expect("the service's end");
+    pipe.finish().expect(0);
+    assert!(host.event("pipe_closed")["error"].is_null());
+    let mut got = Vec::new();
+    source.read_to_end(&mut got).expect("an end, not a reset");
+    assert_eq!(got.len(), upload.len());
+    assert!(got == upload);
+}

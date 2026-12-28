@@ -4104,6 +4104,7 @@ dependencies = [
 name = "tendril-cli"
 version = "0.5.0"
 dependencies = [
+ "async-trait",
  "clap",
  "futures-util",
  "rustix",

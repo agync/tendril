@@ -28,6 +28,7 @@ p2p-iroh-services = ["tendril-runtime/p2p-iroh-services"]
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+socket2 = "0.6"
 tendril-core.workspace = true
 tendril-runtime = { workspace = true, features = ["p2p-iroh", "webtransport", "webrtc"] }
 tokio = { workspace = true, features = ["io-std"] }
@@ -39,9 +40,11 @@ zeroize.workspace = true
 rustix = { version = "1", features = ["stdio"] }
 
 [dev-dependencies]
+async-trait.workspace = true
 futures-util.workspace = true
 tempfile.workspace = true
 tendril-relay.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
