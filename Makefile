@@ -159,7 +159,7 @@ bindings/android: ## Cross-compile tendril-ffi for the Android AAR ABIs using lo
 	    cargo build --release --target "$$target" -p tendril-ffi --lib || exit 1; \
 	done
 
-bindings/check: bindings/go bindings/python bindings/node bindings/web bindings/jni ## Verify Go, Python, Node, Web WASM, and Kotlin JNI bindings
+bindings/check: bindings/go bindings/python bindings/node bindings/web bindings/jni bindings/kotlin-jvm ## Verify Go, Python, Node, Web WASM, Kotlin JNI, and Kotlin JVM bindings
 
 ##@ Examples
 
