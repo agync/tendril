@@ -29,6 +29,7 @@ use crate::pairing::{
 };
 use crate::policy::ProviderId;
 use crate::routes::{MAX_ROUTE_SEQ, RouteSet};
+use crate::tracked::Tracked;
 use crate::wire::{WIRE_VERSION, WIRE_VERSION_V2};
 
 /// A held grant with less than this left before `not_after` is not presented, to cover small
@@ -798,13 +799,13 @@ impl From<StoredRoster> for Roster {
     /// overwritten.
     fn from(stored: StoredRoster) -> Self {
         let mut roster = Self {
-            entries: stored.entries,
-            crls: stored.crls,
-            trust_anchors: stored.trust_anchors,
+            entries: stored.entries.into(),
+            crls: stored.crls.into(),
+            trust_anchors: stored.trust_anchors.into(),
             burned_enrollment_nonces: stored.burned_enrollment_nonces,
             local_routes: stored.local_routes,
             refusal_policy: stored.refusal_policy,
-            crl_scopes: stored.crl_scopes,
+            crl_scopes: stored.crl_scopes.into(),
             ..Self::default()
         };
         // A notice belongs only to a `Revoked` entry; a stored one anywhere else is dropped.
@@ -850,10 +851,10 @@ impl From<StoredRoster> for Roster {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(from = "StoredRoster")]
 pub struct Roster {
-    entries: BTreeMap<String, RosterEntry>,
-    crls: BTreeMap<String, RevocationList>,
+    entries: Tracked<BTreeMap<String, RosterEntry>>,
+    crls: Tracked<BTreeMap<String, RevocationList>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    trust_anchors: BTreeMap<String, TrustAnchor>,
+    trust_anchors: Tracked<BTreeMap<String, TrustAnchor>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     burned_enrollment_nonces: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -870,7 +871,7 @@ pub struct Roster {
     /// in it that a list fed locally also revoked. A received list revokes only its issuer among
     /// the entries here (`spec/pairing-v1.md` Section 5.2). A list without a record is wide.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    crl_scopes: BTreeMap<String, BTreeSet<String>>,
+    crl_scopes: Tracked<BTreeMap<String, BTreeSet<String>>>,
     #[serde(skip)]
     signing_hash_pins: BTreeMap<String, [u8; 32]>,
     #[serde(skip)]
@@ -882,6 +883,58 @@ impl Roster {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Names the state that decides which peers are admitted: entries, revocation lists and trust
+    /// anchors. While it stays the same, also on another copy, a peer that
+    /// [`SessionPeer::check_active`](crate::session::SessionPeer::check_active) admitted is still
+    /// admitted.
+    ///
+    /// The number means nothing outside this process and is never stored. A clone keeps it. A
+    /// change of an entry moves it, also one that admits the same peers, unless
+    /// [`Self::adopt_revision`] takes it back.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.entries
+            .revision()
+            .max(self.crls.revision())
+            .max(self.crl_scopes.revision())
+            .max(self.trust_anchors.revision())
+    }
+
+    /// Takes the revision of `previous`, the roster this one replaces, when both admit the same
+    /// peers. Returns whether they do. A new grant, route, name or secret, and a roster that was
+    /// only read again, then costs an open session no new look at its peer.
+    pub fn adopt_revision(&mut self, previous: &Self) -> bool {
+        if self.revision() == previous.revision() {
+            return true;
+        }
+        if !self.admits_as(previous) {
+            return false;
+        }
+        self.entries.adopt_revision(&previous.entries);
+        self.crls.adopt_revision(&previous.crls);
+        self.crl_scopes.adopt_revision(&previous.crl_scopes);
+        self.trust_anchors.adopt_revision(&previous.trust_anchors);
+        true
+    }
+
+    /// Whether everything a peer check reads is equal in both rosters.
+    fn admits_as(&self, other: &Self) -> bool {
+        let same_peer = |(a, b): ((&String, &RosterEntry), (&String, &RosterEntry))| {
+            let ((key, a), (other_key, b)) = (a, b);
+            key == other_key
+                && a.device_id == b.device_id
+                && a.state == b.state
+                && a.static_pub == b.static_pub
+                && a.signing_pub == b.signing_pub
+                && a.rotation_seq == b.rotation_seq
+        };
+        self.entries.len() == other.entries.len()
+            && self.entries.iter().zip(other.entries.iter()).all(same_peer)
+            && *self.crls == *other.crls
+            && *self.crl_scopes == *other.crl_scopes
+            && *self.trust_anchors == *other.trust_anchors
     }
 
     /// Pins `peer_id` to the SHA-256 hash of its hybrid signing key for this in-memory roster only.
@@ -962,10 +1015,8 @@ impl Roster {
         peer_id: &str,
         presented: &HybridSigningPublicKey,
     ) -> Result<(), CoreError> {
-        let Some(entry) = self.entries.get_mut(peer_id) else {
-            return Ok(());
-        };
-        if entry.signing_pub.is_some() {
+        // Every dial calls this, so it leaves the revision alone when there is nothing to fill.
+        if !self.get(peer_id).is_some_and(|e| e.signing_pub.is_none()) {
             return Ok(());
         }
         let Some(hash) = self.signing_hash_pins.get(peer_id) else {
@@ -974,7 +1025,9 @@ impl Roster {
         if !bool::from(presented.sha256_hash().ct_eq(hash)) {
             return Err(CoreError::HostKeyUnverified);
         }
-        entry.signing_pub = Some(presented.clone());
+        if let Some(entry) = self.entries.get_mut(peer_id) {
+            entry.signing_pub = Some(presented.clone());
+        }
         Ok(())
     }
 
@@ -2582,7 +2635,7 @@ impl Roster {
         let only = only.map(|(label, key)| (self.entries.get(label).map(|e| e.static_pub), key));
         let mut revoked_keys = Vec::new();
         for revoked_id in ids {
-            for (key, entry) in &mut self.entries {
+            for (key, entry) in self.entries.iter_mut() {
                 let named = key == revoked_id
                     || &entry.device_id == revoked_id
                     || &device_id(&entry.static_pub) == revoked_id;
@@ -2745,9 +2798,14 @@ impl Roster {
     /// Returns the number dropped. Call on roster load and save and before classifying an
     /// inbound connection.
     pub fn prune_expired_refusal_notices(&mut self, now_unix: u64) -> usize {
+        let expired = |e: &RosterEntry| e.refusal.as_ref().is_some_and(|n| !n.is_live(now_unix));
+        // Every inbound connection calls this, so it leaves the revision alone.
+        if !self.entries.values().any(expired) {
+            return 0;
+        }
         let mut pruned = 0;
         for entry in self.entries.values_mut() {
-            if entry.refusal.as_ref().is_some_and(|n| !n.is_live(now_unix)) {
+            if expired(entry) {
                 entry.refusal = None;
                 pruned += 1;
             }
@@ -3590,7 +3648,7 @@ impl Roster {
     fn absorb_held_crls(&mut self, held: &Roster, local: Option<(&str, &HybridSigningPublicKey)>) {
         loop {
             let mut ingested = false;
-            for (issuer, crl) in &held.crls {
+            for (issuer, crl) in held.crls.iter() {
                 if self.crls.get(issuer).is_some_and(|d| d.seq >= crl.seq) {
                     ingested |=
                         self.widen_received_crl(issuer, &held.wide_revocations(issuer), None);
@@ -3619,7 +3677,7 @@ impl Roster {
     /// replaced revoked (`revoke_claim_keys`), keyed claims before keyless ones.
     fn absorb_held_entries(&mut self, held: &Roster, original: &BTreeMap<String, RosterEntry>) {
         let mut replaced: Vec<RosterEntry> = Vec::new();
-        for (key, h) in &held.entries {
+        for (key, h) in held.entries.iter() {
             if h.state != PeerState::Revoked {
                 continue;
             }
@@ -3676,7 +3734,7 @@ impl Roster {
     }
 
     fn absorb_held_anchors(&mut self, held: &Roster) {
-        for (id, h) in &held.trust_anchors {
+        for (id, h) in held.trust_anchors.iter() {
             if h.state != AnchorState::Revoked {
                 continue;
             }
@@ -3713,7 +3771,7 @@ impl Roster {
     ///   expiry, with the refusal secret from the `original` entry's `reconnect_secret`.
     /// * Anything else: none.
     fn set_absorbed_notices(&mut self, held: &Roster, original: &BTreeMap<String, RosterEntry>) {
-        for (key, entry) in &mut self.entries {
+        for (key, entry) in self.entries.iter_mut() {
             if entry.state != PeerState::Revoked {
                 continue;
             }
@@ -3965,8 +4023,8 @@ mod tests {
         let (mut roster, active) = sibling_revoked_roster();
         roster.entries.get_mut(&active).unwrap().signing_pub = None;
         let (crl_roster, listed) = crl_revoked_roster();
-        roster.entries.extend(crl_roster.entries);
-        roster.crls.extend(crl_roster.crls);
+        roster.entries.extend((*crl_roster.entries).clone());
+        roster.crls.extend((*crl_roster.crls).clone());
         let st = *StaticKeypair::from_scalar([0x25u8; 32]).public_bytes();
         roster
             .record_pending_pair(st, None, "Waiting".into(), "web".into(), "s".into())
@@ -5996,5 +6054,167 @@ mod refusal_tests {
         assert!(loaded.get(&a).unwrap().refusal_notice().is_none());
         assert!(loaded.pending_hosts().all(|c| c.refusal_notice().is_none()));
         assert!(loaded.get(&b).unwrap().refusal_notice().is_some());
+    }
+    /// Two paired clients, a pinned host, a trust anchor and one revocation list.
+    fn mixed_roster() -> (Roster, String, SigningKeypair) {
+        let mut roster = Roster::new();
+        let client = active_client(&mut roster, 0xB1, 0xB2);
+        active_client(&mut roster, 0xB3, 0xB4);
+        let (host_static, host_sig) = keys(0xB5);
+        roster
+            .insert_pinned_host(
+                "studio".into(),
+                "S".into(),
+                host_static,
+                Some(host_sig),
+                0,
+                vec![],
+            )
+            .unwrap();
+        let root = SigningKeypair::from_seed([0xB7; 32]);
+        roster
+            .add_trust_anchor("root".into(), root.public_key().clone())
+            .unwrap();
+        roster
+            .ingest_crl(
+                crl_revoking(&root, "lists", 1, &["nobody"]),
+                "lists",
+                root.public_key(),
+            )
+            .unwrap();
+        (roster, client, root)
+    }
+
+    fn read_again(roster: &Roster) -> Roster {
+        serde_json::from_slice(&serde_json::to_vec(roster).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_change_of_who_is_admitted_always_moves_the_revision() {
+        type Change = fn(&mut Roster, &str, &SigningKeypair);
+        let changes: [(&str, Change); 12] = [
+            ("revoke", |r, id, _| r.revoke_peer(id).unwrap()),
+            ("revoke with a notice", |r, id, _| {
+                r.revoke_peer_at(id, true, NOW).unwrap();
+            }),
+            ("remove", |r, id, _| r.retain_active(|key, _| key != id)),
+            ("revoke by a list", |r, id, root| {
+                r.ingest_crl(
+                    crl_revoking(root, "lists", 2, &["nobody", id]),
+                    "lists",
+                    root.public_key(),
+                )
+                .unwrap();
+            }),
+            ("a received list", |r, _, _| {
+                let host = SigningKeypair::from_seed([0xB6; 32]);
+                let list = crl_revoking(&host, "studio", 1, &["studio"]);
+                assert!(
+                    r.ingest_received_crl(list, "studio", host.public_key())
+                        .unwrap()
+                );
+            }),
+            ("revoke an anchor", |r, _, _| {
+                r.revoke_trust_anchor("root").unwrap();
+            }),
+            ("add an anchor", |r, _, _| {
+                r.add_trust_anchor("other".into(), keys(0xB9).1).unwrap();
+            }),
+            ("start to pair", |r, _, _| {
+                let (key, _) = keys(0xBA);
+                r.record_pending_pair(key, None, "n".into(), "cli".into(), "sas".into())
+                    .unwrap();
+            }),
+            ("pair", |r, _, _| {
+                active_client(r, 0xBA, 0xBB);
+            }),
+            ("pin a host", |r, _, _| {
+                let (key, sig) = keys(0xBC);
+                r.insert_pinned_host("lab".into(), "L".into(), key, Some(sig), 0, vec![])
+                    .unwrap();
+            }),
+            ("fold in what a session learned", |r, id, _| {
+                let mut held = r.clone();
+                held.revoke_peer(id).unwrap();
+                assert!(r.absorb_held_revocations(&held, None));
+            }),
+            ("replace the keys of an entry", |r, id, _| {
+                r.entry_mut(id).unwrap().static_pub = keys(0xBD).0;
+            }),
+        ];
+        for (name, change) in changes {
+            let (before, client, root) = mixed_roster();
+            let mut after = before.clone();
+            assert_eq!(after.revision(), before.revision(), "{name}: a clone");
+            change(&mut after, &client, &root);
+            let moved = after.revision();
+            assert_ne!(moved, before.revision(), "{name}");
+            assert!(!after.adopt_revision(&before), "{name}");
+            assert_eq!(after.revision(), moved, "{name}: not taken back");
+        }
+    }
+
+    #[test]
+    fn a_change_that_admits_the_same_peers_can_keep_the_revision() {
+        type Change = fn(&mut Roster, &str);
+        let changes: [(&str, Change); 6] = [
+            ("read again", |r, _| *r = read_again(r)),
+            ("new secrets", |r, id| {
+                r.set_peer_v2_secrets(id, V2PeerSecrets::new([1; 32], [2; 32]))
+                    .unwrap();
+            }),
+            ("new route", |r, _| {
+                r.update_relay_hints("studio", vec!["direct:127.0.0.1:9".into()])
+                    .unwrap();
+            }),
+            ("new grant", |r, id| {
+                let host = EndpointIdentity::from_keys(
+                    StaticKeypair::from_scalar([0xC1; 32]),
+                    SigningKeypair::from_seed([0xC2; 32]),
+                );
+                r.mint_grant(&host, id, vec!["fs.read".into()], NOW, NOW + 60, [3; 16])
+                    .unwrap();
+            }),
+            ("new name", |r, id| {
+                r.entry_mut(id).unwrap().name = "x".into()
+            }),
+            ("new policy", |r, _| {
+                r.set_refusal_policy(RefusalPolicy {
+                    pending: false,
+                    ..RefusalPolicy::default()
+                });
+            }),
+        ];
+        for (name, change) in changes {
+            let (before, client, _) = mixed_roster();
+            let mut after = before.clone();
+            change(&mut after, &client);
+            assert!(after.adopt_revision(&before), "{name}");
+            assert_eq!(after.revision(), before.revision(), "{name}");
+            after.revoke_peer(&client).unwrap();
+            assert_ne!(after.revision(), before.revision(), "{name}: then a revoke");
+        }
+    }
+
+    #[test]
+    fn a_connection_leaves_the_revision_alone() {
+        let (mut roster, client, _) = mixed_roster();
+        let dialed = roster.revision();
+        roster.resolve_signing_pin("studio", &keys(0xB5).1).unwrap();
+        assert_eq!(roster.revision(), dialed);
+        roster.revoke_peer_at(&client, true, NOW).unwrap();
+        let revision = roster.revision();
+        assert_eq!(roster.prune_expired_refusal_notices(NOW + 1), 0);
+        assert_eq!(roster.revision(), revision);
+        assert_eq!(roster.prune_expired_refusal_notices(NOW + TTL + 1), 1);
+    }
+
+    #[test]
+    fn the_revision_is_not_stored() {
+        let (roster, ..) = mixed_roster();
+        let json = serde_json::to_value(&roster).unwrap();
+        assert!(json["entries"].is_object() && json["crls"].is_object());
+        assert!(!json.to_string().contains("revision"));
+        assert_ne!(read_again(&roster).revision(), roster.revision());
     }
 }
