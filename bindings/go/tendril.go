@@ -283,6 +283,9 @@ func ffiErr(rc C.int32_t) error {
 	if refused := refusalFromCode(code, msg); refused != nil {
 		return refused
 	}
+	if err := streamCodeErr(code, msg); err != nil {
+		return err
+	}
 	if msg == "" {
 		msg = fmt.Sprintf("code %d", int(rc))
 	}
@@ -313,6 +316,9 @@ func callFailed(call string) error {
 	msg, code := failure()
 	if refused := refusalFromCode(code, msg); refused != nil {
 		return refused
+	}
+	if err := streamCodeErr(code, msg); err != nil {
+		return err
 	}
 	return fmt.Errorf("%s failed: %s", call, msg)
 }
@@ -2211,6 +2217,15 @@ type RouteConfig struct {
 	// SessionWriteTimeoutMs limits one write on a session opened after the call, 1000 to 120000
 	// (default 30000). A write that exceeds it ends the write side of the session.
 	SessionWriteTimeoutMs uint64 `json:"session_write_timeout_ms,omitempty"`
+	// AcceptStreams lets accepts take byte stream sessions from the clients that ask for one
+	// (Session.OpenStream); nil keeps the current value, and the default is false. A host with
+	// this on cannot serve 0.1.0 clients.
+	AcceptStreams *bool `json:"accept_streams,omitempty"`
+	// MaxStreams limits the accepted stream sessions that are open at once, 1 to 4096 (default
+	// 64). A client over a limit reads "stream_busy" and the accept fails.
+	MaxStreams uint64 `json:"max_streams,omitempty"`
+	// MaxStreamsPerPeer is the same limit for one peer, 1 to MaxStreams (default 8).
+	MaxStreamsPerPeer uint64 `json:"max_streams_per_peer,omitempty"`
 }
 
 // ConfigureRoutes merges the set route keys of c into the last full transport configuration
@@ -2420,6 +2435,10 @@ type ConnectOptions struct {
 	RoutePolicy string `json:"route_policy,omitempty"`
 	// IdleTimeoutMs closes an idle session after this many milliseconds of no application frames.
 	IdleTimeoutMs uint64 `json:"idle_timeout_ms,omitempty"`
+	// Stream asks for a session with one byte stream and no messages: see Session.OpenStream. A
+	// host that does not accept streams makes the connect fail with a *StreamError of the code
+	// "stream_unsupported".
+	Stream bool `json:"stream,omitempty"`
 }
 
 // ConnectWithOptions opens a session toward targetHostID, dialing its stored routes unless
