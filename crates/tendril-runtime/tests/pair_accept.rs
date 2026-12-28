@@ -33,7 +33,8 @@ use tendril_runtime::{
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
-const HANDSHAKE: Duration = Duration::from_millis(500);
+/// Leaves room for the claims of the tests beside this one: a process checks one at a time.
+const HANDSHAKE: Duration = Duration::from_secs(2);
 
 fn now() -> u64 {
     SystemTime::now()
@@ -527,6 +528,33 @@ async fn pairs_without_a_reply(serve: Serve, token: bool) {
     let entry = roster.get(&paired.peer).expect("recorded");
     assert_eq!(paired.sas, entry.last_pairing_sas);
     assert_eq!(paired.sas.is_none(), token);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_stops_reading_after_its_claim_delays_no_other_pairing() {
+    let host = Host::start().await;
+    let codes = [0; 2].map(|_| host.code(PairingCodeKind::Remote3Group, now()));
+    let mut serve = Serve::wire(1);
+    serve.handshake = Duration::from_secs(10);
+    serve.reply = Reply::Stalled;
+    let stalled = host.accept(serve, None);
+    let waiting = async {
+        // The claim is stored; its reply is being written and nobody reads it.
+        while host.roster.lock().expect("roster").entries().count() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let accept = host.accept(Serve::wire(1), None);
+        let started = Instant::now();
+        assert_eq!(host.pair(&codes[1], 1).await, Ok(()));
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(matches!(finished(accept).await, Ok(PairAccepted::Done(_))));
+        assert!(!stalled.is_finished());
+    };
+    tokio::select! {
+        _ = host.pair(&codes[0], 1) => panic!("the stalled pairing ended first"),
+        () = waiting => {}
+    }
+    stalled.abort();
 }
 
 /// A transport whose close never returns costs neither side a finished pairing.

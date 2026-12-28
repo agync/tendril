@@ -41,7 +41,7 @@ use tendril_core::stream::{ByteStream, ByteStreamConfig, ResetCode, StreamError}
 use tendril_core::wire::{Intent, PathUpgradeMsg, Preamble};
 use tendril_core::{MAX_FRAME_LEN, PREAMBLE_LEN};
 use tendril_core::{RefusalMode, RefusalReason};
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant as TokioInstant, timeout, timeout_at};
 
@@ -1335,6 +1335,10 @@ pub async fn drive_pair_responder(
     .await
 }
 
+/// The turn to check a Wire v1 claim. Each check hashes for a while on the thread that runs it, so
+/// this process checks one at a time and the other threads stay free.
+static CLAIM_TURN: Semaphore = Semaphore::const_new(1);
+
 /// Drives a pairing responder handshake with an optional caller-held [`HalfOpenGuard`]
 /// and an explicit overall pre-auth handshake deadline (M2M enrollment disabled).
 #[allow(clippy::too_many_arguments)]
@@ -1583,7 +1587,30 @@ async fn drive_pair_responder_inner(
                 continue;
             }
             let claim_bytes = std::mem::take(&mut pending_claim_bytes);
-            match &backend {
+            // Only a whole claim waits here, and the reply is written after both are released: no
+            // peer can hold up the claims of others.
+            let turn = timeout_at(deadline, async {
+                let turn = CLAIM_TURN.acquire().await;
+                let store = match &backend {
+                    ResponderRosterBackend::DiskStore { store_lock, .. } => {
+                        Some(store_lock.lock().await)
+                    }
+                    ResponderRosterBackend::InMemory { .. } => None,
+                };
+                (turn, store)
+            });
+            let locks = tokio::select! {
+                biased;
+                locks = turn => locks.ok().filter(|_| TokioInstant::now() < deadline),
+                left = peer_left(stream, &mut buf) => return Err(left),
+            };
+            let Some(locks) = locks else {
+                close_briefly(stream).await;
+                return Err(RuntimeError::Timeout(
+                    "pre-auth pairing handshake timed out",
+                ));
+            };
+            let actions = match &backend {
                 ResponderRosterBackend::InMemory { roster, store } => {
                     // The roster file lock comes before the manager (`crate::announce`).
                     let mut claim = |persist: Option<&StateStore>| {
@@ -1611,16 +1638,15 @@ async fn drive_pair_responder_inner(
                         None => claim(None)?,
                     }
                 }
-                ResponderRosterBackend::DiskStore { store, store_lock } => {
-                    let _guard = store_lock.lock().await;
-                    store.update_roster(|rst| {
-                        let mut mgr = manager.lock().expect("pairing manager mutex poisoned");
-                        machine
-                            .feed_bytes(&claim_bytes, now_unix, &mut mgr, rst)
-                            .map_err(Into::into)
-                    })?
-                }
-            }
+                ResponderRosterBackend::DiskStore { store, .. } => store.update_roster(|rst| {
+                    let mut mgr = manager.lock().expect("pairing manager mutex poisoned");
+                    machine
+                        .feed_bytes(&claim_bytes, now_unix, &mut mgr, rst)
+                        .map_err(Into::into)
+                })?,
+            };
+            drop(locks);
+            actions
         };
 
         let committed = actions.iter().find_map(|action| match action {
@@ -1637,6 +1663,16 @@ async fn drive_pair_responder_inner(
                 sas: observed_sas,
             });
         }
+    }
+}
+
+/// Waits until the peer of a responder that holds the whole claim goes away. The claim is the last
+/// frame a peer sends, so what it sends after it is not kept.
+async fn peer_left(stream: &mut dyn PathStream, buf: &mut [u8]) -> RuntimeError {
+    match stream.recv_chunk(buf).await {
+        Ok(0) => RuntimeError::Closed,
+        Ok(_) => std::future::pending().await,
+        Err(err) => err,
     }
 }
 
@@ -5731,6 +5767,103 @@ mod tests {
 
     fn refused(reason: tendril_core::RefusalReason) -> RuntimeError {
         RuntimeError::Core(CoreError::PeerRefused { reason })
+    }
+
+    /// One pairing whose claim cannot get its turn. The client hangs up after `client_wait`.
+    async fn claim_without_a_turn(limit: Duration, client_wait: Duration) -> RuntimeError {
+        let (client, host) = (identity(1), identity(3).with_host_id("host"));
+        let manager = Mutex::new(PairingManager::new(Default::default()));
+        let code = manager
+            .lock()
+            .unwrap()
+            .issue_code(tendril_core::pairing::PairingCodeKind::Lan2Group, NOW)
+            .unwrap();
+        let roster = Mutex::new(Roster::new());
+        let (near, far) = tokio::io::duplex(4096);
+        let stream = |io| IoPathStream::new(ProviderId::Direct, None, limit, io);
+        let (mut near, mut far) = (stream(near), stream(far));
+
+        let busy = CLAIM_TURN.acquire().await.unwrap();
+        let (paired, claimed) = tokio::join!(
+            drive_pair_responder_with_options(
+                &mut near,
+                &host,
+                &manager,
+                &roster,
+                PairingPathKind::Lan,
+                NOW,
+                None,
+                None,
+                limit,
+            ),
+            async move {
+                drive_pair_initiator_with_floor(
+                    &mut far,
+                    &client,
+                    "client".to_owned(),
+                    "desktop".to_owned(),
+                    code,
+                    None,
+                    tendril_core::WIRE_VERSION,
+                    client_wait,
+                )
+                .await
+            }
+        );
+        drop(busy);
+        assert!(claimed.is_err());
+        assert_eq!(manager.lock().unwrap().live_code_count(NOW), 1);
+        assert_eq!(roster.lock().unwrap().entries().count(), 0);
+        paired.expect_err("no turn")
+    }
+
+    #[tokio::test]
+    async fn a_claim_whose_time_is_up_is_not_checked() {
+        let limit = Duration::from_millis(300);
+        let err = claim_without_a_turn(limit, limit * 2).await;
+        assert!(matches!(err, RuntimeError::Timeout(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_gives_up_its_turn() {
+        let started = TokioInstant::now();
+        let client_wait = Duration::from_millis(500);
+        let err = claim_without_a_turn(Duration::from_secs(20), client_wait).await;
+        assert!(matches!(err, RuntimeError::Closed), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn a_session_does_not_wait_for_the_turn_of_a_claim() {
+        let (client, host) = (identity(1), identity(3).with_host_id("host"));
+        let pinned = |peer: &EndpointIdentity, id: String| {
+            let mut roster = Roster::new();
+            roster
+                .insert_pinned_host(
+                    id,
+                    "peer".to_owned(),
+                    *peer.static_key().public_bytes(),
+                    Some(peer.signing_key().public_key().clone()),
+                    0,
+                    vec![],
+                )
+                .unwrap();
+            roster
+        };
+        let mut client_roster = pinned(&host, "host".to_owned());
+        let mut host_roster = pinned(&client, client.device_id());
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let limit = Duration::from_secs(5);
+        let stream = |io| Box::new(IoPathStream::new(ProviderId::Direct, None, limit, io));
+
+        let busy = CLAIM_TURN.acquire().await.unwrap();
+        let (connected, accepted) = tokio::join!(
+            SessionDriver::connect(stream(far), &client, "host", None, &mut client_roster, NOW),
+            SessionDriver::accept(stream(near), &host, &mut host_roster, NOW, None),
+        );
+        drop(busy);
+        connected.expect("connects");
+        accepted.expect("accepts");
     }
 
     #[test]
