@@ -510,12 +510,14 @@ async fn root_crl_under_a_host_label_applies_to_pool_decisions() {
     });
     let pool_d = d.serve(&gid);
     pool_d.broadcast(None, b"revoked").await.unwrap();
+    // Another dial can come first. `b` may have the port that an offline member had before, and it
+    // stays silent to a handshake for somebody else until the dialer closes.
     let verdict = loop {
         let verdict = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .unwrap()
             .unwrap();
-        if !verdict.contains("invalid preamble") {
+        if !verdict.contains("invalid preamble") && !verdict.contains("stream closed") {
             break verdict;
         }
     };
