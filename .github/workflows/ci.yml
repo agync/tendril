@@ -375,8 +375,6 @@ jobs:
       - name: Verify macOS SwiftPM tests
         working-directory: bindings/swift
         run: swift test -Xlinker "-L../../target/aarch64-apple-darwin/release"
-      - name: Run the Swift quick start, host against client
-        run: make examples/swift
       - name: Verify root remote Package.swift manifest
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -425,6 +423,10 @@ jobs:
         env:
           TENDRIL_LOCAL_FFI: "1"
         run: swift test -Xlinker "-Ltarget/aarch64-apple-darwin/release"
+      # After the Swift tests: it builds a debug library, which they could link instead of the
+      # release one. Debug key generation overflows the stack of a Swift worker thread.
+      - name: Run the Swift quick start, host against client
+        run: make examples/swift
       - name: Build and verify TendrilFFI.xcframework smoke link
         id: xcframework
         env:
