@@ -4756,6 +4756,15 @@ async fn proxy_that_stops_reading(
         #[cfg(target_os = "linux")]
         socket2::SockRef::from(&socket).set_tcp_mss(536).unwrap();
         let server = socket.connect(upstream).await.unwrap();
+        // A small buffer until here gives a small first window. From now on it needs room: small
+        // records take over ten times their size in it, and Linux closes the window only when a
+        // sixteenth is left. In a tiny buffer one record is more than that. It overflows, the
+        // host's acknowledgements are dropped too, and no more PINGs reach the host. The default
+        // size is no way out, as Linux lets it grow to many megabytes.
+        #[cfg(target_os = "linux")]
+        socket2::SockRef::from(&server)
+            .set_recv_buffer_size(200 * 1024)
+            .unwrap();
         let (mut client_read, mut client_write) = client.into_split();
         let (mut server_read, mut server_write) = server.into_split();
         tokio::join!(
