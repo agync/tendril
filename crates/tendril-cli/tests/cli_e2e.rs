@@ -2075,9 +2075,9 @@ async fn cli_e2e_relay_auth_ticket_and_hmac_gate() {
     .expect("spawn_blocking");
 }
 
-async fn accept_wake_post(listener: &tokio::net::TcpListener, wake_secret: &[u8; 32]) -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    use tendril_runtime::{WakeTag, verify_epoch_wake_tag_window};
+/// Returns the header and JSON body of the first POST. Other requests are refused and skipped: a
+/// local service may probe new loopback listeners with `GET /`.
+async fn accept_json_post(listener: &tokio::net::TcpListener) -> (String, serde_json::Value) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     loop {
@@ -2122,20 +2122,27 @@ async fn accept_wake_post(listener: &tokio::net::TcpListener, wake_secret: &[u8;
             assert!(n > 0);
             buf.extend_from_slice(&tmp[..n]);
         }
-        let json: serde_json::Value =
-            serde_json::from_slice(&buf[header_end..header_end + clen]).unwrap();
-        let tag = WakeTag::from_b64url(json["wake_tag"].as_str().unwrap()).unwrap();
-        let now_s = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        assert!(verify_epoch_wake_tag_window(wake_secret, &tag, now_s));
+        let json = serde_json::from_slice(&buf[header_end..header_end + clen]).unwrap();
         sock.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
         let _ = sock.flush().await;
-        return headers;
+        return (headers, json);
     }
+}
+
+async fn accept_wake_post(listener: &tokio::net::TcpListener, wake_secret: &[u8; 32]) -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tendril_runtime::{WakeTag, verify_epoch_wake_tag_window};
+
+    let (headers, json) = accept_json_post(listener).await;
+    let tag = WakeTag::from_b64url(json["wake_tag"].as_str().unwrap()).unwrap();
+    let now_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(verify_epoch_wake_tag_window(wake_secret, &tag, now_s));
+    headers
 }
 
 #[tokio::test]
@@ -4089,11 +4096,9 @@ fn cli_e2e_lan_code_on_remote_uri_is_path_disallowed_without_dialing() {
 
 #[tokio::test]
 async fn cli_e2e_wake_apns_mutable_alert_p8_permissions_and_conformance_peer() {
-    use std::sync::Arc;
     use tendril_core::crypto::b64url_encode;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
-    use tokio::sync::Mutex;
 
     let host_dir = TempDir::new().expect("host dir");
     let client_dir = TempDir::new().expect("client dir");
@@ -4227,47 +4232,13 @@ async fn cli_e2e_wake_apns_mutable_alert_p8_permissions_and_conformance_peer() {
     // End-to-end CLI dial with --wake-adapter apns --wake-apns-mode mutable-alert.
     let sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let sink_addr = sink.local_addr().unwrap();
-    let captured = Arc::new(Mutex::new(None::<(String, serde_json::Value)>));
-    let captured_c = Arc::clone(&captured);
-    let sink_task = tokio::spawn(async move {
-        let (mut sock, _) = sink.accept().await.unwrap();
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 1024];
-        let mut hdr_end = None;
-        loop {
-            let n = sock.read(&mut tmp).await.unwrap();
-            if n == 0 {
-                break;
-            }
-            buf.extend_from_slice(&tmp[..n]);
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                hdr_end = Some(pos + 4);
-                break;
-            }
-        }
-        let hdr_end = hdr_end.unwrap();
-        let hdrs = std::str::from_utf8(&buf[..hdr_end]).unwrap().to_owned();
-        let clen = hdrs
-            .lines()
-            .find_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                k.eq_ignore_ascii_case("content-length")
-                    .then(|| v.trim().parse::<usize>().ok())
-                    .flatten()
-            })
-            .unwrap();
-        while buf.len() < hdr_end + clen {
-            let n = sock.read(&mut tmp).await.unwrap();
-            assert!(n > 0);
-            buf.extend_from_slice(&tmp[..n]);
-        }
-        let json: serde_json::Value =
-            serde_json::from_slice(&buf[hdr_end..hdr_end + clen]).unwrap();
-        sock.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
-        *captured_c.lock().await = Some((hdrs, json));
-    });
+    let sink_task = tokio::spawn(async move { accept_json_post(&sink).await });
+    // A stray request before the wake must not be taken for it.
+    let mut stray = tokio::net::TcpStream::connect(sink_addr).await.unwrap();
+    stray
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
 
     let h_dir = host_dir.path().to_path_buf();
     let c_dir = client_dir.path().to_path_buf();
@@ -4356,8 +4327,7 @@ async fn cli_e2e_wake_apns_mutable_alert_p8_permissions_and_conformance_peer() {
     .await
     .unwrap();
 
-    sink_task.await.unwrap();
-    let (hdrs, json) = captured.lock().await.take().expect("captured wake");
+    let (hdrs, json) = sink_task.await.unwrap();
     assert!(hdrs.contains("apns-push-type: alert\r\n"), "{hdrs}");
     assert!(hdrs.contains("apns-priority: 10\r\n"), "{hdrs}");
     assert!(hdrs.contains("apns-topic: dev.tendril.ios\r\n"), "{hdrs}");
