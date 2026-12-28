@@ -235,6 +235,25 @@ async fn a_host_that_only_sends_is_stopped_at_its_next_send() {
     }
 }
 
+/// A second roster handle with a copy of its own, as an endpoint can dial with.
+#[tokio::test]
+async fn a_send_follows_the_roster_that_was_named_last() {
+    for wire in WIRES {
+        let link = Link::open(wire).await;
+        let copy = link.host_access.roster().lock().unwrap().clone();
+        let copy = RosterAccess::new(None, Arc::new(std::sync::Mutex::new(copy)));
+        link.host.follow_roster(&copy);
+        link.host.send(b"before").await.unwrap();
+        revoke(&link.host_access, &client_id(), true);
+        link.host.send(b"the copy admits it").await.unwrap();
+
+        // No roster changes between this call and the send.
+        link.host.follow_roster(&link.host_access);
+        let refused = timeout(SOON, link.host.send(b"after")).await.unwrap();
+        assert!(is_revoked(&refused), "{wire:?}: {refused:?}");
+    }
+}
+
 #[tokio::test]
 async fn data_that_waits_for_a_poll_is_dropped_by_a_revoke() {
     for wire in WIRES {

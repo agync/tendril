@@ -5530,7 +5530,8 @@ impl ConcurrentV2Session {
     /// accepted: pass the one the session is polled with. Once it no longer admits the peer, the
     /// next `send_*` call fails and the peer gets its CLOSE, also when nothing polls the session.
     ///
-    /// The first call counts. A session from a policy connect follows its roster already.
+    /// The last call wins. A session from a policy connect follows the roster of its handle already;
+    /// call this when the application changes another copy.
     pub fn follow_roster(&self, access: &RosterAccess) {
         self.shared.peer.follow(access.roster());
     }

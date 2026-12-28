@@ -527,6 +527,23 @@ fn endpoint_calls_reject_bad_arguments() {
 }
 
 /// A host that only sends, or only polls, stops at a revoke. The client reads the refusal.
+/// The client has a state directory. Its sessions follow the roster that its revoke changes.
+#[test]
+fn a_revoke_stops_a_client_that_only_sends() {
+    for wire in [1, 2] {
+        let w = world(wire);
+        let (client, host) = w.connect().unwrap_or_else(|(err, _)| panic!("{err}"));
+        let host = host.expect("host session");
+        assert_eq!(client.send(b"before"), TENDRIL_OK, "{}", last_err());
+        assert_eq!(host.poll(5_000).1.unwrap()["event"], "data", "wire {wire}");
+
+        assert_eq!(w.client.revoke(&w.host_id), TENDRIL_OK, "{}", last_err());
+        assert_ne!(client.send(b"after"), TENDRIL_OK, "wire {wire}");
+        assert_eq!(last_code(), "peer_revoked", "wire {wire}");
+        assert_eq!(host.expect_closed()["code"], 1008, "wire {wire}");
+    }
+}
+
 #[test]
 fn a_revoke_ends_an_open_session() {
     for (wire, host_polls) in [(1, false), (1, true), (2, false), (2, true)] {

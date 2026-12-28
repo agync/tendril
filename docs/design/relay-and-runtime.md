@@ -91,7 +91,7 @@ A tick checks the peer and the grant first. An expired or revoked grant is dropp
 | The application edits the roster through its own mutex, or polls with another roster | At the next received frame or tick |
 | Another process changes the store | When this process loads the roster again |
 
-A send has no roster at hand. It looks only after `follow_roster(&access)`, which the C ABI, Node and Python call for each session they accept and `set_route_ingest` calls for a dialed one. Without it a host that only sends is stopped at its next poll or tick.
+A send has no roster at hand. It looks only after `follow_roster(&access)`, which the C ABI, Node and Python call for each session they accept and `set_route_ingest` calls for a dialed one. The last call wins: Node and Python name the roster of the endpoint again after a dial, because the dial writes to a copy. Without it a host that only sends is stopped at its next poll or tick.
 
 `Roster::revision()` tells whether anything that decides who is admitted may have changed, so a check normally compares two numbers. Pairing, revoking, removing a peer, a new key, a stored revocation list and a trust anchor move it. A grant, a route, a name, the last use of a peer and a plain reload through `RosterAccess` do not, and wake no session. A Wire v2 session that a group secret admitted ends only when the roster holds its peer as revoked, as the roster need not know that peer.
 

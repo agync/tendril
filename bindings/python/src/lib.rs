@@ -1568,6 +1568,8 @@ impl Endpoint {
     }
 
     fn new_session(&self, backend: SessionBackend, initiator: bool) -> Session {
+        // A dial follows the copy in `access`, which a revoke on this endpoint does not change.
+        backend.follow_roster(&self.stream_access);
         Session {
             initiator,
             rt: Arc::clone(&self.rt),

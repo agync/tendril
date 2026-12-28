@@ -10,11 +10,16 @@ import tendril
 class Pair:
     """A confirmed host and client pair over loopback, paired on the given wire."""
 
-    def __init__(self, v2: bool, confirm_host: bool = True) -> None:
+    def __init__(
+        self, v2: bool, confirm_host: bool = True, client_dir: bool = False
+    ) -> None:
         self.v2 = v2
         self._dir = tempfile.TemporaryDirectory()
         self.host = tendril.Endpoint(self._dir.name, "refusal-host")
-        self.client = tendril.Endpoint(None, "refusal-client")
+        self._client_dir = tempfile.TemporaryDirectory()
+        self.client = tendril.Endpoint(
+            self._client_dir.name if client_dir else None, "refusal-client"
+        )
         self.addr = self.host.serve_direct("127.0.0.1:0")
         code = self.host.issue_code("lan")
         accepted: dict = {}
@@ -69,6 +74,7 @@ class Pair:
         self.host.close()
         self.client.close()
         self._dir.cleanup()
+        self._client_dir.cleanup()
 
 
 class RefusalTest(unittest.TestCase):
@@ -79,8 +85,8 @@ class RefusalTest(unittest.TestCase):
         for p in self.pairs:
             p.close()
 
-    def pair(self, v2: bool, confirm_host: bool = True) -> Pair:
-        p = Pair(v2, confirm_host)
+    def pair(self, v2: bool, confirm_host: bool = True, client_dir: bool = False) -> Pair:
+        p = Pair(v2, confirm_host, client_dir)
         self.pairs.append(p)
         return p
 
@@ -166,6 +172,24 @@ class RefusalTest(unittest.TestCase):
                 closed = json.loads(sess.poll_event(5000))
                 self.assertEqual(closed["event"], "closed")
                 self.assertEqual(closed["code"], 4001)
+
+    def test_a_revoke_stops_a_client_that_only_sends(self) -> None:
+        for v2, client_dir in [(False, False), (False, True), (True, False), (True, True)]:
+            with self.subTest(v2=v2, client_dir=client_dir):
+                p = self.pair(v2, client_dir=client_dir)
+                accepted: list = []
+                t = p.accept(accepted)
+                sess = p.connect()
+                t.join(timeout=10)
+                host_sess = accepted[0]
+                sess.send_data(b"before")
+                self.assertEqual(json.loads(host_sess.poll_event(5000))["event"], "data")
+                p.client.revoke_peer("refusal-host")
+                with self.assertRaisesRegex(RuntimeError, "peer is revoked"):
+                    sess.send_data(b"after")
+                closed = json.loads(host_sess.poll_event(5000))
+                self.assertEqual(closed["event"], "closed")
+                self.assertEqual(closed["code"], 1008)
 
     def test_silent_revoke_leaves_no_notice(self) -> None:
         p = self.pair(True)

@@ -155,13 +155,14 @@ A host can now [grant on an open session](ffi-and-bindings.md#granting-on-an-ope
 - **What the revoking side sees.** One `next_event` (`tendril_session_poll_event`) returns `peer_revoked`, and later ones report the end of the session. When a `tick` finds the revoke, that call returns `peer_revoked` and the next poll reports the end. A send fails with `peer_revoked`. Node and Python raise their general error for a message session, with the text `peer is revoked` and no code of its own. Data that had arrived but was not read is dropped.
 - **What the peer sees.** One `closed` event: `4001` from a host whose refusal notice is live, else `1000`, and `1008` from a client that revoked its host. The text is empty. A `tick` that finds a revoked peer now sends this `CLOSE` too, where it used to cut the link without one.
 - **`tendril serve` closes with the same codes,** no longer with `1000` and the text `peer revoked`. Its own output still says `peer revoked`.
+- **A revoke by another process** on the same state directory, such as `tendril revoke`, is noticed by `tendril serve` within about a quarter of a second, by `tendril pipe` and byte streams within about 2 s, and by another application when it loads its roster again.
 - **Removing a peer, or setting it back to pending, ends its sessions as well.** An old entry without a signing key that pairs again is pending until it is confirmed, so its open session ends then.
 - **Grants do not matter here.** An expired, revoked or replaced grant never ends a session.
 
 For Rust callers:
 
-- **Poll with a roster that holds the peer.** A session polled with an empty or unrelated roster now ends at the first poll, not at the first key renewal. A session that a group secret admitted may be polled with a roster that does not know the peer.
-- **Call `follow_roster(&access)`** on a split session that only sends, so that its sends notice a revoke. `set_route_ingest` includes it.
+- **Poll with a roster that holds the peer.** A session polled with an empty or unrelated roster, or one read before the peer paired, now ends at the first poll, not at the first key renewal; call `access.reload()` first. A session that a group secret admitted may be polled with a roster that does not know the peer.
+- **Call `follow_roster(&access)`** on a split session that only sends, so that its sends notice a revoke. `set_route_ingest` includes it, and the last call wins.
 - **Change the roster through `RosterAccess`.** A change through your own mutex counts at the next received frame or `tick`.
 
 ## Group links

@@ -11,10 +11,10 @@ const { Endpoint } = tendril;
 const tmpDir = (prefix) => fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 
 /** A paired host and client over loopback on the given wire. */
-async function pair(v2, { confirmHost = true } = {}) {
+async function pair(v2, { confirmHost = true, clientDir = null } = {}) {
   const dir = tmpDir("tendril-node-refusal-");
   const host = new Endpoint(dir, "refusal-host");
-  const client = new Endpoint(null, "refusal-client");
+  const client = new Endpoint(clientDir, "refusal-client");
   const addr = await host.serveDirect("127.0.0.1:0");
   const code = host.issueCode("lan");
   const [cliRaw, accRaw] = await Promise.all(
@@ -143,6 +143,30 @@ test("a revoke stops a host that only sends", async () => {
       assert.equal(closed.code, 4001);
     } finally {
       p.close();
+    }
+  }
+});
+
+test("a revoke stops a client that only sends", async () => {
+  for (const v2 of [false, true]) {
+    for (const clientDir of [null, tmpDir("tendril-node-refusal-client-")]) {
+      const what = `v2 ${v2}, state directory ${clientDir !== null}`;
+      const p = await pair(v2, { clientDir });
+      try {
+        const accepting = p.accept();
+        const sess = await p.connect();
+        const hostSess = await accepting;
+        await sess.sendData(Buffer.from("before"));
+        assert.equal(JSON.parse(await hostSess.pollEvent(5000)).event, "data", what);
+        p.client.revokePeer("refusal-host");
+        await assert.rejects(sess.sendData(Buffer.from("after")), /peer is revoked/, what);
+        const closed = JSON.parse(await hostSess.pollEvent(5000));
+        assert.equal(closed.event, "closed", what);
+        assert.equal(closed.code, 1008, what);
+      } finally {
+        p.close();
+        if (clientDir) fs.rmSync(clientDir, { recursive: true, force: true });
+      }
     }
   }
 });

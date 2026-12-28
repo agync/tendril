@@ -1706,6 +1706,8 @@ impl Endpoint {
             .stop_unusable_with(|| usable_v2_mailbox_map(&lock_roster(&self.roster)));
     }
     fn new_session(&self, backend: SessionBackend, initiator: bool) -> Session {
+        // A dial follows the copy in `access`, which a revoke on this endpoint does not change.
+        backend.follow_roster(&self.stream_access);
         Session {
             initiator,
             store: self.store.clone(),

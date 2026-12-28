@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tendril_core::error::CoreError;
 use tendril_core::roster::Roster;
@@ -26,8 +26,9 @@ pub(crate) struct PeerCheck {
     admitted_by: AtomicU64,
     /// [`admission_count`] at the last check of a send.
     counted: AtomicU64,
-    /// The roster a send looks at.
-    followed: OnceLock<Arc<Mutex<Roster>>>,
+    /// The roster a send looks at. Locked only when `counted` is out of date, after the core and
+    /// before the roster.
+    followed: Mutex<Option<Arc<Mutex<Roster>>>>,
     /// Why the peer of a message session is not admitted, until a poll has returned it.
     refused: Mutex<Option<CoreError>>,
     /// The peer of a message session was refused, by whichever call found it. Never cleared.
@@ -41,7 +42,7 @@ impl Default for PeerCheck {
         Self {
             admitted_by: AtomicU64::new(0),
             counted: AtomicU64::new(u64::MAX),
-            followed: OnceLock::new(),
+            followed: Mutex::default(),
             refused: Mutex::default(),
             cut: AtomicBool::new(false),
             by_group: false,
@@ -98,15 +99,16 @@ impl PeerCheck {
     /// [`Self::check`] of a message session right before it seals a frame. It locks the roster
     /// only after a change in this process, and never without [`Self::follow`].
     pub(crate) fn check_send<C: SessionCore>(&self, core: &mut C) -> Result<(), CoreError> {
-        let Some(roster) = self.followed.get() else {
-            return Ok(());
-        };
         // Read before the roster, so a change after it is met by the next send.
         let count = admission_count();
         if self.counted.load(Ordering::Relaxed) == count || core.is_stream() {
             return Ok(());
         }
-        self.check(core, current_unix_secs, &lock(roster))?;
+        // Held until the count is stored, so a `follow` in between is not lost.
+        let followed = lock(&self.followed);
+        if let Some(roster) = followed.as_ref() {
+            self.check(core, current_unix_secs, &lock(roster))?;
+        }
         self.counted.store(count, Ordering::Relaxed);
         Ok(())
     }
@@ -119,9 +121,11 @@ impl PeerCheck {
         }
     }
 
-    /// Names the roster for sends. The first call counts.
+    /// Names the roster for sends. The last call wins, and the next send looks at it.
     pub(crate) fn follow(&self, roster: &Arc<Mutex<Roster>>) {
-        let _ = self.followed.set(Arc::clone(roster));
+        let mut followed = lock(&self.followed);
+        *followed = Some(Arc::clone(roster));
+        self.counted.store(u64::MAX, Ordering::Relaxed);
     }
 
     /// Why the session ended, once, when it was a failed peer check.

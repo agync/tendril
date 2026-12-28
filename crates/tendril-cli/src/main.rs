@@ -610,6 +610,10 @@ enum Command {
     },
     /// Revoke an existing peer (`pair.revoke`), failing closed on all future sessions.
     ///
+    /// Open sessions of the peer end too: a running `serve` notices within about a quarter of a
+    /// second, `pipe` and byte streams within about 2 s, and another application when it loads
+    /// its roster again.
+    ///
     /// Unless `--no-notify` is given, the roster's refusal policy decides whether the peer is
     /// told it is revoked when it next connects (a zero notice TTL tells it nothing).
     Revoke {

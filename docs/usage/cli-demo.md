@@ -494,7 +494,7 @@ tendril --state-dir ./host-state anchor revoke ci-admin
 tendril --state-dir ./host-state rotate
 ```
 
-Once revoked, subsequent `dial` attempts fail closed on the host listener during session establishment, and active `tendril serve` sessions reload `roster.json` updates (under `.roster.lock` advisory locking) to terminate revoked peers immediately across ticks or incoming frames (`0x04 REKEY`, `0x01 DATA`). `tendril rotate` re-signs any persisted self-issued CRL automatically under the new key so revoked tokens stay blocked across key rotation.
+Once revoked, subsequent `dial` attempts fail closed on the host listener during session establishment, and active `tendril serve` sessions reload `roster.json` updates (under `.roster.lock` advisory locking) to terminate revoked peers within about a quarter of a second. `tendril pipe` and byte streams notice within about 2 s, and another application when it loads its roster again. `tendril rotate` re-signs any persisted self-issued CRL automatically under the new key so revoked tokens stay blocked across key rotation.
 
 ## Refusal controls
 
