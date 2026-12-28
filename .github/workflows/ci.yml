@@ -352,7 +352,7 @@ jobs:
       needs.changes.outputs.apple != 'false'
       || (github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-please--'))
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 75
     permissions:
       contents: read
     steps:
