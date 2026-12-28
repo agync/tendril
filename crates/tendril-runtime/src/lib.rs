@@ -4,6 +4,7 @@
 #[cfg(test)]
 extern crate self as tendril_runtime;
 
+pub mod accept_pump;
 pub mod advertise;
 pub mod announce;
 pub mod driver;
@@ -27,6 +28,7 @@ pub mod v2_driver;
 pub mod wake;
 pub mod wake_retry;
 
+pub use accept_pump::{AcceptPump, PairPump, PumpNext};
 pub use advertise::{
     AdvertiseInputs, AdvertiseMode, ListAddrSource, LocalAddr, LocalAddrSource, NativeAddrSource,
     NetworkSnapshot, ServedListener, SnapshotNetwork, Transport, auto_endpoints,

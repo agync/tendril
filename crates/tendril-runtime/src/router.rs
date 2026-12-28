@@ -57,7 +57,7 @@ struct QueueInner {
 pub struct InboundQueue(Arc<QueueInner>);
 
 impl InboundQueue {
-    fn new(cap: usize, sweeper_notify: Arc<Notify>) -> Self {
+    pub(crate) fn new(cap: usize, sweeper_notify: Arc<Notify>) -> Self {
         Self(Arc::new(QueueInner {
             state: StdMutex::new(QueueState {
                 closed: false,
@@ -69,7 +69,7 @@ impl InboundQueue {
         }))
     }
 
-    fn try_push(&self, item: RoutedInbound, expires_at: TokioInstant) -> bool {
+    pub(crate) fn try_push(&self, item: RoutedInbound, expires_at: TokioInstant) -> bool {
         let pushed = {
             let mut st = self.0.state.lock().expect("inbound queue mutex poisoned");
             if st.closed {
@@ -108,12 +108,29 @@ impl InboundQueue {
         self.0.sweeper_notify.notify_one();
     }
 
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         let mut st = self.0.state.lock().expect("inbound queue mutex poisoned");
         st.closed = true;
         st.items.clear();
         drop(st);
         self.0.notify.notify_waiters();
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        let st = self.0.state.lock().expect("inbound queue mutex poisoned");
+        st.closed
+    }
+
+    pub(crate) async fn closed(&self) {
+        loop {
+            let notified = self.0.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_closed() {
+                return;
+            }
+            notified.await;
+        }
     }
 }
 
