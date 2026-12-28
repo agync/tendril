@@ -161,10 +161,12 @@ for (const wire of [1, 2]) {
     assert.equal(live.server.authorize("notes.last"), true, "the stored one is presented");
 
     // A grant that expires ends its capabilities and not the session.
-    await live.server.grant(["notes.short"], 2);
+    await live.server.grant(["notes.short"], 5);
+    const mintedAt = Date.now();
     await nextGrant(live.session);
     assert.equal(live.session.authorize("notes.short"), true);
-    await new Promise((resolve) => setTimeout(resolve, 3000));
+    // Expiry is in whole seconds, so wait one second past the lifetime.
+    await new Promise((resolve) => setTimeout(resolve, mintedAt + 6000 - Date.now()));
     await live.session.tick();
     assert.deepEqual(await live.session.pollEvent(1000), {
       status: "event",

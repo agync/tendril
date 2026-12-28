@@ -526,7 +526,6 @@ fn endpoint_calls_reject_bad_arguments() {
     );
 }
 
-/// A host that only sends, or only polls, stops at a revoke. The client reads the refusal.
 /// The client has a state directory. Its sessions follow the roster that its revoke changes.
 #[test]
 fn a_revoke_stops_a_client_that_only_sends() {
@@ -544,6 +543,7 @@ fn a_revoke_stops_a_client_that_only_sends() {
     }
 }
 
+/// A host that only sends, or only polls, stops at a revoke. The client reads the refusal.
 #[test]
 fn a_revoke_ends_an_open_session() {
     for (wire, host_polls) in [(1, false), (1, true), (2, false), (2, true)] {

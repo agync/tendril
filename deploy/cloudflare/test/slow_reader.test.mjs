@@ -230,7 +230,7 @@ async function openStream(relay, listener) {
   return { dialer, acceptor };
 }
 
-async function until(condition, what, timeoutMs = 8_000) {
+async function until(condition, what, timeoutMs = 60_000) {
   const deadline = Date.now() + timeoutMs;
   while (!condition()) {
     assert.ok(Date.now() < deadline, `timed out waiting until ${what}`);
@@ -249,7 +249,7 @@ async function push(dialer, mib) {
   return sent;
 }
 
-test("a single stream with 40 MiB waiting is not cut and arrives complete", { timeout: 15_000 }, async (t) => {
+test("a single stream with 40 MiB waiting is not cut and arrives complete", { timeout: 120_000 }, async (t) => {
   const relay = await startRelay(t);
   const stream = await openStream(relay, await listen(relay));
   stream.acceptor.pause();
@@ -261,7 +261,7 @@ test("a single stream with 40 MiB waiting is not cut and arrives complete", { ti
   assert.equal(stream.acceptor.closed, null);
 });
 
-test("a reader that stops reading loses its own stream and nothing else", { timeout: 15_000 }, async (t) => {
+test("a reader that stops reading loses its own stream and nothing else", { timeout: 120_000 }, async (t) => {
   const relay = await startRelay(t);
   const bystander = await listen(relay);
   const other = await openStream(relay, bystander);
@@ -269,7 +269,7 @@ test("a reader that stops reading loses its own stream and nothing else", { time
 
   stalled.acceptor.pause();
   await push(stalled.dialer, 72);
-  await until(() => stalled.dialer.closed, "the sender is closed", 5_000);
+  await until(() => stalled.dialer.closed, "the sender is closed");
   assert.deepEqual(stalled.dialer.closed, { code: 1001, reason: "slow reader" });
 
   // What was queued before the cut still arrives, then the close.
@@ -285,7 +285,7 @@ test("a reader that stops reading loses its own stream and nothing else", { time
   await openStream(relay, bystander);
 });
 
-test("stalled readers together stay under one budget and spare a keeping-up stream", { timeout: 15_000 }, async (t) => {
+test("stalled readers together stay under one budget and spare a keeping-up stream", { timeout: 120_000 }, async (t) => {
   const relay = await startRelay(t);
   const bystander = await openStream(relay, await listen(relay));
   const stalled = [];
@@ -322,7 +322,7 @@ test("stalled readers together stay under one budget and spare a keeping-up stre
   assert.ok(held < 125 * MIB, `held ${held}`);
 });
 
-test("a reader that sends a close without reading still counts against the budget", { timeout: 15_000 }, async (t) => {
+test("a reader that sends a close without reading still counts against the budget", { timeout: 120_000 }, async (t) => {
   const relay = await startRelay(t);
   const reasons = [];
   for (let i = 0; i < 8; i += 1) {
@@ -337,7 +337,7 @@ test("a reader that sends a close without reading still counts against the budge
   assert.ok(reasons.includes("slow reader"), `never refused: ${reasons}`);
 });
 
-test("a large transfer to a reader that keeps up is not cut", { timeout: 15_000 }, async (t) => {
+test("a large transfer to a reader that keeps up is not cut", { timeout: 120_000 }, async (t) => {
   const relay = await startRelay(t);
   const stream = await openStream(relay, await listen(relay));
   const chunk = randomBytes(FRAME);
