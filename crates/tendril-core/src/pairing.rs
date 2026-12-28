@@ -154,7 +154,8 @@ pub struct PairingManager {
     codes: Vec<IssuedCode>,
     seen_pake_msg1: BTreeSet<([u8; 16], [u8; 32])>,
     seen_pake_msg1_order: VecDeque<(u64, [u8; 16], [u8; 32])>,
-    burned_by_failures: u64,
+    /// Failed claims burned a code, and nobody has been told yet.
+    burn_unreported: bool,
 }
 
 impl PairingManager {
@@ -166,7 +167,7 @@ impl PairingManager {
             codes: Vec::new(),
             seen_pake_msg1: BTreeSet::new(),
             seen_pake_msg1_order: VecDeque::new(),
-            burned_by_failures: 0,
+            burn_unreported: false,
         }
     }
 
@@ -179,11 +180,19 @@ impl PairingManager {
             .count()
     }
 
-    /// Returns how many codes failed claims have burned over the life of this manager. Expiry
-    /// and single use do not count.
+    /// Whether failed claims burned codes since [`Self::take_burned_out`] last said so, and no
+    /// code is live now. Expiry and single use burn nothing here, and a new code or a claim that
+    /// matches one starts afresh.
     #[must_use]
-    pub const fn codes_burned_by_failures(&self) -> u64 {
-        self.burned_by_failures
+    pub fn is_burned_out(&self, now_unix: u64) -> bool {
+        self.burn_unreported && self.live_code_count(now_unix) == 0
+    }
+
+    /// [`Self::is_burned_out`], which then stays `false` until failed claims burn another code.
+    pub fn take_burned_out(&mut self, now_unix: u64) -> bool {
+        let burned_out = self.is_burned_out(now_unix);
+        self.burn_unreported &= !burned_out;
+        burned_out
     }
 
     /// Generates and stores a new random pairing code using the platform CSPRNG.
@@ -282,6 +291,7 @@ impl PairingManager {
             burned: false,
             expired: false,
         });
+        self.burn_unreported = false;
         Ok(code)
     }
 
@@ -326,6 +336,7 @@ impl PairingManager {
         if let Some(idx) = matched_idx {
             let allows = self.allows_code_on_path(self.codes[idx].kind, path);
             self.codes[idx].burned = true;
+            self.burn_unreported = false;
             if !allows {
                 return Err(CoreError::PairingPathDisallowed(
                     "2-group code disallowed on remote path",
@@ -339,7 +350,7 @@ impl PairingManager {
             entry.failed_attempts = entry.failed_attempts.saturating_add(1);
             if entry.failed_attempts >= self.config.max_failed_attempts {
                 entry.burned = true;
-                self.burned_by_failures = self.burned_by_failures.saturating_add(1);
+                self.burn_unreported = true;
             }
         }
 
@@ -436,6 +447,7 @@ impl PairingManager {
             return Err(CoreError::PairingCodeInvalid);
         };
         entry.burned = true;
+        self.burn_unreported = false;
         if entry.kind == PairingCodeKind::Lan2Group
             && path == PairingPathKind::Remote
             && !allow_lan_remote
@@ -4687,6 +4699,37 @@ fn write_pair_error(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_burn_is_reported_once_unless_a_code_is_live_or_used_since() {
+        let h = [0x42u8; 32];
+        let burn = |mgr: &mut PairingManager| {
+            for _ in 0..DEFAULT_MAX_PAIRING_ATTEMPTS {
+                let guess = mgr.verify_claim(&h, &[0x99; 32], PairingPathKind::Lan, 1000);
+                assert_eq!(guess, Err(CoreError::PairingCodeInvalid));
+            }
+        };
+        let mut mgr = PairingManager::new(PairingConfig::default());
+        let issue =
+            |mgr: &mut PairingManager| mgr.issue_code(PairingCodeKind::Remote3Group, 1000).unwrap();
+        issue(&mut mgr);
+        assert!(!mgr.take_burned_out(1000));
+        assert!(!mgr.take_burned_out(1_000_000), "expired, not burned");
+
+        burn(&mut mgr);
+        assert!(mgr.is_burned_out(1000));
+        assert!(mgr.take_burned_out(1000));
+        assert!(!mgr.take_burned_out(1000));
+
+        issue(&mut mgr);
+        burn(&mut mgr);
+        let code = issue(&mut mgr);
+        assert!(!mgr.is_burned_out(1000), "a new code is live");
+        let mac = compute_code_mac(&code, &h).unwrap();
+        mgr.verify_claim(&h, &mac, PairingPathKind::Lan, 1000)
+            .unwrap();
+        assert!(!mgr.is_burned_out(1000), "the last code was used");
+    }
+
     #[test]
     fn typed_codes_classify_in_any_case_with_or_without_hyphens() {
         for code in [

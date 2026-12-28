@@ -1,9 +1,9 @@
 //! Pairing accept calls over a router and an [`AcceptPump`], with real clients on loopback.
 
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use tendril_core::identity::EndpointIdentity;
@@ -19,6 +19,7 @@ use tendril_runtime::{
     BurnExit, DirectDialer, DirectListener, InboundRouter, PairAccepted, PairAttempt, PairPump,
     PairStream, PathDialer, PathReader, PathStream, PathWriter, RuntimeError, accept_pair_until,
 };
+use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 
 const LONG: Duration = Duration::from_secs(20);
@@ -77,6 +78,9 @@ struct Host {
     roster: Arc<Mutex<Roster>>,
     router: InboundRouter,
     pump: Arc<PairPump<PairDriveResult>>,
+    /// One permit lets one handshake begin.
+    gate: Arc<Semaphore>,
+    started: Arc<AtomicUsize>,
     no_reply: Arc<AtomicBool>,
     addr: String,
 }
@@ -101,6 +105,8 @@ impl Host {
             roster: Arc::new(Mutex::new(Roster::new())),
             pump: Arc::new(PairPump::pairings(router.split_queues().0)),
             router,
+            gate: Arc::new(Semaphore::new(100)),
+            started: Arc::default(),
             no_reply: Arc::default(),
             addr,
         }
@@ -117,15 +123,18 @@ impl Host {
     fn accept(&self, wait: Duration) -> JoinHandle<Accepted> {
         let (identity, manager) = (Arc::clone(&self.identity), Arc::clone(&self.manager));
         let (roster, pump) = (Arc::clone(&self.roster), Arc::clone(&self.pump));
-        let no_reply = Arc::clone(&self.no_reply);
+        let (gate, no_reply) = (Arc::clone(&self.gate), Arc::clone(&self.no_reply));
+        let started = Arc::clone(&self.started);
         tokio::spawn(async move {
             let burn_exit = BurnExit::UnlessEnrolling(&|| false);
             accept_pair_until(wait, &manager, burn_exit, |left| {
                 pump.next_attempt(left, |stream, guard| {
+                    started.fetch_add(1, Ordering::SeqCst);
                     let (identity, manager) = (Arc::clone(&identity), Arc::clone(&manager));
-                    let roster = Arc::clone(&roster);
+                    let (roster, gate) = (Arc::clone(&roster), Arc::clone(&gate));
                     let no_reply = no_reply.load(Ordering::SeqCst);
                     async move {
+                        gate.acquire().await.expect("gate").forget();
                         let mut stream = if no_reply {
                             PairStream::new(Box::new(NoReply {
                                 inner: stream,
@@ -156,6 +165,11 @@ impl Host {
 
     fn peers(&self) -> serde_json::Value {
         self.roster.lock().expect("roster").peers_json()
+    }
+
+    fn close_gate(&self) {
+        let open = self.gate.available_permits();
+        self.gate.forget_permits(open);
     }
 
     /// Starts `n` clients that claim with `code`. Each ends with whether it paired.
@@ -217,6 +231,38 @@ async fn one_code_claimed_twice_at_once_pairs_one_client() {
     assert_eq!(host.peers().as_array().expect("peers").len(), 1);
     let next = host.accept(Duration::from_millis(100)).await.expect("call");
     assert!(matches!(next, Ok(PairAccepted::TimedOut)), "{next:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codes_burned_while_no_call_waits_are_reported_once_by_the_next() {
+    for new_code in [false, true] {
+        let host = Host::start().await;
+        let code = host.code();
+        host.close_gate();
+        let call = host.accept(LONG);
+        let guesses = host.claims(5, &wrong(&code));
+        while host.started.load(Ordering::SeqCst) < 5 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        call.abort();
+        assert!(call.await.is_err());
+        host.gate.add_permits(100);
+        assert_eq!(guesses.join_all().await, [false; 5]);
+
+        let started = Instant::now();
+        if new_code {
+            let claim = host.claims(1, &host.code());
+            let next = host.accept(LONG).await.expect("call");
+            assert!(matches!(next, Ok(PairAccepted::Done(_))), "{next:?}");
+            assert_eq!(claim.join_all().await, [true]);
+        } else {
+            let next = host.accept(LONG).await.expect("call");
+            assert!(burned(&next), "{next:?}");
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let last = host.accept(Duration::from_millis(100)).await.expect("call");
+        assert!(matches!(last, Ok(PairAccepted::TimedOut)), "{last:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

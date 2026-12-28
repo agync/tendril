@@ -286,7 +286,7 @@ The host turns streams on once, the client asks on its connect, and both open:
 - with `TENDRIL_WOULD_BLOCK` and an empty code when the time is used up
 - with `TENDRIL_ERR_INTERNAL` and `storage` when state cannot be stored; after this error the pairing may exist, so read the peers list. A code whose accepted claim could not be stored is spent: issue a new one
 - with `TENDRIL_ERR_CLOSED` when the endpoint is closed
-- over Wire v1 only, with `pairing_code_burned` once failed guesses left no live code and M2M enrollment is off (a wrong Wire v2 guess burns nothing)
+- over Wire v1 only, with `pairing_code_burned` once failed guesses left no live code and M2M enrollment is off (a wrong Wire v2 guess burns nothing). When the last code burned between two calls, the next call says so, once
 
 The guess budget, rate limits and handshake timeout are unchanged.
 

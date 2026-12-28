@@ -181,8 +181,8 @@ pub enum BurnExit<'a> {
 /// finish.
 ///
 /// Fails with the error of a [`PairAttempt::Local`], or, where `burn_exit` allows it, with
-/// [`CoreError::PairingCodeBurned`] once failed guesses burned codes during this call and none
-/// is left.
+/// [`CoreError::PairingCodeBurned`] once failed guesses burned codes and none is left. When that
+/// happened with no call waiting, the next one says so, after a pairing that already finished.
 pub async fn accept_pair_until<T, F, Fut>(
     wait: Duration,
     manager: &Mutex<PairingManager>,
@@ -194,36 +194,37 @@ where
     Fut: Future<Output = PairAttempt<T>>,
 {
     let deadline = Instant::now().checked_add(wait);
-    let burned_before = lock(manager).codes_burned_by_failures();
-    let mut left = wait;
+    let burns_end_it = || match burn_exit {
+        BurnExit::Never => false,
+        BurnExit::UnlessEnrolling(enrolling) => !enrolling(),
+    };
+    let mut left = if burns_end_it() && lock(manager).is_burned_out(now_unix()) {
+        Duration::ZERO
+    } else {
+        wait
+    };
     loop {
         match attempt(left).await {
-            PairAttempt::PeerFailed(code) => {
-                tracing::warn!(code, "pairing attempt failed");
-                if let BurnExit::UnlessEnrolling(enrolling) = burn_exit
-                    && !enrolling()
-                {
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_or(0, |d| d.as_secs());
-                    let manager = lock(manager);
-                    if manager.codes_burned_by_failures() > burned_before
-                        && manager.live_code_count(now) == 0
-                    {
-                        return Err(CoreError::PairingCodeBurned.into());
-                    }
-                }
-            }
+            PairAttempt::PeerFailed(code) => tracing::warn!(code, "pairing attempt failed"),
+            PairAttempt::Idle => {}
             PairAttempt::Local(err) => return Err(err),
             PairAttempt::Done(done) => return Ok(PairAccepted::Done(done)),
-            PairAttempt::Idle => return Ok(PairAccepted::TimedOut),
             PairAttempt::ListenerClosed => return Ok(PairAccepted::ListenerClosed),
+        }
+        if burns_end_it() && lock(manager).take_burned_out(now_unix()) {
+            return Err(CoreError::PairingCodeBurned.into());
         }
         left = deadline.map_or(wait, |d| d.saturating_duration_since(Instant::now()));
         if left.is_zero() {
             return Ok(PairAccepted::TimedOut);
         }
     }
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn lock(manager: &Mutex<PairingManager>) -> std::sync::MutexGuard<'_, PairingManager> {
