@@ -3967,20 +3967,21 @@ fn quota_survives_alias_and_rotation() {
                 assert!(r.is_err(), "{case}: rotation reset the quota");
                 quota_refused(r);
                 let m = next_group(&old_static, &old_sk);
-                let r = first_contact_pin(&mut book, &roster, &local, &old_id, &m);
-                assert!(r.is_err(), "{case}: the unrotated entry reset the quota");
-                quota_refused(r);
+                // No entry keeps the old keys, so they sign for no peer.
+                let err = first_contact_pin(&mut book, &roster, &local, &old_id, &m).unwrap_err();
+                assert!(
+                    unauthorized_msg(&err).contains("not an active paired peer"),
+                    "{case}: {err}"
+                );
             }
         }
     }
 }
 
-/// Documented residual (`docs/design/groups.md` Known limitations "Per-peer pin quota"): a peer
-/// that gains a new roster entry after reaching the cap (here a host pin under a new label) and
-/// rotates through that entry only shares no handle with its earlier records and starts a new
-/// quota.
+/// A host pin under a new label that is added after the cap was reached moves together with the
+/// earlier entry, whichever of them is dialed, so the rotated peer keeps its quota.
 #[test]
-fn quota_residual_late_host_alias_rotation() {
+fn quota_survives_the_rotation_of_a_late_host_alias() {
     let local = Dev::new(3);
     let mut s = runtime_identity(0x51);
     let old_static = *s.static_key().public_bytes();
@@ -4004,6 +4005,41 @@ fn quota_residual_late_host_alias_rotation() {
     ));
 
     rotate_peer(&mut roster, "s-host2", &mut s);
+    let new_sk = SigningKeypair::from_seed([0xC6; 32]);
+    let g = co_admin_group(196, s.static_key().public_bytes(), &new_sk, &local);
+    quota_refused(first_contact_pin(
+        &mut book,
+        &roster,
+        &local,
+        &s.device_id(),
+        &g.manifest,
+    ));
+}
+
+/// Documented residual (`docs/design/groups.md` Known limitations "Per-peer pin quota"): a device
+/// that rotates and pairs again without being dialed in between has an entry that shares no
+/// handle with its earlier one, and starts a new quota.
+#[test]
+fn quota_residual_pairing_again_after_a_rotation() {
+    let local = Dev::new(3);
+    let mut s = runtime_identity(0x51);
+    let old_static = *s.static_key().public_bytes();
+    let old_sk = SigningKeypair::from_seed([0x51u8.wrapping_add(0x40); 32]);
+    let old_id = s.device_id();
+    let mut roster = Roster::new();
+    alias_by_reverse_pairing(&mut roster, &s);
+    let mut book = GroupBook::new();
+    for i in 0..u8::try_from(MAX_GROUPS_PER_SIGNER).unwrap() {
+        let g = co_admin_group(190 + i, &old_static, &old_sk, &local);
+        first_contact_pin(&mut book, &roster, &local, &old_id, &g.manifest).unwrap();
+    }
+    s.rotate(
+        StaticKeypair::from_scalar([0xC5; 32]),
+        SigningKeypair::from_seed([0xC6; 32]),
+        NOW,
+    )
+    .unwrap();
+    alias_by_reverse_pairing(&mut roster, &s);
     let new_sk = SigningKeypair::from_seed([0xC6; 32]);
     let g = co_admin_group(196, s.static_key().public_bytes(), &new_sk, &local);
     first_contact_pin(&mut book, &roster, &local, &s.device_id(), &g.manifest).unwrap();

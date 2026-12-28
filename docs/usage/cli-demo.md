@@ -136,6 +136,8 @@ ssh -o ProxyCommand='tendril --state-dir /path/to/cli-state pipe --target my-hos
   also opens `ssh-admin`.
 - To take it back, `tendril revoke-token <nonce>` withdraws **one grant** (the `nonce` is in its
   JSON) and `tendril revoke <device_id>` withdraws the **device**.
+  A device that rotated its keys and then paired again can have two entries, both listed by
+  `peers()` in the bindings and in `roster.json`. Revoke every entry of the device.
 
 **The service name** is `[a-z0-9][a-z0-9-]{0,31}`. **The address** is a loopback IP address and a
 port: a host name, `0.0.0.0`, `[::]`, port 0 and a name given twice are refused at startup. Without

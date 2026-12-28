@@ -105,6 +105,8 @@ The session and pairing accept calls of the C ABI, Python and Node run the hands
 | A device revoked here is blocked in every group on this device, v1 and v2 | `tendril revoke` lists those groups in `groups`. Leave one with the new `tendril group forget` |
 | A peer whose signing key is that of a revoked trust anchor is refused with `peer_revoked`, on connect and on accept | Expect the refusal; pair the device again with a new identity if it should work |
 | The list of a paired host with the same id as a trust anchor is ignored. Tokens of an anchor added after that host's list was stored are refused | Use another id for the anchor |
+| When a peer paired in both directions rotates its keys, the next connect to it moves both of its roster entries to the new keys. Revoking either one then blocks the device, and its old key is refused | A 0.5 roster can hold one entry with the old key. Connect to the peer once from this device to join them, or revoke every entry of the device. Pairing again does not join them |
+| After such a rotation the peer keeps the device id it was paired with (`dev_...`) as its name on accept. 0.5 used its host id | Keep allowlists and grants under that device id |
 | 0.5 does not know the scope of a stored list, and drops it when it saves the roster | Do not go back to 0.5 with the same state directory |
 
 ## Groups

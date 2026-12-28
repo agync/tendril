@@ -7213,6 +7213,43 @@ mod route_tests {
     }
 
     #[test]
+    fn a_rotation_moves_both_entries_of_a_two_way_host_and_a_revoke_reaches_both() {
+        let rh = rotated_host();
+        let old_id = tendril_core::crypto::device_id(&rh.old_static);
+        let mut roster = client_roster(&rh);
+        roster
+            .inner
+            .record_pending_pair(
+                rh.old_static,
+                Some(rh.old_signing.clone()),
+                "Host".into(),
+                "cli".into(),
+                "abcd".into(),
+            )
+            .unwrap();
+        roster.inner.confirm_peer(&old_id, Some("abcd")).unwrap();
+        let chain = serde_json::to_string(rh.host.rotation_chain()).unwrap();
+        let seq = roster
+            .apply_verified_rotation_inner(rh.host.host_id(), &chain)
+            .unwrap();
+        assert_eq!(seq, 1.0);
+        let keys = [&rh.old_static, rh.host.static_key().public_bytes()];
+        let admitted =
+            |roster: &Roster| keys.map(|key| roster.lookup_active_by_static(key).is_ok());
+        assert_eq!(admitted(&roster.inner), [false, true]);
+        for id in [old_id.as_str(), rh.host.host_id()] {
+            let mut roster = roster.inner.clone();
+            roster.revoke_peer(id).unwrap();
+            assert_eq!(admitted(&roster), [false, false], "{id}");
+            assert_eq!(
+                roster.pin_snapshot(rh.host.host_id()).err(),
+                Some(CoreError::PeerRevoked(rh.host.host_id().into())),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
     fn rotation_reconcile_detects_forks_and_rejects_foreign_snapshots() {
         let rh = rotated_host();
         let mut roster = client_roster(&rh);

@@ -13,7 +13,7 @@ use tendril_core::error::CoreError;
 use tendril_core::grants::sign_crl;
 use tendril_core::identity::EndpointIdentity;
 use tendril_core::policy::ProviderId;
-use tendril_core::roster::{OperatorEndpoint, Roster, V2PeerSecrets};
+use tendril_core::roster::{OperatorEndpoint, PeerState, Roster, V2PeerSecrets};
 use tendril_runtime::providers::hints::{HintDialerConfig, HintDialers};
 use tendril_runtime::{
     ConnectOpts, DEFAULT_PRE_AUTH_TIMEOUT, DirectDialer, DirectListener, GroupHub, GroupPoolConfig,
@@ -308,8 +308,7 @@ async fn a_mixed_two_way_pair_connects_on_wire_v2_in_both_directions() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
-/// `tower` rotates. `laptop` dials it under the entry without secrets, which alone learns the new
-/// keys.
+/// `tower` rotates. `laptop` dials it under the entry without secrets and learns the new keys.
 #[tokio::test]
 async fn a_two_way_pair_reconnects_after_the_host_rotated() {
     let mut failed = Vec::new();
@@ -331,6 +330,156 @@ async fn a_two_way_pair_reconnects_after_the_host_rotated() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+fn rotate(node: &mut Node, seed: u8) {
+    Arc::make_mut(&mut node.identity)
+        .rotate(
+            StaticKeypair::from_scalar([seed; 32]),
+            SigningKeypair::from_seed([seed + 1; 32]),
+            now(),
+        )
+        .unwrap();
+}
+
+/// `client` connects to `host` on `wire` over its stored route, and hangs up.
+async fn dial(client: &Node, host: &Node, wire: u8) -> Result<(), RuntimeError> {
+    if wire == 2 {
+        return connect(client, host, "", true).await.map(drop);
+    }
+    let access = RosterAccess::from_store(Arc::new(client.store.clone()))?;
+    let dialers = Arc::new(HintDialers::new(HintDialerConfig::default()));
+    SessionDriver::connect_with_policy_and_store(
+        Arc::clone(&client.identity),
+        host.identity.host_id(),
+        &access,
+        ConnectOpts::new(dialers),
+    )
+    .await
+    .map(drop)
+    .map_err(Into::into)
+}
+
+/// `client` opens a session to `host` on `wire`; returns the name the host gives it.
+async fn admitted_as(client: &Node, host: &Node, wire: u8) -> Result<String, String> {
+    let (mut listener, addr) = listener().await;
+    store_route(client, host, &addr);
+    let served = async {
+        if wire == 2 {
+            let session = accept(Serve::Disk, host, listener, || {}).await;
+            let session = session.map_err(|err| format!("accept: {err}"))?;
+            return Ok((session.peer_device_id().to_owned(), Some(session), None));
+        }
+        let stream = accept_tendril(&mut listener).await;
+        let mut roster = host.store.load_roster().unwrap();
+        let session = SessionDriver::accept(stream, &host.identity, &mut roster, now(), None).await;
+        let session = session.map_err(|err| format!("accept: {err}"))?;
+        let name = session.peer_device_id().expect("established").to_owned();
+        Ok::<_, String>((name, None, Some(session)))
+    };
+    let dialed = async {
+        dial(client, host, wire)
+            .await
+            .map_err(|err| format!("connect: {err}"))
+    };
+    timeout(Duration::from_secs(20), async {
+        tokio::try_join!(served, dialed).map(|((name, ..), ())| name)
+    })
+    .await
+    .unwrap_or_else(|_| Err("timed out".into()))
+}
+
+/// `tower` rotates once or twice and `laptop` dials it each time. Both directions go on without
+/// a new step, and revoking either entry ends both.
+#[tokio::test]
+async fn revoking_either_entry_ends_both_directions_after_the_peer_rotated() {
+    for wire in [1, 2] {
+        for rotations in [1, 2] {
+            let (mut tower, laptop) = (Node::new(0x21, "tower"), Node::new(0x41, "laptop"));
+            let secrets = V2PeerSecrets::new([0x5A; 32], [0x5B; 32]);
+            pair(&tower, &laptop, (wire == 2).then_some(&secrets));
+            pair(&laptop, &tower, (wire == 2).then_some(&secrets));
+            let device = tower.identity.device_id();
+            let laptop_id = laptop.identity.device_id();
+            for turn in 0..rotations {
+                let case = format!("wire {wire}, rotation {turn}");
+                rotate(&mut tower, 0x31 + 2 * turn);
+                let dialed = admitted_as(&laptop, &tower, wire).await;
+                assert_eq!(dialed.as_ref(), Ok(&laptop_id), "{case}");
+                let accepted = admitted_as(&tower, &laptop, wire).await;
+                assert_eq!(accepted.as_ref(), Ok(&device), "{case}");
+            }
+            let paired = laptop.store.load_roster().unwrap();
+            for id in [device.as_str(), "tower"] {
+                let case = format!("wire {wire}, {rotations} rotations, revoked {id}");
+                laptop.store.save_roster(&paired).unwrap();
+                laptop.update(|r| r.revoke_peer(id));
+                let accepted = admitted_as(&tower, &laptop, wire).await;
+                assert!(accepted.is_err(), "{case}: accepted {accepted:?}");
+                let stored = laptop.store.load_roster().unwrap();
+                for (entry, peer) in stored.entries() {
+                    assert_eq!(peer.state, PeerState::Revoked, "{case}: {entry}");
+                }
+                let dialed = dial(&laptop, &tower, wire).await;
+                assert!(
+                    matches!(dialed, Err(RuntimeError::Core(CoreError::PeerRevoked(_)))),
+                    "{case}: dialed {dialed:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Both entries are written together: a save that fails leaves both on the old keys, in the
+/// store and in memory, and the next one moves both.
+#[test]
+fn a_failed_save_of_a_rotation_leaves_both_entries_on_the_old_keys() {
+    let (mut tower, laptop) = world(true);
+    let device = tower.identity.device_id();
+    let old = *tower.identity.static_key().public_bytes();
+    rotate(&mut tower, 0x31);
+    let new = *tower.identity.static_key().public_bytes();
+    let access = RosterAccess::from_store(Arc::new(laptop.store.clone())).unwrap();
+    let keys = |access: &RosterAccess| {
+        let (stored, memory) = (laptop.store.load_roster().unwrap(), access.roster().lock());
+        let memory = memory.unwrap().clone();
+        [&stored, &memory].map(|r| ["tower", &device].map(|id| r.get(id).unwrap().static_pub))
+    };
+    let apply = |fail: bool| {
+        access.update(|r| {
+            r.apply_verified_rotation(
+                "tower",
+                tower.identity.rotation_chain(),
+                &new,
+                tower.identity.signing_key().public_key(),
+            )?;
+            if fail {
+                return Err(RuntimeError::Closed);
+            }
+            Ok(())
+        })
+    };
+
+    assert!(apply(true).is_err());
+    assert_eq!(keys(&access), [[old; 2]; 2]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = laptop.store.dir();
+        let set_mode = |mode| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o500);
+        let writable = std::fs::write(dir.join(".probe"), b"x").is_ok();
+        let failed = (!writable).then(|| apply(false));
+        set_mode(0o700);
+        if let Some(failed) = failed {
+            assert!(failed.is_err(), "the store write fails in a read-only dir");
+            assert_eq!(keys(&access), [[old; 2]; 2]);
+        }
+    }
+    apply(false).unwrap();
+    assert_eq!(keys(&access), [[new; 2]; 2]);
 }
 
 /// Which entries hold v2 secrets.

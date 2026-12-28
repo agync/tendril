@@ -1986,7 +1986,7 @@ fn host_machine(identity: &EndpointIdentity, wire: Wire) -> Machine {
 #[test]
 fn a_client_that_followed_a_host_rotation_keeps_its_sessions() {
     for wire in WIRES {
-        for revoke_old_alias in [false, true] {
+        for old_keys_revoked in [false, true] {
             let open = |ask: &[&str]| {
                 let mut roster = client_roster();
                 let old = host();
@@ -2014,13 +2014,19 @@ fn a_client_that_followed_a_host_rotation_keeps_its_sessions() {
                         .all(|(_, e)| e.state != PeerState::Revoked),
                     "a rotation leaves no revoked entry"
                 );
-                if revoke_old_alias {
-                    // The alias still holds the keys the host gave up.
-                    s.client_roster.revoke_peer("alias").unwrap();
+                if old_keys_revoked {
+                    // A stored entry with the keys the host gave up says nothing about the new.
+                    s.client_roster = with_stored_revoked(&s.client_roster, "old", "old", &old);
                 }
                 s
             };
-            assert_session_goes_on(open, &format!("{wire:?} {revoke_old_alias}"));
+            assert_session_goes_on(open, &format!("{wire:?} {old_keys_revoked}"));
+
+            // The alias got the new keys too, so revoking it ends the session.
+            let mut s = open(&[]);
+            s.client_roster.revoke_peer("alias").unwrap();
+            let ended = tick(&mut s.client, &s.client_roster);
+            assert!(matches!(ended, Err(CoreError::PeerRevoked(_))), "{wire:?}");
         }
     }
 }

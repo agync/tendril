@@ -2404,11 +2404,36 @@ impl Roster {
         Ok(())
     }
 
+    /// The `Active`, unrevoked entries pinned to a signing key that the verified `chain` replaces.
+    /// The owner of that key signed the record, so each of them would accept the same chain.
+    fn entries_rotated_by(&self, chain: &[RotationRecord]) -> BTreeSet<String> {
+        let replaced: Vec<HybridSigningPublicKey> = chain
+            .iter()
+            .filter_map(|r| HybridSigningPublicKey::from_b64url(&r.prev_signing_pub).ok())
+            .collect();
+        self.entries
+            .iter()
+            .filter(|(key, e)| {
+                e.state == PeerState::Active
+                    && e.signing_pub.as_ref().is_some_and(|k| replaced.contains(k))
+                    && !self.is_manifest_pinned(key)
+                    && !self.revokes_entry(e)
+            })
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
     /// Verifies `HostHello.rotation` against `peer_id`'s pinned keys and advances pins on success.
     ///
-    /// Only this entry gets the new keys. Without v2 secrets of its own it takes over those of
-    /// another `Active` entry with the old static key, unless that key is revoked: a two-way pair
-    /// under a custom host id can have them on its other entry, which no longer matches.
+    /// Every other `Active` entry whose signing key the verified chain replaces gets the new keys
+    /// in the same step, so a two-way pair stays one device and revoking either entry reaches
+    /// both. That includes an entry an earlier rotation left behind, also when the chain brings
+    /// `peer_id` nothing new. Labels, grants and wire floors stay as they are. Without v2 secrets
+    /// of its own the entry of `peer_id` takes over those of another `Active` entry with the old
+    /// static key.
+    ///
+    /// Fails with [`CoreError::PeerRevoked`], changing nothing, when a new rotation starts from or
+    /// leads to a key that any entry, revocation list or trust anchor here revokes.
     ///
     /// A confirmed trust-root rotation fork immediately transitions the entry to `Revoked` and
     /// clears its grants before returning [`CoreError::RotationForkDetected`].
@@ -2442,36 +2467,35 @@ impl Roster {
             presented_signing,
         ) {
             Ok(new_seq) => {
+                let conflicts = |roster: &Self, key: &str| {
+                    roster.revoked_key_conflict(key, key, presented_static, Some(presented_signing))
+                };
+                let mut linked = self.entries_rotated_by(chain);
                 if new_seq > pinned_seq {
-                    if self.revoked_key_conflict(
-                        peer_id,
-                        peer_id,
-                        presented_static,
-                        Some(presented_signing),
-                    ) {
+                    linked.insert(peer_id.to_string());
+                    if self.lookup_active_by_static(&pinned_static).is_err()
+                        || linked.iter().any(|key| conflicts(self, key))
+                    {
                         return Err(CoreError::PeerRevoked(peer_id.to_string()));
                     }
                     let shared = self
-                        .lookup_active_by_static(&pinned_static)
-                        .ok()
-                        .and_then(|_| {
-                            self.entries
-                                .values()
-                                .filter(|e| {
-                                    e.state == PeerState::Active && e.static_pub == pinned_static
-                                })
-                                .find_map(|e| e.v2_secrets.clone())
-                        });
-                    let entry = self
                         .entries
-                        .get_mut(peer_id)
-                        .ok_or_else(|| CoreError::PeerNotFound(peer_id.to_string()))?;
+                        .values()
+                        .filter(|e| e.state == PeerState::Active && e.static_pub == pinned_static)
+                        .find_map(|e| e.v2_secrets.clone());
+                    let entry = self.entry_mut(peer_id)?;
                     if entry.v2_secrets.is_none() {
                         entry.v2_secrets = shared;
                     }
-                    entry.static_pub = *presented_static;
-                    entry.signing_pub = Some(presented_signing.clone());
-                    entry.rotation_seq = new_seq;
+                } else {
+                    linked.retain(|key| !conflicts(self, key));
+                }
+                for key in &linked {
+                    if let Some(entry) = self.entries.get_mut(key) {
+                        entry.static_pub = *presented_static;
+                        entry.signing_pub = Some(presented_signing.clone());
+                        entry.rotation_seq = new_seq;
+                    }
                 }
                 Ok(new_seq)
             }
@@ -2704,8 +2728,9 @@ impl Roster {
     /// Revoked wins: any matching `Revoked` entry, or a matching `Active` entry that
     /// [`Self::revokes_device`] covers, makes the key revoked. Otherwise an `Active` entry wins
     /// over a `Pending` one. Among several `Active` entries the one keyed by the key's device id
-    /// names the peer (a two-way pair under a custom host id has both), else the first by roster
-    /// key. Unconfirmed host claims are not entries and never match; they count only toward the
+    /// names the peer (a two-way pair under a custom host id has both). After a rotation no entry
+    /// may have that key, and the first by roster key that is not a pinned host names it, else the
+    /// first. Unconfirmed host claims are not entries and never match; they count only toward the
     /// wire floor ([`Self::pairing_floor`]).
     #[must_use]
     pub fn resolve_static(&self, static_pub: &[u8; 32]) -> StaticResolution<'_> {
@@ -2714,7 +2739,8 @@ impl Roster {
         let mut active: Option<&RosterEntry> = None;
         let mut pending: Option<&RosterEntry> = None;
         let own_id = device_id(static_pub);
-        for (key, entry) in self
+        let rank = |entry: &RosterEntry| (entry.device_id == own_id, entry.kind != "host");
+        for (_, entry) in self
             .entries
             .iter()
             .filter(|(_, e)| e.static_pub == *static_pub)
@@ -2728,10 +2754,8 @@ impl Roster {
                     if self.revokes_entry(entry) {
                         revoked_active.get_or_insert(entry);
                     }
-                    if *key == own_id {
+                    if active.is_none_or(|best| rank(entry) > rank(best)) {
                         active = Some(entry);
-                    } else {
-                        active.get_or_insert(entry);
                     }
                 }
             }

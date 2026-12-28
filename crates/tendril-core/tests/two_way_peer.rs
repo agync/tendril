@@ -1,11 +1,12 @@
 //! A peer this device both serves and dials, under a host id of its own: the roster holds two
-//! entries for one static key, one keyed by the device id and one by the host id.
+//! entries for one static key, one keyed by the device id and one by the host id. They stay the
+//! entries of one device when the peer rotates its keys.
 
 use tendril_core::crypto::{SigningKeypair, StaticKeypair};
 use tendril_core::error::CoreError;
-use tendril_core::grants::{Grant, sign_crl};
+use tendril_core::grants::{Grant, RevocationList, RevocationListUnsigned, sign_crl};
 use tendril_core::identity::EndpointIdentity;
-use tendril_core::roster::{Roster, StaticResolution, V2PeerSecrets};
+use tendril_core::roster::{PeerState, Roster, StaticResolution, V2PeerSecrets};
 use tendril_core::session::{SessionAction, SessionMachine};
 use tendril_core::v2::{V2SessionAction, V2SessionInitiator, V2SessionResponder};
 
@@ -47,7 +48,11 @@ struct World {
 
 impl World {
     fn new(label: &str) -> Self {
-        let (host, peer) = (identity(0x11), identity(0x22).with_host_id(label));
+        Self::with_peer(identity(0x22).with_host_id(label))
+    }
+
+    fn with_peer(peer: EndpointIdentity) -> Self {
+        let host = identity(0x11);
         let mut hosts = Roster::new();
         hosts
             .record_pending_pair(
@@ -60,12 +65,23 @@ impl World {
             .unwrap();
         hosts.confirm_peer(&peer.device_id(), Some("sas")).unwrap();
         pin(&mut hosts, &peer);
-        for (id, secret) in [(peer.device_id(), SERVED), (label.to_string(), DIALED)] {
+        for (id, secret) in [
+            (peer.device_id(), SERVED),
+            (peer.host_id().to_string(), DIALED),
+        ] {
             hosts
                 .set_peer_v2_secrets(&id, V2PeerSecrets::new(secret, [0x55; 32]))
                 .unwrap();
         }
         Self { host, peer, hosts }
+    }
+
+    fn copy(&self) -> Self {
+        Self {
+            host: self.host.clone(),
+            peer: self.peer.clone(),
+            hosts: self.hosts.clone(),
+        }
     }
 
     fn mint(&mut self) -> Grant {
@@ -83,12 +99,22 @@ impl World {
 
     /// The peer connects with a hand-carried `grant`; returns the host side once established.
     fn connect(&mut self, wire: u8, secret: [u8; 32], grant: &Grant) -> Result<Host, CoreError> {
+        let peer = self.peer.clone();
+        self.connect_as(&peer, wire, secret, Some(grant.clone()))
+    }
+
+    fn connect_as(
+        &mut self,
+        peer: &EndpointIdentity,
+        wire: u8,
+        secret: [u8; 32],
+        grant: Option<Grant>,
+    ) -> Result<Host, CoreError> {
         let mut clients = Roster::new();
         pin(&mut clients, &self.host);
         let host_id = self.host.host_id().to_string();
-        let grant = Some(grant.clone());
         if wire == 1 {
-            let mut i = SessionMachine::new_initiator(&self.peer, host_id, grant, None, None)?;
+            let mut i = SessionMachine::new_initiator(peer, host_id, grant, None, None)?;
             let mut r = SessionMachine::new_responder(&self.host, None)?;
             let m1 = v1_bytes(&i.start()?);
             let m2 = v1_bytes(&r.feed_bytes(&m1, NOW, 1, &mut self.hosts)?);
@@ -97,7 +123,7 @@ impl World {
             assert!(r.is_established());
             Ok(Host::V1(Box::new(r)))
         } else {
-            let mut i = V2SessionInitiator::new(&self.peer, host_id, secret, grant, None)?;
+            let mut i = V2SessionInitiator::new(peer, host_id, secret, grant, None)?;
             let mut r = V2SessionResponder::new(&self.host)?;
             let m1 = v2_bytes(&i.start(NOW)?);
             let m2 = v2_bytes(&r.feed_bytes(&m1, NOW, 1, &mut self.hosts)?);
@@ -107,6 +133,56 @@ impl World {
             Ok(Host::V2(Box::new(r)))
         }
     }
+
+    /// This device dials the peer, which answers with the keys and rotation chain of `peer`.
+    fn dial(&mut self, peer: &EndpointIdentity, wire: u8) -> Result<(), CoreError> {
+        let mut theirs = Roster::new();
+        let me = self.host.device_id();
+        theirs.record_pending_pair(
+            *self.host.static_key().public_bytes(),
+            Some(self.host.signing_key().public_key().clone()),
+            "Dialer".into(),
+            "cli".into(),
+            "sas".into(),
+        )?;
+        theirs.confirm_peer(&me, Some("sas"))?;
+        theirs.set_peer_v2_secrets(&me, V2PeerSecrets::new(DIALED, [0x55; 32]))?;
+        let target = peer.host_id();
+        if wire == 1 {
+            let mut i = SessionMachine::new_initiator(&self.host, target, None, None, None)?;
+            let mut r = SessionMachine::new_responder(peer, None)?;
+            let m1 = v1_bytes(&i.start()?);
+            let m2 = v1_bytes(&r.feed_bytes(&m1, NOW, 1, &mut theirs)?);
+            i.feed_bytes(&m2, NOW, 2, &mut self.hosts)?;
+            assert!(i.is_established());
+        } else {
+            let mut i = V2SessionInitiator::new(&self.host, target, DIALED, None, None)?;
+            let mut r = V2SessionResponder::new(peer)?;
+            let m1 = v2_bytes(&i.start(NOW)?);
+            let m2 = v2_bytes(&r.feed_bytes(&m1, NOW, 1, &mut theirs)?);
+            i.feed_bytes(&m2, NOW, 2, &mut self.hosts)?;
+            assert!(i.is_established());
+        }
+        Ok(())
+    }
+
+    /// Applies the chain of `peer` to the entry under its host id.
+    fn apply(&mut self, peer: &EndpointIdentity) -> Result<u64, CoreError> {
+        apply(&mut self.hosts, peer)
+    }
+
+    fn json(&self) -> serde_json::Value {
+        serde_json::to_value(&self.hosts).unwrap()
+    }
+}
+
+fn apply(roster: &mut Roster, peer: &EndpointIdentity) -> Result<u64, CoreError> {
+    roster.apply_verified_rotation(
+        peer.host_id(),
+        peer.rotation_chain(),
+        peer.static_key().public_bytes(),
+        peer.signing_key().public_key(),
+    )
 }
 
 enum Host {
@@ -264,66 +340,569 @@ fn one_revoked_entry_revokes_the_key_whichever_entry_names_the_peer() {
 
 /// The peer rotates and this device learns it on the entry it dials, which has no v2 secrets.
 #[test]
-fn a_rotation_takes_the_secrets_of_the_other_entry_along() {
+fn a_rotation_takes_the_other_entry_and_its_secrets_along() {
     for label in LABELS {
-        for case in [
-            "both active",
-            "own secrets",
-            "revoked",
-            "listed",
-            "third revoked",
-        ] {
-            let name = format!("{label}: {case}");
+        for own_secrets in [false, true] {
+            let name = format!("{label}: own secrets {own_secrets}");
             let mut world = World::new(label);
             let id = world.peer.device_id();
-            let keeps_own = case == "own secrets";
-            world.hosts = edited(&world.hosts, |json| {
-                let entries = json["entries"].as_object_mut().unwrap();
-                if !keeps_own {
-                    entries[label].as_object_mut().unwrap().remove("v2_secrets");
-                }
-                if case == "revoked" {
-                    entries[&id]["state"] = "revoked".into();
-                }
-                if case == "third revoked" {
-                    let mut third = entries[label].clone();
-                    third["state"] = "revoked".into();
-                    entries.insert("third".into(), third);
-                }
-            });
-            if case == "listed" {
-                store_crl(&mut world, label);
+            if !own_secrets {
+                world.hosts = edited(&world.hosts, |json| {
+                    let entry = json["entries"][label].as_object_mut().unwrap();
+                    entry.remove("v2_secrets");
+                });
             }
-            let secret = |world: &World, id: &str| {
-                let entry = world.hosts.get(id).unwrap();
-                entry.v2_secrets.as_ref().map(|s| *s.reconnect_secret())
-            };
-            assert_eq!(secret(&world, label), keeps_own.then_some(DIALED), "{name}");
-            let sibling = serde_json::to_value(world.hosts.get(&id).unwrap()).unwrap();
+            let grant = world.mint();
+            let before = world.json();
 
-            let mut rotated = world.peer.clone();
-            let new_static = StaticKeypair::from_scalar([0x24; 32]);
-            let new_signing = SigningKeypair::from_seed([0x64; 32]);
-            let record = rotated.rotate(new_static, new_signing, NOW).unwrap();
-            let applied = world.hosts.apply_verified_rotation(
-                label,
-                &[record],
-                rotated.static_key().public_bytes(),
-                rotated.signing_key().public_key(),
-            );
-            let expected = match case {
-                "both active" => Some(SERVED),
-                "own secrets" => Some(DIALED),
-                _ => None,
-            };
-            assert_eq!(secret(&world, label), expected, "{name}: {applied:?}");
-            if expected.is_some() {
-                assert_eq!(applied, Ok(1), "{name}");
-                let entry = world.hosts.get(label).unwrap();
-                assert_eq!(&entry.static_pub, rotated.static_key().public_bytes());
+            let rotated = rotate(&world.peer, 0x24);
+            assert_eq!(world.apply(&rotated), Ok(1), "{name}");
+            // Keys and sequence number move. Nothing else does, but for the missing secrets.
+            let mut expected = before;
+            for key in [label, id.as_str()] {
+                let entry = &mut expected["entries"][key];
+                entry["static_pub"] =
+                    serde_json::to_value(rotated.static_key().public_bytes()).unwrap();
+                entry["signing_pub"] =
+                    serde_json::to_value(rotated.signing_key().public_key()).unwrap();
+                entry["rotation_seq"] = 1.into();
             }
-            let after = serde_json::to_value(world.hosts.get(&id).unwrap()).unwrap();
-            assert_eq!(after, sibling, "{name}: the other entry changed");
+            if !own_secrets {
+                expected["entries"][label]["v2_secrets"] =
+                    expected["entries"][&id]["v2_secrets"].clone();
+            }
+            assert_eq!(world.json(), expected, "{name}");
+            assert_eq!(world.hosts.get(&id).unwrap().grants, [grant], "{name}");
+        }
+    }
+}
+
+fn rotate(peer: &EndpointIdentity, seed: u8) -> EndpointIdentity {
+    let mut rotated = peer.clone();
+    let new_static = StaticKeypair::from_scalar([seed; 32]);
+    let new_signing = SigningKeypair::from_seed([seed.wrapping_add(0x40); 32]);
+    rotated.rotate(new_static, new_signing, NOW).unwrap();
+    rotated
+}
+
+/// Two-way peers: custom host ids, and a default host id, which is the device id of the first
+/// key and stays when keys rotate.
+fn peers() -> [(&'static str, EndpointIdentity); 3] {
+    [
+        ("alpha", identity(0x22).with_host_id("alpha")),
+        ("laptop", identity(0x22).with_host_id("laptop")),
+        ("default id", rotate(&identity(0x21), 0x22)),
+    ]
+}
+
+fn list_of(issuer: &EndpointIdentity, id: &str) -> RevocationList {
+    let list = RevocationListUnsigned {
+        v: 1,
+        issuer: issuer.host_id().to_string(),
+        seq: 1,
+        revoked_devices: vec![id.to_string()],
+        revoked_nonces: vec![],
+        ts: "2026-11-20T00:00:00Z".into(),
+    };
+    sign_crl(list, issuer.signing_key()).unwrap()
+}
+
+/// How an entry of the peer gets revoked, each with the id it names.
+#[derive(Debug, Clone, Copy)]
+enum Revoke {
+    Entry,
+    OwnList,
+    ReceivedList,
+}
+
+fn revoke(world: &mut World, how: Revoke, id: &str, peer: &EndpointIdentity) {
+    let issuer = match how {
+        Revoke::Entry => return world.hosts.revoke_peer(id).unwrap(),
+        Revoke::OwnList => world.host.clone(),
+        Revoke::ReceivedList => peer.clone(),
+    };
+    let (list, key) = (list_of(&issuer, id), issuer.signing_key().public_key());
+    if matches!(how, Revoke::OwnList) {
+        world.hosts.ingest_crl(list, issuer.host_id(), key).unwrap();
+    } else {
+        let taken = world.hosts.ingest_received_crl(list, issuer.host_id(), key);
+        assert_eq!(taken, Ok(true));
+    }
+}
+
+#[test]
+fn revoking_either_entry_refuses_a_rotated_two_way_peer_on_wire_v1() {
+    either_entry_refuses_a_rotated_peer(1, &[SERVED]);
+}
+
+#[test]
+fn revoking_either_entry_refuses_a_rotated_two_way_peer_on_wire_v2() {
+    either_entry_refuses_a_rotated_peer(2, &[SERVED, DIALED]);
+}
+
+/// Accept and dial on `wire`; the peer dials with each of `secrets`.
+fn either_entry_refuses_a_rotated_peer(wire: u8, secrets: &[[u8; 32]]) {
+    let admitted: Vec<String> = std::thread::scope(|scope| {
+        let runs = peers().map(|(name, peer)| {
+            scope.spawn(move || {
+                // One rotation, two with a connect after each, and two before the next connect.
+                [&[1][..], &[1, 1], &[2]]
+                    .into_iter()
+                    .flat_map(|rotations| admitted_after(name, &peer, rotations, wire, secrets))
+                    .collect::<Vec<_>>()
+            })
+        });
+        runs.into_iter()
+            .flat_map(|run| run.join().unwrap())
+            .collect()
+    });
+    assert!(admitted.is_empty(), "{admitted:#?}");
+}
+
+/// Rotates `peer`, dialing it after each of `rotations`, then revokes it in every way. Returns
+/// what still connects.
+fn admitted_after(
+    name: &str,
+    peer: &EndpointIdentity,
+    rotations: &[usize],
+    wire: u8,
+    secrets: &[[u8; 32]],
+) -> Vec<String> {
+    let case = format!("{name}, rotations {rotations:?}");
+    let mut admitted = Vec::new();
+    let mut world = World::with_peer(peer.clone());
+    let mut keys = vec![peer.clone()];
+    for count in rotations {
+        for _ in 0..*count {
+            let seed = 0x24 + u8::try_from(keys.len()).unwrap();
+            keys.push(rotate(keys.last().unwrap(), seed));
+        }
+        let dialed = world.dial(keys.last().unwrap(), wire);
+        dialed.unwrap_or_else(|e| panic!("{case}: {e}"));
+    }
+    let current = keys.last().unwrap().clone();
+    // The rotated peer goes on in both directions under the name it had.
+    world.dial(&current, wire).unwrap();
+    for &secret in secrets {
+        let session = world.connect_as(&current, wire, secret, None);
+        let session = session.unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert_eq!(session.peer_id(), Some(peer.device_id().as_str()), "{case}");
+    }
+
+    let ids = [peer.device_id(), peer.host_id().into(), current.device_id()];
+    let ways = [Revoke::Entry, Revoke::OwnList, Revoke::ReceivedList]
+        .into_iter()
+        .flat_map(|how| ids.iter().map(move |id| (how, id)))
+        // No entry has the id of the current key as its label.
+        .filter(|(how, id)| !matches!(how, Revoke::Entry) || *id != &ids[2]);
+    for (how, id) in ways {
+        for reload_first in [true, false] {
+            let mut world = world.copy();
+            if reload_first {
+                world.hosts = edited(&world.hosts, |_| {});
+            }
+            revoke(&mut world, how, id, &current);
+            if !reload_first {
+                world.hosts = edited(&world.hosts, |_| {});
+            }
+            let case = format!("{case}: {how:?} names {id}, reload first {reload_first}");
+            for (age, key) in keys.iter().enumerate() {
+                for &secret in secrets {
+                    if world.connect_as(key, wire, secret, None).is_ok() {
+                        admitted.push(format!("{case}: accepts key {age}"));
+                    }
+                }
+                if world.dial(key, wire).is_ok() {
+                    admitted.push(format!("{case}: dials key {age}"));
+                }
+            }
+            for id in &ids[..2] {
+                let entry = world.hosts.get(id).unwrap();
+                if entry.state != PeerState::Revoked || !entry.grants.is_empty() {
+                    admitted.push(format!("{case}: entry {id} is not revoked"));
+                }
+            }
+        }
+    }
+    admitted
+}
+
+#[test]
+fn the_list_of_another_host_reaches_no_entry_of_a_rotated_two_way_peer() {
+    for (name, peer) in peers() {
+        let mut world = World::with_peer(peer.clone());
+        let other = identity(0x44).with_host_id("other");
+        pin(&mut world.hosts, &other);
+        let current = rotate(&peer, 0x24);
+        world.apply(&current).unwrap();
+        for id in [peer.device_id(), peer.host_id().into(), current.device_id()] {
+            let mut world = world.copy();
+            let key = other.signing_key().public_key();
+            let list = list_of(&other, &id);
+            world.hosts.ingest_received_crl(list, "other", key).unwrap();
+            for wire in [1, 2] {
+                world.dial(&current, wire).unwrap();
+                let session = world.connect_as(&current, wire, SERVED, None);
+                assert!(session.is_ok(), "{name}: {id}, wire {wire}");
+            }
+        }
+    }
+}
+
+/// A rotation neither revives an entry nor leads a revoked key to new ones, and a refused one
+/// changes nothing.
+#[test]
+fn a_rotation_from_or_to_a_revoked_key_is_refused_and_changes_nothing() {
+    for (name, peer) in peers() {
+        let rotated = rotate(&peer, 0x24);
+        let (device, label) = (peer.device_id(), peer.host_id().to_string());
+        let new_static = serde_json::to_value(rotated.static_key().public_bytes()).unwrap();
+        let new_signing = serde_json::to_value(rotated.signing_key().public_key()).unwrap();
+        for case in [
+            "device entry",
+            "third entry with the old key",
+            "list names the device entry",
+            "list names the host entry",
+            "third entry with the new static key",
+            "third entry with the new signing key",
+            "list names the new key",
+        ] {
+            let mut world = World::with_peer(peer.clone());
+            match case {
+                "list names the device entry" => store_crl(&mut world, &device),
+                "list names the host entry" => store_crl(&mut world, &label),
+                "list names the new key" => store_crl(&mut world, &rotated.device_id()),
+                _ => {
+                    world.hosts = edited(&world.hosts, |json| {
+                        let entries = json["entries"].as_object_mut().unwrap();
+                        if case == "device entry" {
+                            entries[&device]["state"] = "revoked".into();
+                            return;
+                        }
+                        let mut third = entries[&device].clone();
+                        third["state"] = "revoked".into();
+                        third["device_id"] = "third".into();
+                        if case != "third entry with the old key" {
+                            let other = identity(0x55);
+                            third["static_pub"] =
+                                serde_json::to_value(other.static_key().public_bytes()).unwrap();
+                            third["signing_pub"] =
+                                serde_json::to_value(other.signing_key().public_key()).unwrap();
+                        }
+                        if case == "third entry with the new static key" {
+                            third["static_pub"] = new_static.clone();
+                        }
+                        if case == "third entry with the new signing key" {
+                            third["signing_pub"] = new_signing.clone();
+                        }
+                        entries.insert("third".into(), third);
+                    });
+                }
+            }
+            let before = world.json();
+            let refused = Err(CoreError::PeerRevoked(label.clone()));
+            assert_eq!(world.apply(&rotated), refused, "{name}: {case}");
+            assert_eq!(world.json(), before, "{name}: {case}");
+        }
+    }
+}
+
+/// Only the owner of a replaced signing key can move an entry: not a host that was pinned with
+/// the static key of another peer, and not an entry that waits for its confirmation.
+#[test]
+fn a_rotation_leaves_entries_it_does_not_speak_for() {
+    let mut world = World::new("laptop");
+    let device = world.peer.device_id();
+    let same_static = StaticKeypair::from_scalar([0x22; 32]);
+    let stranger = EndpointIdentity::from_keys(same_static, SigningKeypair::from_seed([0x99; 32]))
+        .with_host_id("stranger");
+    pin(&mut world.hosts, &stranger);
+    for keyless in [false, true] {
+        let mut hosts = edited(&world.hosts, |json| {
+            if keyless {
+                let entry = json["entries"][&device].as_object_mut().unwrap();
+                entry.remove("signing_pub");
+            }
+        });
+        let before = serde_json::to_value(&hosts).unwrap();
+        assert_eq!(apply(&mut hosts, &rotate(&stranger, 0x9A)), Ok(1));
+        let after = serde_json::to_value(&hosts).unwrap();
+        for id in [device.as_str(), "laptop"] {
+            assert_eq!(after["entries"][id], before["entries"][id], "{id}");
+        }
+    }
+
+    let mut world = World::new("laptop");
+    world.hosts = edited(&world.hosts, |json| {
+        json["entries"][&device]["state"] = "pending".into();
+    });
+    let before = world.json();
+    world.apply(&rotate(&world.peer.clone(), 0x24)).unwrap();
+    assert_eq!(world.json()["entries"][&device], before["entries"][&device]);
+}
+
+/// After a rotation the entry of the device keeps its label and grants, as the one entry of a
+/// one-way peer does. A stored grant admits nothing: only one the peer presents counts.
+#[test]
+fn a_rotated_two_way_peer_has_the_authority_of_a_one_way_peer() {
+    let one_way = identity(0x22);
+    let cases = peers().map(|(name, peer)| (name, peer, true));
+    for (name, peer, two_way) in cases.into_iter().chain([("one-way", one_way, false)]) {
+        for wire in [1, 2] {
+            let case = format!("{name}, wire {wire}");
+            let mut world = World::with_peer(peer.clone());
+            let grant = world.mint();
+            let rotated = rotate(&peer, 0x24);
+            world.apply(&rotated).unwrap();
+            // A single entry holds the secret of the latest pairing.
+            let secret = if two_way { SERVED } else { DIALED };
+
+            let session = world.connect_as(&rotated, wire, secret, None).unwrap();
+            assert!(!session.allows(&world), "{case}: no grant presented");
+            let session = world.connect_as(&rotated, wire, secret, Some(grant.clone()));
+            assert!(
+                session.unwrap().allows(&world),
+                "{case}: grant of the device"
+            );
+
+            // The peer itself looks for a grant under the id of its new key and finds none.
+            let mut theirs = Roster::new();
+            pin(&mut theirs, &world.host);
+            let host_id = world.host.host_id().to_string();
+            theirs
+                .store_held_grant(&host_id, &peer.device_id(), grant, NOW)
+                .unwrap();
+            let held = theirs.held_grant(&host_id, &rotated.device_id(), NOW);
+            assert_eq!(held, None, "{case}");
+
+            if two_way {
+                let for_label = world
+                    .hosts
+                    .mint_grant(
+                        &world.host,
+                        peer.host_id(),
+                        vec!["notes.sync".into()],
+                        NOW,
+                        NOW + 3600,
+                        [8; 16],
+                    )
+                    .unwrap();
+                let session = world.connect_as(&rotated, wire, secret, Some(for_label));
+                assert!(
+                    !session.unwrap().allows(&world),
+                    "{case}: grant of the host id"
+                );
+            }
+        }
+    }
+}
+
+/// `roster` with the entry `id` as it was in `before`: a rotation that reached one entry only.
+fn split(roster: &Roster, before: &Roster, id: &str) -> Roster {
+    let old = serde_json::to_value(before.get(id).unwrap()).unwrap();
+    edited(roster, |json| json["entries"][id] = old)
+}
+
+#[test]
+fn the_next_dial_joins_entries_an_earlier_rotation_split() {
+    for wire in [1, 2] {
+        for (name, peer) in peers() {
+            let case = format!("{name}, wire {wire}");
+            let mut world = World::with_peer(peer.clone());
+            let before = world.hosts.clone();
+            let device = peer.device_id();
+            let rotated = rotate(&peer, 0x24);
+            world.apply(&rotated).unwrap();
+            let old = peer.static_key().public_bytes();
+            let revoke_host_entry = |hosts: &Roster| {
+                let mut hosts = hosts.clone();
+                hosts.revoke_peer(peer.host_id()).unwrap();
+                hosts.lookup_active_by_static(old).is_err()
+            };
+
+            world.hosts = split(&world.hosts, &before, &device);
+            assert!(!revoke_host_entry(&world.hosts), "{case}: split");
+            // Pairing the device again adds an entry for the new key and joins nothing.
+            world
+                .hosts
+                .record_pending_pair(
+                    *rotated.static_key().public_bytes(),
+                    Some(rotated.signing_key().public_key().clone()),
+                    "Peer".into(),
+                    "cli".into(),
+                    "again".into(),
+                )
+                .unwrap();
+            let paired = world
+                .hosts
+                .confirm_peer(&rotated.device_id(), Some("again"));
+            assert!(paired.is_ok(), "{case}");
+            assert!(!revoke_host_entry(&world.hosts), "{case}: paired again");
+
+            world.dial(&rotated, wire).unwrap();
+            assert!(revoke_host_entry(&world.hosts), "{case}: dialed");
+            let entry = world.hosts.get(&device).unwrap();
+            assert_eq!(&entry.static_pub, rotated.static_key().public_bytes());
+
+            // An entry the user revoked while it was apart stays revoked, and the host in use.
+            let mut world = World::with_peer(peer.clone());
+            world.apply(&rotated).unwrap();
+            world.hosts = split(&world.hosts, &before, &device);
+            world.hosts.revoke_peer(&device).unwrap();
+            let revoked = world.json();
+            world.dial(&rotated, wire).unwrap();
+            assert_eq!(
+                world.json()["entries"][&device],
+                revoked["entries"][&device],
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_stale_copy_of_a_two_way_peer_brings_its_revocation_but_not_its_old_key() {
+    for (name, peer) in peers() {
+        let stale = World::with_peer(peer.clone());
+        let rotated = rotate(&peer, 0x24);
+        let mut disk = stale.hosts.clone();
+        apply(&mut disk, &rotated).unwrap();
+        let keys = [peer.static_key(), rotated.static_key()].map(|k| *k.public_bytes());
+
+        let mut kept = disk.clone();
+        assert!(!kept.absorb_held_revocations(&stale.hosts, None));
+        assert_eq!(kept.lookup_active_by_static(&keys[0]).ok(), None, "{name}");
+        assert!(kept.lookup_active_by_static(&keys[1]).is_ok(), "{name}");
+
+        for id in [peer.device_id(), peer.host_id().to_string()] {
+            for how in [Revoke::Entry, Revoke::OwnList] {
+                let mut memory = World::with_peer(peer.clone());
+                revoke(&mut memory, how, &id, &peer);
+                let mut disk = disk.clone();
+                let local = memory.host.signing_key().public_key();
+                let local = Some((memory.host.host_id(), local));
+                assert!(disk.absorb_held_revocations(&memory.hosts, local));
+                for key in &keys {
+                    let found = disk.lookup_active_by_static(key);
+                    assert!(found.is_err(), "{name}: {how:?} {id}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_rotation_fork_revokes_both_entries_of_a_rotated_two_way_peer() {
+    for (name, peer) in peers() {
+        let mut world = World::with_peer(peer.clone());
+        let rotated = rotate(&peer, 0x24);
+        world.apply(&rotated).unwrap();
+        let (a, b) = (rotate(&rotated, 0x25), rotate(&rotated, 0x26));
+        let last = |p: &EndpointIdentity| p.rotation_chain().last().unwrap().clone();
+        let fork = [last(&a), last(&b)];
+
+        let snapshot = world.hosts.pin_snapshot(peer.host_id()).unwrap();
+        let mut reconciled = world.hosts.clone();
+        let mut applied = world.hosts.clone();
+        let results = [
+            reconciled.reconcile_rotation_evidence(peer.host_id(), &snapshot, &fork),
+            applied
+                .apply_verified_rotation(
+                    peer.host_id(),
+                    &fork,
+                    b.static_key().public_bytes(),
+                    b.signing_key().public_key(),
+                )
+                .map(drop),
+        ];
+        for (roster, result) in [reconciled, applied].iter().zip(results) {
+            assert!(
+                matches!(result, Err(CoreError::RotationForkDetected { .. })),
+                "{name}: {result:?}"
+            );
+            for (id, entry) in roster.entries() {
+                assert_eq!(entry.state, PeerState::Revoked, "{name}: {id}");
+            }
+        }
+    }
+}
+
+/// A device that rotated and paired again in one direction has two entries, and nothing shows
+/// that they are one device. The list has both.
+#[test]
+fn a_one_way_device_paired_again_after_a_rotation_is_listed_twice() {
+    let peer = identity(0x22);
+    let rotated = rotate(&peer, 0x24);
+    let mut roster = Roster::new();
+    for device in [&peer, &rotated] {
+        roster
+            .record_pending_pair(
+                *device.static_key().public_bytes(),
+                Some(device.signing_key().public_key().clone()),
+                "Peer".into(),
+                "cli".into(),
+                "sas".into(),
+            )
+            .unwrap();
+        roster
+            .confirm_peer(&device.device_id(), Some("sas"))
+            .unwrap();
+    }
+    let listed = |roster: &Roster| -> Vec<(String, String)> {
+        let text = |v: &serde_json::Value| v.as_str().unwrap().to_string();
+        let peers = roster.peers_json();
+        let rows = peers.as_array().unwrap().iter();
+        let mut rows: Vec<_> = rows
+            .map(|p| (text(&p["peer_id"]), text(&p["state"])))
+            .collect();
+        rows.sort();
+        rows
+    };
+    let mut expected = vec![
+        (peer.device_id(), "active".to_string()),
+        (rotated.device_id(), "active".to_string()),
+    ];
+    expected.sort();
+    assert_eq!(listed(&roster), expected);
+
+    roster.revoke_peer(&rotated.device_id()).unwrap();
+    assert!(
+        roster
+            .lookup_active_by_static(peer.static_key().public_bytes())
+            .is_ok()
+    );
+    roster.revoke_peer(&peer.device_id()).unwrap();
+    assert!(listed(&roster).iter().all(|(_, state)| state == "revoked"));
+}
+
+#[test]
+fn revoking_an_entry_reaches_every_entry_that_shares_a_key_with_it() {
+    let first = identity(0x22);
+    let same_static = EndpointIdentity::from_keys(
+        StaticKeypair::from_scalar([0x22; 32]),
+        SigningKeypair::from_seed([0x71; 32]),
+    )
+    .with_host_id("same-static");
+    let same_signing = EndpointIdentity::from_keys(
+        StaticKeypair::from_scalar([0x72; 32]),
+        SigningKeypair::from_seed([0x62; 32]),
+    )
+    .with_host_id("same-signing");
+    for other in [same_static, same_signing] {
+        let mut roster = Roster::new();
+        pin(&mut roster, &first);
+        pin(&mut roster, &other);
+        for id in [first.host_id(), other.host_id()] {
+            let mut roster = edited(&roster, |_| {});
+            roster.revoke_peer(id).unwrap();
+            for (key, entry) in roster.entries() {
+                assert_eq!(entry.state, PeerState::Revoked, "{id}: {key}");
+                let found = roster.lookup_active_by_static(&entry.static_pub);
+                assert!(
+                    matches!(found, Err(CoreError::PeerRevoked(_))),
+                    "{id}: {key}"
+                );
+            }
         }
     }
 }

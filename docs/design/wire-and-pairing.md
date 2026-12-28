@@ -128,6 +128,8 @@ Inside `intent = session`, decrypted Noise transport frames (`<= 65503` bytes) c
 
 Key rotations carry a strictly monotonic `seq` counter and a `3373`-byte hybrid `Ed25519 || ML-DSA-65` signature (`ctx = "tendril-hybrid-v1"`) over the `4031`-byte payload (`"tendril-rot-v1\0" || seq_be8 || prev_signing_pub (1984 B) || new_signing_pub (1984 B) || new_static_pub (32 B) || ts_be8`). Any conflicting valid record at the same `seq` moves the peer entry immediately to `revoked`.
 
+A peer paired in both directions can have two roster entries. A verified rotation gives both the new keys in one write, so `revoke` on either one still blocks the device. Labels and grants stay as they are.
+
 ## Byte streams
 
 A session can carry one byte stream instead of messages. `DATA` messages have no flow control: a sender that is faster than the link fills the socket until a write limit ends the session. The stream adds a window in each direction, so a sender stops at the amount the receiver agreed to buffer, and `PING`, grants and revocations still get through.
