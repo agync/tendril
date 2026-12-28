@@ -106,6 +106,10 @@ type StreamOptions struct {
 	// Close runs under a lock or must not wait, as in net/http. Close then says nothing about
 	// delivery, and a program that exits, or closes the session, before the wait is over may lose
 	// the last bytes.
+	//
+	// The stream then owns the end of its session: the goroutine closes the session when the wait
+	// is over, and so does Abort, in a goroutine of its own. Later calls on the session fail.
+	// Without BackgroundClose the session stays yours to close.
 	BackgroundClose bool
 }
 
@@ -498,9 +502,10 @@ func (s *Stream) CloseWrite() error {
 // left the data incomplete, call Abort instead, or the peer takes the part for the whole. A
 // deferred Close does that too: defer Abort and call Close where the data is complete.
 //
-// With StreamOptions.BackgroundClose, Close returns nil at once, the wait goes on in a goroutine,
-// and a second Close returns an error that matches net.ErrClosed. Abort ends the wait and cuts what
-// has not left yet, so do not defer it there: call it only after a failure.
+// With StreamOptions.BackgroundClose, Close returns nil at once and the wait goes on in a
+// goroutine, which then closes the session. A second Close returns an error that matches
+// net.ErrClosed. Abort ends the wait and cuts what has not left yet, so do not defer it there:
+// call it only after a failure.
 func (s *Stream) Close() error {
 	first := false
 	s.closeOnce.Do(func() {
@@ -525,7 +530,10 @@ func (s *Stream) Close() error {
 		}
 		// The end of the write side leaves before Close returns.
 		C.tendril_stream_shutdown_write(h)
-		go func() { _ = finish() }()
+		go func() {
+			_ = finish()
+			s.closeSession()
+		}()
 	})
 	if s.background && !first {
 		return errStreamClosed()
@@ -534,7 +542,8 @@ func (s *Stream) Close() error {
 }
 
 // Abort ends the stream at once in both directions. Bytes that the peer has not read are lost, and
-// its calls fail with "stream_reset". Running calls here fail with "stream_closed".
+// its calls fail with "stream_reset". Running calls here fail with "stream_closed". With
+// StreamOptions.BackgroundClose it also closes the session, in a goroutine.
 func (s *Stream) Abort() error {
 	s.doneOnce.Do(func() { close(s.done) })
 	if h, ok := s.acquire(); ok {
@@ -542,7 +551,17 @@ func (s *Stream) Abort() error {
 		s.release()
 	}
 	s.retire()
+	if s.background {
+		// Session.Close waits for the calls that run on the session, and Abort does not wait.
+		go s.closeSession()
+	}
 	return nil
+}
+
+// closeSession frees the session of a stream that is over, and its connection, now and not when
+// the garbage collector finds them. A session carries one stream, so nothing is left to do on it.
+func (s *Stream) closeSession() {
+	_ = s.session.Close()
 }
 
 // streamAddr is the address of one end of a stream.

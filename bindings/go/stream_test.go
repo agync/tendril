@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -833,6 +834,127 @@ func TestStreamKeepsItsSessionFromTheCollector(t *testing.T) {
 	if _, err := io.ReadFull(h, make([]byte, 10)); err != nil {
 		t.Fatalf("Read: %v", err)
 	}
+}
+
+// sockets counts the open sockets of this process.
+func sockets(t *testing.T) (n int) {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Skipf("sockets are counted in /proc/self/fd: %v", err)
+	}
+	for _, entry := range entries {
+		if link, err := os.Readlink("/proc/self/fd/" + entry.Name()); err == nil && strings.HasPrefix(link, "socket:") {
+			n++
+		}
+	}
+	return n
+}
+
+// With BackgroundClose the end of a stream frees its session and the socket. Nothing waits for the
+// garbage collector, which is off here.
+func TestStreamBackgroundCloseFreesTheSockets(t *testing.T) {
+	sockets(t)
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	eachWire(t, func(t *testing.T, p streamPeers) {
+		background := &tendril.StreamOptions{BackgroundClose: true}
+		for name, end := range map[string]func(*tendril.Stream) error{
+			"Close": (*tendril.Stream).Close, "Abort": (*tendril.Stream).Abort,
+		} {
+			one := func() {
+				// The host takes 16 connects at once from one peer, then 4 a second.
+				time.Sleep(250 * time.Millisecond)
+				c, h := p.streams(t, background, background)
+				if err := end(c); err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+				if err := end(h); err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+			}
+			one()
+			time.Sleep(time.Second)
+			before := sockets(t)
+			for range 20 {
+				one()
+			}
+			// Twenty sessions that stayed would hold 40 sockets.
+			for limit := time.Now().Add(15 * time.Second); sockets(t) > before+4; time.Sleep(100 * time.Millisecond) {
+				if time.Now().After(limit) {
+					t.Errorf("after %s: %d sockets, %d before 20 sessions", name, sockets(t), before)
+					break
+				}
+			}
+		}
+	})
+}
+
+// The session is closed behind the application's back, beside its own calls on it. Without
+// BackgroundClose it stays the application's.
+func TestStreamBackgroundCloseBesideTheApplication(t *testing.T) {
+	eachWire(t, func(t *testing.T, p streamPeers) {
+		background := &tendril.StreamOptions{BackgroundClose: true}
+		for i := range 10 {
+			cs, hs := p.sessions(t, nil)
+			c, h := open(t, cs, hs, background, background)
+			polled := make(chan struct{})
+			go func() {
+				defer close(polled)
+				for {
+					if _, err := hs.PollEvent(60_000); err != nil && !errors.Is(err, tendril.ErrWouldBlock) {
+						return
+					}
+				}
+			}()
+			if i%2 == 0 {
+				go func() { _ = c.Close() }()
+				if err := h.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+			} else {
+				if err := c.Abort(); err != nil {
+					t.Fatalf("Abort: %v", err)
+				}
+				if _, err := io.Copy(io.Discard, h); streamCode(err) != "stream_reset" {
+					t.Fatalf("the peer of an aborted stream reads %v", err)
+				}
+				_ = h.Abort()
+			}
+			_, _ = hs.Grant([]string{"x"}, 60)
+			limit := time.Now().Add(10 * time.Second)
+			for _, s := range []*tendril.Session{cs, hs} {
+				for {
+					if _, err := s.PeerID(); err != nil {
+						break
+					}
+					if time.Now().After(limit) {
+						t.Fatal("the session is still open after its stream")
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+				if err := s.Close(); err != nil {
+					t.Errorf("Close of a closed session: %v", err)
+				}
+			}
+			select {
+			case <-polled:
+			case <-time.After(10 * time.Second):
+				t.Fatal("PollEvent did not end")
+			}
+		}
+
+		cs, hs := p.sessions(t, nil)
+		c, h := open(t, cs, hs, nil, nil)
+		go func() { _ = c.Close() }()
+		if err := h.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		for _, s := range []*tendril.Session{cs, hs} {
+			if _, err := s.PeerID(); err != nil {
+				t.Errorf("without BackgroundClose the session is the application's: %v", err)
+			}
+		}
+	})
 }
 
 // Close returns at once, and the accepted bytes still arrive.
