@@ -1890,6 +1890,47 @@ async fn a_denied_stream_tells_the_peer_so_whoever_closes_first() {
     }
 }
 
+/// Runs a function when it is woken.
+struct OnWake(Box<dyn Fn() + Send + Sync>);
+
+impl std::task::Wake for OnWake {
+    fn wake(self: Arc<Self>) {
+        (self.0)();
+    }
+}
+
+/// The task that tells the peer reports the close too. It can run as soon as `shutdown` has ended
+/// the stream, here from the reader that this wakes, and must not give a poll one more event.
+#[tokio::test]
+async fn no_event_follows_a_session_shutdown() {
+    for wire in WIRES {
+        let (host, client) = pair(wire).await;
+        let (mut at_host, _at_client) = open_both((&host, &client), small()).await;
+        let close: Box<dyn Fn() + Send + Sync> = with_end!(&host, |shared| {
+            let shared = Arc::clone(shared);
+            Box::new(move || {
+                shared.attached.push(SessionEvent::Closed {
+                    code: SessionCloseCode::NORMAL,
+                    reason: String::new(),
+                });
+            })
+        });
+        let waker = std::task::Waker::from(Arc::new(OnWake(close)));
+        let mut byte = [0];
+        let read = tokio::io::AsyncRead::poll_read(
+            std::pin::Pin::new(&mut at_host),
+            &mut std::task::Context::from_waker(&waker),
+            &mut tokio::io::ReadBuf::new(&mut byte),
+        );
+        assert!(read.is_pending(), "{wire:?}");
+
+        host.session.shutdown();
+
+        let events = timeout(HANGS, host.events()).await.expect("no wait");
+        assert_eq!(events, [""; 0], "{wire:?}");
+    }
+}
+
 /// `shutdown` of the session, called outside the runtime.
 #[tokio::test]
 async fn a_session_shutdown_ends_an_open_stream_as_an_abort_does() {

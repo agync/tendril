@@ -590,7 +590,7 @@ impl Attached {
         }
     }
 
-    fn push(&self, event: SessionEvent) {
+    pub(crate) fn push(&self, event: SessionEvent) {
         if matches!(
             event,
             SessionEvent::PongReceived(_) | SessionEvent::Rekeyed { .. }
@@ -825,9 +825,10 @@ pub(crate) fn shut_down<C: SessionCore>(shared: &Arc<Shared<C>>) {
     let Some(cell) = cell else {
         return;
     };
+    // Before the abort: a task that it wakes reports the close, which no poll should get any more.
+    shared.attached.finish(None);
     cell.abort();
     shared.attached.shut_down.store(true, Ordering::Release);
-    shared.attached.finish(None);
     // The last frames and the CLOSE of a stream that both sides finished still leave.
     if cell.error().is_some() {
         reset_soon(shared, cell);
