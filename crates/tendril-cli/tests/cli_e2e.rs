@@ -4990,3 +4990,108 @@ async fn serve_applies_its_write_timeout_flag() {
     assert_eq!(closed["reason"], "write failed", "{closed}");
     flood.abort();
 }
+
+/// A client with an open session to `tendril serve` reads the CLOSE that the revoke entitles it
+/// to: the refusal code while a notice is live, else a plain one, and never a text.
+#[tokio::test]
+async fn serve_closes_the_session_of_a_revoked_peer_without_a_text() {
+    for (wire_v2, notify, sends) in [
+        (false, true, true),
+        (false, false, false),
+        (true, true, true),
+        (true, false, false),
+    ] {
+        let what = format!("v2 {wire_v2}, notice {notify}, sends {sends}");
+        let close = close_of_a_revoked_client(wire_v2, notify, sends).await;
+        let code = if notify { 4001 } else { 1000 };
+        assert_eq!(close, (code, String::new()), "{what}");
+    }
+}
+
+async fn close_of_a_revoked_client(wire_v2: bool, notify: bool, sends: bool) -> (u16, String) {
+    use tendril_runtime::{DirectDialer, PathDialer, SessionDriver, SessionEvent, V2SessionDriver};
+
+    let host_dir = TempDir::new().unwrap();
+    let client_dir = TempDir::new().unwrap();
+    let ok = |dir: &TempDir, args: &[&str]| -> Vec<u8> {
+        let out = run_tendril(dir.path(), args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        out.stdout
+    };
+    let json = |out: &[u8]| serde_json::from_slice::<serde_json::Value>(out).unwrap();
+    let text = |value: &serde_json::Value| value.as_str().unwrap().to_owned();
+    let wire: &[&str] = if wire_v2 { &["--wire-v2"] } else { &[] };
+
+    ok(&host_dir, &["init", "--host-id", "live-host"]);
+    let client_id = text(&json(&ok(&client_dir, &["init"]))["device_id"]);
+    let mut serve = KillOnDrop(
+        Command::new(tendril_bin())
+            .arg("--state-dir")
+            .arg(host_dir.path())
+            .args(["serve", "--listen", "127.0.0.1:0", "--issue-code", "lan"])
+            .args(wire)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdout = BufReader::new(serve.0.stdout.take().unwrap());
+    let listening = read_json_line(&mut stdout);
+    let endpoint = text(&listening["direct_endpoint"]);
+    let code = text(&listening["pairing_code"]);
+    let pair = [&["pair", "--endpoint", &endpoint, "--code", &code], wire].concat();
+    let sas = text(&json(&ok(&client_dir, &pair))["sas"]);
+    assert_eq!(read_json_line(&mut stdout)["event"], "paired");
+    ok(&client_dir, &["confirm", "live-host", "--sas", &sas]);
+    ok(&host_dir, &["confirm", &client_id, "--sas", &sas]);
+
+    let store = tendril_runtime::StateStore::open_or_create(client_dir.path()).unwrap();
+    let identity = store.load_identity().unwrap();
+    let roster = std::sync::Mutex::new(store.load_roster().unwrap());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let stream = DirectDialer::new().dial(&endpoint).await.unwrap();
+    let host = "live-host";
+    let (v1, v2) = if wire_v2 {
+        let dial = V2SessionDriver::connect_locked(stream, &identity, host, None, &roster, now);
+        (None, Some(dial.await.unwrap().into_concurrent()))
+    } else {
+        let dial = SessionDriver::connect_locked(stream, &identity, host, None, &roster, now);
+        (Some(dial.await.unwrap().into_concurrent()), None)
+    };
+    assert_eq!(read_json_line(&mut stdout)["event"], "session_established");
+
+    let silent: &[&str] = if notify { &[] } else { &["--no-notify"] };
+    ok(
+        &host_dir,
+        &[&["revoke", client_id.as_str()], silent].concat(),
+    );
+    if sends {
+        // The CLOSE may already be on its way.
+        let _ = match (&v1, &v2) {
+            (Some(s), _) => s.send_data(b"late").await,
+            (_, Some(s)) => s.send_data(b"late").await,
+            _ => unreachable!(),
+        };
+    }
+    let read = async {
+        loop {
+            let event = match (&v1, &v2) {
+                (Some(s), _) => s.next_event_locked_now(&roster).await,
+                (_, Some(s)) => s.next_event_locked_now(&roster).await,
+                _ => unreachable!(),
+            };
+            match event.unwrap() {
+                Some(SessionEvent::Closed { code, reason }) => return (code, reason),
+                Some(_) => {}
+                None => panic!("the session ended without a CLOSE"),
+            }
+        }
+    };
+    let close = tokio::time::timeout(std::time::Duration::from_secs(10), read).await;
+    let closed = read_json_line(&mut stdout);
+    assert_eq!(closed["event"], "closed", "{closed}");
+    close.unwrap()
+}

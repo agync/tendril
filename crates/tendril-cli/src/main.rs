@@ -31,6 +31,7 @@ use tendril_core::pairing::{
 use tendril_core::policy::ProviderId;
 use tendril_core::relay_auth::{RelayAuthRole, RelayAuthSecret, RelayTicket, origin_allowed};
 use tendril_core::roster::{AnchorState, PeerState, Roster, RouteSource, StoredRoute};
+use tendril_core::session::SessionPeer;
 use tendril_core::v2::{V2PairOutcome, canonical_relay_host, derive_epoch_mailbox_window};
 use tendril_runtime::provider::DEFAULT_SESSION_WRITE_TIMEOUT;
 use tendril_runtime::providers::hints::{
@@ -2156,6 +2157,7 @@ async fn run_v1_session(
     pipes: Option<Arc<pipe::Host>>,
 ) {
     let peer_id = driver.peer_device_id().unwrap_or_default().to_owned();
+    let peer_static = driver.peer_static_pub().copied().unwrap_or_default();
     let mut last_stamp = initial_stamp;
     {
         let _guard = store_lock.lock().await;
@@ -2181,11 +2183,7 @@ async fn run_v1_session(
             }
         }
     }
-    if !roster
-        .get(&peer_id)
-        .is_some_and(|entry| entry.state == PeerState::Active)
-    {
-        let _ = driver.send_close(1000, "peer revoked").await;
+    if driver.tick(now_unix(), &roster).await.is_err() {
         return;
     }
     print_json_line(&serde_json::json!({
@@ -2287,13 +2285,12 @@ async fn run_v1_session(
                     }));
                     break;
                 }
-                let still_active = roster_arc
-                    .lock()
-                    .expect("roster lock")
-                    .get(&peer_id)
-                    .is_some_and(|entry| entry.state == PeerState::Active);
+                let still_active = SessionPeer::Device(&peer_static)
+                    .check_active(&roster_arc.lock().expect("roster lock"))
+                    .is_ok();
                 if !still_active {
-                    let _ = session.send_close(1000, "peer revoked").await;
+                    // Finds the same and sends the CLOSE the peer may see.
+                    let _ = session.tick_locked(now_unix(), &roster_arc).await;
                     print_json_line(&serde_json::json!({
                         "event": "closed",
                         "code": 1000,
@@ -2473,7 +2470,7 @@ async fn handle_v2_session(
 /// set delivery.
 #[allow(clippy::too_many_arguments)]
 async fn run_v2_session(
-    driver: V2SessionDriver,
+    mut driver: V2SessionDriver,
     store: Arc<StateStore>,
     store_lock: Arc<AsyncMutex<()>>,
     identity: Arc<tendril_core::identity::EndpointIdentity>,
@@ -2484,6 +2481,7 @@ async fn run_v2_session(
     pipes: Option<Arc<pipe::Host>>,
 ) {
     let peer_id = driver.peer_device_id().to_owned();
+    let peer_static = *driver.peer_static_pub();
     let provider = format!("{:?}", driver.provider_id());
     let (initial_roster, initial_stamp) = {
         let _guard = store_lock.lock().await;
@@ -2495,12 +2493,7 @@ async fn run_v2_session(
             }
         }
     };
-    if !initial_roster
-        .get(&peer_id)
-        .is_some_and(|entry| entry.state == PeerState::Active)
-    {
-        let mut driver = driver;
-        let _ = driver.send_close(1000, "peer revoked").await;
+    if driver.tick(now_unix(), &initial_roster).await.is_err() {
         return;
     }
     print_json_line(&serde_json::json!({
@@ -2609,13 +2602,12 @@ async fn run_v2_session(
                         break;
                     }
                 }
-                let still_active = roster_arc
-                    .lock()
-                    .expect("roster lock")
-                    .get(&peer_id)
-                    .is_some_and(|entry| entry.state == PeerState::Active);
+                let still_active = SessionPeer::Device(&peer_static)
+                    .check_active(&roster_arc.lock().expect("roster lock"))
+                    .is_ok();
                 if !still_active {
-                    let _ = session.send_close(1000, "peer revoked").await;
+                    // Finds the same and sends the CLOSE the peer may see.
+                    let _ = session.tick_locked(now_unix(), &roster_arc).await;
                     print_json_line(&serde_json::json!({
                         "event": "closed",
                         "code": 1000,
