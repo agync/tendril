@@ -26,11 +26,11 @@ declare -A uses_shared_vectors=(
     [apple]=true
 )
 declare -A areas=(
-    [rust]="(^(crates/|${core_manifests})|${examples}rust/))"
+    [rust]="(^(crates/|${core_manifests})|${examples}(rust|pipe)/))"
     [rust-platforms]="^(crates/|${core_manifests})"
     [vectors-go]="(${ffi_upstream}|^bindings/(go|kotlin|python)/|^spec/vectors/|${examples}(go|kotlin|python)/))"
     [python]="(${py_node_upstream}|^bindings/python/|${examples}python/))"
-    [node]="(${py_node_upstream}|^bindings/node/|${examples}node/))"
+    [node]="(${ffi_upstream}|^bindings/(go|node)/|${examples}node/)|^examples/go/(http/|go\.mod$))"
     [web]="^(crates/tendril-(core|relay|runtime|cli|wasm)/|${core_manifests}|bindings/(node|web)/|deploy/cloudflare/)|${examples}(node|web)/)"
     [android]="(${ffi_upstream}|^bindings/kotlin/|^examples/(android|kotlin/src/shared)/)"
     [apple]="(${ffi_upstream}|^bindings/swift/|^Package\.swift$|^scripts/build-xcframework\.sh$|${examples}swift/))"

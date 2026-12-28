@@ -190,6 +190,11 @@ class CiAreasTests(unittest.TestCase):
             "examples/python/host.py": {"python", "vectors-go"},
             "examples/node/host.mjs": {"node", "web"},
             "examples/go/client/main.go": {"vectors-go"},
+            "examples/go/http/host.go": {"vectors-go", "node"},
+            "examples/go/go.mod": {"vectors-go", "node"},
+            "examples/node/http-client.mjs": {"node", "web"},
+            "examples/kotlin/src/http/TendrilHttp.kt": {"vectors-go"},
+            "examples/pipe/web-client.sh": {"rust"},
             "examples/rust/src/lib.rs": {"rust"},
             "examples/kotlin/src/jvm/Host.kt": {"vectors-go"},
             "examples/kotlin/src/shared/Quickstart.kt": {"vectors-go", "android"},
@@ -206,6 +211,10 @@ class CiAreasTests(unittest.TestCase):
         self.assertTrue(classify(["bindings/kotlin/src/main/java/dev/tendril/TendrilNative.java"])["vectors-go"])
         self.assertTrue(classify(["bindings/python/src/lib.rs"])["vectors-go"])
         self.assertTrue(classify(["bindings/node/src/lib.rs"])["web"])
+
+    def test_the_node_job_runs_for_the_go_host_of_its_http_sample(self):
+        for changed in ("bindings/go/stream.go", "crates/tendril-ffi/src/lib.rs"):
+            self.assertTrue(classify([changed])["node"], changed)
 
     def test_verify_go_only_change_runs_only_vectors_go(self):
         for changed in (
