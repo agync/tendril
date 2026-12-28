@@ -1793,54 +1793,166 @@ fn a_refused_peer_stays_refused_whatever_its_grant() {
     }
 }
 
+type Change = fn(&mut World);
+
+/// Client rosters that revoke the host, one per way to do it.
+const HOST_REVOCATIONS: [(&str, Change); 5] = [
+    ("revoked", |w| {
+        w.clients.revoke_peer(w.host.host_id()).unwrap();
+    }),
+    ("listed by its id", |w| {
+        w.clients = with_list(&w.clients, &w.cli, &[w.host.host_id()]);
+    }),
+    ("anchor", |w| {
+        let host_id = w.host.host_id().to_string();
+        w.clients = edited(&w.clients, |json| {
+            let signing_pub = json["entries"][&host_id]["signing_pub"].clone();
+            json["trust_anchors"]["anchor"] = serde_json::json!({
+                "anchor_id": "anchor",
+                "signing_pub": signing_pub,
+                "state": "revoked",
+            });
+        });
+    }),
+    ("static key", |w| {
+        with_revoked_sibling(w, |other| other["signing_pub"] = serde_json::Value::Null);
+    }),
+    ("signing key", |w| {
+        let key = *identity(0x33).static_key().public_bytes();
+        with_revoked_sibling(w, |other| other["static_pub"] = serde_json::json!(key));
+    }),
+];
+
+/// Adds a revoked copy of the host's entry under another label, changed by `edit`.
+fn with_revoked_sibling(w: &mut World, edit: impl FnOnce(&mut serde_json::Value)) {
+    let host_id = w.host.host_id().to_string();
+    w.clients = edited(&w.clients, |json| {
+        let mut other = json["entries"][&host_id].clone();
+        other["device_id"] = "sibling".into();
+        other["state"] = "revoked".into();
+        edit(&mut other);
+        json["entries"]["sibling"] = other;
+    });
+}
+
+/// A world whose host goes by a label of its own.
+fn labelled_world() -> World {
+    let mut world = World::new();
+    world.host = world.host.with_host_id("laptop-host");
+    world.clients = Roster::new();
+    pin_with_secrets(&mut world);
+    world
+}
+
+fn pin_with_secrets(world: &mut World) {
+    pin(&mut world.clients, &world.host);
+    world
+        .clients
+        .set_peer_v2_secrets(world.host.host_id(), V2PeerSecrets::new(SECRET, [0x77; 32]))
+        .unwrap();
+}
+
+/// Leaves the client only the hash of the host's signing key, as a manifest does.
+fn pin_by_hash(world: &mut World) {
+    let host_id = world.host.host_id().to_string();
+    world.clients = edited(&world.clients, |json| {
+        json["entries"][&host_id]["signing_pub"] = serde_json::Value::Null;
+    });
+    let hash = world.host.signing_key().public_key().sha256_hash();
+    world.clients.pin_signing_hash(&host_id, hash).unwrap();
+}
+
 #[test]
-fn a_client_leaves_a_revoked_host_whatever_its_grant() {
-    type Change = fn(&mut World);
-    let changes: [(&str, Change); 5] = [
-        ("revoked", |w| {
-            w.clients.revoke_peer(w.host.host_id()).unwrap();
+fn a_connect_and_an_open_session_refuse_the_same_revoked_hosts() {
+    let mut wrong = Vec::new();
+    for wire in WIRES {
+        for (name, change) in HOST_REVOCATIONS {
+            for by_hash in [false, true] {
+                let case = format!("wire {wire} {name} by hash {by_hash}");
+                let world = || {
+                    let mut world = labelled_world();
+                    if by_hash {
+                        pin_by_hash(&mut world);
+                    }
+                    world
+                };
+
+                let mut open = world();
+                let mut link = Link::connect(wire, &mut open, &Present::Nothing, NOW).unwrap();
+                change(&mut open);
+                let tick = link.client_tick(&open, NOW);
+                assert!(
+                    matches!(tick, Err(CoreError::PeerRevoked(_))),
+                    "{case}: {tick:?}"
+                );
+
+                let mut fresh = labelled_world();
+                change(&mut fresh);
+                if by_hash {
+                    pin_by_hash(&mut fresh);
+                }
+                match Link::connect(wire, &mut fresh, &Present::Nothing, NOW) {
+                    Err(CoreError::PeerRevoked(id)) => assert_eq!(id, "laptop-host"),
+                    Err(err) => wrong.push(format!("{case}: {err}")),
+                    Ok(_) => wrong.push(format!("{case}: connected")),
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_host_that_is_not_revoked_connects_and_stays() {
+    let worlds: [(&str, Change); 4] = [
+        ("ordinary", |_| {}),
+        ("by hash", pin_by_hash),
+        ("paired again with new keys", |w| {
+            let mut old =
+                serde_json::to_value(&w.clients).unwrap()["entries"]["laptop-host"].take();
+            old["state"] = "revoked".into();
+            w.host = identity(0x33).with_host_id("laptop-host");
+            w.clients = Roster::new();
+            pin_with_secrets(w);
+            w.clients = edited(&w.clients, |json| json["entries"]["old"] = old);
         }),
-        ("own device listed", |w| {
-            w.clients = with_list(&w.clients, &w.host, &[&w.cli.device_id()]);
-        }),
-        ("listed by its id", |w| {
-            w.clients = with_list(&w.clients, &w.cli, &[w.host.host_id()]);
-        }),
-        ("anchor", |w| {
-            let host_id = w.host.host_id().to_string();
-            w.clients = edited(&w.clients, |json| {
-                let signing_pub = json["entries"][&host_id]["signing_pub"].clone();
-                json["trust_anchors"]["anchor"] = serde_json::json!({
-                    "anchor_id": "anchor",
-                    "signing_pub": signing_pub,
-                    "state": "revoked",
-                });
-            });
-        }),
-        ("static key", |w| {
-            let host_id = w.host.host_id().to_string();
-            w.clients = edited(&w.clients, |json| {
-                let mut other = json["entries"][&host_id].clone();
-                other["signing_pub"] = serde_json::Value::Null;
-                other["device_id"] = "sibling".into();
-                other["state"] = "revoked".into();
-                json["entries"]["sibling"] = other;
-            });
+        ("rotated", |w| {
+            w.host
+                .rotate(
+                    StaticKeypair::from_scalar([0x33; 32]),
+                    SigningKeypair::from_seed([0x73; 32]),
+                    NOW,
+                )
+                .unwrap();
         }),
     ];
     for wire in WIRES {
-        for (name, change) in changes {
+        for (name, change) in worlds {
+            let mut world = labelled_world();
+            change(&mut world);
+            for round in 0..2 {
+                let case = format!("wire {wire} {name} round {round}");
+                let mut link = Link::connect(wire, &mut world, &Present::Nothing, NOW)
+                    .unwrap_or_else(|err| panic!("{case}: {err}"));
+                assert_eq!(link.client_tick(&world, NOW), Ok(None), "{case}");
+                link.assert_open(&mut world, NOW, &case);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_client_leaves_a_revoked_host_whatever_its_grant() {
+    let own_device: (&str, Change) = ("own device listed", |w| {
+        w.clients = with_list(&w.clients, &w.host, &[&w.cli.device_id()]);
+    });
+    let changes = HOST_REVOCATIONS.into_iter().chain([own_device]);
+    for wire in WIRES {
+        for (name, change) in changes.clone() {
             for ttl in [None, Some(HOUR), Some(100)] {
                 for how in [Recheck::Tick, Recheck::Rekey] {
                     let case = format!("wire {wire} {name} {ttl:?} {how:?}");
-                    let mut world = World::new();
-                    world.host = world.host.with_host_id("laptop-host");
-                    world.clients = Roster::new();
-                    pin(&mut world.clients, &world.host);
-                    world
-                        .clients
-                        .set_peer_v2_secrets("laptop-host", V2PeerSecrets::new(SECRET, [0x77; 32]))
-                        .unwrap();
+                    let mut world = labelled_world();
                     let grant = ttl.map(|ttl| world.mint(&["notes.sync"], NOW, ttl));
                     let present = grant.as_ref().map_or(Present::Nothing, Present::Explicit);
                     let mut link = Link::connect(wire, &mut world, &present, NOW).unwrap();

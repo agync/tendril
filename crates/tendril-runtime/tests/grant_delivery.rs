@@ -15,6 +15,7 @@ use tendril_core::group::{
 use tendril_core::identity::EndpointIdentity;
 use tendril_core::pairing::RoutePolicy;
 use tendril_core::roster::{OperatorEndpoint, Roster, V2PeerSecrets};
+use tendril_core::session::RekeyDirection;
 use tendril_runtime::providers::hints::{HintDialerConfig, HintDialers};
 use tendril_runtime::{
     ConnectOpts, DEFAULT_PRE_AUTH_TIMEOUT, DirectDialer, DirectListener, GroupPool,
@@ -778,22 +779,28 @@ async fn a_revoked_grant_ends_with_the_next_list_or_rekey() {
                 .update(|r| Ok(r.revoke_nonce(&host.identity, &grant.nonce, now())?))
                 .unwrap();
             let mut events = Vec::new();
-            if by_rekey {
+            let companion = if by_rekey {
                 let lists = [(host.identity.host_id().to_owned(), list)];
                 let merged = client.access.update(|r| Ok(r.merge_crl_evidence(&lists)));
                 assert_eq!(merged.unwrap(), 1);
                 accepted.rekey().await.unwrap();
+                SessionEvent::Rekeyed {
+                    direction: RekeyDirection::Incoming,
+                }
             } else {
                 accepted.revoke(&list).await.unwrap();
-            }
+                SessionEvent::RevocationUpdated {
+                    issuer: list.issuer.clone(),
+                    seq: list.seq,
+                }
+            };
             for _ in 0..2 {
-                events.push(next(&dialed, &client).await.unwrap());
+                events.push(next(&dialed, &client).await);
             }
-            let reason = "grant_denied";
-            assert!(
-                events.contains(&SessionEvent::GrantRejected { reason }),
-                "{case}: {events:?}"
-            );
+            // Two events, one of each; `talk` shows that no other follows.
+            for expected in [rejected("grant_denied"), Some(companion)] {
+                assert!(events.contains(&expected), "{case}: {events:?}");
+            }
             assert!(!dialed.authorizes("notes.sync", client.session_roster()));
             // The sender of a REKEY gets an event of its own.
             if by_rekey {
@@ -952,7 +959,9 @@ async fn a_dropped_grant_does_not_put_off_the_idle_timeout() {
         let host_view = (host.session_roster(), now());
         let (_accepted, dialed) =
             handshake(wire, &host, &client, host_view, Present::Own(&grant)).await;
-        let started = Instant::now();
+        // From here only the timers move the clock, however busy the machine is.
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
         let mut dialed = dialed.with_idle_timeout(IDLE);
         sleep(IDLE / 2).await;
         dialed.tick(now() + 7200, &own).await.unwrap();
@@ -963,6 +972,7 @@ async fn a_dropped_grant_does_not_put_off_the_idle_timeout() {
         let end = timeout(WAIT, dialed.next(&mut own)).await.unwrap();
         assert_eq!(end.unwrap(), None, "{wire:?}");
         let took = started.elapsed();
+        tokio::time::resume();
         assert!(took < IDLE + IDLE / 3, "{wire:?}: {took:?}");
     }
 }

@@ -2414,11 +2414,13 @@ impl Roster {
         self.crl_revokes_entry(entry) || self.revoked_signing_sibling(entry)
     }
 
-    /// `true` when a list names the host id of `entry`, a `Revoked` entry holds its static key, or
-    /// a revoked trust anchor shares its signing identity. A `Revoked` entry that only has the
-    /// same label does not count: a peer picks its label.
-    pub(crate) fn host_revoked_elsewhere(&self, host_id: &str, entry: &RosterEntry) -> bool {
-        self.crl_revokes_id(host_id)
+    /// `true` when the `Active` pin `entry` of `host_id` is revoked under any name: by
+    /// [`Self::active_entry_revoked`], a list that names the host id, a `Revoked` entry with its
+    /// static key, or a revoked trust anchor that shares its signing identity. A `Revoked` entry
+    /// that only has the same label does not count: a peer picks its label.
+    pub(crate) fn host_pin_revoked(&self, host_id: &str, entry: &RosterEntry) -> bool {
+        self.active_entry_revoked(entry)
+            || self.crl_revokes_id(host_id)
             || self
                 .entries
                 .values()
