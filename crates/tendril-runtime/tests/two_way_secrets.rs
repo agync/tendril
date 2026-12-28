@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use tempfile::TempDir;
 use tendril_core::crypto::{SigningKeypair, StaticKeypair};
 use tendril_core::error::CoreError;
-use tendril_core::grants::sign_crl;
+use tendril_core::grants::{RevocationList, RevocationListUnsigned, sign_crl};
 use tendril_core::identity::EndpointIdentity;
 use tendril_core::policy::ProviderId;
 use tendril_core::roster::{OperatorEndpoint, PeerState, Roster, V2PeerSecrets};
@@ -672,4 +672,195 @@ async fn a_wire_v1_dial_to_a_revoked_key_sends_nothing() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// How the user paired with the other peer, which has one static key and named the signing key of
+/// the genuine peer in the pairing whose label is `second`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Other {
+    /// Twice as a host, once with its own signing key.
+    TwoHosts,
+    /// Once in each direction; this device then dials it under its device id.
+    TwoWay,
+}
+
+fn use_default_host_id(node: &mut Node) {
+    let id = node.identity.device_id();
+    node.identity = Arc::new(node.identity.as_ref().clone().with_host_id(id));
+}
+
+fn list_from(host: &Node, named: &str) -> RevocationList {
+    let list = RevocationListUnsigned {
+        v: 1,
+        issuer: host.identity.host_id().to_owned(),
+        seq: 1,
+        revoked_devices: vec![named.to_owned()],
+        revoked_nonces: vec![],
+        ts: "2026-11-20T00:00:00Z".to_owned(),
+    };
+    sign_crl(list, host.identity.signing_key()).unwrap()
+}
+
+/// `client` dials `host` through `access`, `host` sends `list`, and `client` reads events until the
+/// session is over or the data behind the list has come.
+async fn receive_list(
+    client: &Node,
+    access: &RosterAccess,
+    host: &Node,
+    wire: u8,
+    list: &RevocationList,
+) {
+    let (mut listener, addr) = listener().await;
+    let route = OperatorEndpoint {
+        hint: format!("direct:{addr}"),
+        relay_key: None,
+    };
+    access
+        .update(|r| {
+            Ok(r.set_routes(host.identity.host_id(), vec![route])
+                .map(drop)?)
+        })
+        .unwrap();
+    let opts = ConnectOpts::new(Arc::new(HintDialers::new(HintDialerConfig::default())));
+    let target = host.identity.host_id();
+    let me = Arc::clone(&client.identity);
+    let memory = Arc::clone(access.roster());
+    let more = |event: Result<Option<SessionEvent>, RuntimeError>| matches!(event, Ok(Some(e)) if !matches!(e, SessionEvent::AppData(_)));
+    let run = async {
+        if wire == 2 {
+            let (mut served, dialed) = tokio::join!(
+                async { accept(Serve::Disk, host, listener, || {}).await.unwrap() },
+                V2SessionDriver::connect_with_policy_and_store(me, target, access, opts)
+            );
+            let mut session = dialed.map_err(RuntimeError::from).unwrap().session;
+            served.send_revocation(list).await.unwrap();
+            let _ = served.send_data(b"after").await;
+            while more(session.next_event_locked_now(&memory).await) {}
+        } else {
+            let mut roster = host.store.load_roster().unwrap();
+            let (mut served, dialed) = tokio::join!(
+                async {
+                    let stream = accept_tendril(&mut listener).await;
+                    SessionDriver::accept(stream, &host.identity, &mut roster, now(), None)
+                        .await
+                        .unwrap()
+                },
+                SessionDriver::connect_with_policy_and_store(me, target, access, opts)
+            );
+            let mut session = dialed.map_err(RuntimeError::from).unwrap().session;
+            served.send_revocation(list).await.unwrap();
+            let _ = served.send_data(b"after").await;
+            while more(session.next_event_locked_now(&memory).await) {}
+        }
+    };
+    timeout(Duration::from_secs(20), run)
+        .await
+        .expect("in time");
+}
+
+/// The other peer sends its own list. The genuine peer goes on in both directions, with a roster
+/// that lives in memory and with a stored one after a restart, and the other one is refused.
+async fn a_received_list_reaches_only_its_sender(other: Other, wire: u8) {
+    let mut failed = Vec::new();
+    for (default_id, stored) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("{other:?}, wire {wire}, default id {default_id}, stored {stored}");
+        let secrets = V2PeerSecrets::new([0x5A; 32], [0x5B; 32]);
+        let secrets = (wire == 2).then_some(&secrets);
+        let own_secrets = V2PeerSecrets::new([0x6A; 32], [0x6B; 32]);
+        let own_secrets = (wire == 2).then_some(&own_secrets);
+        let us = Node::new(0x21, "us");
+        let mut genuine = Node::new(0x41, "studio");
+        if default_id {
+            use_default_host_id(&mut genuine);
+        }
+        pair(&us, &genuine, secrets);
+        pair(&genuine, &us, secrets);
+
+        let mut own = Node::new(0x61, "first");
+        if other == Other::TwoWay {
+            use_default_host_id(&mut own);
+        }
+        pair(&us, &own, own_secrets);
+        pair(&own, &us, own_secrets);
+        if other == Other::TwoHosts {
+            us.edit_json(|json| {
+                let entries = json["entries"].as_object_mut().unwrap();
+                entries.remove(&own.identity.device_id());
+            });
+        }
+        // Written directly: pairing refuses the second signing key.
+        let second = Node::new(0x61, "second");
+        us.edit_json(|json| {
+            let mut entry = json["entries"][own.identity.host_id()].clone();
+            entry["device_id"] = "second".into();
+            entry["kind"] = "host".into();
+            let named = genuine.identity.signing_key().public_key();
+            entry["signing_pub"] = serde_json::to_value(named).unwrap();
+            entry.as_object_mut().unwrap().remove("v2_secrets");
+            json["entries"]["second"] = entry;
+        });
+        for (client, host) in [(&genuine, &us), (&us, &genuine), (&own, &us)] {
+            let before = admitted_as(client, host, wire).await;
+            assert!(before.is_ok(), "{case}: before the list: {before:?}");
+        }
+
+        let access = if stored {
+            RosterAccess::from_store(Arc::new(us.store.clone())).unwrap()
+        } else {
+            RosterAccess::memory(us.store.load_roster().unwrap())
+        };
+        let list = list_from(&own, own.identity.host_id());
+        receive_list(&us, &access, &own, wire, &list).await;
+        // Opens the state directory again, as after a restart.
+        let us = Node {
+            store: StateStore::open_or_create(us.store.dir()).unwrap(),
+            ..us
+        };
+        if !stored {
+            let memory = access.roster().lock().unwrap().clone();
+            us.store.save_roster(&memory).unwrap();
+        }
+
+        for host in [&own, &second] {
+            let dialed = dial(&us, host, wire).await;
+            assert!(
+                matches!(dialed, Err(RuntimeError::Core(CoreError::PeerRevoked(_)))),
+                "{case}: {} dialed: {dialed:?}",
+                host.identity.host_id()
+            );
+        }
+        let accepted = admitted_as(&own, &us, wire).await;
+        assert!(accepted.is_err(), "{case}: accepted as {accepted:?}");
+        for (client, host) in [(&genuine, &us), (&us, &genuine)] {
+            // A revoked entry takes no route, so ask the roster first.
+            let key = genuine.identity.static_key().public_bytes();
+            let roster = us.store.load_roster().unwrap();
+            if let Err(err) = roster.lookup_active_by_static(key) {
+                failed.push(format!("{case}: {err}"));
+            } else if let Err(err) = admitted_as(client, host, wire).await {
+                failed.push(format!("{case}: {err}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+#[tokio::test]
+async fn a_list_of_a_host_paired_twice_reaches_only_that_host_on_wire_v1() {
+    a_received_list_reaches_only_its_sender(Other::TwoHosts, 1).await;
+}
+
+#[tokio::test]
+async fn a_list_of_a_host_paired_twice_reaches_only_that_host_on_wire_v2() {
+    a_received_list_reaches_only_its_sender(Other::TwoHosts, 2).await;
+}
+
+#[tokio::test]
+async fn a_list_of_a_two_way_peer_reaches_only_that_peer_on_wire_v1() {
+    a_received_list_reaches_only_its_sender(Other::TwoWay, 1).await;
+}
+
+#[tokio::test]
+async fn a_list_of_a_two_way_peer_reaches_only_that_peer_on_wire_v2() {
+    a_received_list_reaches_only_its_sender(Other::TwoWay, 2).await;
 }

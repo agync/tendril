@@ -2,7 +2,7 @@
 //! lose a revocation the in-memory roster holds, and never write when there is nothing new
 //! (`spec/pairing-v1.md` Section 5.2).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -482,6 +482,168 @@ fn a_commit_is_idempotent_when_one_held_crl_revokes_the_issuer_of_another() {
         Some(1),
         "and memory agrees with disk"
     );
+}
+
+/// A roster of an earlier version: a host under its own signing key (`first`) and under the key
+/// of `peer-v` (`second`).
+fn two_signing_keys_for_one_host() -> Roster {
+    let mut roster = Roster::new();
+    pin(&mut roster, "peer-v", 0x22, 0x23);
+    pin(&mut roster, "first", 0x61, 0x62);
+    roster
+        .add_trust_anchor("first-anchor".into(), sk_of(0x62).public_key().clone())
+        .unwrap();
+    let mut other = Roster::new();
+    pin(&mut other, "second", 0x61, 0x23);
+    let mut json = serde_json::to_value(&roster).unwrap();
+    json["entries"]["second"] = serde_json::to_value(&other).unwrap()["entries"]["second"].take();
+    serde_json::from_value(json).unwrap()
+}
+
+fn access_to(dir: &std::path::Path, roster: &Roster) -> RosterAccess {
+    let store = store_in(dir);
+    store
+        .update_roster(|r| {
+            r.clone_from(roster);
+            Ok(())
+        })
+        .unwrap();
+    access_with_signer(&store)
+}
+
+fn assert_only_the_sender_is_refused(roster: &Roster, case: &str) {
+    assert!(is_revoked(roster, &static_of(0x61)), "{case}");
+    roster
+        .lookup_active_by_static(&static_of(0x22))
+        .unwrap_or_else(|err| panic!("{case}: {err}"));
+}
+
+/// The memory of a process is folded into the state directory of the next one, which has an older
+/// copy, twice and after a reload, in every order: only the host that sent the list is refused.
+#[test]
+fn a_received_list_reaches_only_its_sender_through_a_chain_of_stores() {
+    let all = two_signing_keys_for_one_host();
+    let mut json = serde_json::to_value(&all).unwrap();
+    json["entries"].as_object_mut().unwrap().remove("first");
+    let no_first: Roster = serde_json::from_value(json).unwrap();
+    let mut rotated = all.clone();
+    let (to_static, to_signing) = (static_of(0x63), sk_of(0x23));
+    let to_signing = to_signing.public_key();
+    let record = sign_rotation(1, &sk_of(0x62), to_signing, &to_static, 1_795_000_000).unwrap();
+    rotated
+        .apply_verified_rotation("first", &[record], &to_static, to_signing)
+        .unwrap();
+    let disks = [
+        ("all", all.clone()),
+        ("no first", no_first),
+        ("rotated", rotated),
+    ];
+
+    for named in ["first", "second", "first-anchor"] {
+        let mut taken = all.clone();
+        let key = sk_of(0x62);
+        taken
+            .ingest_received_crl(crl("first", 1, &key, &[named]), "first", key.public_key())
+            .unwrap();
+        // A copy that an earlier order gave already leads nowhere new.
+        let mut seen = BTreeSet::new();
+        let mut copies = vec![(format!("names {named}"), taken)];
+        while let Some((case, held)) = copies.pop() {
+            for (what, disk) in &disks {
+                let case = format!("{case}, {what}");
+                let dir = tempdir().unwrap();
+                let access = access_to(dir.path(), disk);
+                lock(access.roster()).clone_from(&held);
+                assert!(access.commit_held_revocations().unwrap(), "{case}");
+                assert!(!access.commit_held_revocations().unwrap(), "{case}: again");
+                access.reload().unwrap();
+                assert!(!access.commit_held_revocations().unwrap(), "{case}: reload");
+                let stored = store_in(dir.path()).load_roster().unwrap();
+                for roster in [&stored, &*lock(access.roster())] {
+                    assert_only_the_sender_is_refused(roster, &case);
+                    let to = roster.lookup_active_by_static(&to_static);
+                    assert!(to.is_err(), "{case}");
+                }
+                if seen.insert(serde_json::to_string(&stored).unwrap()) {
+                    copies.push((case, stored));
+                }
+            }
+        }
+    }
+}
+
+/// Two processes on one state directory take different lists of one host with the same number.
+/// The list that names nobody is stored first, so the other one is never stored.
+#[test]
+fn two_lists_with_one_number_reach_only_their_sender() {
+    let keyed = two_signing_keys_for_one_host();
+    let mut keyless = serde_json::to_value(&keyed).unwrap();
+    let first = keyless["entries"]["first"].as_object_mut().unwrap();
+    first.remove("signing_pub").unwrap();
+    let mut keyless: Roster = serde_json::from_value(keyless).unwrap();
+    let key = sk_of(0x62);
+    // Without a key in the entry, a session finds the key of the host in this anchor.
+    keyless
+        .add_trust_anchor("first".into(), key.public_key().clone())
+        .unwrap();
+    for (what, before) in [("keyless", keyless), ("keyed", keyed)] {
+        for one_number in [false, true] {
+            let case = format!("{what}, one number {one_number}");
+            let dir = tempdir().unwrap();
+            let a = access_to(dir.path(), &before);
+            let b = access_with_signer(&store_in(dir.path()));
+            let receive = |access: &RosterAccess, named: &[&str]| {
+                let list = crl("first", 1, &key, named);
+                let taken =
+                    lock(access.roster()).ingest_received_crl(list, "first", key.public_key());
+                assert_eq!(taken, Ok(true), "{case}");
+            };
+            receive(&a, &["first"]);
+            if one_number {
+                receive(&b, &[]);
+                b.commit_held_revocations().unwrap();
+            }
+            for turn in 0..3 {
+                a.reload().unwrap();
+                a.commit_held_revocations().unwrap();
+                b.reload().unwrap();
+                b.commit_held_revocations().unwrap();
+                let stored = store_in(dir.path()).load_roster().unwrap();
+                for roster in [&stored, &*lock(a.roster()), &*lock(b.roster())] {
+                    assert_only_the_sender_is_refused(roster, &format!("{case}, turn {turn}"));
+                }
+            }
+        }
+    }
+}
+
+/// The user revokes the host after its own list. The merge into an older copy reaches the entry
+/// with the other key too, and so the peer that has that key.
+#[test]
+fn a_revoke_by_the_user_after_the_list_of_the_peer_keeps_its_reach() {
+    let before = two_signing_keys_for_one_host();
+    let dir = tempdir().unwrap();
+    let access = access_to(dir.path(), &before);
+    let key = sk_of(0x62);
+    let list = crl("first", 1, &key, &["first"]);
+    lock(access.roster())
+        .ingest_received_crl(list, "first", key.public_key())
+        .unwrap();
+    access.commit_held_revocations().unwrap();
+    assert_only_the_sender_is_refused(&lock(access.roster()), "list");
+    access.update(|r| Ok(r.revoke_peer("first")?)).unwrap();
+
+    let older = tempdir().unwrap();
+    let other = access_to(older.path(), &before);
+    lock(other.roster()).clone_from(&lock(access.roster()));
+    assert!(other.commit_held_revocations().unwrap());
+    let stored = store_in(older.path()).load_roster().unwrap();
+    for roster in [&stored, &*lock(other.roster())] {
+        for label in ["first", "second", "peer-v"] {
+            assert!(roster.revokes_peer(label), "{label}");
+        }
+        assert_eq!(roster.get("second").unwrap().state, PeerState::Revoked);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

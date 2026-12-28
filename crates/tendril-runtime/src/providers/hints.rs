@@ -16,7 +16,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
 use subtle::ConstantTimeEq;
-use tendril_core::crypto::b64url_decode_array;
+use tendril_core::crypto::{HybridSigningPublicKey, b64url_decode_array};
 use tendril_core::error::CoreError;
 use tendril_core::pairing::{
     PairingPathKind, PairingUri, RouteCheck, RoutePolicy, VerifiedRouteStatement,
@@ -201,7 +201,13 @@ impl RelayV2Gate {
             .filter(|r| is_v2_p2p_hint(&r.hint))
             .map(|r| r.hint.clone())
             .collect();
-        if entry.state == PeerState::Active && !roster.crl_revokes_entry(entry) {
+        let signing = entry.signing_pub.as_ref();
+        let revoked = roster.revokes_device(
+            &entry.device_id,
+            &entry.static_pub,
+            signing.map(HybridSigningPublicKey::ed25519_bytes),
+        );
+        if entry.state == PeerState::Active && !revoked {
             gate.secret = entry
                 .v2_secrets
                 .as_ref()
@@ -1916,6 +1922,45 @@ mod v2_route_suppression_tests {
         async fn resolve(&self, _host: &str, port: u16) -> Result<Vec<SocketAddr>, RuntimeError> {
             Ok(vec![SocketAddr::new("203.0.113.20".parse().unwrap(), port)])
         }
+    }
+
+    /// The label of a peer stays the device id of its first key. A revoke of a leftover entry with
+    /// that key does not take the secret of the peer.
+    #[test]
+    fn a_gate_keeps_the_secret_of_a_rotated_peer_when_its_old_key_is_revoked() {
+        let keys = |seed: u8| {
+            let signing = SigningKeypair::from_seed([seed; 32]).public_key().clone();
+            (
+                *StaticKeypair::from_scalar([seed; 32]).public_bytes(),
+                signing,
+            )
+        };
+        let (old, new) = (keys(0x51), keys(0x52));
+        let label = tendril_core::crypto::device_id(&old.0);
+        let mut roster = Roster::new();
+        for (id, (static_pub, signing_pub), seq) in
+            [(label.as_str(), new, 1), ("left-behind", old, 0)]
+        {
+            roster
+                .insert_pinned_host(
+                    id.to_owned(),
+                    "P".to_owned(),
+                    static_pub,
+                    Some(signing_pub),
+                    seq,
+                    Vec::new(),
+                )
+                .unwrap();
+            roster
+                .upgrade_peer_to_v2(id, V2PeerSecrets::new([0x31; 32], [0x32; 32]))
+                .unwrap();
+        }
+        roster.revoke_peer("left-behind").unwrap();
+        let has_secret = |r: &Roster, id: &str| RelayV2Gate::authorize(r, id).secret.is_some();
+        assert!(has_secret(&roster, &label));
+        assert!(!has_secret(&roster, "left-behind"));
+        roster.revoke_peer(&label).unwrap();
+        assert!(!has_secret(&roster, &label));
     }
 
     #[tokio::test]

@@ -1736,8 +1736,8 @@ pub fn find_peer_by_device_id<'a>(
 ///
 /// A reverse pairing can leave several entries for one peer (a host label and a `dev_` entry
 /// sharing a static key), so the choice never depends on key order: any matching entry that is
-/// `Revoked` or revoked by a CRL refuses the peer, otherwise the first `Active` entry with a pinned
-/// signing key (equal to `signing_pub` when given) is returned.
+/// `Revoked` or that this roster revokes refuses the peer, otherwise the first `Active` entry with
+/// a pinned signing key (equal to `signing_pub` when given) is returned.
 ///
 /// # Errors
 ///
@@ -1759,7 +1759,7 @@ pub fn resolve_group_peer<'a>(
     let name = (*first).clone();
     if matching
         .iter()
-        .any(|(_, e)| e.state == PeerState::Revoked || roster.crl_revokes_entry(e))
+        .any(|(_, e)| e.state == PeerState::Revoked || roster.revokes_entry(e))
     {
         return Err(CoreError::PeerRevoked(name));
     }

@@ -772,6 +772,12 @@ pub(crate) enum HostSlot {
     Pending(usize),
 }
 
+/// Refuses a second signing key for a paired static key.
+const SECOND_SIGNING_KEY: CoreError = CoreError::ProtocolViolation(
+    "static key already paired with another signing key; connect to that peer, or let it connect, \
+     to follow its new key; do not revoke it",
+);
+
 /// The stored form of a [`Roster`]; loading it normalizes unconfirmed host entries.
 #[derive(Deserialize)]
 struct StoredRoster {
@@ -1124,11 +1130,17 @@ impl Roster {
                     || (issuer == id
                         && (pinned.is_none() || id != derived)
                         && !self.entries.values().any(holds_key));
+                // Naming one entry of the issuer's key names them all.
+                let names_key = |d: &String| {
+                    self.entries
+                        .iter()
+                        .any(|(label, e)| holds_key(e) && (label == d || e.device_id == *d))
+                };
                 is_issuer
                     && crl
                         .revoked_devices
                         .iter()
-                        .any(|d| d == issuer || d == id || *d == derived)
+                        .any(|d| d == issuer || d == id || *d == derived || names_key(d))
             })
     }
 
@@ -1223,7 +1235,7 @@ impl Roster {
         }
         let mut wide = wide.clone();
         wide.extend(added.iter().cloned());
-        self.apply_revoked_devices(&added, None, notify_at);
+        self.apply_revoked_devices(&added, notify_at);
         self.set_wide_revocations(issuer, wide);
         true
     }
@@ -1327,13 +1339,40 @@ impl Roster {
             })
     }
 
+    /// Fails when `signing_pub` would be new for the host `label` while another live entry pins
+    /// its static key with a different signing key.
+    fn check_one_signing_key(
+        &self,
+        label: &str,
+        static_pub: &[u8; 32],
+        signing_pub: Option<&HybridSigningPublicKey>,
+    ) -> Result<(), CoreError> {
+        let known = self.entries.get(label).is_some_and(|e| {
+            e.state == PeerState::Active
+                && e.static_pub == *static_pub
+                && e.signing_pub.as_ref() == signing_pub
+        });
+        let differs = self.entries.iter().any(|(key, e)| {
+            key != label
+                && e.state != PeerState::Revoked
+                && e.static_pub == *static_pub
+                && matches!((&e.signing_pub, signing_pub), (Some(a), Some(b)) if a != b)
+        });
+        if differs && !known {
+            return Err(SECOND_SIGNING_KEY);
+        }
+        Ok(())
+    }
+
     /// Inserts or updates a verified client-side `Active` pin for a remote host before session connect.
     ///
     /// Refuses an invalid `host_id` ([`is_valid_host_id`]), a `Revoked` entry, and an `Active`
     /// entry whose `static_pub`, `signing_pub`, or `rotation_seq` conflicts with the supplied
     /// pin, and never retains grants across differing keys. An unconfirmed `Pending` entry under
     /// the label is promoted when its keys match and replaced otherwise; its rotation is not
-    /// enforced. Drops the unconfirmed host claims naming `host_id`.
+    /// enforced. A signing key that differs from the one another live entry pins for the same
+    /// static key is refused with [`CoreError::ProtocolViolation`]. Drops the unconfirmed host
+    /// claims naming `host_id`.
     pub fn insert_pinned_host(
         &mut self,
         host_id: String,
@@ -1352,6 +1391,7 @@ impl Roster {
         if self.revoked_key_conflict(&host_id, &host_id, &static_pub, signing_pub.as_ref()) {
             return Err(CoreError::PeerRevoked(host_id));
         }
+        self.check_one_signing_key(&host_id, &static_pub, signing_pub.as_ref())?;
         let claim_floor = self
             .pending_hosts
             .iter()
@@ -1509,6 +1549,11 @@ impl Roster {
         }
         if self.revoked_key_conflict(&host_id, &host_id, &static_pub, Some(&signing_pub)) {
             return Err(CoreError::PeerRevoked(host_id));
+        }
+        if self.entries.get(&host_id).is_some_and(|e| {
+            e.state == PeerState::Active && e.static_pub == static_pub && e.signing_pub.is_none()
+        }) {
+            self.check_one_signing_key(&host_id, &static_pub, Some(&signing_pub))?;
         }
         if let Some(existing) = self.entries.get_mut(&host_id) {
             match existing.state {
@@ -1929,6 +1974,8 @@ impl Roster {
                     }
                     _ => {}
                 }
+                let signing_pub = self.pending_hosts[i].signing_pub.as_ref();
+                self.check_one_signing_key(&label, &static_pub, signing_pub)?;
                 let mut entry = self.pending_hosts.remove(i);
                 entry.state = PeerState::Active;
                 entry.sas_required = false;
@@ -2271,7 +2318,14 @@ impl Roster {
     /// signing key (a missing one is filled from the claim, and a claim without one is covered
     /// by any); otherwise a revoked record is kept
     /// under a key no `host_id` can take, so no label and no entry holding other keys is revoked.
-    fn revoke_claim_keys(&mut self, mut claim: RosterEntry) {
+    fn revoke_claim_keys(&mut self, claim: RosterEntry) {
+        let (static_pub, signing_pub) = (claim.static_pub, claim.signing_pub.clone());
+        self.record_revoked_keys(claim);
+        self.revoke_siblings_by_keys(static_pub, signing_pub.as_ref(), true);
+    }
+
+    /// The first half of [`Self::revoke_claim_keys`]: the record alone, without its siblings.
+    fn record_revoked_keys(&mut self, mut claim: RosterEntry) {
         let own = device_id(&claim.static_pub);
         match self.entries.get_mut(&own) {
             Some(entry)
@@ -2301,10 +2355,9 @@ impl Roster {
                 claim.refusal = None;
                 claim.last_pairing_sas = None;
                 claim.sas_required = false;
-                self.entries.insert(key, claim.clone());
+                self.entries.insert(key, claim);
             }
         }
-        self.revoke_siblings_by_keys(claim.static_pub, claim.signing_pub.as_ref(), true);
     }
 
     /// Raises the minimum wire protocol version required for `peer_id` (anti-downgrade floor).
@@ -2657,41 +2710,70 @@ impl Roster {
 
         let mut wide = self.wide_revocations(expected_issuer);
         if received {
-            let issuer = (expected_issuer, issuer_signing_pub);
-            self.apply_revoked_devices(&crl.revoked_devices, Some(issuer), notify_at);
+            self.revoke_sender(&crl.revoked_devices, expected_issuer, issuer_signing_pub);
         } else {
             wide.extend(crl.revoked_devices.iter().cloned());
-            self.apply_revoked_devices(&crl.revoked_devices, None, notify_at);
+            self.apply_revoked_devices(&crl.revoked_devices, notify_at);
         }
         self.crls.insert(expected_issuer.to_string(), crl);
         self.set_wide_revocations(expected_issuer, wide);
         Ok(true)
     }
 
-    /// Revokes the entries and trust anchors `ids` name, with their siblings. With `only`, an
-    /// issuer label and signing key, just those holding that issuer's own static or signing key.
-    fn apply_revoked_devices(
+    /// Revokes the peer that sent a list under `label`, signed by `signing`, when `ids` name an
+    /// entry with its static key or a trust anchor with its signing key. An entry that pins the
+    /// static key with another signing key is not marked: [`Self::revokes_device`] refuses its
+    /// static key all the same.
+    fn revoke_sender(&mut self, ids: &[String], label: &str, signing: &HybridSigningPublicKey) {
+        let static_pub = self.entries.get(label).map(|e| e.static_pub);
+        let named = self.entries.iter().any(|(key, e)| {
+            Some(e.static_pub) == static_pub
+                && ids
+                    .iter()
+                    .any(|id| id == key || *id == e.device_id || *id == device_id(&e.static_pub))
+        }) || ids.iter().any(|id| {
+            self.trust_anchors
+                .get(id)
+                .is_some_and(|a| signing_keys_share_identity(&a.signing_pub, signing))
+        });
+        if named {
+            let static_pub = static_pub.unwrap_or_default();
+            self.revoke_sender_keys(&static_pub, Some(signing));
+        }
+    }
+
+    /// Revokes what is proven to be the sender of a list: every entry and trust anchor with the
+    /// key that signed it, and the entries that share its static key and pin no signing key.
+    ///
+    /// A host does not prove the signing key it names at pairing. An entry with the static key and
+    /// another signing key would, once `Revoked`, refuse the owner of that key too.
+    fn revoke_sender_keys(
         &mut self,
-        ids: &[String],
-        only: Option<(&str, &HybridSigningPublicKey)>,
-        notify_at: Option<u64>,
+        static_pub: &[u8; 32],
+        signing: Option<&HybridSigningPublicKey>,
     ) {
+        self.revoke_siblings_by_keys([0u8; 32], signing, true);
+        self.pending_hosts.retain(|c| c.static_pub != *static_pub);
+        for entry in self.entries.values_mut() {
+            if entry.static_pub == *static_pub && entry.signing_pub.is_none() {
+                entry.state = PeerState::Revoked;
+                entry.grants.clear();
+                entry.v2_secrets = None;
+                entry.refusal = None;
+            }
+        }
+    }
+
+    /// Revokes the entries and trust anchors `ids` name, with their siblings.
+    fn apply_revoked_devices(&mut self, ids: &[String], notify_at: Option<u64>) {
         let policy = self.refusal_policy;
-        let only = only.map(|(label, key)| (self.entries.get(label).map(|e| e.static_pub), key));
         let mut revoked_keys = Vec::new();
         for revoked_id in ids {
             for (key, entry) in self.entries.iter_mut() {
                 let named = key == revoked_id
                     || &entry.device_id == revoked_id
                     || &device_id(&entry.static_pub) == revoked_id;
-                let in_scope = only.is_none_or(|(static_pub, signing)| {
-                    static_pub == Some(entry.static_pub)
-                        || entry
-                            .signing_pub
-                            .as_ref()
-                            .is_some_and(|s| signing_keys_share_identity(s, signing))
-                });
-                if named && in_scope {
+                if named {
                     entry.apply_revocation_notice(policy, notify_at);
                     entry.state = PeerState::Revoked;
                     entry.grants.clear();
@@ -2699,11 +2781,7 @@ impl Roster {
                     revoked_keys.push((entry.static_pub, entry.signing_pub.clone()));
                 }
             }
-            if let Some(anchor) = self.trust_anchors.get_mut(revoked_id)
-                && only.is_none_or(|(_, signing)| {
-                    signing_keys_share_identity(&anchor.signing_pub, signing)
-                })
-            {
+            if let Some(anchor) = self.trust_anchors.get_mut(revoked_id) {
                 anchor.state = AnchorState::Revoked;
                 revoked_keys.push(([0u8; 32], Some(anchor.signing_pub.clone())));
             }
@@ -3284,7 +3362,7 @@ impl Roster {
         match entry.state {
             PeerState::Pending => return Err(CoreError::PeerPending(peer_id.to_string())),
             PeerState::Revoked => return Err(CoreError::PeerRevoked(peer_id.to_string())),
-            PeerState::Active if self.crl_revokes_entry(entry) => {
+            PeerState::Active if self.revokes_entry(entry) => {
                 return Err(CoreError::PeerRevoked(peer_id.to_string()));
             }
             PeerState::Active => {}
@@ -3676,8 +3754,13 @@ impl Roster {
                 .into_iter()
                 .collect(),
         ];
+        // The key of a sender that has rotated is left only in the record beside its entry.
+        let sender_keys = held.entries.values().filter_map(|e| {
+            let received = held.crl_scopes.contains_key(issuer);
+            (received && e.state == PeerState::Revoked).then(|| e.signing_pub.clone())?
+        });
         let mut keys: Vec<HybridSigningPublicKey> = Vec::new();
-        for key in candidates.into_iter().flatten() {
+        for key in candidates.into_iter().flatten().chain(sender_keys) {
             if !keys.contains(&key) {
                 keys.push(key);
             }
@@ -3700,6 +3783,15 @@ impl Roster {
                     continue;
                 }
                 let received = held.crl_scopes.contains_key(issuer);
+                // It would count against another peer that has the label here. One that was also
+                // fed in locally keeps its reach.
+                if received
+                    && held.wide_revocations(issuer).is_empty()
+                    && let Some(sender) = held.entries.get(issuer)
+                    && self.holds_another_peer(issuer, sender)
+                {
+                    continue;
+                }
                 for key in self.crl_issuer_keys(issuer, held, local) {
                     match self.ingest_crl_noticed(crl.clone(), issuer, &key, received, None) {
                         Ok(true) => {
@@ -3717,6 +3809,50 @@ impl Roster {
         }
     }
 
+    /// Whether a received list revoked the record `entry` because its own peer sent it: the
+    /// signing key of the record verifies the list, and the list names its issuer, an entry with
+    /// the static key of the record, or a trust anchor with its signing key.
+    ///
+    /// A record without a signing key counts when it shares its static key with such a record, or
+    /// with the issuer: [`Self::absorb_held_sender`] drops the key of a sender that has rotated.
+    /// A revoke of the user also marks the entries that share the static key under another signing
+    /// key. That key verifies no list of the sender, so those records keep the full reach. When
+    /// this roster has no such entry, a revoke of the user after the list cannot be told from it.
+    fn signed_its_own_revocation(&self, entry: &RosterEntry) -> bool {
+        self.crl_scopes.iter().any(|(issuer, wide)| {
+            let Some(crl) = self.crls.get(issuer) else {
+                return false;
+            };
+            let signed = |e: &RosterEntry| {
+                let Some(key) = e.signing_pub.as_ref() else {
+                    return false;
+                };
+                let names = |d: &String| {
+                    d == issuer
+                        || *d == device_id(&e.static_pub)
+                        || self.entries.iter().any(|(label, other)| {
+                            other.static_pub == e.static_pub
+                                && (label == d || other.device_id == *d)
+                        })
+                        || self
+                            .trust_anchors
+                            .get(d)
+                            .is_some_and(|a| signing_keys_share_identity(&a.signing_pub, key))
+                };
+                let mut own = crl.revoked_devices.iter().filter(|d| !wide.contains(*d));
+                own.any(names) && verify_crl_signature(crl, key).is_ok()
+            };
+            if entry.signing_pub.is_some() {
+                return signed(entry);
+            }
+            let holds_key = |e: &RosterEntry| e.static_pub == entry.static_pub;
+            let is_issuer = self.entries.get(issuer).is_some_and(holds_key);
+            self.entries
+                .values()
+                .any(|e| e.state == PeerState::Revoked && (is_issuer || holds_key(e)) && signed(e))
+        })
+    }
+
     /// Two passes, so the result never depends on map order: the first inserts or revokes the
     /// record under every held key, the second keeps the held keys of every record disk
     /// replaced revoked (`revoke_claim_keys`), keyed claims before keyless ones.
@@ -3724,6 +3860,14 @@ impl Roster {
         let mut replaced: Vec<RosterEntry> = Vec::new();
         for (key, h) in held.entries.iter() {
             if h.state != PeerState::Revoked {
+                continue;
+            }
+            // A revoke of the user marks every entry with the static key, a list of the sender
+            // leaves those with another signing key. `held` may not have that list any more.
+            let left_active =
+                |e: &RosterEntry| e.state != PeerState::Revoked && e.static_pub == h.static_pub;
+            if held.entries.values().any(left_active) || held.signed_its_own_revocation(h) {
+                self.absorb_held_sender(key, h);
                 continue;
             }
             let Some(disk) = self.entries.get(key) else {
@@ -3760,6 +3904,52 @@ impl Roster {
                 self.revoke_claim_keys(claim);
             }
         }
+    }
+
+    /// Folds in `h`, which a list from its own host revoked, reaching no further than that list
+    /// did. When disk has another signing key under `key` by now, the list does not speak for that
+    /// key: the record is revoked without it, by its static key only.
+    ///
+    /// Another peer can have the label here. It stays as it is, and the sender goes beside it.
+    fn absorb_held_sender(&mut self, key: &str, h: &RosterEntry) {
+        if self.holds_another_peer(key, h) {
+            if h.signing_pub.is_some() {
+                self.record_revoked_keys(Self::sanitized_revoked(h));
+            }
+            self.revoke_sender_keys(&h.static_pub, h.signing_pub.as_ref());
+            return;
+        }
+        let disk = self.entries.entry(key.to_owned());
+        let disk = disk.or_insert_with(|| Self::sanitized_revoked(h));
+        let same_signing = matches!(
+            (&disk.signing_pub, &h.signing_pub),
+            (Some(a), Some(b)) if signing_keys_share_identity(a, b)
+        );
+        // A held record without a signing key has a keyed sibling that keeps the static key.
+        let replaced =
+            h.signing_pub.is_some() && !(same_signing && disk.static_pub == h.static_pub);
+        if disk.state != PeerState::Revoked {
+            if !same_signing {
+                disk.signing_pub = None;
+            }
+            disk.state = PeerState::Revoked;
+            disk.grants.clear();
+            disk.v2_secrets = None;
+        }
+        if replaced {
+            self.record_revoked_keys(Self::sanitized_revoked(h));
+        }
+        self.revoke_sender_keys(&h.static_pub, h.signing_pub.as_ref());
+    }
+
+    /// Whether the entry under `key` belongs to another peer than the held record `h`: it has
+    /// another static key, and no rotation accounts for that. Two `Active` entries at different
+    /// rotations count as one peer, because nothing stored tells them apart.
+    fn holds_another_peer(&self, key: &str, h: &RosterEntry) -> bool {
+        self.entries.get(key).is_some_and(|disk| {
+            disk.static_pub != h.static_pub
+                && (disk.state == PeerState::Pending || disk.rotation_seq == h.rotation_seq)
+        })
     }
 
     /// `h` as a `Revoked` record that carries only its identity and keys.

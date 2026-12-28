@@ -286,6 +286,16 @@ fn edited(roster: &Roster, edit: impl FnOnce(&mut serde_json::Value)) -> Roster 
     serde_json::from_value(json).unwrap()
 }
 
+/// Adds the entry of `peer` as a roster written before pairing refused a second signing key for a
+/// static key can hold it.
+fn pin_beside(roster: &mut Roster, peer: &EndpointIdentity) {
+    let mut alone = Roster::new();
+    pin(&mut alone, peer);
+    let id = peer.host_id();
+    let entry = serde_json::to_value(&alone).unwrap()["entries"][id].take();
+    *roster = edited(roster, |json| json["entries"][id] = entry);
+}
+
 /// Makes `id` share its signing identity with a revoked entry of another static key.
 fn revoke_signing_sibling(world: &mut World, id: &str) {
     let signing = serde_json::to_value(identity(0x66).signing_key().public_key()).unwrap();
@@ -621,7 +631,7 @@ fn a_rotation_leaves_entries_it_does_not_speak_for() {
     let same_static = StaticKeypair::from_scalar([0x22; 32]);
     let stranger = EndpointIdentity::from_keys(same_static, SigningKeypair::from_seed([0x99; 32]))
         .with_host_id("stranger");
-    pin(&mut world.hosts, &stranger);
+    pin_beside(&mut world.hosts, &stranger);
     for keyless in [false, true] {
         let mut hosts = edited(&world.hosts, |json| {
             if keyless {
@@ -904,7 +914,7 @@ fn revoking_an_entry_reaches_every_entry_that_shares_a_key_with_it() {
     for other in [same_static, same_signing] {
         let mut roster = Roster::new();
         pin(&mut roster, &first);
-        pin(&mut roster, &other);
+        pin_beside(&mut roster, &other);
         for id in [first.host_id(), other.host_id()] {
             let mut roster = edited(&roster, |_| {});
             roster.revoke_peer(id).unwrap();

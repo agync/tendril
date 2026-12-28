@@ -6643,14 +6643,18 @@ mod tests {
                 1_795_564_800,
             )
             .expect("rotate");
-            let mut roster = Roster::new();
+            // As a stored roster can hold them: a pairing refuses the second signing key.
+            let mut stored = serde_json::to_value(Roster::new()).expect("json");
             for (id, keys) in [(label, &peer), ("old-entry", &old), ("else", &next)] {
                 let signing = Some(keys.signing_key().public_key().clone());
                 let key = *keys.static_key().public_bytes();
-                roster
-                    .insert_pinned_host(id.into(), "p".into(), key, signing, 0, vec![])
+                let mut one = Roster::new();
+                one.insert_pinned_host(id.into(), "p".into(), key, signing, 0, vec![])
                     .expect("pin");
+                let mut one = serde_json::to_value(&one).expect("json");
+                stored["entries"][id] = one["entries"][id].take();
             }
+            let roster: Roster = serde_json::from_value(stored).expect("roster");
             let mut revoked = roster.clone();
             revoked.revoke_peer("old-entry").expect("revoke");
             assert_eq!(revoked.revokes_peer(label), kept_static, "{label}");
