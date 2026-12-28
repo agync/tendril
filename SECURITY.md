@@ -15,6 +15,8 @@ Include the affected crate or binding version, operating system or runtime, and 
 
 ## Security model and explicit limits
 
+Tendril has not had a third-party security audit yet. It takes its cryptographic primitives from existing libraries, but its own protocol and code have had no independent review.
+
 Tendril guarantees mutual authentication of pinned static keys, per-session forward secrecy, frame integrity and confidentiality, and default-deny capability checks against peer grants.
 
 Tendril explicitly does **not** guarantee:

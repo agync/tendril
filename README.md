@@ -105,6 +105,8 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md). AI coding agents also follow [AGENTS.md
 
 ## Security
 
+Tendril has not had a third-party security audit yet.
+
 Report security issues privately. See [SECURITY.md](SECURITY.md).
 
 ## License
