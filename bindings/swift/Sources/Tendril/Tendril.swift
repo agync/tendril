@@ -52,6 +52,13 @@ public enum TendrilError: Error, Equatable, Sendable {
   case stream(code: String, message: String)
 }
 
+/// A failed native call with its stable code, `""` when the C ABI gave none. `TendrilError.ffi`
+/// does not carry one.
+internal struct TendrilCodedFailure: Error {
+  let code: String
+  let error: TendrilError
+}
+
 /// Why a host refused this device. Read the app guidance on each case.
 public enum TendrilRefusal: Equatable, Sendable {
   /// The host blocks this device key permanently (close code 4001, `refused_revoked`).
@@ -2198,6 +2205,38 @@ public final class TendrilEndpoint: @unchecked Sendable {
     skipHeldGrant: Bool = false,
     stream: Bool = false
   ) throws -> TendrilSession {
+    do {
+      return try connectReportingCode(
+        targetHostId: targetHostId,
+        wire: wire,
+        grantJson: grantJson,
+        endpoint: endpoint,
+        recoveryUri: recoveryUri,
+        replaceRoutes: replaceRoutes,
+        routePolicy: routePolicy,
+        relayHost: relayHost,
+        idleTimeoutMs: idleTimeoutMs,
+        skipHeldGrant: skipHeldGrant,
+        stream: stream)
+    } catch let failed as TendrilCodedFailure {
+      throw failed.error
+    }
+  }
+
+  /// `connectWithOptions`, with a failed native call thrown as `TendrilCodedFailure`.
+  internal func connectReportingCode(
+    targetHostId: String,
+    wire: Int,
+    grantJson: String?,
+    endpoint: String?,
+    recoveryUri: String?,
+    replaceRoutes: Bool?,
+    routePolicy: String?,
+    relayHost: String?,
+    idleTimeoutMs: UInt64?,
+    skipHeldGrant: Bool,
+    stream: Bool
+  ) throws -> TendrilSession {
     var fields: [String: Any?] = [
       "wire": wire, "endpoint": endpoint, "recovery_uri": recoveryUri,
       "replace_routes": replaceRoutes, "route_policy": routePolicy, "relay_host": relayHost,
@@ -2224,8 +2263,10 @@ public final class TendrilEndpoint: @unchecked Sendable {
           }
         }
         guard let raw else {
-          throw ffiError(
+          let error = ffiError(
             TENDRIL_ERR_INTERNAL.rawValue, fallback: "tendril_session_connect_with_options failed")
+          // Reading the message left the code in place.
+          throw TendrilCodedFailure(code: lastFfiErrorCode(), error: error)
         }
         return TendrilSession(
           handle: raw,
