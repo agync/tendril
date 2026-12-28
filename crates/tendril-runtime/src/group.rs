@@ -689,6 +689,39 @@ struct Accepted {
     matched_group_v2_index: Option<usize>,
     exported: Option<V2PeerSecrets>,
     matched: Option<Zeroizing<[u8; 32]>>,
+    /// On a session this side dialed: the host id it dialed and the signing key the host proved.
+    dialed_host: Option<(String, HybridSigningPublicKey)>,
+}
+
+/// The signing key that a finished handshake pinned for `host_id` in the roster it dialed with.
+fn proven_signing_key(
+    roster: &Mutex<Roster>,
+    host_id: &str,
+) -> Option<(String, HybridSigningPublicKey)> {
+    let roster = roster.lock().expect("dial roster lock poisoned");
+    let signing_pub = roster.get(host_id)?.signing_pub.clone()?;
+    Some((host_id.to_owned(), signing_pub))
+}
+
+/// The roster of one link: its peer, which the pool has just admitted. A session that this side
+/// dialed looks its host up under the id it dialed, and that needs the signing key too.
+fn link_roster(
+    peer_id: &str,
+    peer_static: [u8; 32],
+    dialed_host: Option<&(String, HybridSigningPublicKey)>,
+    signing_pub_hash: Option<&str>,
+) -> Roster {
+    let mut roster = Roster::new();
+    let (id, signing_pub) = match dialed_host {
+        Some((host_id, signing_pub)) => (host_id.as_str(), Some(signing_pub.clone())),
+        None => (peer_id, None),
+    };
+    let (name, routes) = (peer_id.to_owned(), Vec::new());
+    let _ = roster.insert_pinned_host(id.to_owned(), name, peer_static, signing_pub, 0, routes);
+    if let Some(Ok(hash)) = signing_pub_hash.map(b64url_decode_array::<32>) {
+        let _ = roster.pin_signing_hash(id, hash);
+    }
+    roster
 }
 
 impl Accepted {
@@ -2521,6 +2554,7 @@ async fn accept_handshake_with_group_v2(
             exported: driver.exported_v2_secrets().cloned(),
             matched: Some(matched),
             io: AcceptedIo::V2(driver),
+            dialed_host: None,
         })
     } else {
         #[cfg(feature = "webrtc")]
@@ -2566,6 +2600,7 @@ async fn accept_handshake_with_group_v2(
             exported: None,
             matched: None,
             io: AcceptedIo::V1(driver),
+            dialed_host: None,
         })
     }
 }
@@ -4258,6 +4293,7 @@ impl Inner {
                                 stream, &identity, &target, secret, padding, &roster, groups, now,
                             )
                             .await?;
+                            let dialed_host = proven_signing_key(&roster, &target);
                             Ok(Accepted {
                                 peer_id: target,
                                 peer_static: *driver.peer_static_pub(),
@@ -4271,6 +4307,7 @@ impl Inner {
                                 exported: driver.exported_v2_secrets().cloned(),
                                 matched: Some(Zeroizing::new(secret)),
                                 io: AcceptedIo::V2(driver),
+                                dialed_host,
                             })
                         } else {
                             let driver = SessionDriver::connect_group_member(
@@ -4280,6 +4317,7 @@ impl Inner {
                             let peer_static = *driver.peer_static_pub().ok_or_else(|| {
                                 RuntimeError::Protocol("missing peer static key".to_owned())
                             })?;
+                            let dialed_host = proven_signing_key(&roster, &target);
                             Ok(Accepted {
                                 peer_id: target,
                                 peer_static,
@@ -4293,6 +4331,7 @@ impl Inner {
                                 exported: None,
                                 matched: None,
                                 io: AcceptedIo::V1(driver),
+                                dialed_host,
                             })
                         }
                     }
@@ -4400,7 +4439,6 @@ impl Inner {
         initiator_id: String,
         kind: Option<SecretKind>,
     ) -> Result<Arc<Link>, RuntimeError> {
-        let now = current_unix_secs();
         let mut st = self.lock_state();
         let verdict = self
             .refresh_locked(&mut st)
@@ -4421,19 +4459,17 @@ impl Inner {
             return Err(err);
         }
         let wire = accepted.wire();
-        let link_roster = st
+        let signing_pub_hash = st
             .book
             .manifest(&self.group_id)
-            .and_then(|m| {
-                let member = m.members.iter().find(|x| x.device_id == accepted.peer_id)?;
-                member_pin(&st.book, m, &self.local_id, member, now).ok()
-            })
-            .map(|pin| {
-                let mut roster = Roster::new();
-                let _ = add_pin(&mut roster, &pin);
-                roster
-            })
-            .unwrap_or_default();
+            .and_then(|m| m.members.iter().find(|x| x.device_id == accepted.peer_id))
+            .map(|member| member.signing_pub_hash.as_str());
+        let link_roster = link_roster(
+            &accepted.peer_id,
+            accepted.peer_static,
+            accepted.dialed_host.as_ref(),
+            signing_pub_hash,
+        );
         let Accepted {
             io,
             peer_id,

@@ -150,7 +150,7 @@ A host can now [grant on an open session](ffi-and-bindings.md#granting-on-an-ope
 
 ## Group links
 
-- **A version 2 group link that this device dialed stays up when the other side renews its key.** It used to end at the first renewal that arrived, after about 15 minutes in use, and was dialed again. Nothing to do.
+- **A group link that this device dialed stays up when the other side renews its key.** It used to end at the first renewal that arrived, after about 15 minutes in use, and was dialed again. Nothing to do.
 
 ## Byte stream sessions
 

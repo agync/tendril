@@ -21,7 +21,7 @@ use tendril_core::roster::{Roster, V2PeerSecrets};
 use tendril_core::v2::PaddingPolicy;
 use tokio::sync::oneshot;
 
-use super::{GroupEvent, GroupHub, GroupPool, GroupPoolConfig, InboundSession};
+use super::{GroupEvent, GroupHub, GroupPool, GroupPoolConfig, InboundSession, LinkIo};
 use crate::driver::{SessionEvent, current_unix_secs};
 use crate::error::RuntimeError;
 use crate::provider::{PathDialer, PathListener, PathReader, PathStream, PathWriter};
@@ -2114,4 +2114,49 @@ async fn group_relay_dialers_omit_p2p_v2_when_p2p_unconfigured() {
         "unconfigured P2P must not inject N0Public P2pV2Dialer fallback"
     );
     pool.close();
+}
+
+/// The side that accepted renews its key; the link of the side that dialed stays up.
+async fn a_dialed_link_survives_a_rekey(seeds: (u8, u8), wire: u8) {
+    let mut b = Node::new(seeds.0).await;
+    let mut c = Node::new(seeds.1).await;
+    let (gid, _, _) = seed(&b, &[&c], wire);
+    let pool_b = b.serve(&gid);
+    let pool_c = c.serve(&gid);
+    let report = pool_b.broadcast(None, b"open").await.unwrap();
+    assert_eq!(report.delivered, vec![c.id()], "{report:?}");
+    wait_until(|| pool_c.connected_peers().contains(&b.id())).await;
+    let link = |pool: &GroupPool, peer: &Node| {
+        let slots = &pool.inner.lock_state().slots;
+        slots.get(&peer.id()).map(Arc::clone).unwrap()
+    };
+    let dialed = link(&pool_b, &c);
+    match &link(&pool_c, &b).io {
+        LinkIo::V1(s) => s.send_rekey().await.unwrap(),
+        LinkIo::V2(s) => s.send_rekey().await.unwrap(),
+    }
+    let report = pool_c.broadcast(None, b"after").await.unwrap();
+    assert_eq!(report.delivered, vec![b.id()], "{report:?}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match pool_b.poll_event(left).await {
+            Some(GroupEvent::AppData { payload, .. }) if payload == b"after" => break,
+            Some(_) => {}
+            None => panic!("the data after the rekey is lost"),
+        }
+    }
+    assert!(!dialed.is_closed());
+    pool_b.close();
+    pool_c.close();
+}
+
+#[tokio::test]
+async fn a_dialed_wire_1_link_survives_a_rekey_of_its_peer() {
+    a_dialed_link_survives_a_rekey((0x71, 0x72), 1).await;
+}
+
+#[tokio::test]
+async fn a_dialed_wire_2_link_survives_a_rekey_of_its_peer() {
+    a_dialed_link_survives_a_rekey((0x73, 0x74), 2).await;
 }

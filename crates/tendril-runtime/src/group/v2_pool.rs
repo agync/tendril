@@ -57,7 +57,7 @@ use super::{
     BOOTSTRAP_COMMIT_TIMEOUT, BroadcastReport, CLOSE_GRACE, CONTROL_EVENT_RESERVE, Delivery,
     EVENT_QUEUE_CAP, GatedStore, GroupPoolConfig, MAILBOX_RETRY_DELAY, MAX_CONCURRENT_GROUP_DIALS,
     MAX_PENDING_BOOTSTRAP_COMMITS, MailboxListener, MailboxPlan, PeerPendingSlot, V1MailboxClaim,
-    blocking, candidates_from_hints, into_report, relay_url_host,
+    blocking, candidates_from_hints, into_report, link_roster, proven_signing_key, relay_url_host,
 };
 #[cfg(feature = "p2p-iroh")]
 use super::{
@@ -134,16 +134,6 @@ pub(crate) struct AcceptedV2 {
     pub(crate) matched: Option<Zeroizing<[u8; 32]>>,
     /// On a session this side dialed: the host id it dialed and the signing key the host proved.
     pub(crate) dialed_host: Option<(String, HybridSigningPublicKey)>,
-}
-
-/// The signing key that a finished handshake pinned for `host_id` in the roster it dialed with.
-fn proven_signing_key(
-    roster: &Mutex<Roster>,
-    host_id: &str,
-) -> Option<(String, HybridSigningPublicKey)> {
-    let roster = roster.lock().expect("dial roster lock poisoned");
-    let signing_pub = roster.get(host_id)?.signing_pub.clone()?;
-    Some((host_id.to_owned(), signing_pub))
 }
 
 impl AcceptedV2 {
@@ -4528,27 +4518,17 @@ impl InnerV2 {
             }
         };
 
-        let mut link_roster = Roster::new();
-        let (roster_alias, signing_pub) = match &accepted.dialed_host {
-            Some((host_id, signing_pub)) => (host_id.as_str(), Some(signing_pub.clone())),
-            None => (accepted.peer_id.as_str(), None),
-        };
-        let _ = link_roster.insert_pinned_host(
-            roster_alias.to_owned(),
-            accepted.peer_id.clone(),
-            accepted.peer_static,
-            signing_pub,
-            0,
-            Vec::new(),
-        );
-        if let Some(m) = st
+        let signing_pub_hash = st
             .book
             .manifest_v2(&self.group_id)
             .and_then(|m| m.members.iter().find(|x| x.device_id == accepted.peer_id))
-            && let Ok(sh) = b64url_decode_array::<32>(&m.signing_pub_hash)
-        {
-            let _ = link_roster.pin_signing_hash(roster_alias, sh);
-        }
+            .map(|member| member.signing_pub_hash.as_str());
+        let link_roster = link_roster(
+            &accepted.peer_id,
+            accepted.peer_static,
+            accepted.dialed_host.as_ref(),
+            signing_pub_hash,
+        );
 
         let wire = accepted.wire();
         let AcceptedV2 {
@@ -6320,7 +6300,7 @@ mod round1_tests {
             has_v1_grant: false,
             exported: None,
             matched: Some(Zeroizing::new(secret)),
-            dialed_host: None,
+            dialed_host: Some((id_a.device_id(), id_a.signing_key().public_key().clone())),
         };
         let kind = V2AdmitKind::WireV2InlinePairwise {
             peer_device_id: id_a.device_id(),
@@ -7753,7 +7733,12 @@ mod round1_tests {
             Some(GroupMemberMode::Spoke),
         );
         let resp_io = resp.into_concurrent();
-        let hub_roster = Mutex::new(Roster::new());
+        let hub_roster = Mutex::new(link_roster(
+            &id_b.device_id(),
+            *id_b.static_key().public_bytes(),
+            None,
+            None,
+        ));
         let seq1 = GroupSeqV2 {
             group_id: gid.clone(),
             seq: 1,
@@ -7775,7 +7760,7 @@ mod round1_tests {
                     has_v1_grant: false,
                     exported: None,
                     matched: Some(Zeroizing::new(edge_key)),
-                    dialed_host: None,
+                    dialed_host: Some((id_a.device_id(), id_a.signing_key().public_key().clone())),
                 },
                 id_b.device_id(),
                 true,
