@@ -1771,8 +1771,8 @@ async fn an_open_stream_reports_why_the_peer_ended_it() {
                     (host, client)
                 };
                 from.frame(OPEN).await.unwrap();
-                from.frame(StreamFrame::Bytes(b"unread")).await.unwrap();
                 let stream = timeout(HANGS, to.open(small())).await.unwrap().unwrap();
+                from.frame(StreamFrame::Bytes(b"unread")).await.unwrap();
                 (from, to, stream)
             };
             let read_to_the_error = async |stream: &mut SessionStream| {
@@ -1829,11 +1829,14 @@ async fn a_finished_direction_outlives_the_path() {
                 let case = format!("{wire:?} finished={finished} close={close}");
                 let (host, client) = pair(wire).await;
                 client.frame(OPEN).await.unwrap();
+                let mut stream = timeout(HANGS, host.open(small())).await.unwrap().unwrap();
                 client.frame(StreamFrame::Bytes(b"last")).await.unwrap();
                 if finished {
                     client.frame(StreamFrame::Fin).await.unwrap();
                 }
-                let mut stream = timeout(HANGS, host.open(small())).await.unwrap().unwrap();
+                // A socket closed with unread input resets the path, and Windows then drops what
+                // the host has not received yet.
+                settled(&client, &host).await;
                 if close {
                     client.session.send_close(1000, "").await.unwrap();
                 }
@@ -2376,6 +2379,7 @@ async fn an_abort_drops_finished_input() {
         let mut stream = timeout(HANGS, host.open(small())).await.unwrap().unwrap();
         client.frame(StreamFrame::Bytes(b"last")).await.unwrap();
         client.frame(StreamFrame::Fin).await.unwrap();
+        settled(&client, &host).await;
         drop(client);
         until_ended(&host).await;
         stream.read_exact(&mut [0; 1]).await.unwrap();
