@@ -1508,6 +1508,98 @@ async fn a_client_stores_the_grants_that_arrive_beside_its_stream() {
     }
 }
 
+/// What ends the stream of a client while a list from its host is being stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Meanwhile {
+    /// The list revokes the grant that the stream needs.
+    Denied,
+    Aborted,
+    ThePeerCloses,
+}
+
+const EVERY_MEANWHILE: [Meanwhile; 3] = [
+    Meanwhile::Denied,
+    Meanwhile::Aborted,
+    Meanwhile::ThePeerCloses,
+];
+
+/// The list and what it did to the grant are reported before the end, also when the session has
+/// ended before the list was stored.
+async fn a_stored_list_comes_before_the_close(wire: Wire) {
+    let (host_id, _) = identities();
+    let mut got = Vec::new();
+    for ends in EVERY_MEANWHILE {
+        let case = format!("{wire:?} {ends:?}");
+        let (host, _at_host, client, at_client, store, _dir) = keeping(wire).await;
+        let grant = host
+            .session
+            .grant(&host.access, &host_id, &["files.read"], 600);
+        let grant = grant.await.unwrap();
+        let told = client.next().await;
+        assert!(told.starts_with("GrantUpdated"), "{case}: {told}");
+        if ends == Meanwhile::Denied {
+            at_client.set_required_cap("files.read").unwrap();
+        }
+        let revoked = host
+            .access
+            .update(|roster| Ok(roster.revoke_nonce(&host_id, &grant.nonce, now())?));
+
+        let locked = LockedStore::new(&store);
+        host.session.revoke(&revoked.unwrap()).await.unwrap();
+        let listed = || {
+            lock(client.access.roster())
+                .crl(host_id.host_id())
+                .is_some()
+        };
+        timeout(HANGS, async {
+            while !listed() {
+                sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the list arrives");
+        if ends == Meanwhile::Aborted {
+            at_client.abort();
+        }
+        if ends == Meanwhile::ThePeerCloses {
+            host.session.send_close(1000, "").await.unwrap();
+        } else {
+            let closed = || {
+                with_end!(client, |shared| lock(&shared.pending_events)
+                    .iter()
+                    .any(|event| matches!(event, SessionEvent::Closed { .. })))
+            };
+            timeout(HANGS, async {
+                while !closed() {
+                    sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("the session ends before the list is stored");
+        }
+        drop(locked);
+
+        let mut events = client.events().await;
+        // Without the fields.
+        for event in &mut events {
+            event.truncate(event.find(" {").unwrap_or(event.len()));
+        }
+        got.push((ends, events));
+    }
+    let want = ["RevocationUpdated", "GrantRejected", "closed 1000 "].map(str::to_owned);
+    assert_eq!(got, EVERY_MEANWHILE.map(|ends| (ends, want.to_vec())));
+}
+
+#[tokio::test]
+async fn a_stored_list_comes_before_the_close_on_wire_v1() {
+    a_stored_list_comes_before_the_close(Wire::V1).await;
+}
+
+#[tokio::test]
+async fn a_stored_list_comes_before_the_close_on_wire_v2() {
+    a_stored_list_comes_before_the_close(Wire::V2).await;
+}
+
 /// The reader waits for the store before it reports a grant. The guard does not.
 #[tokio::test]
 async fn a_grant_that_is_being_stored_delays_no_revoke() {

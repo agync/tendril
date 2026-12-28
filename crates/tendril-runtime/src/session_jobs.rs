@@ -487,6 +487,23 @@ impl<C: SessionCore> Shared<C> {
         self.event_notify.notify_waiters();
     }
 
+    /// [`Self::push_events`] for the events of a list that had to be stored first: the session can
+    /// have ended meanwhile, and nothing comes after its close.
+    fn push_stored_events(&self, events: Vec<SessionEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        {
+            let mut pending = lock(&self.pending_events);
+            let is_close = |event: &SessionEvent| matches!(event, SessionEvent::Closed { .. });
+            let at = pending.iter().position(is_close).unwrap_or(pending.len());
+            let close = pending.split_off(at);
+            pending.extend(events);
+            pending.extend(close);
+        }
+        self.event_notify.notify_waiters();
+    }
+
     fn wrap(&self, core: &C, err: CoreError) -> RuntimeError {
         if self.is_lost() {
             RuntimeError::Closed
@@ -1659,7 +1676,7 @@ impl After {
             shared.start_close(CloseFrame::Bare);
             end = Some(Some(err));
         } else {
-            shared.push_events(events);
+            shared.push_stored_events(events);
         }
         *self = Self::next(close, end);
     }
