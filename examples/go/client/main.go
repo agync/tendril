@@ -71,16 +71,12 @@ func main() {
 	}
 
 	// grant hand-over: begin
-	first, err := client.Connect(address, "", hostID, "")
-	check(err)
-	grant := nextData(first)
-	check(first.CloseSession(1000, "normal"))
-	first.Close()
-	// grant hand-over: end
-
-	session, err := client.Connect(address, "", hostID, string(grant))
+	// Name no grant: the host grants on the session, and the client keeps the grant.
+	session, err := client.Connect(address, "", hostID, "")
 	check(err)
 	defer session.Close()
+	// grant hand-over: end
+
 	check(session.SendData([]byte("hello from the client")))
 	fmt.Println("received:", string(nextData(session)))
 	check(session.CloseSession(1000, "normal"))

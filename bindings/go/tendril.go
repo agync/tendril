@@ -108,6 +108,24 @@ func (e *PairingError) Error() string {
 	return fmt.Sprintf("tendril: pairing (%s): %s", e.Code, e.Message)
 }
 
+// GrantError reports a Session.Grant call that failed with a stable code: "peer_revoked",
+// "peer_pending", "peer_not_found" (not on the roster, or known only as a host under a custom host
+// id: pair it as a device), "invalid_capability", "invalid_timestamp" (a lifetime of 0),
+// "frame_too_large" (more than 32 KiB of grant JSON), "storage", "closed" or "session_closed" (the
+// session has ended), "timeout" or "io" (the write failed); more may be added. After "closed",
+// "session_closed", "timeout" and "io" the grant can be saved on the host without having reached
+// the client: grant again on the next session. Match it with errors.As. A dialed session and bad
+// input fail with a plain error.
+type GrantError struct {
+	Code string
+	// Message is the redacted last-error text of the failing call.
+	Message string
+}
+
+func (e *GrantError) Error() string {
+	return fmt.Sprintf("tendril: grant (%s): %s", e.Code, e.Message)
+}
+
 // Peer is one roster entry, as Endpoint.Peers lists it.
 type Peer struct {
 	// PeerID is the roster key: pass it to connect, confirm and revoke.
@@ -279,6 +297,15 @@ func pairingErr(rc C.int32_t) error {
 		return ffiErr(rc)
 	}
 	return &PairingError{Code: code, Message: msg}
+}
+
+// grantErr is ffiErr for Grant: a failure with a stable code that is no refusal is a *GrantError.
+func grantErr(rc C.int32_t) error {
+	msg, code := failure()
+	if code == "" || refusalFromCode(code, msg) != nil {
+		return ffiErr(rc)
+	}
+	return &GrantError{Code: code, Message: msg}
 }
 
 // callFailed is the error of a pointer-returning call that returned NULL.
@@ -1211,7 +1238,8 @@ func (ep *Endpoint) Peers() ([]Peer, error) {
 	return peers, err
 }
 
-// MintGrant signs and stores a capability grant JSON for an Active peer.
+// MintGrant signs and stores a capability grant JSON for an Active peer, without sending it. Use
+// it for a grant that you hand over by other means; on an open session use Session.Grant.
 func (ep *Endpoint) MintGrant(peerID string, caps []string, ttlSecs uint64) (string, error) {
 	var grant string
 	err := ep.withHandle(func(h *C.TendrilEndpoint) error {
@@ -1440,7 +1468,8 @@ func (ep *Endpoint) EnrollInitiate(
 
 // Connect opens an authenticated Noise XX session toward targetHostID. An empty endpoint dials the
 // peer's stored routes (signed, operator and committed); a non-empty one is an explicit operator
-// endpoint, normalized and dialed alone.
+// endpoint, normalized and dialed alone. An empty grantJSON presents the grant kept from the host,
+// if there is a usable one (see Session.Grant).
 func (ep *Endpoint) Connect(endpoint, relayHost, targetHostID, grantJSON string) (*Session, error) {
 	var sess *Session
 	err := ep.withHandle(func(h *C.TendrilEndpoint) error {
@@ -1488,7 +1517,8 @@ func (ep *Endpoint) AcceptSession(timeoutMs uint64) (*Session, error) {
 }
 
 // ConnectV2 opens an authenticated Wire v2 pseudonymous session toward targetHostID via endpoint.
-// An empty endpoint dials the peer's stored routes.
+// An empty endpoint dials the peer's stored routes. An empty grantJSON presents the kept grant, as
+// Connect does.
 func (ep *Endpoint) ConnectV2(endpoint, relayHost, targetHostID, grantJSON string) (*Session, error) {
 	var sess *Session
 	err := ep.withHandle(func(h *C.TendrilEndpoint) error {
@@ -1535,6 +1565,8 @@ func (ep *Endpoint) AcceptV2(timeoutMs uint64) (*Session, error) {
 	return sess, err
 }
 
+var errSessionFreed = errors.New("tendril: session freed")
+
 // Session wraps an opaque C TendrilSession handle.
 type Session struct {
 	mu  sync.RWMutex
@@ -1547,7 +1579,8 @@ func newSession(raw *C.TendrilSession) *Session {
 	return s
 }
 
-// Close frees the underlying native TendrilSession handle idempotently without blocking on active PollEvent calls.
+// Close frees the underlying native TendrilSession handle idempotently. It ends a waiting PollEvent
+// and a blocked Grant or SendData, and frees the handle once they have returned.
 func (s *Session) Close() error {
 	s.mu.RLock()
 	h := s.ptr
@@ -1574,7 +1607,7 @@ func (s *Session) withHandle(fn func(*C.TendrilSession) error) error {
 	defer s.mu.RUnlock()
 	defer runtime.KeepAlive(s)
 	if s.ptr == nil {
-		return errors.New("tendril: session freed")
+		return errSessionFreed
 	}
 	return fn(s.ptr)
 }
@@ -1632,6 +1665,55 @@ func (s *Session) PeerID() (string, error) {
 		return nil
 	})
 	return peerID, err
+}
+
+// Grant mints a grant of caps for the peer of an accepted session, valid for ttlSecs, saves it,
+// makes it the grant of this session and sends it. It returns the grant JSON. Authorize allows the
+// capabilities as soon as it returns. The client gets a "grant_updated" event, keeps the grant by
+// itself and presents it on its later connects, so nothing is copied by hand.
+//
+// A host grants in its accept loop, with the capabilities chosen by the peer id:
+//
+//	peer, err := session.PeerID()
+//	// ...
+//	allowed, err := session.Authorize("notes.sync")
+//	// ...
+//	if caps := policy[peer]; caps != nil && !allowed {
+//		_, err = session.Grant(caps, 3600)
+//	}
+//
+// Only an accepted session grants. Authorize on a dialed session says what that client may ask the
+// host for: never use it to decide what the host may do.
+//
+// A new grant replaces the one of the session, but replacing is not revoking: a client can present
+// an earlier grant until it expires, its nonce is revoked or the peer is revoked. Use short
+// lifetimes. A session ends when its grant expires, so grant again before then to keep it open.
+//
+// The call can block for the session write limit (30 s by default). Close from another goroutine
+// ends it. A failure with a stable code is a *GrantError.
+func (s *Session) Grant(caps []string, ttlSecs uint64) (string, error) {
+	var grant string
+	err := s.withHandle(func(h *C.TendrilSession) error {
+		capsBytes, err := json.Marshal(caps)
+		if err != nil {
+			return err
+		}
+		ccaps, err := toCStr(string(capsBytes), "caps")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(ccaps))
+		var out *C.char
+		if rc := C.tendril_session_grant(h, ccaps, C.uint64_t(ttlSecs), &out); rc != C.TENDRIL_OK {
+			return grantErr(rc)
+		}
+		grant = takeOutCStr(out)
+		return nil
+	})
+	if errors.Is(err, errSessionFreed) {
+		err = &GrantError{Code: "closed", Message: err.Error()}
+	}
+	return grant, err
 }
 
 // Authorize checks requestedCap via default-deny evaluation on the session's roster state. The
@@ -2320,8 +2402,12 @@ func (ep *Endpoint) PairV2URI(uri, name, kind string, opts *PairURIOptions) (Pai
 type ConnectOptions struct {
 	// Wire is 1 (default) or 2.
 	Wire uint8 `json:"wire,omitempty"`
-	// Grant is a grant JSON object.
+	// Grant is a grant JSON object. Without it the grant kept from the host is presented.
 	Grant json.RawMessage `json:"grant,omitempty"`
+	// SkipHeldGrant leaves out the grant kept from the host, which stays stored. Use it when a
+	// host ends every session right after the connect, then leave it false again. A Grant given
+	// beside it is presented.
+	SkipHeldGrant bool `json:"skip_held_grant,omitempty"`
 	// Endpoint is dialed alone as an operator endpoint; empty dials the stored routes.
 	Endpoint string `json:"endpoint,omitempty"`
 	// RelayHost is the expected relay host of an explicit Endpoint, or the Iroh relay mode for
@@ -2337,7 +2423,8 @@ type ConnectOptions struct {
 }
 
 // ConnectWithOptions opens a session toward targetHostID, dialing its stored routes unless
-// opts.Endpoint is set. A nil opts connects over Wire v1 without a grant. With Wire 2 a host
+// opts.Endpoint is set. A nil opts connects over Wire v1 with the grant kept from the host, if
+// any. With Wire 2 a host
 // refusal returns a *RefusedError; over Wire v1 the refusal arrives after the call, as a closed
 // SessionEvent.
 func (ep *Endpoint) ConnectWithOptions(targetHostID string, opts *ConnectOptions) (*Session, error) {

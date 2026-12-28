@@ -70,29 +70,26 @@ func main() {
 	fmt.Println("CONFIRMED")
 
 	// grant hand-over: begin
-	// Minting a grant does not send it. Send it over a first session, which holds no
-	// capability. The client keeps it and reconnects presenting it.
-	grant, err := host.MintGrant(request.DeviceID, []string{"notes.sync"}, 3600)
-	check(err)
-	first, err := host.AcceptSession(waitMs)
-	check(err)
-	defer first.Close()
-	peer, err := first.PeerID()
-	check(err)
-	if peer != request.DeviceID {
-		log.Fatal("another device connected before the one just paired")
-	}
-	check(first.SendData([]byte(grant)))
-	nextData(first) // returns when the client closes
-	// grant hand-over: end
-
+	// Grant on the open session: the client keeps the grant and presents it on later connects.
+	// Your policy chooses the capabilities by the peer id. Here: the device just paired.
+	policy := map[string][]string{request.DeviceID: {"notes.sync"}}
 	session, err := host.AcceptSession(waitMs)
 	check(err)
 	defer session.Close()
+	peer, err := session.PeerID()
+	check(err)
 	allowed, err := session.Authorize("notes.sync")
 	check(err)
+	if caps := policy[peer]; caps != nil && !allowed {
+		_, err = session.Grant(caps, 3600)
+		check(err)
+	}
+	// grant hand-over: end
+
+	allowed, err = session.Authorize("notes.sync")
+	check(err)
 	if !allowed {
-		log.Fatal("the client presented no valid grant")
+		log.Fatal("this device may not sync notes")
 	}
 	fmt.Println("authorize(notes.sync): true")
 	fmt.Println("received:", string(nextData(session)))

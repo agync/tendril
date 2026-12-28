@@ -60,10 +60,9 @@ from the tag of the version you use (releases after 0.5.0 carry them; with 0.5.0
 'tendril://pair?...'` on the other device, or `go run ./client <address> <code>`. Compare the check
 strings before you answer.
 
-A minted grant stays on the host until your application delivers it. The samples send it over a
-first session, which holds no capability, and the client reconnects presenting it. `authorize` is
-false until then. The state directory holds the private key: do not commit or share it. One
-message holds [at most 65,499 bytes](https://github.com/agync/tendril/blob/main/docs/usage/layering-sync-engines.md#2-frame-or-chunk-sync-messages-within-data-limits).
+The host grants on the open session, so no grant is copied by hand. The state directory holds the
+private key: do not commit or share it. One message
+holds [at most 65,499 bytes](https://github.com/agync/tendril/blob/main/docs/usage/layering-sync-engines.md#2-frame-or-chunk-sync-messages-within-data-limits).
 
 `host/main.go`:
 
@@ -141,29 +140,26 @@ func main() {
 	fmt.Println("CONFIRMED")
 
 	// grant hand-over: begin
-	// Minting a grant does not send it. Send it over a first session, which holds no
-	// capability. The client keeps it and reconnects presenting it.
-	grant, err := host.MintGrant(request.DeviceID, []string{"notes.sync"}, 3600)
-	check(err)
-	first, err := host.AcceptSession(waitMs)
-	check(err)
-	defer first.Close()
-	peer, err := first.PeerID()
-	check(err)
-	if peer != request.DeviceID {
-		log.Fatal("another device connected before the one just paired")
-	}
-	check(first.SendData([]byte(grant)))
-	nextData(first) // returns when the client closes
-	// grant hand-over: end
-
+	// Grant on the open session: the client keeps the grant and presents it on later connects.
+	// Your policy chooses the capabilities by the peer id. Here: the device just paired.
+	policy := map[string][]string{request.DeviceID: {"notes.sync"}}
 	session, err := host.AcceptSession(waitMs)
 	check(err)
 	defer session.Close()
+	peer, err := session.PeerID()
+	check(err)
 	allowed, err := session.Authorize("notes.sync")
 	check(err)
+	if caps := policy[peer]; caps != nil && !allowed {
+		_, err = session.Grant(caps, 3600)
+		check(err)
+	}
+	// grant hand-over: end
+
+	allowed, err = session.Authorize("notes.sync")
+	check(err)
 	if !allowed {
-		log.Fatal("the client presented no valid grant")
+		log.Fatal("this device may not sync notes")
 	}
 	fmt.Println("authorize(notes.sync): true")
 	fmt.Println("received:", string(nextData(session)))
@@ -249,21 +245,46 @@ func main() {
 	}
 
 	// grant hand-over: begin
-	first, err := client.Connect(address, "", hostID, "")
-	check(err)
-	grant := nextData(first)
-	check(first.CloseSession(1000, "normal"))
-	first.Close()
-	// grant hand-over: end
-
-	session, err := client.Connect(address, "", hostID, string(grant))
+	// Name no grant: the host grants on the session, and the client keeps the grant.
+	session, err := client.Connect(address, "", hostID, "")
 	check(err)
 	defer session.Close()
+	// grant hand-over: end
+
 	check(session.SendData([]byte("hello from the client")))
 	fmt.Println("received:", string(nextData(session)))
 	check(session.CloseSession(1000, "normal"))
 }
 ```
+
+## Granting
+
+In the accept loop, check, and grant if the check fails. Choose the capabilities by the peer id:
+
+```go
+peer, err := session.PeerID()
+check(err)
+allowed, err := session.Authorize("notes.sync")
+check(err)
+if caps := policy[peer]; caps != nil && !allowed {
+	_, err = session.Grant(caps, 3600)
+	check(err)
+}
+```
+
+- The client keeps the grant by itself and presents it on every later connect that names none.
+- Only the host's `Authorize` decides. On a client it says what the client may ask for: never use
+  it to decide what the host may do.
+- Replacing is not revoking: a client can present an earlier grant until it expires, its nonce is
+  revoked or the peer is revoked. Use short lifetimes. A session ends when its grant expires.
+- `ConnectOptions.SkipHeldGrant` connects without the kept grant and leaves it stored. Set it when
+  a host ends every session right after the connect.
+- `Grant` can block for the write limit (30 s); `Close` from another goroutine ends it. A coded
+  failure is a `*GrantError`: `peer_revoked` is not `closed`.
+- `Session.Grant` delivers on an accepted session. `Endpoint.MintGrant` only signs: use it for a
+  grant you hand over by other means.
+
+The full contract: [granting on an open session](https://github.com/agync/tendril/blob/main/docs/reference/ffi-and-bindings.md#granting-on-an-open-session).
 
 More languages, and what each step does: [quick starts](https://github.com/agync/tendril/blob/main/docs/usage/quick-start.md).
 
