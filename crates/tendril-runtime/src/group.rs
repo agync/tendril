@@ -327,6 +327,7 @@ struct Link {
     io: LinkIo,
     roster: Arc<Mutex<Roster>>,
     peer_groups: Option<Vec<GroupSeq>>,
+    rt: Option<tokio::runtime::Handle>,
     closed: AtomicBool,
     cancel: Notify,
     /// A message that its reader took from the session after the link was over.
@@ -376,8 +377,14 @@ impl Link {
 
     fn close_transport(self: &Arc<Self>) {
         self.shutdown();
+        let Some(rt) = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| self.rt.clone())
+        else {
+            return;
+        };
         let link = Arc::clone(self);
-        tokio::spawn(async move {
+        rt.spawn(async move {
             let _ = timeout(CLOSE_GRACE, async {
                 match &link.io {
                     LinkIo::V1(s) => s.send_farewell(1000, "group member closed").await,
@@ -4771,6 +4778,7 @@ impl Inner {
             io: LinkIo::new(io, self.cfg.write_timeout),
             roster: Arc::new(Mutex::new(link_roster)),
             peer_groups,
+            rt: tokio::runtime::Handle::try_current().ok(),
             closed: AtomicBool::new(false),
             cancel: Notify::new(),
             in_work: Mutex::default(),

@@ -3301,6 +3301,43 @@ async fn waiting_data_is_held_when_revoked_state_file_cannot_be_read() {
     assert!(dropped[0].1.starts_with("3 waiting"), "{dropped:?}");
 }
 
+#[test]
+fn closing_a_v1_pool_with_a_link_without_a_runtime_does_not_panic() {
+    let mut failures = Vec::new();
+    for wire in [1u8, 2u8] {
+        for drop_first in [false, true] {
+            let result = std::panic::catch_unwind(|| {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let (pool_a, pool_b) = rt.block_on(async {
+                    let mut a = Node::new(0).await;
+                    let mut b = Node::new(1).await;
+                    let (gid, _, _) = seed_group(&[&a, &b], wire, true);
+                    let pool_a = serve_pool(&mut a, &gid, GroupPoolConfig::new(direct_dialers()));
+                    let pool_b = serve_pool(&mut b, &gid, GroupPoolConfig::new(direct_dialers()));
+                    pool_b.broadcast(None, b"hi").await.unwrap();
+                    first_message(&pool_a, "hi").await;
+                    assert_eq!(pool_a.connected_peers().len(), 1);
+                    (pool_a, pool_b)
+                });
+                if drop_first {
+                    drop(rt);
+                }
+                pool_a.close();
+                assert!(pool_a.is_closed());
+                pool_b.close();
+            });
+            if result.is_err() {
+                failures.push(format!("wire={wire} drop_first={drop_first}: panicked"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 #[tokio::test]
 async fn waiting_messages_of_a_low_power_pool_fall_with_a_removal_by_another_process() {
     let mut a = Node::new(0).await;
