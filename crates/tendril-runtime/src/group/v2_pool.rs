@@ -1541,6 +1541,10 @@ impl GroupPoolV2 {
 
     /// Pushes a mid-session `0x0E kind = 0x04` `QuorumGrant` refresh from hub to connected edge
     /// peer `peer_id`, updating `session_grant` and closing if the new mode violates Section 6.1.
+    ///
+    /// A grant that is not newer than the one of the link fails with
+    /// [`CoreError::GroupSeqRollback`] and leaves the link as it is, also if the peer brought the
+    /// newer one while this call waited to send.
     pub async fn push_quorum_grant(
         &self,
         peer_id: &str,
@@ -1622,6 +1626,15 @@ impl GroupPoolV2 {
                 CoreError::GroupNotFound(self.inner.group_id.clone())
             })?;
             let active_crl = st.book.active_crl_v2(&self.inner.group_id);
+            // The device can have brought a newer grant meanwhile, which then stays.
+            let current = link.lock_meta().session_grant.clone();
+            check_quorum_grant_replacement(
+                current.as_ref(),
+                &verified,
+                manifest,
+                active_crl,
+                post_now,
+            )?;
             let live_ok = local_is_inline
                 && local_mode.is_hub()
                 && !(local_mode == GroupMemberMode::Mesh && !st.mesh_routes_edges)
@@ -1664,6 +1677,8 @@ impl GroupPoolV2 {
             meta.session_grant = Some(verified.clone());
             drop(meta);
             self.inner.changes.note_view();
+            self.inner
+                .update_edge_cache_grant(&link, &verified, post_now);
             Ok(local_mode)
         });
         if close_doomed {
@@ -1675,8 +1690,6 @@ impl GroupPoolV2 {
             Some(local_mode),
             Some(verified.grant().mode),
         );
-        self.inner
-            .update_edge_cache_grant(&link, &verified, post_now);
         Ok(())
     }
 
@@ -6438,11 +6451,29 @@ impl InnerV2 {
             };
             let peer = (link.peer_id.as_str(), &link.peer_static);
             let (verified, action) = self.take_grant_locked(st, peer, grant, Some(&cur), now)?;
-            let next = match action {
-                GrantReplacementAction::IdempotentSync => None,
-                GrantReplacementAction::Replace => Some(verified),
-            };
-            Ok((true, false, Some((local_mode, st.mesh_routes_edges, next))))
+            if action == GrantReplacementAction::IdempotentSync {
+                return Ok((true, false, None));
+            }
+            let allowed = direction_allows_connect(
+                local_mode,
+                true,
+                verified.grant().mode,
+                false,
+                link.is_local_initiator,
+                st.mesh_routes_edges,
+            )
+            .is_ok();
+            if allowed {
+                // Under the lock of the check, so that no other grant comes in between.
+                let mut meta = link.lock_meta();
+                meta.local_mode = local_mode;
+                meta.peer_mode = verified.grant().mode;
+                meta.session_grant = Some(verified.clone());
+                drop(meta);
+                self.changes.note_view();
+                self.update_edge_cache_grant(link, &verified, now);
+            }
+            Ok((true, false, Some((local_mode, allowed, verified))))
         }) {
             Ok(s) => s,
             Err(err) => {
@@ -6463,19 +6494,10 @@ impl InnerV2 {
             }
             return;
         }
-        let Some((local_mode, mesh_routes_edges, Some(verified))) = hub_outcome else {
+        let Some((local_mode, allowed, verified)) = hub_outcome else {
             return;
         };
-        if direction_allows_connect(
-            local_mode,
-            true,
-            verified.grant().mode,
-            false,
-            link.is_local_initiator,
-            mesh_routes_edges,
-        )
-        .is_err()
-        {
+        if !allowed {
             self.remove_slot(link);
             link.close_transport();
             self.edge_cache
@@ -6484,19 +6506,11 @@ impl InnerV2 {
                 .purge_peer(&self.group_id, &link.peer_id);
             return;
         }
-        {
-            let mut meta = link.lock_meta();
-            meta.local_mode = local_mode;
-            meta.peer_mode = verified.grant().mode;
-            meta.session_grant = Some(verified.clone());
-        }
-        self.changes.note_view();
         link.io.set_group_session_binding(
             Some(self.group_id.clone()),
             Some(local_mode),
             Some(verified.grant().mode),
         );
-        self.update_edge_cache_grant(link, &verified, now);
         self.emit_control(GroupV2Event::GrantUpdated {
             mode: verified.grant().mode,
         });
@@ -9772,6 +9786,39 @@ mod round1_tests {
         }
         assert_eq!(at.texts().await, [b"1"]);
         assert_eq!(warnings.lines().len(), 1);
+        at.pool.close();
+    }
+
+    /// While a pushed grant waits for its turn, the device brings a newer one that takes
+    /// `group.send` away. That one stays.
+    #[tokio::test]
+    async fn a_pushed_grant_does_not_replace_a_newer_one_that_came_in_meanwhile() {
+        let at = EdgeLink::new((101, 102, 103), 2).await;
+        let held = Instant::now() - Duration::from_millis(10_000);
+        at.link.bundle_tx.lock().await.last_grant_at_for_test(held);
+        let pushed = at.grant(4, 1, true);
+        let push = {
+            let (pool, edge) = (at.pool.clone(), at.edge.device_id());
+            tokio::spawn(async move { pool.push_quorum_grant(&edge, &pushed).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!push.is_finished());
+        let inner = &at.pool.inner;
+        inner.handle_grant_bundle(&at.link, &at.narrower).await;
+        let nonce = |link: &LinkV2| {
+            let meta = link.lock_meta();
+            meta.session_grant.as_ref().unwrap().grant().nonce.clone()
+        };
+        assert_eq!(nonce(&at.link), at.narrower.nonce);
+        let pushed = push.await.unwrap();
+        assert_eq!(nonce(&at.link), at.narrower.nonce);
+        assert!(matches!(
+            pushed,
+            Err(RuntimeError::Core(CoreError::GroupSeqRollback { .. }))
+        ));
+        assert!(!at.link.is_closed());
+        at.receive(b"1");
+        assert_eq!(at.texts().await, Vec::<Vec<u8>>::new());
         at.pool.close();
     }
 
