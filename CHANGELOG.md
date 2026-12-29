@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.3](https://github.com/agync/tendril/compare/v0.6.2...v0.6.3) (2026-12-29)
+
+
+### Bug Fixes
+
+* **web:** end open sessions on a revoke ([423c996](https://github.com/agync/tendril/commit/423c9960fdd18ba113f9862399679a811ec75dc8))
+* **web:** refuse members this browser revoked ([5e89a92](https://github.com/agync/tendril/commit/5e89a92fa60a822f442ede0c254a511c8dcd18f9))
+
 ## [0.6.2](https://github.com/agync/tendril/compare/v0.6.1...v0.6.2) (2026-12-29)
 
 
