@@ -1,6 +1,6 @@
 // swift-tools-version: 5.9
 // Builds against the local binding. Apps depend on the released package instead:
-//   .package(url: "https://github.com/agync/tendril", from: "0.6.1") // x-release-please-version
+//   .package(url: "https://github.com/agync/tendril", from: "0.6.2") // x-release-please-version
 import PackageDescription
 
 // SwiftPM names a path package after its folder, so this one must not be "swift" like the binding.
