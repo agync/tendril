@@ -627,6 +627,8 @@ If this root has signed a change that is not stored yet, `renew` refuses because
 
 If the proposal file of an epoch change is lost, `group v2 pending-proposal <group_id>` prints it again on a root that signed it. See [Unfinished root changes](../design/groups.md#unfinished-root-changes).
 
+`push-admin` prints `"delivered":true` when it has sent the files, not when the receiver has accepted them. The receiver sends no answer, so a refused list, manifest, batch or grant looks the same to the sender, who also gets a line on stderr that says so. `group v2 show <group_id>` on the receiving device shows what it stored.
+
 ## JSON stdio conformance peer (`tendril-conformance-peer`)
 
 Cross-language SDK bindings spawn `tendril-conformance-peer` and exchange single-line JSON commands over `stdin`/`stdout` (`stdout` is flushed after every response):

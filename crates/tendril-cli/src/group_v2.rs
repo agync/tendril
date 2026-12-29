@@ -237,6 +237,10 @@ pub enum GroupV2Command {
         file: PathBuf,
     },
     /// Push v2 group artifacts (and eligible secrets) to a paired peer over an ordinary session.
+    ///
+    /// `"delivered":true` means sent, not accepted: the receiving device sends no answer, so a
+    /// refused list, manifest, batch or grant looks the same. `group v2 show <group_id>` on that
+    /// device shows what it stored.
     PushAdmin {
         #[arg(long)]
         peer: String,
@@ -2236,6 +2240,10 @@ async fn push_admin(store: &StateStore, args: PushAdminArgs) -> Result<(), Box<d
         .into());
     }
     session.close().await;
+    eprintln!(
+        "push-admin: sent, not confirmed as accepted: the receiving device does not answer. Run \
+         `tendril group v2 show <group_id>` there to see what it stored"
+    );
 
     let mut out = serde_json::json!({
         "peer_device_id": peer_device_id,

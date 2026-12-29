@@ -3418,3 +3418,275 @@ fn group_v2_calls_name_an_expired_manifest() {
         assert!(why.contains(&expired.expires_at), "{args:?}: {why}");
     }
 }
+
+/// A 1-of-1 v2 group whose spoke holds a grant it received over `push-admin`.
+struct SpokeWorld {
+    work: TempDir,
+    root: TempDir,
+    spoke: TempDir,
+    stranger: TempDir,
+    spoke_addr: String,
+    stranger_addr: String,
+    gid: String,
+    genesis_hash: String,
+    spoke_serve: Serve,
+    onboarding: std::process::Output,
+}
+
+impl SpokeWorld {
+    fn start() -> Self {
+        let work = TempDir::new().expect("work dir");
+        let root = TempDir::new().expect("root dir");
+        let spoke = TempDir::new().expect("spoke dir");
+        let stranger = TempDir::new().expect("stranger dir");
+        let (root_addr, spoke_addr, stranger_addr) = (free_addr(), free_addr(), free_addr());
+        let root_info = run_ok(root.path(), &["init"]);
+        let enroll_serve = Serve::start(root.path(), &root_addr, &["--allow-enroll"]);
+        enroll_with_root(root.path(), &root_info, &enroll_serve, spoke.path());
+        enroll_with_root(root.path(), &root_info, &enroll_serve, stranger.path());
+        enroll_serve.stop();
+
+        let init = run_ok(
+            root.path(),
+            &[
+                "group",
+                "v2",
+                "init-single",
+                "--name",
+                "answers",
+                "--wire-v2",
+                "--endpoint",
+                &format!("direct:{root_addr}"),
+            ],
+        );
+        let gid = init["group_id"].as_str().unwrap().to_owned();
+        let genesis_hash = init["genesis_hash"].as_str().unwrap().to_owned();
+        let spoke_id = load_id(spoke.path());
+        let now = now_unix();
+        let proposal = work.path().join("grant.json");
+        write_json(
+            &proposal,
+            &QuorumGrantUnsigned {
+                v: GROUP_V2_VERSION,
+                group_id: gid.clone(),
+                genesis_hash: genesis_hash.clone(),
+                root_epoch: 1,
+                subject: spoke_id.device_id(),
+                mode: GroupMemberMode::Spoke,
+                subject_static_pub: b64url_encode(spoke_id.static_key().public_bytes()),
+                caps: default_group_caps(&gid),
+                not_before: rfc3339(now.saturating_sub(10)),
+                not_after: rfc3339(now + 3600),
+                nonce: b64url_encode(&random_bytes::<16>().expect("nonce")),
+            },
+        );
+        let share = work.path().join("grant.share.json");
+        let grant = work.path().join("grant.signed.json");
+        let batch = work.path().join("batch.json");
+        let [proposal, share, grant, batch] =
+            [&proposal, &share, &grant, &batch].map(|p| p.to_str().unwrap());
+        run_ok(
+            root.path(),
+            &[
+                "group",
+                "v2",
+                "sign-grant",
+                "--proposal-file",
+                proposal,
+                "--out",
+                share,
+            ],
+        );
+        run_ok(
+            root.path(),
+            &[
+                "group",
+                "v2",
+                "assemble-grant",
+                "--proposal-file",
+                proposal,
+                "--share-file",
+                share,
+                "--out",
+                grant,
+            ],
+        );
+        run_ok(
+            root.path(),
+            &[
+                "group",
+                "v2",
+                "export-epoch-batch",
+                &gid,
+                "--from-epoch",
+                "0",
+                "--grant-file",
+                grant,
+                "--out",
+                batch,
+            ],
+        );
+        let spoke_serve = Serve::start(spoke.path(), &spoke_addr, &["--wire-v2"]);
+        let onboarding = push_admin_output(
+            root.path(),
+            &spoke_id.device_id(),
+            &spoke_addr,
+            &[
+                "--epoch-batch-file",
+                batch,
+                "--grant-file",
+                grant,
+                "--send-secrets",
+            ],
+        );
+        spoke_serve.wait_matching("group_v2_quorum_grant_ingested", |e| e["group_id"] == gid);
+        Self {
+            work,
+            root,
+            spoke,
+            stranger,
+            spoke_addr,
+            stranger_addr,
+            gid,
+            genesis_hash,
+            spoke_serve,
+            onboarding,
+        }
+    }
+
+    /// Signs and stores list `seq` on the root and returns its file.
+    fn list(&self, seq: u64, nonces: &[&str]) -> String {
+        let mut revoked_nonces: Vec<String> = nonces.iter().map(|n| (*n).to_owned()).collect();
+        revoked_nonces.sort();
+        let file = |kind: &str| {
+            let path = self.work.path().join(format!("list{seq}.{kind}.json"));
+            path.to_str().unwrap().to_owned()
+        };
+        let (proposal, share, signed) = (file("proposal"), file("share"), file("signed"));
+        write_json(
+            Path::new(&proposal),
+            &QuorumRevocationListUnsigned {
+                v: GROUP_V2_VERSION,
+                group_id: self.gid.clone(),
+                genesis_hash: self.genesis_hash.clone(),
+                root_epoch: 1,
+                seq,
+                revoked_devices: Vec::new(),
+                revoked_nonces,
+                ts: rfc3339(now_unix()),
+            },
+        );
+        let root = self.root.path();
+        run_ok(
+            root,
+            &[
+                "group",
+                "v2",
+                "sign-crl",
+                "--proposal-file",
+                &proposal,
+                "--out",
+                &share,
+            ],
+        );
+        run_ok(
+            root,
+            &[
+                "group",
+                "v2",
+                "assemble-crl",
+                "--proposal-file",
+                &proposal,
+                "--share-file",
+                &share,
+                "--out",
+                &signed,
+            ],
+        );
+        run_ok(root, &["group", "v2", "ingest-crl", "--file", &signed]);
+        signed
+    }
+}
+
+fn push_admin_output(
+    root_dir: &Path,
+    peer: &str,
+    addr: &str,
+    files: &[&str],
+) -> std::process::Output {
+    let endpoint = format!("direct:{addr}");
+    let mut args = vec![
+        "group",
+        "v2",
+        "push-admin",
+        "--peer",
+        peer,
+        "--endpoint",
+        &endpoint,
+    ];
+    args.extend_from_slice(files);
+    run(root_dir, &args)
+}
+
+fn assert_sent_not_accepted(out: &std::process::Output) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    let line: serde_json::Value = serde_json::from_str(&stdout).expect("json line");
+    assert_eq!(line["delivered"], true);
+    assert!(
+        stderr.contains("sent, not confirmed as accepted") && stderr.contains("group v2 show"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn group_v2_push_admin_says_sent_not_accepted() {
+    let world = SpokeWorld::start();
+    assert_sent_not_accepted(&world.onboarding);
+    let spoke_id = load_id(world.spoke.path()).device_id();
+    let old = world.list(1, &[]);
+    let new = world.list(2, &[]);
+    let push = |file: &str| {
+        push_admin_output(
+            world.root.path(),
+            &spoke_id,
+            &world.spoke_addr,
+            &["--crl-file", file],
+        )
+    };
+    assert_sent_not_accepted(&push(&new));
+    world.spoke_serve.wait_event("group_v2_quorum_crl_ingested");
+
+    // The spoke refuses the older list, and the sender cannot know.
+    assert_sent_not_accepted(&push(&old));
+    world.spoke_serve.wait_event("group_v2_quorum_crl_rejected");
+    let shown = run_ok(world.spoke.path(), &["group", "v2", "show", &world.gid]);
+    assert_eq!(shown["active_crl"]["seq"], 2, "{shown}");
+
+    // A batch without a grant is refused by a device that is no member.
+    let serve = Serve::start(world.stranger.path(), &world.stranger_addr, &["--wire-v2"]);
+    let batch = world.work.path().join("bare.batch.json");
+    let batch = batch.to_str().unwrap();
+    run_ok(
+        world.root.path(),
+        &[
+            "group",
+            "v2",
+            "export-epoch-batch",
+            &world.gid,
+            "--from-epoch",
+            "0",
+            "--out",
+            batch,
+        ],
+    );
+    assert_sent_not_accepted(&push_admin_output(
+        world.root.path(),
+        &load_id(world.stranger.path()).device_id(),
+        &world.stranger_addr,
+        &["--epoch-batch-file", batch],
+    ));
+    serve.wait_event("group_v2_epoch_batch_rejected");
+}
