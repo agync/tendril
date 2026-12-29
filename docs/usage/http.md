@@ -9,7 +9,7 @@ tags: [usage, streams, http, pipe]
 # HTTP over a paired session
 
 Serve an HTTP app that runs on one machine to a paired device, without rewriting it. Byte streams
-come with Tendril 0.6: until it is released, build from a checkout of `main`.
+need Tendril 0.6 or later.
 
 ## Which way fits
 
