@@ -44,6 +44,14 @@ impl Places {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Whether half of all places, or half of those for the address of `ip`, are taken.
+    pub(super) fn half_taken(&self, ip: IpAddr) -> bool {
+        let taken = self.taken();
+        let own = taken.by_address.get(&address_key(ip));
+        taken.total >= MAX_PLACES / 2
+            || own.is_some_and(|count| *count >= MAX_PLACES_PER_ADDRESS / 2)
+    }
+
     /// Takes a place for a connection from `ip`, or `None` when all of them or all for that
     /// address are taken.
     pub(super) fn take(self: &Arc<Self>, ip: IpAddr) -> Option<Arc<Place>> {
@@ -79,6 +87,12 @@ impl Places {
     #[cfg(test)]
     pub(super) fn total(&self) -> usize {
         self.taken().total
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn held_by(&self, ip: IpAddr) -> usize {
+        let taken = self.taken();
+        taken.by_address.get(&address_key(ip)).map_or(0, |n| *n)
     }
 }
 
@@ -177,6 +191,31 @@ mod tests {
         assert!(!places.taken().reported_full);
         assert_eq!(places.total(), 0);
         assert!(places.taken().by_address.is_empty());
+    }
+
+    #[test]
+    fn half_of_an_address_or_of_all_places_is_noticed() {
+        let places = Arc::new(Places::default());
+        let (own, other) = (ip("192.0.2.1"), ip("192.0.2.200"));
+        let mut held: Vec<_> = (1..MAX_PLACES_PER_ADDRESS / 2)
+            .map(|_| places.take(own).expect("place"))
+            .collect();
+        assert!(!places.half_taken(own));
+        held.extend(places.take(own));
+        assert!(places.half_taken(own));
+        assert!(!places.half_taken(other));
+
+        for host in 2.. {
+            while places.total() < MAX_PLACES / 2
+                && !places.half_taken(ip(&format!("192.0.2.{host}")))
+            {
+                held.extend(places.take(ip(&format!("192.0.2.{host}"))));
+            }
+            if places.total() == MAX_PLACES / 2 {
+                break;
+            }
+        }
+        assert!(places.half_taken(other));
     }
 
     #[test]

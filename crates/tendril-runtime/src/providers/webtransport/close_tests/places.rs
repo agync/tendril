@@ -1,5 +1,9 @@
 //! What a listener lets connections without a session take up.
 
+use std::net::Ipv4Addr;
+
+use tokio::net::UdpSocket;
+
 use super::super::places::{MAX_PLACES, MAX_PLACES_PER_ADDRESS, Places};
 use super::*;
 
@@ -160,6 +164,8 @@ async fn one_address_cannot_take_every_handshake() {
         let dial = endpoint.connect(listener.local_addr(), "127.0.0.1");
         held.extend(dial.expect("connect").await);
     }
+    assert_eq!(listener.places.total(), MAX_PLACES_PER_ADDRESS);
+    assert!(is_refused(1, &listener).await, "one more was let in");
     Session::from(2, &mut listener).await.assert_alive().await;
 }
 
@@ -330,4 +336,162 @@ async fn a_dropped_listener_frees_every_place() {
     settles(&places, 0, "that stream dropped").await;
     drop(known);
     settles(&places, 0, "the authenticated one dropped").await;
+}
+
+/// Reads the next packet that `from` sent. The system can give `sink` the port of an earlier one, to
+/// which the closing packet of the client before may still be on its way.
+async fn packet_from(from: SocketAddr, sink: &UdpSocket, packet: &mut [u8]) -> usize {
+    timeout(WAIT, async {
+        loop {
+            let (length, sender) = sink.recv_from(packet).await.expect("packet");
+            if sender == from {
+                return length;
+            }
+        }
+    })
+    .await
+    .expect("in time")
+}
+
+/// An attempt whose address is never proven: the first packets of a real client, sent again from
+/// `host` by a socket that answers nothing. With `gives_up` the client's own packet that ends the
+/// attempt follows. Returns the socket, and whether the listener answered with a `Retry`.
+async fn unproven(host: u8, listener: &WtListener, gives_up: bool) -> (UdpSocket, bool) {
+    let sink = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("sink");
+    let client = raw_client(1, listener.certhash());
+    let _connecting = client
+        .connect(sink.local_addr().expect("addr"), "127.0.0.1")
+        .expect("connect");
+    let socket = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, host), 0))
+        .await
+        .expect("bind");
+    let from = client.local_addr().expect("addr");
+    let mut packet = vec![0; 65536];
+    let length = packet_from(from, &sink, &mut packet).await;
+    socket
+        .send_to(&packet[..length], listener.local_addr())
+        .await
+        .expect("send");
+    let mut answer = vec![0; 65536];
+    let read = timeout(WAIT, socket.recv(&mut answer)).await;
+    read.expect("in time").expect("answer");
+    // A long header of the type `Retry`.
+    let asked = answer[0] & 0xb0 == 0xb0;
+    if gives_up && !asked {
+        // A slow answer lets the client send its first packets again. Nothing else runs between
+        // here and the close, so the next packet is the closing one.
+        while sink.try_recv(&mut packet).is_ok() {}
+        client.close(quinn::VarInt::from_u32(0), b"");
+        let length = packet_from(from, &sink, &mut packet).await;
+        socket
+            .send_to(&packet[..length], listener.local_addr())
+            .await
+            .expect("send");
+    }
+    (socket, asked)
+}
+
+/// Dials the listener through a relay, and returns how many `Retry` packets the listener sent.
+async fn retries_for_a_dial(listener: &mut WtListener) -> usize {
+    let any = (Ipv4Addr::LOCALHOST, 0);
+    let front = UdpSocket::bind(any).await.expect("front");
+    let back = UdpSocket::bind(any).await.expect("back");
+    back.connect(listener.local_addr()).await.expect("connect");
+    let url = format!(
+        "wt://{}?certhash={}",
+        front.local_addr().expect("addr"),
+        listener.certhash()
+    );
+    let mut retries = 0;
+    let relay = async {
+        let (mut up, mut down) = (vec![0; 65536], vec![0; 65536]);
+        let mut client = None;
+        loop {
+            tokio::select! {
+                read = front.recv_from(&mut up) => {
+                    let (length, from) = read.expect("from the client");
+                    client = Some(from);
+                    back.send(&up[..length]).await.expect("to the listener");
+                }
+                read = back.recv(&mut down) => {
+                    let length = read.expect("from the listener");
+                    retries += usize::from(down[0] & 0xb0 == 0xb0);
+                    let to = client.expect("the client spoke first");
+                    front.send_to(&down[..length], to).await.expect("to the client");
+                }
+            }
+        }
+    };
+    let session = async {
+        let mut dialed = WtDialer::new().dial(&url).await.expect("dial");
+        let mut accepted = listener.accept().await.expect("accept");
+        dialed.send_chunk(b"ping").await.expect("send");
+        let mut buf = [0; 4];
+        assert_eq!(accepted.recv_chunk(&mut buf).await.expect("read"), 4);
+    };
+    tokio::select! {
+        () = relay => {}
+        read = timeout(WAIT, session) => read.expect("session in time"),
+    }
+    retries
+}
+
+#[tokio::test]
+async fn a_proven_client_gets_in_while_unproven_attempts_hold_half() {
+    ensure_rustls_ring_provider();
+    let mut listener = listener(WAIT * 2).await;
+    let attempts = MAX_CONCURRENT_ACCEPTS * 2;
+    let (mut held, mut asked) = (Vec::new(), 0);
+    for attempt in 0..attempts {
+        let host = 2 + (attempt % 2) as u8;
+        let (socket, retry) = unproven(host, &listener, false).await;
+        held.push(socket);
+        asked += usize::from(retry);
+    }
+    Session::from(4, &mut listener).await.assert_alive().await;
+    assert_eq!(asked, attempts - MAX_CONCURRENT_ACCEPTS / 2);
+}
+
+#[tokio::test]
+async fn a_listener_asks_for_proof_only_once_it_is_half_full() {
+    ensure_rustls_ring_provider();
+    let mut listener = listener(WAIT * 6).await;
+    let below = MAX_CONCURRENT_ACCEPTS / 2 - 1;
+    let mut held = Vec::new();
+    for attempt in 0..below {
+        // Two addresses, so that neither has half of its share.
+        let (socket, retry) = unproven(2 + (attempt % 2) as u8, &listener, false).await;
+        assert!(!retry, "asked at {attempt} attempts");
+        held.push(socket);
+    }
+    assert_eq!(retries_for_a_dial(&mut listener).await, 0);
+    assert!(
+        closed(|| listener.places.held_by(localhost().ip())).await,
+        "the session stayed"
+    );
+
+    let (socket, retry) = unproven(4, &listener, false).await;
+    assert!(!retry);
+    held.push(socket);
+    assert_eq!(retries_for_a_dial(&mut listener).await, 1);
+}
+
+#[tokio::test]
+async fn attempts_that_give_up_do_not_take_the_places_of_proven_clients() {
+    ensure_rustls_ring_provider();
+    let mut listener = listener(WAIT * 2).await;
+    // Each frees its handshake slot at once, and its place a few seconds later.
+    for _ in 0..MAX_PLACES_PER_ADDRESS * 2 {
+        unproven(2, &listener, true).await;
+    }
+    Session::from(2, &mut listener).await.assert_alive().await;
+    assert!(listener.places.total() <= MAX_PLACES_PER_ADDRESS / 2 + 1);
+
+    for attempt in 0..MAX_PLACES * 2 {
+        unproven(3 + (attempt % 10) as u8, &listener, true).await;
+    }
+    Session::from(3, &mut listener).await.assert_alive().await;
+    assert!(listener.places.total() <= MAX_PLACES / 2 + 2);
 }

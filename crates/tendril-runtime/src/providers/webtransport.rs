@@ -219,9 +219,12 @@ fn format_host_port(host: &str, port: u16) -> String {
 /// for as long as its client wants.
 ///
 /// The listener keeps at most 256 connections whose peer is not authenticated, 48 of them from one
-/// address (IPv6: one /64), and refuses more. A stranger with about 6 addresses, or one that can
-/// forge source addresses, can take all of them and so keep every new WebTransport client out
-/// until it stops or the listener is restarted.
+/// address (IPv6: one /64), and takes 64 of them through the handshake at a time; it refuses more.
+/// Once half of one of these is taken it asks a client to prove its address first, with a QUIC
+/// `Retry`, which costs that client one round trip. So a sender of forged source addresses cannot
+/// take the other half. A stranger with 2 real addresses can hold every handshake, and one with 6
+/// every place, and so keep every new WebTransport client out until it stops or the listener is
+/// restarted.
 /// Sessions that called [`PathStream::peer_authenticated`] do not count and go on, and other
 /// listeners are not affected. Clients behind a proxy or NAT that hides their addresses share the
 /// 48. [`WtDialer`] does not try again after a refusal, so the application has to.
@@ -292,7 +295,18 @@ impl WtListener {
         let ep_loop = endpoint.clone();
         let accept_task = tokio::spawn(async move {
             while let Some(incoming) = ep_loop.accept().await {
-                let place = places.take(incoming.remote_address().ip());
+                let ip = incoming.remote_address().ip();
+                // A sender can put any address on a packet, so once half is taken the rest is
+                // for those that answer. Places too: an attempt that fails at once frees its
+                // slot, but not its place.
+                if (sem.available_permits() <= MAX_CONCURRENT_ACCEPTS / 2 || places.half_taken(ip))
+                    && !incoming.remote_address_validated()
+                {
+                    // Cannot fail while the address is not proven.
+                    let _ = incoming.retry();
+                    continue;
+                }
+                let place = places.take(ip);
                 let permit = Arc::clone(&sem).try_acquire_owned();
                 let (Some(place), Ok(permit)) = (place, permit) else {
                     incoming.refuse();

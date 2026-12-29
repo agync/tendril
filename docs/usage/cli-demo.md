@@ -410,10 +410,12 @@ Do not open `serve --webtransport` to a public network yet. Use it on a LAN or a
 | What | Limit |
 |---|---|
 | Connections whose peer is not authenticated | 256 for the listener, 48 of them for one address (IPv6: one /64) |
+| Handshakes at one time | 64 |
+| Sender of forged source addresses | Once half of one of these limits is taken, a client has to prove its address first (QUIC `Retry`, one more round trip). Forged packets cannot take the other half. If a NAT gives the client another port during that round trip, the dial fails and the application has to dial again. A client with a link-local IPv6 source address cannot pass this, so it cannot get in while the listener is at least half full |
 | Memory for these | About 200 KiB each at most, so about 50 MiB |
 | Sessions of paired devices | Not counted. They go on when the listener is full |
 | Other listeners (TCP, P2P, relay) | Not affected. They have their own limits |
-| **Not limited:** how long a stranger can keep the places | A stranger with about 6 addresses can take all 256 and so keep every new `wt://` client out. One IPv6 network larger than a /64 has that many. A sender that can forge source addresses needs only one host |
+| **Not limited:** how long a stranger can keep the places | A stranger with 2 real addresses can hold every handshake, and one with 6 every place, and so keep every new WebTransport client out until it stops or the listener is restarted. One IPv6 network larger than a /64 has that many addresses |
 
 When the listener is full, the host logs one warning. Restart the host, or connect over another transport.
 
