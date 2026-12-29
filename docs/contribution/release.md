@@ -85,6 +85,8 @@ flowchart LR
 
 A registry job that fails marks the run failed and leaves the GitHub Release as it is, because `publish-gh-release` does not depend on any of them. `pack-node-npm` is not a registry job: the release assets include its packages, so a failure there stops the release.
 
+The wheel jobs download maturin themselves and check it against a SHA-256 in `release.yml` before it runs. A new maturin version needs that version and one digest per platform there. The Linux wheels are built in manylinux images pinned by digest there, so a newer image needs its dated tag and both digests updated by hand.
+
 ## Before merging a release PR
 
 Run `release.yml` by `workflow_dispatch` on the release PR branch with an empty tag (`gh workflow run release.yml --ref <release PR branch>`). It builds every artifact, including the npm packages with their glibc limit and both Android ABIs, while no tag exists yet. It signs and publishes nothing. Add `-f github-macs=true` to use GitHub's Macs, as the real release does.
@@ -226,7 +228,6 @@ gh api -X PUT repos/agync/tendril/actions/permissions/selected-actions \
   -f 'patterns_allowed[]=sigstore/cosign-installer@*' \
   -f 'patterns_allowed[]=rust-lang/crates-io-auth-action@*' \
   -f 'patterns_allowed[]=pypa/gh-action-pypi-publish@*' \
-  -f 'patterns_allowed[]=pyo3/maturin-action@*' \
   -f 'patterns_allowed[]=zizmorcore/zizmor-action@*' \
   -f 'patterns_allowed[]=gradle/actions/*' \
   -f 'patterns_allowed[]=redhat-actions/*'

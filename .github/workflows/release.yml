@@ -254,15 +254,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # manylinux-digest: quay.io/pypa/manylinux_<manylinux>_<target>, dated tag 2026.12.26-1.
         include:
           - runner: ubuntu-24.04
             label: linux-x86_64
             target: x86_64
-            manylinux: 2_28
+            manylinux: "2_28"
+            manylinux-digest: sha256:277f0f39fe27975b3e40beaab66f459089f574bd0429b84baa319052a9fada8a
+            maturin-sha256: c1cb699e4f4ed29aad8fc769a54134bea2cf026ce3b19eb5acba05bbbda8071a
           - runner: ubuntu-24.04-arm
             label: linux-arm64
             target: aarch64
-            manylinux: 2_28
+            manylinux: "2_28"
+            manylinux-digest: sha256:26d6f1dc5123defd732bff3c3684b6b641176f73f1fedd14bf232193169de671
+            maturin-sha256: 1080039bc3093a108270c75ca450258fb6cc4b4a3356384819657bfe00781de6
           - runner: macos
             label: darwin-arm64
             target: aarch64-apple-darwin
@@ -311,15 +316,50 @@ jobs:
           tar -xzf "$tgz" -C "$RUNNER_TEMP" maturin
           cd bindings/python
           "$RUNNER_TEMP/maturin" build --release --locked --target "$TARGET" --out "../../dist-py-$LABEL"
-      - if: matrix.runner != 'macos'
-        uses: pyo3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        with:
-          maturin-version: v1.17.1
-          command: build
-          working-directory: bindings/python
-          target: ${{ matrix.target }}
-          manylinux: ${{ matrix.manylinux }}
-          args: --release --locked --out ../../dist-py-${{ matrix.label }}
+      - name: Build the Windows wheel with a verified maturin
+        if: matrix.runner == 'windows-2022'
+        shell: bash
+        env:
+          MATURIN_VERSION: "1.17.1"
+          MATURIN_SHA256: "6a30a27f199e1b22832071ceead54182918ce3575ac822450312342905da2972"
+          TARGET: ${{ matrix.target }}
+          LABEL: ${{ matrix.label }}
+        run: |
+          set -euo pipefail
+          tmp=$(cygpath -u "$RUNNER_TEMP")
+          zip="$tmp/maturin.zip"
+          curl -fsSL --retry 3 -o "$zip" \
+            "https://github.com/PyO3/maturin/releases/download/v${MATURIN_VERSION}/maturin-x86_64-pc-windows-msvc.zip"
+          echo "${MATURIN_SHA256}  $zip" | sha256sum --check --status -
+          unzip -q "$zip" maturin.exe -d "$tmp"
+          cd bindings/python
+          "$tmp/maturin.exe" build --release --locked --target "$TARGET" --out "../../dist-py-$LABEL"
+      # The wheel is built in the manylinux image, with the toolchain installed above.
+      - name: Build the Linux wheel with a verified maturin
+        if: matrix.manylinux != ''
+        env:
+          MATURIN_VERSION: "1.17.1"
+          MATURIN_SHA256: ${{ matrix.maturin-sha256 }}
+          ARCH: ${{ matrix.target }}
+          MANYLINUX: ${{ matrix.manylinux }}
+          MANYLINUX_DIGEST: ${{ matrix.manylinux-digest }}
+          LABEL: ${{ matrix.label }}
+        run: |
+          set -euo pipefail
+          tgz="$RUNNER_TEMP/maturin.tar.gz"
+          curl -fsSL --retry 3 -o "$tgz" \
+            "https://github.com/PyO3/maturin/releases/download/v${MATURIN_VERSION}/maturin-${ARCH}-unknown-linux-musl.tar.gz"
+          echo "${MATURIN_SHA256}  $tgz" | sha256sum --check --status -
+          tar -xzf "$tgz" -C "$RUNNER_TEMP" maturin
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -e CARGO_TERM_COLOR -e CARGO_INCREMENTAL -e HOME=/tmp -e CARGO_HOME=/tmp/cargo \
+            -e TARGET="${ARCH}-unknown-linux-gnu" -e MANYLINUX -e LABEL \
+            -v "$GITHUB_WORKSPACE:/io" -w /io/bindings/python \
+            -v "$(rustc --print sysroot):/rust:ro" \
+            -v "$RUNNER_TEMP/maturin:/usr/local/bin/maturin:ro" \
+            "quay.io/pypa/manylinux_${MANYLINUX}_${ARCH}@${MANYLINUX_DIGEST}" \
+            bash -euc 'PATH="/rust/bin:$PATH:/opt/python/cp39-cp39/bin" exec maturin build --release --locked \
+              --target "$TARGET" --manylinux "$MANYLINUX" --out "../../dist-py-$LABEL"'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         env:
           NODE_EXTRA_CA_CERTS: ${{ steps.sources.outputs.upload-ca }}
