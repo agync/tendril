@@ -17,6 +17,8 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use wtransport::config::{DnsLookupFuture, DnsResolver, IpBindConfig};
 use wtransport::endpoint::{IncomingSessionFuture, endpoint_side};
+use wtransport::error::{ConnectingError, ConnectionError};
+use wtransport::proto::error::ErrorCode;
 use wtransport::quinn;
 use wtransport::tls::Sha256Digest;
 use wtransport::tls::self_signed::time::{Duration as TimeDuration, OffsetDateTime};
@@ -419,6 +421,9 @@ impl DnsResolver for PinnedDnsResolver {
 }
 
 /// Dialer opening WebTransport bidirectional streams (`wt://`).
+///
+/// A connection that ends with HTTP/3 code 261, 263 or 266 before its session is open is tried once
+/// more, within the connect timeout.
 #[derive(Debug, Clone)]
 pub struct WtDialer {
     write_timeout: Duration,
@@ -482,16 +487,18 @@ impl WtDialer {
             connected: false,
         };
         let connect_fut = async {
-            let conn = client
-                .endpoint
-                .connect(&parsed.https_url)
-                .await
-                .map_err(|err| {
-                    RuntimeError::Protocol(format!(
-                        "webtransport dial {endpoint_display} failed: {}",
-                        redact_text(&err.to_string())
-                    ))
-                })?;
+            let mut session = client.endpoint.connect(&parsed.https_url).await;
+            // Once more, and only here: no session is open, so nothing of the caller was sent.
+            if session.as_ref().is_err_and(is_split_frame_error) {
+                tracing::debug!("webtransport settings were misread, trying again");
+                session = client.endpoint.connect(&parsed.https_url).await;
+            }
+            let conn = session.map_err(|err| {
+                RuntimeError::Protocol(format!(
+                    "webtransport dial {endpoint_display} failed: {}",
+                    redact_text(&err.to_string())
+                ))
+            })?;
             let (send, recv) = conn
                 .open_bi()
                 .await
@@ -551,6 +558,33 @@ impl PathDialer for WtDialer {
             RuntimeError::Protocol("webtransport dial failed: no resolved address".into())
         }))
     }
+}
+
+/// How a connection ends when `wtransport` 0.7.2 misreads the settings of the other end.
+///
+/// It forgets the part of a frame it has read when something else arrives before the rest, and
+/// takes the rest for new frames. Before the session is open only the `SETTINGS` frame is read like
+/// that. The library writes its settings in random order, so the rest reads as a frame that is not
+/// allowed (261), one that is too long (263) or one that has to come later (266). No order gives
+/// another code, but some leave both ends waiting until a timeout. A new connection rarely repeats it.
+const SPLIT_FRAME_ERRORS: [ErrorCode; 3] = [
+    ErrorCode::FrameUnexpected,
+    ErrorCode::ExcessiveLoad,
+    ErrorCode::MissingSettings,
+];
+
+/// Whether either end closed the connection with one of [`SPLIT_FRAME_ERRORS`].
+fn is_split_frame_error(err: &ConnectingError) -> bool {
+    SPLIT_FRAME_ERRORS.iter().any(|expected| match err {
+        ConnectingError::ConnectionError(ConnectionError::ApplicationClosed(close)) => {
+            close.code() == expected.to_code()
+        }
+        // The library gives no other view of the code of its own end.
+        ConnectingError::ConnectionError(ConnectionError::LocalH3Error(err)) => {
+            err.to_string() == expected.to_string()
+        }
+        _ => false,
+    })
 }
 
 struct WtConnGuard(Connection);
@@ -882,15 +916,20 @@ mod close_tests {
             .build()
     }
 
-    /// A QUIC server with none of HTTP/3 behind it.
-    fn raw_server() -> (quinn::Endpoint, String) {
+    fn raw_server_config() -> (quinn::ServerConfig, String) {
         let identity = Identity::self_signed(["127.0.0.1"]).expect("identity");
         let certhash = b64url_encode(identity.certificate_chain().as_slice()[0].hash().as_ref());
         let config = ServerConfig::builder()
             .with_bind_address(localhost())
             .with_identity(identity)
             .build();
-        let server = quinn::Endpoint::server(config.quic_config().clone(), localhost());
+        (config.quic_config().clone(), certhash)
+    }
+
+    /// A QUIC server with none of HTTP/3 behind it.
+    fn raw_server() -> (quinn::Endpoint, String) {
+        let (config, certhash) = raw_server_config();
+        let server = quinn::Endpoint::server(config, localhost());
         (server.expect("server"), certhash)
     }
 
@@ -1031,4 +1070,5 @@ mod close_tests {
     /// Loopback has other addresses to connect from on Linux only.
     #[cfg(target_os = "linux")]
     mod places;
+    mod redial;
 }

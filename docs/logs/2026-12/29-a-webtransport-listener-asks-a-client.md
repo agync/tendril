@@ -1,10 +1,10 @@
 ---
 type: Log Entry
-title: "A WebTransport listener asks a client to prove its address once it is half full"
-description: "A WebTransport listener asks a client to prove its address once it is half full"
+title: "A half full WebTransport listener asks for a proven address, and a dial tries again after misread settings"
+description: "A half full WebTransport listener asks for a proven address, and a dial tries again after misread settings"
 tags: [log, update]
 kind: Update
 status: stable
 ---
 
-A WebTransport listener asks a client to prove its address once it is half full
+A half full WebTransport listener asks for a proven address, and a dial tries again after misread settings
