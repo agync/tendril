@@ -30,13 +30,15 @@ mod sealed;
 static STORE_CHANGE_SEQ: AtomicU64 = AtomicU64::new(0);
 static STORE_CHANGE_NOTIFY: OnceLock<Arc<Notify>> = OnceLock::new();
 
-/// Process-wide notifier woken whenever any [`StateStore`] completes a durable file write.
+/// Process-wide notifier woken whenever any [`StateStore`] puts a new file in place. Readers see
+/// it from then on, also when the write then fails because the directory cannot be synced.
 #[must_use]
 pub fn store_change_notifier() -> &'static Arc<Notify> {
     STORE_CHANGE_NOTIFY.get_or_init(|| Arc::new(Notify::new()))
 }
 
-/// Monotonic counter incremented on every completed [`StateStore`] file write.
+/// Monotonic counter incremented whenever any [`StateStore`] puts a new file in place, as
+/// [`store_change_notifier`] is woken.
 #[must_use]
 pub fn store_change_seq() -> u64 {
     STORE_CHANGE_SEQ.load(Ordering::Acquire)
@@ -1023,10 +1025,9 @@ impl StateStore {
             let _ = fs::remove_file(&tmp_path);
             return staged;
         }
-        sync_dir(&self.dir)
-            .map_err(|err| RuntimeError::Storage(format!("state commit not durable: {err}")))?;
         record_store_change();
-        Ok(())
+        sync_dir(&self.dir)
+            .map_err(|err| RuntimeError::Storage(format!("state commit not durable: {err}")))
     }
 }
 
@@ -1526,6 +1527,25 @@ mod tests {
                 .unwrap_err(),
             "software identity v1",
         );
+    }
+
+    #[test]
+    fn a_write_that_is_visible_but_not_synced_counts_as_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open_or_create(dir.path()).unwrap();
+        store.save_roster(&Roster::new()).unwrap();
+        let stamp = store.roster_stamp().unwrap();
+        let before = store_change_seq();
+        fault::FAIL_AT.with(|f| f.set(Some(fault::Step::SyncDir)));
+        let saved = store.save_roster(&Roster::new());
+        fault::FAIL_AT.with(|f| f.set(None));
+        assert!(saved.is_err());
+        assert_ne!(
+            store.roster_stamp().unwrap(),
+            stamp,
+            "the new file is there"
+        );
+        assert!(store_change_seq() > before);
     }
 
     #[tokio::test]
