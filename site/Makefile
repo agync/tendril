@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 
-.PHONY: help site docs serve check brand wordmark clean
+.PHONY: help site docs serve check brand wordmark clean pin-check
 
 # The public origin, used for the canonical and Open Graph links.
 SITE_URL ?= https://tendril.agync.dev
@@ -18,8 +18,9 @@ PODMAN ?= podman
 PORT ?= 4180
 
 # The checks run in the pinned Playwright image, which carries the browsers; npm ci installs the
-# matching playwright and axe packages from package-lock.json into node_modules/.
-PLAYWRIGHT_IMAGE ?= mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579
+# matching playwright and axe packages from package-lock.json into node_modules/. pin-check fails
+# when the two versions differ.
+PLAYWRIGHT_IMAGE ?= mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199
 BUILD := build
 DIST := dist
 
@@ -60,13 +61,20 @@ docs: ## Render ../docs with the Tendril theme into build/render
 serve: ## Serve dist/ on 127.0.0.1:$(PORT) with the _headers applied
 	python3 -I scripts/serve.py $(DIST) $(PORT)
 
-check: ## Run axe, console and keyboard checks on the served site in the Playwright container (needs make serve)
+check: pin-check ## Run axe, console and keyboard checks on the served site in the Playwright container (needs make serve)
 	$(PODMAN) run --rm --network=host --security-opt label=disable -v "$(CURDIR):/site" -w /site \
 		$(PLAYWRIGHT_IMAGE) sh -c 'npm ci --no-audit --no-fund --loglevel=error && node scripts/check.mjs http://127.0.0.1:$(PORT)'
 
-brand: ## Build the logos and icons from brand/ and render the PNGs in the Playwright container
+brand: pin-check ## Build the logos and icons from brand/ and render the PNGs in the Playwright container
 	$(PODMAN) run --rm --security-opt label=disable -v "$(CURDIR):/site" -w /site \
 		$(PLAYWRIGHT_IMAGE) sh -c 'npm ci --no-audit --no-fund --loglevel=error && node scripts/brand.mjs'
+
+pin-check: ## Fail if PLAYWRIGHT_IMAGE and the playwright in package-lock.json differ
+	@locked=$$(python3 -I -c 'import json; print(json.load(open("package-lock.json"))["packages"]["node_modules/playwright"]["version"])') && \
+	case '$(PLAYWRIGHT_IMAGE)' in \
+	  *":v$$locked-"*) ;; \
+	  *) echo "PLAYWRIGHT_IMAGE is not v$$locked, the playwright in package-lock.json" >&2; exit 1 ;; \
+	esac
 
 wordmark: ## Outline the wordmark into brand/wordmark.svg (needs fontTools and brotli on the host)
 	python3 scripts/wordmark.py assets/fonts/ibm-plex-mono-latin-600-normal.woff2 brand/wordmark.svg

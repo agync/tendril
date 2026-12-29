@@ -743,6 +743,8 @@ jobs:
               print(json.dumps(data, indent=2), file=sys.stderr)
               sys.exit(1)
           PY
+      - name: Check the Playwright image pin
+        run: make -C site pin-check
       - name: Build site and themed docs
         run: |
           set -euo pipefail
