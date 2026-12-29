@@ -289,35 +289,61 @@ impl V2ResponderState {
 /// Default process-wide bound on concurrent initiator Argon2id derivations (`2`).
 pub const DEFAULT_INITIATOR_ARGON2_PERMITS: usize = 2;
 
-static INITIATOR_ARGON2: OnceLock<Arc<Semaphore>> = OnceLock::new();
+/// The process-wide permits of initiators. Wire v1 has its own: a Wire v2 rung keeps its permit
+/// while it dials, which must not use up the time of a Wire v1 claim.
+struct InitiatorArgon2 {
+    v1: Arc<Semaphore>,
+    v2: Arc<Semaphore>,
+}
+
+impl InitiatorArgon2 {
+    fn new(permits: usize) -> Self {
+        let pool = || Arc::new(Semaphore::new(permits));
+        Self {
+            v1: pool(),
+            v2: pool(),
+        }
+    }
+}
+
+static INITIATOR_ARGON2: OnceLock<InitiatorArgon2> = OnceLock::new();
 static INITIATOR_ARGON2_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static INITIATOR_ARGON2_PEAK: AtomicUsize = AtomicUsize::new(0);
 
-/// Sets the process-wide bound on concurrent Wire v2 initiator Argon2id derivations.
+/// Sets the process-wide bound on concurrent initiator Argon2id derivations, for Wire v2 and,
+/// separately, for the claims of Wire v1. A Wire v2 derivation takes 19 MiB and a Wire v1 claim
+/// 64 MiB, so all of them together take at most 83 MiB for each permit: 166 MiB by default.
 ///
 /// The first call (or first derivation, which installs [`DEFAULT_INITIATOR_ARGON2_PERMITS`])
 /// wins; returns `false` when the bound was already set. "Process-wide" means per loaded copy of
 /// `tendril-runtime`.
 pub fn set_initiator_argon2_permits(permits: usize) -> bool {
     INITIATOR_ARGON2
-        .set(Arc::new(Semaphore::new(permits.max(1))))
+        .set(InitiatorArgon2::new(permits.max(1)))
         .is_ok()
 }
 
-fn initiator_argon2() -> Arc<Semaphore> {
-    Arc::clone(
-        INITIATOR_ARGON2.get_or_init(|| Arc::new(Semaphore::new(DEFAULT_INITIATOR_ARGON2_PERMITS))),
-    )
+fn initiator_permits() -> &'static InitiatorArgon2 {
+    INITIATOR_ARGON2.get_or_init(|| InitiatorArgon2::new(DEFAULT_INITIATOR_ARGON2_PERMITS))
 }
 
-/// Highest number of initiator Argon2id derivations that ran at once in this process.
+fn initiator_argon2() -> Arc<Semaphore> {
+    Arc::clone(&initiator_permits().v2)
+}
+
+/// The permits for the claims of Wire v1 initiators.
+pub(crate) fn v1_claim_permits() -> Arc<Semaphore> {
+    Arc::clone(&initiator_permits().v1)
+}
+
+/// Highest number of Wire v2 initiator Argon2id derivations that ran at once in this process.
 #[must_use]
 pub fn initiator_argon2_peak() -> usize {
     INITIATOR_ARGON2_PEAK.load(Ordering::SeqCst)
 }
 
-/// Free initiator Argon2id permits right now (the configured bound minus running or reserved
-/// derivations).
+/// Free Wire v2 initiator Argon2id permits right now (the configured bound minus running or
+/// reserved derivations).
 #[must_use]
 pub fn initiator_argon2_available() -> usize {
     initiator_argon2().available_permits()

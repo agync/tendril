@@ -78,7 +78,7 @@ use crate::store::StateStore;
 use crate::stream_slots::{
     StreamPermit, StreamSlots, asks_for_stream, offered_caps, path_caps, stream_caps,
 };
-use crate::v2_driver::{V2ResponderState, peer_v2_secrets, require_v2_secrets};
+use crate::v2_driver::{V2ResponderState, peer_v2_secrets, require_v2_secrets, v1_claim_permits};
 use zeroize::Zeroizing;
 
 pub(crate) fn current_unix_secs() -> u64 {
@@ -658,9 +658,10 @@ pub async fn drive_pair_initiator_with_timeout(
     pinned_host: Option<PinnedHost>,
     handshake_timeout: Duration,
 ) -> Result<PairDriveResult, RuntimeError> {
-    let mut machine =
-        PairingInitiator::new(identity, device_name, device_kind, code, pinned_host, None)?;
-    drive_pairing_initiator_machine(stream, &mut machine, handshake_timeout).await
+    let machine =
+        PairingInitiator::new(identity, device_name, device_kind, code, pinned_host, None)?
+            .with_deferred_claim();
+    drive_pairing_initiator_machine(stream, machine, handshake_timeout).await
 }
 
 /// Drives a v1 pairing initiator enforcing an explicit `min_wire_version` anti-downgrade floor.
@@ -675,7 +676,7 @@ pub async fn drive_pair_initiator_with_floor(
     min_wire_version: u8,
     handshake_timeout: Duration,
 ) -> Result<PairDriveResult, RuntimeError> {
-    let mut machine = PairingInitiator::new_with_min_wire_version(
+    let machine = PairingInitiator::new_with_min_wire_version(
         identity,
         device_name,
         device_kind,
@@ -683,8 +684,9 @@ pub async fn drive_pair_initiator_with_floor(
         pinned_host,
         min_wire_version,
         None,
-    )?;
-    drive_pairing_initiator_machine(stream, &mut machine, handshake_timeout).await
+    )?
+    .with_deferred_claim();
+    drive_pairing_initiator_machine(stream, machine, handshake_timeout).await
 }
 
 /// Drives a v1 pairing initiator while enforcing any persisted `min_wire_version` floor from `store`.
@@ -705,7 +707,7 @@ pub async fn drive_pair_initiator_with_store(
         .map_or(tendril_core::WIRE_VERSION, |pin| {
             pinned_pairing_floor(&roster, pin)
         });
-    let mut machine = PairingInitiator::new_with_min_wire_version(
+    let machine = PairingInitiator::new_with_min_wire_version(
         identity,
         device_name,
         device_kind,
@@ -714,8 +716,9 @@ pub async fn drive_pair_initiator_with_store(
         floor,
         None,
     )?
-    .with_roster_floors(&roster);
-    drive_pairing_initiator_machine(stream, &mut machine, handshake_timeout).await
+    .with_roster_floors(&roster)
+    .with_deferred_claim();
+    drive_pairing_initiator_machine(stream, machine, handshake_timeout).await
 }
 
 /// Drives an autonomous M2M enrollment initiator handshake to completion over `stream`
@@ -754,7 +757,7 @@ pub async fn drive_m2m_enroll_initiator_with_timeout(
     pinned_host: PinnedHost,
     handshake_timeout: Duration,
 ) -> Result<PairDriveResult, RuntimeError> {
-    let mut machine = PairingInitiator::new_m2m(
+    let machine = PairingInitiator::new_m2m(
         identity,
         device_name,
         device_kind,
@@ -762,7 +765,7 @@ pub async fn drive_m2m_enroll_initiator_with_timeout(
         pinned_host,
         None,
     )?;
-    drive_pairing_initiator_machine(stream, &mut machine, handshake_timeout).await
+    drive_pairing_initiator_machine(stream, machine, handshake_timeout).await
 }
 
 /// Drives a v1 M2M enrollment initiator enforcing an explicit `min_wire_version` floor.
@@ -777,7 +780,7 @@ pub async fn drive_m2m_enroll_initiator_with_floor(
     min_wire_version: u8,
     handshake_timeout: Duration,
 ) -> Result<PairDriveResult, RuntimeError> {
-    let mut machine = PairingInitiator::new_m2m_with_min_wire_version(
+    let machine = PairingInitiator::new_m2m_with_min_wire_version(
         identity,
         device_name,
         device_kind,
@@ -786,7 +789,7 @@ pub async fn drive_m2m_enroll_initiator_with_floor(
         min_wire_version,
         None,
     )?;
-    drive_pairing_initiator_machine(stream, &mut machine, handshake_timeout).await
+    drive_pairing_initiator_machine(stream, machine, handshake_timeout).await
 }
 
 /// Drives a v1 M2M enrollment initiator while enforcing any persisted `min_wire_version` floor
@@ -1240,9 +1243,40 @@ fn store_committed_endpoint(
     Ok(op.hint)
 }
 
+/// Writes the claim of `machine`, which awaits its commit with a code. The hash waits for its
+/// permit and ends the attempt when `deadline` passes, so no claim exists after it.
+async fn commit_claim(
+    mut machine: PairingInitiator,
+    deadline: TokioInstant,
+) -> Result<(PairingInitiator, Vec<PairAction>), RuntimeError> {
+    let permits = v1_claim_permits();
+    #[cfg(test)]
+    let permits = tests::CLAIM_PERMITS.try_with(Arc::clone).unwrap_or(permits);
+    let hashed = async {
+        let permit = permits.acquire_owned().await.expect("never closed");
+        // The hash keeps its permit until it ends, also when the attempt is given up.
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let claim = machine.commit_claim()?;
+            Ok((machine, claim))
+        })
+        .await
+        .map_err(|err| RuntimeError::Protocol(format!("pairing claim task failed: {err}")))?
+    };
+    match timeout_at(deadline, hashed).await {
+        Ok(Err(err)) => Err(err),
+        Ok(Ok(claim)) if TokioInstant::now() < deadline => Ok(claim),
+        _ => Err(RuntimeError::Timeout(
+            "pre-auth pairing handshake timed out",
+        )),
+    }
+}
+
+/// Drives `machine` to completion. One with a code must defer its claim, so that only the claim
+/// waits for the hash and its permit.
 async fn drive_pairing_initiator_machine(
     stream: &mut dyn PathStream,
-    machine: &mut PairingInitiator,
+    mut machine: PairingInitiator,
     handshake_timeout: Duration,
 ) -> Result<PairDriveResult, RuntimeError> {
     let mut observed_sas = None;
@@ -1286,7 +1320,18 @@ async fn drive_pairing_initiator_machine(
         if n == 0 {
             return Err(RuntimeError::Closed);
         }
-        let actions = machine.feed_bytes(&buf[..n])?;
+        let mut actions = machine.feed_bytes(&buf[..n])?;
+        if machine.is_awaiting_commit() {
+            let (back, claim) = match commit_claim(machine, deadline).await {
+                Ok(ready) => ready,
+                Err(err) => {
+                    close_briefly(stream).await;
+                    return Err(err);
+                }
+            };
+            machine = back;
+            actions.extend(claim);
+        }
         match timeout_at(
             deadline,
             dispatch_pair_actions(stream, actions, &mut observed_sas),
@@ -5017,36 +5062,25 @@ pub async fn drive_pair_initiator_with_policy(
     };
     let PendingCommit {
         mut stream,
-        mut machine,
+        machine,
         deadline,
         mut sas,
         route_check,
     } = pending;
 
-    let claim = match machine.commit_claim() {
-        Ok(actions) => actions,
-        Err(err) => {
-            let _ = stream.close().await;
+    // The attempt is still uncommitted: no `msg3` byte exists.
+    let (mut machine, claim) = match commit_claim(machine, deadline).await {
+        Ok(ready) => ready,
+        Err(error) => {
+            close_briefly(stream.as_mut()).await;
             return Err(AttemptError {
-                error: err.into(),
+                error,
                 committed: false,
                 skipped,
                 failures,
             });
         }
     };
-    // `timeout_at` polls the write before its timer, so an expired budget is checked here,
-    // before any `msg3` byte exists: the attempt is still uncommitted.
-    if TokioInstant::now() >= deadline {
-        drop(claim);
-        let _ = stream.close().await;
-        return Err(AttemptError {
-            error: RuntimeError::Timeout("pre-auth pairing handshake timed out"),
-            committed: false,
-            skipped,
-            failures,
-        });
-    }
     // Irrevocable from here: the claim write may deliver any prefix of `msg3`.
     let committed = async {
         match timeout_at(
@@ -6092,6 +6126,8 @@ mod tests {
 
     tokio::task_local! {
         pub(super) static HASH_GATE: Arc<HashGate>;
+        /// Takes the place of the process-wide permits for the claims of a client.
+        pub(super) static CLAIM_PERMITS: Arc<Semaphore>;
     }
 
     impl HashGate {
@@ -6653,6 +6689,167 @@ mod tests {
             assert!(client.await.unwrap().is_err(), "{kept:?}, during the hash");
             assert_eq!(host.live_codes(), 1, "{kept:?}, during the hash");
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_client_with_a_code_waits_for_a_permit_and_only_until_its_deadline() {
+        let no_permits = Arc::new(Semaphore::new(0));
+        let limit = Duration::from_secs(30);
+        let wire = tendril_core::WIRE_VERSION;
+        let (host, client) = (identity(3).with_host_id("host"), identity(1));
+        let manager = Mutex::new(PairingManager::new(PairingConfig::default()));
+        let kind = PairingCodeKind::Remote3Group;
+        let code = manager.lock().unwrap().issue_code(kind, NOW).unwrap();
+        let roster = Mutex::new(Roster::new());
+        let path = PairingPathKind::Remote;
+        let device = client.device_id();
+        let (name, kind) = ("client".to_owned(), "desktop".to_owned());
+
+        for code in [None, Some(code)] {
+            let (near, far) = tokio::io::duplex(64 * 1024);
+            let stream = |io| IoPathStream::new(ProviderId::Direct, None, limit, io);
+            let (mut near, mut far) = (stream(near), stream(far));
+            let host_side = drive_pair_responder_with_policy(
+                &mut near,
+                &host,
+                &manager,
+                &roster,
+                path,
+                NOW,
+                EnrollmentPolicy::enabled_default(),
+                None,
+                None,
+                limit * 4,
+            );
+            let (name, kind) = (name.clone(), kind.clone());
+            if let Some(code) = code {
+                let claim = drive_pair_initiator_with_floor(
+                    &mut far, &client, name, kind, code, None, wire, limit,
+                );
+                tokio::time::pause();
+                let claim = CLAIM_PERMITS.scope(Arc::clone(&no_permits), claim);
+                let (driven, claimed) = tokio::join!(host_side, claim);
+                tokio::time::resume();
+                let late = "pre-auth pairing handshake timed out";
+                assert!(
+                    matches!(claimed, Err(RuntimeError::Timeout(what)) if what == late),
+                    "{claimed:?}"
+                );
+                // `far` still lives, so the client closed it.
+                assert!(matches!(driven, Err(RuntimeError::Closed)), "{driven:?}");
+            } else {
+                let token = tendril_core::pairing::mint_enrollment_token(
+                    &host,
+                    "host",
+                    Some(&device),
+                    NOW,
+                    900,
+                    [7; 16],
+                )
+                .unwrap();
+                let pin = PinnedHost::with_full_key(
+                    Some("host".to_owned()),
+                    *host.static_key().public_bytes(),
+                    host.signing_key().public_key().clone(),
+                    0,
+                );
+                let claim = drive_m2m_enroll_initiator_with_floor(
+                    &mut far, &client, name, kind, token, pin, wire, limit,
+                );
+                let claim = CLAIM_PERMITS.scope(Arc::clone(&no_permits), claim);
+                let (driven, claimed) = tokio::join!(host_side, claim);
+                assert!(paired(&driven) && paired(&claimed));
+            }
+        }
+        assert_eq!(manager.lock().unwrap().live_code_count(NOW), 1);
+    }
+
+    /// Notes how often another task ran between the last read and each write.
+    struct RunsBetween {
+        inner: IoPathStream<tokio::io::DuplexStream>,
+        runs: Arc<std::sync::atomic::AtomicUsize>,
+        at_read: usize,
+        between: Vec<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl PathStream for RunsBetween {
+        fn provider_id(&self) -> ProviderId {
+            self.inner.provider_id()
+        }
+
+        fn peer_ip(&self) -> Option<std::net::IpAddr> {
+            None
+        }
+
+        async fn send_chunk(&mut self, bytes: &[u8]) -> Result<(), RuntimeError> {
+            let runs = self.runs.load(std::sync::atomic::Ordering::SeqCst);
+            self.between.push(runs - self.at_read);
+            self.inner.send_chunk(bytes).await
+        }
+
+        async fn recv_chunk(&mut self, buf: &mut [u8]) -> Result<usize, RuntimeError> {
+            let n = self.inner.recv_chunk(buf).await;
+            self.at_read = self.runs.load(std::sync::atomic::Ordering::SeqCst);
+            n
+        }
+
+        async fn close(&mut self) -> Result<(), RuntimeError> {
+            self.inner.close().await
+        }
+
+        fn into_split(
+            self: Box<Self>,
+        ) -> (
+            Box<dyn crate::provider::PathReader>,
+            Box<dyn crate::provider::PathWriter>,
+        ) {
+            Box::new(self.inner).into_split()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_hashes_its_code_beside_the_other_tasks() {
+        let (host, client) = (identity(3).with_host_id("host"), identity(1));
+        let manager = Mutex::new(PairingManager::new(PairingConfig::default()));
+        let kind = PairingCodeKind::Remote3Group;
+        let code = manager.lock().unwrap().issue_code(kind, NOW).unwrap();
+        let roster = Mutex::new(Roster::new());
+        let limit = Duration::from_secs(20);
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let stream = |io| IoPathStream::new(ProviderId::Direct, None, limit, io);
+        let mut near = stream(near);
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut far = RunsBetween {
+            inner: stream(far),
+            runs: Arc::clone(&runs),
+            at_read: 0,
+            between: Vec::new(),
+        };
+        let other = tokio::spawn(async move {
+            loop {
+                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::task::yield_now().await;
+            }
+        });
+        let path = PairingPathKind::Remote;
+        let (driven, claimed) = tokio::join!(
+            drive_pair_responder(&mut near, &host, &manager, &roster, path, NOW, None),
+            drive_pair_initiator_with_floor(
+                &mut far,
+                &client,
+                "client".to_owned(),
+                "desktop".to_owned(),
+                code,
+                None,
+                tendril_core::WIRE_VERSION,
+                limit,
+            )
+        );
+        other.abort();
+        assert!(paired(&driven) && paired(&claimed));
+        let claim = far.between.last().expect("the claim was sent");
+        assert!(*claim > 0, "nothing else ran during the hash");
     }
 
     #[test]

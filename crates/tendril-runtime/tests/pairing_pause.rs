@@ -1,4 +1,4 @@
-//! How long an open session stands still while other peers pair with its host.
+//! What waits while pairing codes are hashed: open sessions of the host and other pairings.
 
 mod common;
 
@@ -10,14 +10,19 @@ use tendril_core::identity::EndpointIdentity;
 use tendril_core::pairing::{
     EnrollmentPolicy, PairOutcome, PairingCodeKind, PairingConfig, PairingManager, PairingPathKind,
 };
+use tendril_core::policy::ProviderId;
+use tendril_core::roster::Roster;
 use tendril_runtime::driver::{
-    PairDriveResult, drive_pair_initiator_with_floor, drive_pair_responder_with_policy,
-    drive_pair_responder_with_store,
+    PairDriveResult, drive_pair_initiator_with_floor, drive_pair_responder,
+    drive_pair_responder_with_policy, drive_pair_responder_with_store,
 };
+use tendril_runtime::providers::hints::{HintDialerConfig, HintDialers};
 use tendril_runtime::{
-    BurnExit, DirectDialer, DirectListener, InboundRouter, PairPump, PathDialer, RosterAccess,
-    StateStore, accept_pair_until,
+    BurnExit, DirectDialer, DirectListener, InboundRouter, PairPolicyOptions, PairPump, PathDialer,
+    PathReader, PathStream, PathWriter, RosterAccess, RuntimeError, StateStore, accept_pair_until,
+    drive_v2_pair_initiator_with_policy, initiator_argon2_available, split_path_stream_fallback,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinSet;
 
@@ -203,4 +208,114 @@ fn a_session_goes_on_while_other_peers_pair() {
         }
     }
     assert!(worst < Duration::from_millis(50) + FRAME_EVERY, "{worst:?}");
+}
+
+/// Reaches nobody: each dial waits until its time is up.
+struct DeadDialer;
+
+#[async_trait::async_trait]
+impl PathDialer for DeadDialer {
+    fn provider_id(&self) -> ProviderId {
+        ProviderId::Direct
+    }
+
+    async fn dial(&self, _: &str) -> Result<Box<dyn PathStream>, RuntimeError> {
+        std::future::pending().await
+    }
+}
+
+struct InMemory(DuplexStream);
+
+#[async_trait::async_trait]
+impl PathStream for InMemory {
+    fn provider_id(&self) -> ProviderId {
+        ProviderId::Direct
+    }
+
+    fn peer_ip(&self) -> Option<std::net::IpAddr> {
+        None
+    }
+
+    async fn send_chunk(&mut self, bytes: &[u8]) -> Result<(), RuntimeError> {
+        Ok(self.0.write_all(bytes).await?)
+    }
+
+    async fn recv_chunk(&mut self, buf: &mut [u8]) -> Result<usize, RuntimeError> {
+        Ok(self.0.read(buf).await?)
+    }
+
+    async fn close(&mut self) -> Result<(), RuntimeError> {
+        Ok(self.0.shutdown().await?)
+    }
+
+    fn into_split(self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>) {
+        split_path_stream_fallback(self)
+    }
+}
+
+/// Time stands still while a code is hashed and moves on once every task waits.
+#[tokio::test(start_paused = true)]
+async fn a_wire_v1_claim_does_not_wait_for_wire_v2_dials() {
+    let base = HintDialers::new(HintDialerConfig::default());
+    let dialers = Arc::new(
+        base.with_provider_dialer(Arc::new(DeadDialer))
+            .expect("dialer"),
+    );
+    let dials: Vec<_> = (0..tendril_runtime::DEFAULT_INITIATOR_ARGON2_PERMITS)
+        .map(|_| {
+            let code = "TND-ABCD-EFGH-JKLM";
+            let mut opts = PairPolicyOptions::new("Phone", "phone", code, Arc::clone(&dialers));
+            opts.operator_endpoint = Some("direct:127.0.0.1:9".to_owned());
+            tokio::spawn(async move {
+                let me = Arc::new(EndpointIdentity::generate().expect("identity"));
+                let store = RosterAccess::memory(Roster::new());
+                drive_v2_pair_initiator_with_policy(me, &store, opts)
+                    .await
+                    .map(|_| ())
+            })
+        })
+        .collect();
+    while initiator_argon2_available() > 0 {
+        tokio::task::yield_now().await;
+    }
+
+    let (host, client) = identities();
+    let manager = Mutex::new(PairingManager::new(PairingConfig::default()));
+    let kind = PairingCodeKind::Remote3Group;
+    let code = manager.lock().expect("manager").issue_code(kind, now());
+    let roster = Mutex::new(Roster::new());
+    let (near, far) = tokio::io::duplex(64 * 1024);
+    let (mut near, mut far) = (InMemory(near), InMemory(far));
+    let started = tokio::time::Instant::now();
+    let (_, claimed) = tokio::join!(
+        drive_pair_responder(
+            &mut near,
+            &host,
+            &manager,
+            &roster,
+            PairingPathKind::Remote,
+            now(),
+            None,
+        ),
+        drive_pair_initiator_with_floor(
+            &mut far,
+            &client,
+            "client".to_owned(),
+            "desktop".to_owned(),
+            code.expect("code"),
+            None,
+            tendril_core::WIRE_VERSION,
+            Duration::from_secs(1),
+        ),
+    );
+    let outcome = claimed.expect("the claim is in time").outcome;
+    assert!(
+        !matches!(outcome, PairOutcome::Rejected { .. }),
+        "{outcome:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(initiator_argon2_available(), 0, "the dials still run");
+    for dial in dials {
+        assert!(dial.await.expect("task").is_err(), "no host answers");
+    }
 }
