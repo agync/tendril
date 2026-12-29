@@ -123,8 +123,8 @@ pub enum GroupV2Event {
 }
 
 pub(crate) enum AcceptedV2Io {
-    V1(SessionDriver),
-    V2(V2SessionDriver),
+    V1(Box<SessionDriver>),
+    V2(Box<V2SessionDriver>),
 }
 
 pub(crate) struct AcceptedV2 {
@@ -156,8 +156,8 @@ impl AcceptedV2 {
 }
 
 enum LinkV2Io {
-    V1(ConcurrentSession),
-    V2(ConcurrentV2Session),
+    V1(Box<ConcurrentSession>),
+    V2(Box<ConcurrentV2Session>),
 }
 
 impl LinkV2Io {
@@ -4367,7 +4367,7 @@ impl InnerV2 {
                                     has_v1_grant: false,
                                     exported: driver.exported_v2_secrets().cloned(),
                                     matched: Some(Zeroizing::new(secret)),
-                                    io: AcceptedV2Io::V2(driver),
+                                    io: AcceptedV2Io::V2(Box::new(driver)),
                                     dialed_host: proven_signing_key(&roster, &target),
                                 })
                             }
@@ -4421,7 +4421,7 @@ impl InnerV2 {
                                     has_v1_grant: false,
                                     exported: None,
                                     matched: None,
-                                    io: AcceptedV2Io::V1(driver),
+                                    io: AcceptedV2Io::V1(Box::new(driver)),
                                     dialed_host: proven_signing_key(&roster, &target),
                                 })
                             }
@@ -4635,7 +4635,7 @@ impl InnerV2 {
                 has_v1_grant: driver.active_grant().is_some(),
                 exported: driver.exported_v2_secrets().cloned(),
                 matched: Some(matched),
-                io: AcceptedV2Io::V2(driver),
+                io: AcceptedV2Io::V2(Box::new(driver)),
                 dialed_host: None,
             };
             (accepted, kind)
@@ -4684,7 +4684,7 @@ impl InnerV2 {
                 has_v1_grant: driver.active_grant().is_some(),
                 exported: None,
                 matched: None,
-                io: AcceptedV2Io::V1(driver),
+                io: AcceptedV2Io::V1(Box::new(driver)),
                 dialed_host: None,
             };
             (accepted, kind)
@@ -5236,7 +5236,7 @@ impl InnerV2 {
                     Some(outcome.peer_mode),
                 );
                 d.set_write_timeout_exact(self.cfg.write_timeout);
-                LinkV2Io::V1(d.into_concurrent())
+                LinkV2Io::V1(Box::new(d.into_concurrent()))
             }
             AcceptedV2Io::V2(mut d) => {
                 d.set_group_session_binding(
@@ -5245,7 +5245,7 @@ impl InnerV2 {
                     Some(outcome.peer_mode),
                 );
                 d.set_write_timeout_exact(self.cfg.write_timeout);
-                LinkV2Io::V2(d.into_concurrent())
+                LinkV2Io::V2(Box::new(d.into_concurrent()))
             }
         };
         let evidenced = if is_local_initiator {
@@ -7305,7 +7305,7 @@ mod round1_tests {
             crl_seq: None,
         };
         let accepted = AcceptedV2 {
-            io: AcceptedV2Io::V2(init),
+            io: AcceptedV2Io::V2(Box::new(init)),
             peer_id: id_a.device_id(),
             peer_static: *id_a.static_key().public_bytes(),
             peer_group_v2: Some(true),
@@ -7494,7 +7494,7 @@ mod round1_tests {
         let (_init, resp) =
             make_raw_v2_pair(&id_b, &id_a, *cached_s.reconnect_secret(), &gid, now + 1).await;
         let accepted = AcceptedV2 {
-            io: AcceptedV2Io::V2(resp),
+            io: AcceptedV2Io::V2(Box::new(resp)),
             peer_id: id_b.device_id(),
             peer_static: *id_b.static_key().public_bytes(),
             peer_group_v2: Some(true),
@@ -7628,7 +7628,7 @@ mod round1_tests {
         .unwrap();
         let (_init, resp) = make_raw_v2_pair(&id_b, &id_a, edge_key, &gid, now).await;
         let accepted = AcceptedV2 {
-            io: AcceptedV2Io::V2(resp),
+            io: AcceptedV2Io::V2(Box::new(resp)),
             peer_id: id_b.device_id(),
             peer_static: *id_b.static_key().public_bytes(),
             peer_group_v2: Some(true),
@@ -7792,7 +7792,7 @@ mod round1_tests {
             .inner
             .install(
                 AcceptedV2 {
-                    io: AcceptedV2Io::V2(r1),
+                    io: AcceptedV2Io::V2(Box::new(r1)),
                     peer_id: id_b.device_id(),
                     peer_static: *id_b.static_key().public_bytes(),
                     peer_group_v2: Some(true),
@@ -7819,7 +7819,7 @@ mod round1_tests {
             .inner
             .install(
                 AcceptedV2 {
-                    io: AcceptedV2Io::V2(r2),
+                    io: AcceptedV2Io::V2(Box::new(r2)),
                     peer_id: id_b.device_id(),
                     peer_static: *id_b.static_key().public_bytes(),
                     peer_group_v2: Some(true),
@@ -7857,7 +7857,7 @@ mod round1_tests {
             .inner
             .install(
                 AcceptedV2 {
-                    io: AcceptedV2Io::V2(r3),
+                    io: AcceptedV2Io::V2(Box::new(r3)),
                     peer_id: id_b.device_id(),
                     peer_static: *id_b.static_key().public_bytes(),
                     peer_group_v2: Some(true),
@@ -8056,7 +8056,7 @@ mod round1_tests {
         .unwrap();
         let (init, _resp) = make_raw_v2_pair(&id_b, &id_a, edge_key, &gid, now).await;
         let accepted = AcceptedV2 {
-            io: AcceptedV2Io::V2(init),
+            io: AcceptedV2Io::V2(Box::new(init)),
             peer_id: id_a.device_id(),
             peer_static: *id_a.static_key().public_bytes(),
             peer_group_v2: Some(true),
@@ -8268,7 +8268,7 @@ mod round1_tests {
             .inner
             .install(
                 AcceptedV2 {
-                    io: AcceptedV2Io::V2(resp),
+                    io: AcceptedV2Io::V2(Box::new(resp)),
                     peer_id: id_b.device_id(),
                     peer_static: *id_b.static_key().public_bytes(),
                     peer_group_v2: Some(true),
@@ -8293,7 +8293,7 @@ mod round1_tests {
             .inner
             .install(
                 AcceptedV2 {
-                    io: AcceptedV2Io::V2(init),
+                    io: AcceptedV2Io::V2(Box::new(init)),
                     peer_id: id_a.device_id(),
                     peer_static: *id_a.static_key().public_bytes(),
                     peer_group_v2: Some(true),
@@ -8460,7 +8460,7 @@ mod round1_tests {
         // 1. Revocation racing between entering install() and acquiring InnerV2::state.
         let (_init1, resp1) = make_raw_v2_pair(&id_b, &id_a, secret, &gid, now).await;
         let accepted1 = AcceptedV2 {
-            io: AcceptedV2Io::V2(resp1),
+            io: AcceptedV2Io::V2(Box::new(resp1)),
             peer_id: id_b.device_id(),
             peer_static: *id_b.static_key().public_bytes(),
             peer_group_v2: Some(true),
@@ -8520,7 +8520,7 @@ mod round1_tests {
         pool_a.inner.refresh_with_state(|_| Ok(())).unwrap();
         let (_init2, resp2) = make_raw_v2_pair(&id_b, &id_a, secret, &gid, now).await;
         let accepted2 = AcceptedV2 {
-            io: AcceptedV2Io::V2(resp2),
+            io: AcceptedV2Io::V2(Box::new(resp2)),
             peer_id: id_b.device_id(),
             peer_static: *id_b.static_key().public_bytes(),
             peer_group_v2: Some(true),
@@ -8616,7 +8616,7 @@ mod round1_tests {
             .inner
             .install(
                 AcceptedV2 {
-                    io: AcceptedV2Io::V2(resp),
+                    io: AcceptedV2Io::V2(Box::new(resp)),
                     peer_id: id_b.device_id(),
                     peer_static: *id_b.static_key().public_bytes(),
                     peer_group_v2: Some(true),
@@ -8763,7 +8763,7 @@ mod round1_tests {
             .inner
             .install(
                 AcceptedV2 {
-                    io: AcceptedV2Io::V2(init),
+                    io: AcceptedV2Io::V2(Box::new(init)),
                     peer_id: id_a.device_id(),
                     peer_static: *id_a.static_key().public_bytes(),
                     peer_group_v2: Some(true),
@@ -9562,7 +9562,7 @@ mod round1_tests {
             let pool = GroupPoolV2::open(store.clone(), Arc::clone(&hub), &gid, cfg, None).unwrap();
             let (far, near) = make_raw_v2_pair(&edge, &hub, edge_key, &gid, now).await;
             let accepted = AcceptedV2 {
-                io: AcceptedV2Io::V2(near),
+                io: AcceptedV2Io::V2(Box::new(near)),
                 peer_id: edge.device_id(),
                 peer_static: *edge.static_key().public_bytes(),
                 peer_group_v2: Some(true),
@@ -10336,7 +10336,7 @@ mod round1_tests {
             .inner
             .install(
                 AcceptedV2 {
-                    io: AcceptedV2Io::V2(resp),
+                    io: AcceptedV2Io::V2(Box::new(resp)),
                     peer_id: id_b.device_id(),
                     peer_static: *id_b.static_key().public_bytes(),
                     peer_group_v2: Some(true),
@@ -11005,7 +11005,7 @@ mod round1_tests {
             crl_seq: None,
         };
         let accepted = AcceptedV2 {
-            io: AcceptedV2Io::V2(near),
+            io: AcceptedV2Io::V2(Box::new(near)),
             peer_id: peer.device_id(),
             peer_static: *peer.static_key().public_bytes(),
             peer_group_v2: Some(true),

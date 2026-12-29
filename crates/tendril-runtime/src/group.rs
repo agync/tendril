@@ -269,8 +269,8 @@ impl GroupPoolConfig {
 }
 
 enum LinkIo {
-    V1(ConcurrentSession),
-    V2(ConcurrentV2Session),
+    V1(Box<ConcurrentSession>),
+    V2(Box<ConcurrentV2Session>),
 }
 
 impl LinkIo {
@@ -309,11 +309,11 @@ impl LinkIo {
         match io {
             AcceptedIo::V1(mut d) => {
                 d.set_write_timeout_exact(write_limit);
-                Self::V1(d.into_concurrent())
+                Self::V1(Box::new(d.into_concurrent()))
             }
             AcceptedIo::V2(mut d) => {
                 d.set_write_timeout_exact(write_limit);
-                Self::V2(d.into_concurrent())
+                Self::V2(Box::new(d.into_concurrent()))
             }
         }
     }
@@ -731,8 +731,8 @@ enum SecretKind {
 }
 
 enum AcceptedIo {
-    V1(SessionDriver),
-    V2(V2SessionDriver),
+    V1(Box<SessionDriver>),
+    V2(Box<V2SessionDriver>),
 }
 
 /// One authenticated session not yet bound to a pool slot.
@@ -2541,7 +2541,7 @@ impl GroupHub {
                     }
                 }
                 Ok(InboundSession::OrdinaryV1 {
-                    session,
+                    session: *session,
                     roster,
                     stamp,
                 })
@@ -2561,7 +2561,7 @@ impl GroupHub {
                     return Err(err);
                 }
                 session.attach_store(self.store.clone());
-                Ok(InboundSession::OrdinaryV2 { session })
+                Ok(InboundSession::OrdinaryV2 { session: *session })
             }
         }
     }
@@ -2668,7 +2668,7 @@ async fn accept_handshake_with_group_v2(
             matched_group_v2_index: driver.matched_group_v2_index(),
             exported: driver.exported_v2_secrets().cloned(),
             matched: Some(matched),
-            io: AcceptedIo::V2(driver),
+            io: AcceptedIo::V2(Box::new(driver)),
             dialed_host: None,
         })
     } else {
@@ -2714,7 +2714,7 @@ async fn accept_handshake_with_group_v2(
             matched_group_v2_index: None,
             exported: None,
             matched: None,
-            io: AcceptedIo::V1(driver),
+            io: AcceptedIo::V1(Box::new(driver)),
             dialed_host: None,
         })
     }
@@ -4454,13 +4454,13 @@ impl Inner {
                                 stream, &identity, &host_id, None, &roster, now,
                             )
                             .await
-                            .map(AcceptedIo::V2)
+                            .map(|d| AcceptedIo::V2(Box::new(d)))
                         } else {
                             SessionDriver::connect_locked(
                                 stream, &identity, &host_id, None, &roster, now,
                             )
                             .await
-                            .map(AcceptedIo::V1)
+                            .map(|d| AcceptedIo::V1(Box::new(d)))
                         }
                     }
                 },
@@ -4623,7 +4623,7 @@ impl Inner {
                                 matched_group_v2_index: None,
                                 exported: driver.exported_v2_secrets().cloned(),
                                 matched: Some(Zeroizing::new(secret)),
-                                io: AcceptedIo::V2(driver),
+                                io: AcceptedIo::V2(Box::new(driver)),
                                 dialed_host,
                             })
                         } else {
@@ -4647,7 +4647,7 @@ impl Inner {
                                 matched_group_v2_index: None,
                                 exported: None,
                                 matched: None,
-                                io: AcceptedIo::V1(driver),
+                                io: AcceptedIo::V1(Box::new(driver)),
                                 dialed_host,
                             })
                         }
