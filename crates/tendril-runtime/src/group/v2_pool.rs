@@ -16,7 +16,7 @@ use subtle::ConstantTimeEq;
 use tendril_core::PREAMBLE_LEN;
 use tendril_core::crypto::{HybridSigningPublicKey, b64url_decode_array, b64url_encode};
 use tendril_core::error::CoreError;
-use tendril_core::grants::AuditEvent;
+use tendril_core::grants::{AuditEvent, Capability};
 use tendril_core::group::{GroupBook, derive_group_mailbox_secret, derive_pair_bootstrap};
 use tendril_core::group_v2::{
     BUNDLE_REASSEMBLY_TIMEOUT_SECS, EpochBatch, EpochBatchOutcome, GrantIngestOutcome,
@@ -48,17 +48,17 @@ use super::v2_gossip::{
 };
 use super::v2_secrets::EdgePeerSecretCache;
 use super::v2_stream::{
-    StreamReadAttach, TendrilStream, TendrilStreamConfig, compute_max_chunk_len,
+    StreamChunk, StreamReadAttach, TendrilStream, TendrilStreamConfig, compute_max_chunk_len,
     stream_read_chunk_cost,
 };
 #[cfg(feature = "p2p-iroh")]
 use super::v2_transport::p2p_v2_plan_v2;
 use super::v2_transport::{next_expiry_delay_v2, relay_mailbox_plan_v2};
 use super::{
-    BOOTSTRAP_COMMIT_TIMEOUT, BroadcastReport, CLOSE_GRACE, CONTROL_EVENT_RESERVE, Delivery,
-    EVENT_QUEUE_CAP, GatedStore, GroupPoolConfig, MAILBOX_RETRY_DELAY, MAX_CONCURRENT_GROUP_DIALS,
-    MAX_PENDING_BOOTSTRAP_COMMITS, MailboxListener, MailboxPlan, PeerPendingSlot, V1MailboxClaim,
-    blocking, candidates_from_hints, into_report, link_roster, proven_signing_key, relay_url_host,
+    BOOTSTRAP_COMMIT_TIMEOUT, BroadcastReport, CLOSE_GRACE, Delivery, GatedStore, GroupPoolConfig,
+    MAILBOX_RETRY_DELAY, MAX_CONCURRENT_GROUP_DIALS, MAX_PENDING_BOOTSTRAP_COMMITS,
+    MailboxListener, MailboxPlan, PeerPendingSlot, V1MailboxClaim, blocking, candidates_from_hints,
+    into_report, link_roster, proven_signing_key, relay_url_host,
 };
 #[cfg(feature = "p2p-iroh")]
 use super::{
@@ -69,6 +69,7 @@ use crate::driver::{
     current_unix_secs, dial_with_policy_verified,
 };
 use crate::error::RuntimeError;
+use crate::hand_out::{self, Changes, HandOut, Key, Next, Refusal};
 use crate::power::PowerProfile;
 use crate::provider::{PathDialer, PathListener, PathStream, PrefixedPathStream, peek_exact};
 #[cfg(feature = "p2p-iroh")]
@@ -294,7 +295,8 @@ struct ManifestTelling {
 
 /// Stream data that the stored manifest refuses while the peer may know a newer one.
 struct HeldData {
-    chunks: Vec<Vec<u8>>,
+    chunks: Vec<(Vec<u8>, Arc<SourceV2>)>,
+    bytes: usize,
     since: Instant,
     /// The data outgrew the read budget and is gone. The link stays only for the manifest.
     lost: bool,
@@ -311,12 +313,13 @@ struct StreamHold {
 }
 
 impl HeldData {
-    fn push(&mut self, payload: Vec<u8>, attach: &StreamReadAttach) {
+    fn push(&mut self, payload: Vec<u8>, source: Arc<SourceV2>, attach: &StreamReadAttach) {
+        self.bytes += payload.len();
         let cost = u32::try_from(stream_read_chunk_cost(payload.len())).unwrap_or(u32::MAX);
         match attach.budget.try_acquire_many(cost) {
             Ok(permit) if !self.lost => {
                 permit.forget();
-                self.chunks.push(payload);
+                self.chunks.push((payload, source));
             }
             _ => {
                 self.lost = true;
@@ -330,9 +333,11 @@ impl HeldData {
     }
 }
 
+/// What becomes of data on a link. A message goes into the queue under the state lock, so only a
+/// stream chunk is left to deliver.
 enum DataVerdict {
-    Deliver(Vec<u8>),
-    /// Held back, or refused outside a stream.
+    Deliver(StreamChunk),
+    /// Queued, held back, or refused outside a stream.
     Done,
     /// The stream would go on with a hole, so the link ends.
     End,
@@ -345,10 +350,58 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     out
 }
 
+/// What a look at the stored state says about the bytes of a stream.
+pub(super) enum StreamLook {
+    /// They may be handed out while the key stays the same.
+    Allowed(Key),
+    /// The reason, for the audit event.
+    Refused(String),
+    Unreadable,
+}
+
+/// Who sent data that waits. Every message and every chunk of a stream has the one it arrived with.
+pub(super) struct SourceV2 {
+    peer_id: String,
+    peer_static: [u8; 32],
+    /// The newest grant of the device among the one that the data came under and those verified
+    /// since, see [`InnerV2::note_grant`]. None if it came from a listed member, which no grant
+    /// makes up for once the member is removed.
+    grant: Mutex<Option<Arc<VerifiedQuorumGrant>>>,
+}
+
+impl SourceV2 {
+    fn lock_grant(&self) -> MutexGuard<'_, Option<Arc<VerifiedQuorumGrant>>> {
+        self.grant
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Whether `grant` decides about waiting data in place of `other`: it is the newer one by the order
+/// of spec/groups-v2.md Section 6.4, or takes `group.send` away and is just as new.
+fn overrules(grant: &VerifiedQuorumGrant, other: &VerifiedQuorumGrant) -> bool {
+    let age = |g: &VerifiedQuorumGrant| (g.grant().root_epoch, g.not_before_unix());
+    age(grant) > age(other)
+        || (age(grant) == age(other) && !grants_send(grant) && grants_send(other))
+}
+
+fn grants_send(grant: &VerifiedQuorumGrant) -> bool {
+    let grant = grant.grant();
+    Capability::parse(&format!("group.send:{}", grant.group_id)).is_ok_and(|send| {
+        let mut held = grant
+            .caps
+            .iter()
+            .filter_map(|cap| Capability::parse(cap).ok());
+        held.any(|cap| cap.covers(&send))
+    })
+}
+
 pub(crate) struct LinkV2 {
     id: u64,
     peer_id: String,
     peer_static: [u8; 32],
+    /// The source of the data of this link and the view of the pool it was made for.
+    source: Mutex<Option<(u64, Arc<SourceV2>)>>,
     wire: u8,
     initiator_id: String,
     is_local_initiator: bool,
@@ -422,10 +475,26 @@ impl LinkV2 {
         self.lock_meta().claimed_peer_version = Some((root_epoch, seq));
     }
 
+    fn lock_source(&self) -> MutexGuard<'_, Option<(u64, Arc<SourceV2>)>> {
+        self.source
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn lock_hold(&self) -> MutexGuard<'_, StreamHold> {
         self.stream_hold
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Gives up the data that is held back and returns the number of bytes.
+    pub(super) fn give_up_held(&self) -> usize {
+        let mut hold = self.lock_hold();
+        let Some(held) = hold.held.take() else {
+            return 0;
+        };
+        hold.broken = true;
+        held.bytes
     }
 
     /// Whether the stream lacks data that came in: it is held back, or it was given up.
@@ -684,6 +753,9 @@ struct StagedCatchup {
 
 struct PoolStateV2 {
     book: GroupBook,
+    /// The last grant of this device that was in the book, which forgets one that ran out or was
+    /// revoked.
+    last_local_grant: Option<VerifiedQuorumGrant>,
     stamp: Option<RosterStamp>,
     roster: Roster,
     roster_stamp: Option<RosterStamp>,
@@ -718,13 +790,16 @@ pub(super) struct InnerV2 {
     peer_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     dial_sem: Semaphore,
     next_link_id: AtomicU64,
-    events_tx: mpsc::Sender<GroupV2Event>,
-    events_rx: AsyncMutex<mpsc::Receiver<GroupV2Event>>,
+    events: HandOut<GroupV2Event, SourceV2>,
+    /// Every source in use. Changed under the state lock only.
+    sources: Mutex<Vec<Weak<SourceV2>>>,
+    pub(super) changes: Changes,
     v2_state: V2ResponderState,
     admission: PreAuthRateLimiter,
     pending_commits: Arc<Semaphore>,
     pending_by_peer: Arc<Mutex<HashMap<String, usize>>>,
     closed: AtomicBool,
+    closing: Mutex<bool>,
     close_notify: Arc<Notify>,
     watcher_started: AtomicBool,
     catch_up_started: AtomicBool,
@@ -735,10 +810,15 @@ pub(super) struct InnerV2 {
     /// Bumped for each frame on a catch-up link that changed the stored or staged state.
     catch_up_progress: watch::Sender<u64>,
     tasks: Mutex<Vec<AbortHandle>>,
+    #[cfg(test)]
+    before_pop: super::TestHook,
+    #[cfg(test)]
+    before_persist_migrated: super::TestHook,
 }
 
 impl Drop for InnerV2 {
     fn drop(&mut self) {
+        self.close_notify.notify_waiters();
         self.pins_tx.send_if_modified(|cur| {
             if cur.is_empty() {
                 false
@@ -874,7 +954,7 @@ impl GroupPoolV2 {
             ))
             .into());
         }
-        let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE_CAP);
+        let changes = Changes::new(store.changes());
         let v2_state = V2ResponderState::with_config(V2ResponderConfig {
             padding: config.padding.clone(),
             ..V2ResponderConfig::default()
@@ -905,6 +985,7 @@ impl GroupPoolV2 {
                 wake,
                 edge_cache,
                 state: Mutex::new(PoolStateV2 {
+                    last_local_grant: book.verified_local_grant_v2(group_id).cloned(),
                     book,
                     stamp,
                     roster,
@@ -924,10 +1005,12 @@ impl GroupPoolV2 {
                 inbound_streams: Mutex::new(None),
                 peer_locks: Mutex::new(HashMap::new()),
                 next_link_id: AtomicU64::new(1),
-                events_tx,
-                events_rx: AsyncMutex::new(events_rx),
+                events: HandOut::new(),
+                sources: Mutex::new(Vec::new()),
+                changes,
                 v2_state,
                 closed: AtomicBool::new(false),
+                closing: Mutex::new(false),
                 close_notify: Arc::new(Notify::new()),
                 watcher_started: AtomicBool::new(false),
                 catch_up_started: AtomicBool::new(false),
@@ -935,6 +1018,10 @@ impl GroupPoolV2 {
                 catch_up_mesh: Semaphore::new((dials / 2).max(1)),
                 catch_up_progress: watch::channel(0).0,
                 tasks: Mutex::new(Vec::new()),
+                #[cfg(test)]
+                before_pop: Mutex::default(),
+                #[cfg(test)]
+                before_persist_migrated: Mutex::default(),
             }),
         };
         pool.ensure_book_watcher();
@@ -1164,6 +1251,9 @@ impl GroupPoolV2 {
     }
 
     /// Sends application data to a single authorized peer (reusing or dialing its link).
+    ///
+    /// `delivered` means written to the connection, not received by the app. If a message matters,
+    /// let the receiver answer it.
     pub async fn send_to(
         &self,
         peer_id: &str,
@@ -1202,6 +1292,9 @@ impl GroupPoolV2 {
 
     /// Fans `payload` out to every authorized inline member and connected edge peer holding
     /// `group.recv:<group_id>`.
+    ///
+    /// `delivered` means written to the connection, not received by the app. If a message matters,
+    /// let the receiver answer it.
     pub async fn broadcast(
         &self,
         cap: Option<&str>,
@@ -1431,26 +1524,6 @@ impl GroupPoolV2 {
                 )
                 .into());
             }
-            let manifest = st
-                .book
-                .manifest_v2(&self.inner.group_id)
-                .ok_or_else(|| CoreError::GroupNotFound(self.inner.group_id.clone()))?;
-            let pubs = st
-                .book
-                .pinned_root_pubs_v2(&self.inner.group_id)
-                .ok_or_else(|| CoreError::GroupNotFound(self.inner.group_id.clone()))?;
-            let active_crl = st.book.active_crl_v2(&self.inner.group_id);
-            let verified = verify_quorum_grant(
-                grant,
-                manifest,
-                pubs,
-                active_crl,
-                QuorumGrantVerifierRole::Hub {
-                    authenticated_remote_device_id: &link.peer_id,
-                    authenticated_remote_static_pub: &link.peer_static,
-                },
-                now,
-            )?;
             let cur = link.lock_meta().session_grant.clone();
             if cur.is_none() {
                 return Err(CoreError::GroupModeDenied(
@@ -1458,8 +1531,10 @@ impl GroupPoolV2 {
                 )
                 .into());
             }
-            let _ =
-                check_quorum_grant_replacement(cur.as_ref(), &verified, manifest, active_crl, now)?;
+            let peer = (link.peer_id.as_str(), &link.peer_static);
+            let (verified, _) = self
+                .inner
+                .take_grant_locked(st, peer, grant, cur.as_ref(), now)?;
             Ok(verified)
         })?;
         let payload = grant.to_wire_bytes()?;
@@ -1471,6 +1546,9 @@ impl GroupPoolV2 {
         let post_now = current_unix_secs();
         let mut close_doomed = false;
         let post_res = self.inner.refresh_with_state(|st| {
+            // Data came in under the old grant while this one was sent.
+            self.inner
+                .note_grant(&link.peer_id, &link.peer_static, &verified);
             if !is_current_link(st, &link) {
                 return Err(RuntimeError::Closed);
             }
@@ -1531,6 +1609,8 @@ impl GroupPoolV2 {
             meta.local_mode = local_mode;
             meta.peer_mode = verified.grant().mode;
             meta.session_grant = Some(verified.clone());
+            drop(meta);
+            self.inner.changes.note_view();
             Ok(local_mode)
         });
         if close_doomed {
@@ -1649,24 +1729,39 @@ impl GroupPoolV2 {
     }
 
     /// Waits up to `wait` for the next inbound event.
+    ///
+    /// Data is checked when it is handed out. What waits from a member that was revoked or
+    /// removed, or that lost `group.send`, is dropped, and one [`GroupV2Event::Audit`] event gives the
+    /// number. A manifest or grant that only ran out since drops nothing.
+    ///
+    /// Poll what you need before you [`Self::close`] the pool: a closed pool hands out no message.
+    /// Its other events still come out, then `None`.
     pub async fn poll_event(&self, wait: Duration) -> Option<GroupV2Event> {
         self.ensure_book_watcher();
         let inner = &self.inner;
         let next = async {
-            let mut rx = inner.events_rx.lock().await;
+            tokio::task::consume_budget().await;
+            match inner.take_event() {
+                Next::Event(event) => return Some(event),
+                Next::Closed => return None,
+                Next::Empty | Next::Unsettled => {}
+            }
             loop {
-                let closed = inner.close_notify.notified();
-                tokio::pin!(closed);
-                closed.as_mut().enable();
-                if let Ok(event) = rx.try_recv() {
-                    return Some(event);
-                }
-                if inner.closed.load(Ordering::Acquire) {
-                    return None;
-                }
+                let arrived = inner.events.arrived().notified();
+                let stored = store_change_notifier().notified();
+                tokio::pin!(arrived, stored);
+                arrived.as_mut().enable();
+                stored.as_mut().enable();
+                let unreadable = match inner.take_event() {
+                    Next::Event(event) => return Some(event),
+                    Next::Closed => return None,
+                    Next::Empty => false,
+                    Next::Unsettled => true,
+                };
                 tokio::select! {
-                    event = rx.recv() => return event,
-                    () = &mut closed => {}
+                    () = &mut arrived => {}
+                    () = &mut stored, if unreadable => {}
+                    () = tokio::time::sleep(hand_out::RETRY), if unreadable => {}
                 }
             }
         };
@@ -1690,9 +1785,26 @@ impl GroupPoolV2 {
     }
 
     /// Closes every session slot and stops accepting further operations.
+    ///
+    /// Poll what you need before you close: the messages that still wait are dropped, and
+    /// [`Self::poll_event`] gives one audit event with their number.
+    /// The same holds for a [`TendrilStream`]: read it first. Afterwards a read fails with
+    /// `ConnectionReset` if bytes were left, and an audit event gives their number.
+    ///
+    /// A poll or read that starts after a revocation is stored or the pool is closed hands out no
+    /// message or bytes that the revocation or close refuses. One that runs at that moment can
+    /// still return what it had already taken.
     pub fn close(&self) {
         self.inner.closed.store(true, Ordering::Release);
         self.inner.close_notify.notify_waiters();
+        let mut done = self
+            .inner
+            .closing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *done {
+            return;
+        }
         self.inner.pins_tx.send_if_modified(|cur| {
             if cur.is_empty() {
                 false
@@ -1713,6 +1825,8 @@ impl GroupPoolV2 {
             task.abort();
         }
         self.inner.store.close();
+        self.inner.close_events(&self.inner.lock_state());
+        *done = true;
     }
 
     pub(crate) async fn install_routed_inbound(
@@ -2510,25 +2624,298 @@ impl InnerV2 {
     }
 
     fn emit_control(&self, event: GroupV2Event) {
-        if self.events_tx.try_send(event).is_err() {
+        if !self.events.push_control(event) {
             tracing::warn!("group v2 event queue full; dropping control event");
         }
     }
 
-    fn emit_data(&self, sender: &str, payload: Vec<u8>) {
-        if self.events_tx.capacity() > CONTROL_EVENT_RESERVE {
-            let _ = self.events_tx.try_send(GroupV2Event::AppData {
-                sender_device_id: sender.to_owned(),
-                payload,
-            });
+    /// Enqueues application data without blocking, keeping room for control events. A full
+    /// queue drops the data and records an `Audit` event instead. `st` was refreshed after
+    /// `store` was read from [`Changes::store`], and allows the data.
+    fn emit_data_locked(
+        &self,
+        st: &PoolStateV2,
+        store: u64,
+        source: Arc<SourceV2>,
+        payload: Vec<u8>,
+    ) {
+        if !self.events.has_room_for_data() {
+            self.settle_locked(st, self.changes.key_since(store));
+        }
+        let sender = source.peer_id.clone();
+        let event = GroupV2Event::AppData {
+            sender_device_id: sender.clone(),
+            payload,
+        };
+        if !self.events.push_data(event, source) {
+            let ev = self.audit(
+                &sender,
+                &format!("group.send:{}", self.group_id),
+                "event queue full; app data dropped".to_owned(),
+            );
+            self.emit_control(ev);
+        }
+    }
+
+    /// Drops the waiting data of every sender that `st` no longer allows to send.
+    fn settle_locked(&self, st: &PoolStateV2, key: Key) {
+        if self.events.is_settled(key) {
             return;
         }
-        let ev = self.audit(
-            sender,
-            &format!("group.send:{}", self.group_id),
-            "event queue full; app data dropped".to_owned(),
-        );
-        self.emit_control(ev);
+        let look = |source: &SourceV2| {
+            let err = self.may_hand_out(st, source).err()?;
+            Some(Refusal {
+                subject: source.peer_id.clone(),
+                reason: err.to_string(),
+            })
+        };
+        self.events.settle(key, look, |lost, count| {
+            self.audit_dropped(&lost.subject, count, &lost.reason)
+        });
+    }
+
+    /// Drops the messages that wait in a pool whose store gate is shut. One event gives the number,
+    /// with this device as its subject. The state lock keeps new ones out meanwhile.
+    fn close_events(&self, _st: &PoolStateV2) {
+        self.events
+            .close(|count| self.audit_dropped(&self.local_id, count, hand_out::POOL_CLOSED));
+    }
+
+    fn audit_dropped(&self, subject: &str, count: usize, reason: &str) -> GroupV2Event {
+        let cap = format!("group.send:{}", self.group_id);
+        self.audit(
+            subject,
+            &cap,
+            hand_out::dropped_text(count, "messages", reason),
+        )
+    }
+
+    fn next_event(&self) -> Next<GroupV2Event> {
+        if self.closed.load(Ordering::Acquire) {
+            self.events.next_control()
+        } else {
+            self.events.next(|| self.changes.key())
+        }
+    }
+
+    /// Takes the next event of the queue. Data is checked against the stores as they are now if
+    /// anything has changed since the last check. [`Next::Unsettled`] says that they cannot be
+    /// read, which holds the data back.
+    fn take_event(&self) -> Next<GroupV2Event> {
+        if self.closed.load(Ordering::Acquire) {
+            return self.events.next_control();
+        }
+        if self.events.data_is_next() {
+            self.look_for_other_writers();
+        }
+        let mut next = self.next_event();
+        while matches!(next, Next::Unsettled) {
+            let mut st = self.lock_state();
+            let migrated = match self.current_locked(&mut st) {
+                Ok((key, migrated)) => {
+                    self.settle_locked(&st, key);
+                    migrated
+                }
+                Err(RuntimeError::Closed) => {
+                    drop(st);
+                    return self.events.next_control();
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "group v2 data held back");
+                    return Next::Unsettled;
+                }
+            };
+            drop(st);
+            self.persist_migrated_inline(migrated);
+            #[cfg(test)]
+            super::fire(&self.before_pop);
+            next = self.next_event();
+        }
+        next
+    }
+
+    /// A pool that does not poll its files looks at them before each hand-out of data, as another
+    /// process can have written them.
+    pub(super) fn look_for_other_writers(&self) {
+        let cfg = &self.cfg;
+        let polls = cfg
+            .power_profile
+            .group_watch_fallback_interval(cfg.relay_listen);
+        if polls.is_some() {
+            return;
+        }
+        let st = self.lock_state();
+        let same_files = self.store.groups_stamp().and_then(|stamp| {
+            Ok(stamp == st.stamp && self.store.roster_stamp()? == st.roster_stamp)
+        });
+        if !matches!(same_files, Ok(true)) {
+            self.changes.note_view();
+        }
+    }
+
+    /// Brings `st` up to date and returns the key of that.
+    fn current_locked(
+        &self,
+        st: &mut PoolStateV2,
+    ) -> Result<(Key, Vec<(String, V2PeerSecrets)>), RuntimeError> {
+        let store = self.changes.store();
+        let migrated = self.refresh_locked(st)?;
+        Ok((self.changes.key_since(store), migrated))
+    }
+
+    /// Whether data that was accepted from `source` may still be handed out. A manifest or grant
+    /// that ran out since does not matter, nor does the state of the link.
+    fn may_hand_out(&self, st: &PoolStateV2, source: &SourceV2) -> Result<(), RuntimeError> {
+        let manifest = st
+            .book
+            .manifest_v2(&self.group_id)
+            .ok_or_else(|| CoreError::GroupNotFound(self.group_id.clone()))?;
+        let peer = source.peer_id.as_str();
+        if peer_revoked_here(&st.roster, manifest, peer, Some(&source.peer_static)) {
+            return Err(CoreError::GroupMemberRevoked(peer.to_owned()).into());
+        }
+        if manifest.min_wire_version == 1
+            && !manifest.members.iter().any(|m| m.device_id == peer)
+            && find_clean_roster_entry(&st.roster, &source.peer_static, u8::MAX).is_none()
+        {
+            return Err(roster_entry_missing().into());
+        }
+        st.book.check_accepted_data_v2(
+            &self.group_id,
+            &self.local_id,
+            &self.local_static,
+            st.last_local_grant.as_ref(),
+            peer,
+            &source.peer_static,
+            source.lock_grant().as_deref(),
+        )?;
+        Ok(())
+    }
+
+    /// The source of the data that `link` brings now, to be taken when the data arrives. The caller
+    /// holds the state lock.
+    fn source_locked(&self, link: &LinkV2) -> Arc<SourceV2> {
+        let view = self.changes.view();
+        let mut kept = link.lock_source();
+        if let Some((of, source)) = kept.as_ref()
+            && *of == view
+        {
+            return Arc::clone(source);
+        }
+        let grant = link.lock_meta().session_grant.clone().map(Arc::new);
+        let source = Arc::new(SourceV2 {
+            peer_id: link.peer_id.clone(),
+            peer_static: link.peer_static,
+            grant: Mutex::new(grant),
+        });
+        *kept = Some((view, Arc::clone(&source)));
+        let mut sources = self.lock_sources();
+        if sources.len() == sources.capacity() {
+            sources.retain(|source| source.strong_count() > 0);
+        }
+        sources.push(Arc::downgrade(&source));
+        source
+    }
+
+    fn lock_sources(&self) -> MutexGuard<'_, Vec<Weak<SourceV2>>> {
+        self.sources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `grant` is verified for a device, on whatever link and whether or not that link stays. It
+    /// counts from now on for the data that waits from the device, unless that has a newer one.
+    /// The caller holds the state lock.
+    fn note_grant(&self, peer_id: &str, peer_static: &[u8; 32], grant: &VerifiedQuorumGrant) {
+        let mut shared = None;
+        self.lock_sources().retain(|source| {
+            let Some(source) = source.upgrade() else {
+                return false;
+            };
+            if source.peer_id == peer_id
+                && source.peer_static == *peer_static
+                && let Some(newest) = source.lock_grant().as_mut()
+                && overrules(grant, newest)
+            {
+                *newest = Arc::clone(shared.get_or_insert_with(|| Arc::new(grant.clone())));
+            }
+            true
+        });
+        if shared.is_some() {
+            self.changes.note_view();
+        }
+    }
+
+    /// Verifies a grant that `peer_id` holds or is to hold, and notes it for what waits from the
+    /// device. `replaces` is the grant of the link that it comes for, if there is one, and the
+    /// replacement rule applies to it. Every quorum grant of a peer comes in here, so that none is
+    /// missed at the hand-out. The caller holds the state lock and checks the mode of the grant and
+    /// all else about the link after this, as the grant counts for what waits even if that refuses
+    /// the link.
+    fn take_grant_locked(
+        &self,
+        st: &PoolStateV2,
+        (peer_id, peer_static): (&str, &[u8; 32]),
+        grant: &QuorumGrant,
+        replaces: Option<&VerifiedQuorumGrant>,
+        now_unix: u64,
+    ) -> Result<(VerifiedQuorumGrant, GrantReplacementAction), RuntimeError> {
+        let not_found = || CoreError::GroupNotFound(self.group_id.clone());
+        let manifest = st.book.manifest_v2(&self.group_id).ok_or_else(not_found)?;
+        let pubs = st
+            .book
+            .pinned_root_pubs_v2(&self.group_id)
+            .ok_or_else(not_found)?;
+        let active_crl = st.book.active_crl_v2(&self.group_id);
+        let verified = verify_quorum_grant(
+            grant,
+            manifest,
+            pubs,
+            active_crl,
+            QuorumGrantVerifierRole::Hub {
+                authenticated_remote_device_id: peer_id,
+                authenticated_remote_static_pub: peer_static,
+            },
+            now_unix,
+        )?;
+        let action =
+            check_quorum_grant_replacement(replaces, &verified, manifest, active_crl, now_unix)?;
+        self.note_grant(peer_id, peer_static, &verified);
+        Ok((verified, action))
+    }
+
+    /// Whether bytes that wait in a stream and came from `source` may be handed out.
+    pub(super) fn look_at_stream(&self, source: &SourceV2) -> StreamLook {
+        loop {
+            let (looked, migrated) = {
+                let mut st = self.lock_state();
+                match self.current_locked(&mut st) {
+                    Ok((key, migrated)) => match self.may_hand_out(&st, source) {
+                        Ok(()) => (StreamLook::Allowed(key), migrated),
+                        Err(err) => (StreamLook::Refused(err.to_string()), migrated),
+                    },
+                    Err(RuntimeError::Closed) => {
+                        return StreamLook::Refused(hand_out::POOL_CLOSED.to_owned());
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "group v2 stream data held back");
+                        return StreamLook::Unreadable;
+                    }
+                }
+            };
+            if migrated.is_empty() {
+                return looked;
+            }
+            self.persist_migrated_inline(migrated);
+        }
+    }
+
+    pub(super) fn audit_lost_bytes(&self, link: &LinkV2, count: usize, reason: &str) {
+        self.audit_refused_data(link, hand_out::dropped_text(count, "bytes", reason));
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
     fn audit(&self, subject: &str, cap: &str, reason: String) -> GroupV2Event {
@@ -2607,6 +2994,15 @@ impl InnerV2 {
         &self,
         st: &mut PoolStateV2,
     ) -> Result<Vec<(String, V2PeerSecrets)>, RuntimeError> {
+        let refreshed = self.reload_locked(st);
+        self.changes.note_refresh(&self.group_id, &refreshed);
+        refreshed
+    }
+
+    fn reload_locked(
+        &self,
+        st: &mut PoolStateV2,
+    ) -> Result<Vec<(String, V2PeerSecrets)>, RuntimeError> {
         let roster_stamp = self.store.roster_stamp()?;
         let roster = if roster_stamp == st.roster_stamp {
             None
@@ -2646,6 +3042,7 @@ impl InnerV2 {
         if let Some(roster) = roster {
             st.roster = roster;
             st.roster_stamp = roster_stamp;
+            self.changes.note_view();
         }
         if let Some(mut new_book) = book {
             let prev_manifest = st.book.manifest_v2(&self.group_id).cloned();
@@ -2742,8 +3139,12 @@ impl InnerV2 {
                     seq: current_crl.seq,
                 });
             }
+            if let Some(grant) = new_book.verified_local_grant_v2(&self.group_id) {
+                st.last_local_grant = Some(grant.clone());
+            }
             st.book = new_book;
             st.stamp = stamp;
+            self.changes.note_view();
         }
         Ok(self.sweep_locked(st))
     }
@@ -2990,6 +3391,8 @@ impl InnerV2 {
         if migrated.is_empty() {
             return;
         }
+        #[cfg(test)]
+        super::fire(&self.before_persist_migrated);
         let gid = self.group_id.clone();
         let _ = self.store.update_group_book(|book| {
             for (peer_id, secrets) in migrated {
@@ -4353,21 +4756,8 @@ impl InnerV2 {
         let grant = peer_grant.ok_or_else(|| {
             CoreError::GroupUnauthorized("un-membered peer missing QuorumGrant".to_owned())
         })?;
-        let pubs = st
-            .book
-            .pinned_root_pubs_v2(gid)
-            .ok_or_else(|| CoreError::GroupNotFound(gid.clone()))?;
-        let verified = verify_quorum_grant(
-            grant,
-            manifest,
-            pubs,
-            active_crl,
-            QuorumGrantVerifierRole::Hub {
-                authenticated_remote_device_id: peer_id,
-                authenticated_remote_static_pub: peer_static,
-            },
-            now_unix,
-        )?;
+        let (verified, _) =
+            self.take_grant_locked(st, (peer_id, peer_static), grant, None, now_unix)?;
         direction_allows_connect(
             local_mode,
             local_is_inline,
@@ -4672,6 +5062,7 @@ impl InnerV2 {
             id: self.next_link_id.fetch_add(1, Ordering::Relaxed),
             peer_id: peer_id.clone(),
             peer_static,
+            source: Mutex::new(None),
             wire,
             initiator_id,
             is_local_initiator,
@@ -5462,13 +5853,14 @@ impl InnerV2 {
             SessionEvent::AppData(payload) => {
                 let (stream, verdict, migrated) = {
                     let mut st = self.lock_state();
+                    let store = self.changes.store();
                     let refreshed = self.refresh_locked(&mut st);
                     let stream = link.stream_attach();
                     match refreshed {
                         Ok(migrated) => {
                             let verdict = match &stream {
                                 Some(attach) => self.judge_chunk_locked(&st, link, attach, payload),
-                                None => self.judge_message_locked(&st, link, payload),
+                                None => self.queue_message_locked(&st, store, link, payload),
                             };
                             (stream, verdict, migrated)
                         }
@@ -5484,10 +5876,10 @@ impl InnerV2 {
                 };
                 self.persist_migrated_inline(migrated);
                 match (verdict, stream) {
-                    (DataVerdict::Done, _) => {}
+                    (DataVerdict::Done, _) | (DataVerdict::Deliver(_), None) => {}
                     (DataVerdict::End, _) => self.remove_slot_and_close(link),
-                    (DataVerdict::Deliver(payload), Some(attach)) => {
-                        let needed = u32::try_from(stream_read_chunk_cost(payload.len()))
+                    (DataVerdict::Deliver(chunk), Some(attach)) => {
+                        let needed = u32::try_from(stream_read_chunk_cost(chunk.bytes.len()))
                             .unwrap_or(u32::MAX);
                         tokio::select! {
                             biased;
@@ -5498,7 +5890,7 @@ impl InnerV2 {
                                         return false;
                                     }
                                     permit.forget();
-                                    if attach.tx.send(payload).is_err() {
+                                    if attach.tx.send(chunk).is_err() {
                                         let _ = link.detach_stream_and_mark_closed_if(attach.id);
                                         return false;
                                     }
@@ -5509,12 +5901,6 @@ impl InnerV2 {
                                 }
                             }
                         }
-                    }
-                    (DataVerdict::Deliver(payload), None) => {
-                        if link.is_closed() {
-                            return false;
-                        }
-                        self.emit_data(&link.peer_id, payload);
                     }
                 }
                 !link.is_closed()
@@ -5586,10 +5972,7 @@ impl InnerV2 {
             && grant.is_some()
             && find_clean_roster_entry(&st.roster, &link.peer_static, link.wire).is_none()
         {
-            return Err(CoreError::GroupUnauthorized(
-                "min_wire_version == 1 QuorumGrant peer missing active Roster entry".to_owned(),
-            )
-            .into());
+            return Err(roster_entry_missing().into());
         }
         st.book.authorize_group_v2(
             &self.group_id,
@@ -5608,14 +5991,17 @@ impl InnerV2 {
         self.emit_control(self.audit(&link.peer_id, &cap, reason));
     }
 
-    fn judge_message_locked(
+    fn queue_message_locked(
         &self,
         st: &PoolStateV2,
+        store: u64,
         link: &LinkV2,
         payload: Vec<u8>,
     ) -> DataVerdict {
         match self.check_data_locked(st, link) {
-            Ok(()) if is_current_link(st, link) => return DataVerdict::Deliver(payload),
+            Ok(()) if is_current_link(st, link) => {
+                self.emit_data_locked(st, store, self.source_locked(link), payload);
+            }
             Ok(()) => {}
             Err(err) => self.audit_refused_data(link, err.to_string()),
         }
@@ -5636,23 +6022,28 @@ impl InnerV2 {
             return DataVerdict::End;
         }
         let mut hold = link.lock_hold();
+        let source = self.source_locked(link);
         if let Some(held) = hold.held.as_mut() {
-            held.push(payload, attach);
+            held.push(payload, source, attach);
             return DataVerdict::Done;
         }
         match self.check_data_locked(st, link) {
             Ok(()) => {
                 hold.delivered = true;
-                DataVerdict::Deliver(payload)
+                DataVerdict::Deliver(StreamChunk {
+                    bytes: payload,
+                    source,
+                })
             }
             Err(err) if self.peer_may_know_more(st, link, hold.delivered) => {
                 let mut held = HeldData {
                     chunks: Vec::new(),
+                    bytes: 0,
                     since: Instant::now(),
                     lost: false,
                     reason: err.to_string(),
                 };
-                held.push(payload, attach);
+                held.push(payload, source, attach);
                 hold.held = Some(held);
                 DataVerdict::Done
             }
@@ -5700,8 +6091,8 @@ impl InnerV2 {
                 hold.held = None;
                 hold.delivered = true;
                 if let Some(attach) = link.stream_attach() {
-                    for chunk in chunks {
-                        let _ = attach.tx.send(chunk);
+                    for (bytes, source) in chunks {
+                        let _ = attach.tx.send(StreamChunk { bytes, source });
                     }
                 }
                 return false;
@@ -5715,9 +6106,10 @@ impl InnerV2 {
             }
         }
         let reason = std::mem::take(&mut held.reason);
+        let bytes = held.bytes;
         hold.held = None;
         hold.broken = true;
-        self.audit_refused_data(link, reason);
+        self.audit_lost_bytes(link, bytes, &reason);
         true
     }
 
@@ -5740,7 +6132,7 @@ impl InnerV2 {
         let mut hold = link.lock_hold();
         if let Some(held) = hold.held.take() {
             hold.broken = true;
-            self.audit_refused_data(link, held.reason);
+            self.audit_lost_bytes(link, held.bytes, &held.reason);
         }
         !hold.broken && !link.is_closed()
     }
@@ -5882,26 +6274,8 @@ impl InnerV2 {
                 )
                 .into());
             };
-            let Some(manifest) = st.book.manifest_v2(&self.group_id) else {
-                return Ok((true, false, Some((local_mode, st.mesh_routes_edges, None))));
-            };
-            let Some(pubs) = st.book.pinned_root_pubs_v2(&self.group_id) else {
-                return Ok((true, false, Some((local_mode, st.mesh_routes_edges, None))));
-            };
-            let active_crl = st.book.active_crl_v2(&self.group_id);
-            let verified = verify_quorum_grant(
-                grant,
-                manifest,
-                pubs,
-                active_crl,
-                QuorumGrantVerifierRole::Hub {
-                    authenticated_remote_device_id: &link.peer_id,
-                    authenticated_remote_static_pub: &link.peer_static,
-                },
-                now,
-            )?;
-            let action =
-                check_quorum_grant_replacement(Some(&cur), &verified, manifest, active_crl, now)?;
+            let peer = (link.peer_id.as_str(), &link.peer_static);
+            let (verified, action) = self.take_grant_locked(st, peer, grant, Some(&cur), now)?;
             let next = match action {
                 GrantReplacementAction::IdempotentSync => None,
                 GrantReplacementAction::Replace => Some(verified),
@@ -5954,6 +6328,7 @@ impl InnerV2 {
             meta.peer_mode = verified.grant().mode;
             meta.session_grant = Some(verified.clone());
         }
+        self.changes.note_view();
         link.io.set_group_session_binding(
             Some(self.group_id.clone()),
             Some(local_mode),
@@ -6068,6 +6443,12 @@ impl InnerV2 {
         self.reconcile_listeners(plan);
         Ok(())
     }
+}
+
+fn roster_entry_missing() -> CoreError {
+    CoreError::GroupUnauthorized(
+        "min_wire_version == 1 QuorumGrant peer missing active Roster entry".to_owned(),
+    )
 }
 
 fn is_current_link(st: &PoolStateV2, link: &LinkV2) -> bool {
@@ -7466,10 +7847,9 @@ mod round1_tests {
         .unwrap();
         // Calling handle_grant_bundle directly must refresh m2 BEFORE routing 0x04.
         pool_b.inner.handle_grant_bundle(&link, &g2).await;
-        let mut rx = pool_b.inner.events_rx.lock().await;
         let mut saw_manifest = false;
         let mut saw_audit = false;
-        while let Ok(ev) = rx.try_recv() {
+        while let Next::Event(ev) = pool_b.inner.take_event() {
             match ev {
                 GroupV2Event::ManifestUpdated {
                     root_epoch: 1,
@@ -7486,7 +7866,6 @@ mod round1_tests {
                 _ => {}
             }
         }
-        drop(rx);
         assert!(
             saw_manifest,
             "handle_grant_bundle must refresh m2 before routing"
@@ -8641,13 +9020,17 @@ mod round1_tests {
         let cap = stream.max_read_queue_bytes();
         let link = pool_a.inner.healthy_link(&peer).unwrap();
         let attach = link.stream_attach().unwrap();
+        let chunk = |bytes: Vec<u8>| StreamChunk {
+            bytes,
+            source: pool_a.inner.source_locked(&link),
+        };
         let unit = u32::try_from(stream_read_chunk_cost(1)).unwrap();
         assert_eq!(unit as usize, STREAM_READ_CHUNK_OVERHEAD);
 
         let mut chunks = 0usize;
         while let Ok(permit) = attach.budget.try_acquire_many(unit) {
             permit.forget();
-            attach.tx.send(vec![b'q']).unwrap();
+            attach.tx.send(chunk(vec![b'q'])).unwrap();
             chunks += 1;
         }
         assert_eq!(chunks, cap / STREAM_READ_CHUNK_OVERHEAD);
@@ -8661,7 +9044,7 @@ mod round1_tests {
         let small_cost = u32::try_from(stream_read_chunk_cost(10)).unwrap();
         assert_eq!(small_cost as usize, STREAM_READ_CHUNK_OVERHEAD);
         attach.budget.try_acquire_many(small_cost).unwrap().forget();
-        attach.tx.send(vec![0xAB; 10]).unwrap();
+        attach.tx.send(chunk(vec![0xAB; 10])).unwrap();
         assert_eq!(
             attach.budget.available_permits(),
             cap - STREAM_READ_CHUNK_OVERHEAD
@@ -8679,6 +9062,580 @@ mod round1_tests {
 
         pool_a.close();
         pool_b.close();
+    }
+
+    /// A routed mesh member with a link to a device that holds the group through a grant.
+    struct EdgeLink {
+        _dir: tempfile::TempDir,
+        store: StateStore,
+        pool: GroupPoolV2,
+        link: Arc<LinkV2>,
+        root: Arc<EndpointIdentity>,
+        edge: Arc<EndpointIdentity>,
+        edge_key: [u8; 32],
+        since: u64,
+        /// Without `group.send`, and `later` seconds newer than the grant of the link.
+        narrower: QuorumGrant,
+        _far: V2SessionDriver,
+    }
+
+    impl EdgeLink {
+        async fn new(seeds: (u8, u8, u8), later: u64) -> Self {
+            let now = now_secs();
+            let (_, _, root) = make_node(seeds.0);
+            let (dir, store, hub) = make_node(seeds.1);
+            let (_, _, edge) = make_node(seeds.2);
+            let rv = [seeds.0; 32];
+            let ep = |port: u16| format!("direct:127.0.0.1:{port}");
+            let list = [
+                (&*root, GroupMemberMode::Root, ep(1)),
+                (&*hub, GroupMemberMode::Mesh, ep(2)),
+            ];
+            let (gh, gid, m1) = build_m1(&root, &list, rv, now);
+            let edge_key = *derive_edge_bootstrap(&rv, &gh, &gid).unwrap();
+            let (id, key) = (hub.device_id(), *hub.static_key().public_bytes());
+            group_v2_register_pinned_genesis(&store, gh, None).unwrap();
+            group_v2_ingest_manifest(&store, &m1, &id, &key, now, None, None).unwrap();
+            let secrets = V2GroupSecrets::new(rv, 1);
+            group_v2_install_secrets(&store, &gid, &root.device_id(), &id, &key, secrets, now)
+                .unwrap();
+            let spoke = GroupMemberMode::Spoke;
+            let wide = build_grant(&m1, &root, &edge, spoke, [1; 16], now, now + 3600);
+            let mut body =
+                build_grant(&m1, &root, &edge, spoke, [2; 16], now + later, now + 3600).unsigned();
+            body.caps.retain(|cap| cap.starts_with("group.recv"));
+            let share =
+                sign_quorum_grant_deterministic(&body, &root.device_id(), root.signing_key())
+                    .unwrap();
+            let narrower = assemble_quorum_grant(body, vec![share]).unwrap();
+            let mut cfg = GroupPoolConfig::new(vec![Arc::new(DirectDialer::new())]);
+            cfg.mesh_routes_edges = true;
+            let pool = GroupPoolV2::open(store.clone(), Arc::clone(&hub), &gid, cfg, None).unwrap();
+            let (far, near) = make_raw_v2_pair(&edge, &hub, edge_key, &gid, now).await;
+            let accepted = AcceptedV2 {
+                io: AcceptedV2Io::V2(near),
+                peer_id: edge.device_id(),
+                peer_static: *edge.static_key().public_bytes(),
+                peer_group_v2: Some(true),
+                peer_groups_v2: Some(vec![Self::version(&pool)]),
+                peer_quorum_grant: Some(wide.clone()),
+                peer_v1_groups_present: false,
+                has_v1_grant: false,
+                exported: Some(V2PeerSecrets::new([0xC1; 32], [0xC2; 32])),
+                matched: Some(Zeroizing::new(edge_key)),
+                dialed_host: None,
+            };
+            let kind = V2AdmitKind::WireV2EdgeBootstrap { rv_seq: 1 };
+            let version = Self::version(&pool);
+            let (link, _) = pool
+                .inner
+                .install(accepted, edge.device_id(), false, kind, version, Some(wide))
+                .unwrap();
+            Self {
+                _dir: dir,
+                store,
+                pool,
+                link,
+                root,
+                edge,
+                edge_key,
+                since: now,
+                narrower,
+                _far: far,
+            }
+        }
+
+        fn version(pool: &GroupPoolV2) -> GroupSeqV2 {
+            GroupSeqV2 {
+                group_id: pool.group_id().to_owned(),
+                seq: 1,
+                root_epoch: 1,
+                crl_epoch: None,
+                crl_seq: None,
+            }
+        }
+
+        fn receive(&self, payload: &[u8]) {
+            let inner = &self.pool.inner;
+            let st = inner.lock_state();
+            let store = inner.changes.store();
+            inner.queue_message_locked(&st, store, &self.link, payload.to_vec());
+        }
+
+        /// A grant of the device that is `later` seconds newer than the first one of the link.
+        fn grant(&self, nonce: u8, later: u64, may_send: bool) -> QuorumGrant {
+            let mut body = self.narrower.unsigned();
+            let from = self.since + later;
+            body.nonce = b64url_encode(&[nonce; 16]);
+            body.not_before = rfc3339(from);
+            if may_send {
+                body.caps.push(format!("group.send:{}", body.group_id));
+            }
+            let root = &self.root;
+            let share =
+                sign_quorum_grant_deterministic(&body, &root.device_id(), root.signing_key())
+                    .unwrap();
+            assemble_quorum_grant(body, vec![share]).unwrap()
+        }
+
+        fn verified(&self, grant: &QuorumGrant) -> VerifiedQuorumGrant {
+            let st = self.pool.inner.lock_state();
+            let gid = self.pool.group_id();
+            verify_quorum_grant(
+                grant,
+                st.book.manifest_v2(gid).unwrap(),
+                st.book.pinned_root_pubs_v2(gid).unwrap(),
+                None,
+                QuorumGrantVerifierRole::Hub {
+                    authenticated_remote_device_id: &self.link.peer_id,
+                    authenticated_remote_static_pub: &self.link.peer_static,
+                },
+                now_secs(),
+            )
+            .unwrap()
+        }
+
+        fn attach_stream(&self) -> TendrilStream {
+            let inner = &self.pool.inner;
+            let cap = |name: &str| format!("{name}:{}", inner.group_id);
+            let cfg = TendrilStreamConfig::new();
+            inner
+                .attach_stream(&self.link, &cfg, cap("group.send"), cap("group.recv"))
+                .unwrap()
+        }
+
+        /// A chunk that is refused by what is stored while the device may know more.
+        fn hold_back(&self, chunk: &[u8]) {
+            let inner = &self.pool.inner;
+            self.link.note_claimed_version(1, 2);
+            let attach = self.link.stream_attach().unwrap();
+            let st = inner.lock_state();
+            let verdict = inner.judge_chunk_locked(&st, &self.link, &attach, chunk.to_vec());
+            assert!(matches!(verdict, DataVerdict::Done));
+            assert!(self.link.lacks_data());
+        }
+
+        fn stop_routing(&self, stop: bool) {
+            self.pool.inner.lock_state().mesh_routes_edges = !stop;
+        }
+
+        /// The device asks for another link with the narrower grant and is refused, as the pool
+        /// routes no edges at that moment.
+        fn refuse_another_link(&self) {
+            self.stop_routing(true);
+            let inner = &self.pool.inner;
+            let refused = inner.verify_admission_locked(
+                &inner.lock_state(),
+                &self.edge.device_id(),
+                self.edge.static_key().public_bytes(),
+                2,
+                false,
+                &V2AdmitKind::WireV2EdgeBootstrap { rv_seq: 1 },
+                Some(&self.edge_key),
+                &Self::version(&self.pool),
+                Some(&self.narrower),
+                now_secs(),
+            );
+            assert!(refused.is_err());
+            self.stop_routing(false);
+        }
+
+        async fn texts(&self) -> Vec<Vec<u8>> {
+            let mut texts = Vec::new();
+            while let Some(event) = self.pool.poll_event(Duration::from_millis(100)).await {
+                if let GroupV2Event::AppData { payload, .. } = event {
+                    texts.push(payload);
+                }
+            }
+            texts
+        }
+    }
+
+    #[tokio::test]
+    async fn waiting_messages_fall_with_a_narrower_grant_that_ends_the_link() {
+        let at = EdgeLink::new((81, 82, 83), 1).await;
+        at.receive(b"1");
+        at.stop_routing(true);
+        let narrower = at.narrower.clone();
+        at.pool.inner.handle_grant_bundle(&at.link, &narrower).await;
+        assert!(at.link.is_closed());
+        assert_eq!(at.texts().await, Vec::<Vec<u8>>::new());
+        at.pool.close();
+    }
+
+    #[tokio::test]
+    async fn waiting_messages_fall_with_a_narrower_grant_on_a_refused_link() {
+        for later in [1, 0] {
+            let at = EdgeLink::new((84, 85, 86), later).await;
+            at.receive(b"1");
+            at.refuse_another_link();
+            at.receive(b"2");
+            assert_eq!(
+                at.texts().await,
+                [b"2"],
+                "{later}: new data under the grant of the link"
+            );
+            at.pool.close();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_ends_with_a_narrower_grant_on_a_refused_link() {
+        use tokio::io::AsyncReadExt;
+
+        let at = EdgeLink::new((87, 88, 89), 1).await;
+        let inner = &at.pool.inner;
+        let cap = |name: &str| format!("{name}:{}", inner.group_id);
+        let cfg = TendrilStreamConfig::new();
+        let mut stream = inner
+            .attach_stream(&at.link, &cfg, cap("group.send"), cap("group.recv"))
+            .unwrap();
+        let attach = at.link.stream_attach().unwrap();
+        let receive = |byte: u8| {
+            let st = inner.lock_state();
+            let verdict = inner.judge_chunk_locked(&st, &at.link, &attach, vec![byte; 10]);
+            let DataVerdict::Deliver(chunk) = verdict else {
+                panic!("the grant of the link allows it");
+            };
+            attach.tx.send(chunk).unwrap();
+        };
+        receive(1);
+        let mut buf = [0u8; 4];
+        stream.read_exact(&mut buf).await.unwrap();
+        at.refuse_another_link();
+        receive(2);
+        receive(3);
+        let read = stream.read(&mut buf).await;
+        assert!(read.is_err(), "{read:?} bytes came out");
+        at.pool.close();
+    }
+
+    /// The grant of the link does not allow the chunk when it comes in, and a newer one on another
+    /// link takes `group.send` away as well. What allows new data on the link then gives the chunk
+    /// nothing back.
+    #[tokio::test]
+    async fn a_held_chunk_falls_with_a_narrower_grant_on_a_refused_link() {
+        use tokio::io::AsyncReadExt;
+
+        let at = EdgeLink::new((93, 94, 95), 2).await;
+        let mut stream = at.attach_stream();
+        at.link.lock_meta().session_grant = Some(at.verified(&at.grant(3, 0, false)));
+        at.pool.inner.changes.note_view();
+        at.hold_back(&[1; 10]);
+        at.refuse_another_link();
+        let again = at.grant(4, 1, true);
+        at.pool.inner.handle_grant_bundle(&at.link, &again).await;
+        at.pool.inner.settle_held(&at.link);
+        assert!(!at.link.lacks_data(), "the chunk is still held");
+        let mut buf = [0u8; 4];
+        let read = stream.read(&mut buf).await;
+        assert!(read.is_err(), "{read:?} bytes came out");
+        at.pool.close();
+    }
+
+    /// The newer grant that a held chunk waited for lets it out.
+    #[tokio::test]
+    async fn a_held_chunk_comes_out_with_a_newer_grant_that_may_send() {
+        use tokio::io::AsyncReadExt;
+
+        let at = EdgeLink::new((96, 97, 98), 1).await;
+        let mut stream = at.attach_stream();
+        at.link.lock_meta().session_grant = Some(at.verified(&at.grant(3, 0, false)));
+        at.pool.inner.changes.note_view();
+        at.hold_back(&[1; 10]);
+        let next = at.grant(4, 1, true);
+        at.pool.inner.handle_grant_bundle(&at.link, &next).await;
+        at.pool.inner.settle_held(&at.link);
+        let mut buf = [0u8; 10];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(buf, [1; 10]);
+        at.pool.close();
+    }
+
+    /// Six bytes of a chunk are unread and ten more are held back when the stream is refused or its
+    /// pool is closed.
+    #[tokio::test]
+    async fn the_number_of_lost_stream_bytes_has_the_held_ones_in_it() {
+        use tokio::io::AsyncReadExt;
+
+        for closed in [false, true] {
+            let at = EdgeLink::new((107, 108, 109), 1).await;
+            let inner = &at.pool.inner;
+            let mut stream = at.attach_stream();
+            let attach = at.link.stream_attach().unwrap();
+            let source = inner.source_locked(&at.link);
+            let chunk = StreamChunk {
+                bytes: vec![1; 10],
+                source,
+            };
+            attach.tx.send(chunk).unwrap();
+            let mut buf = [0u8; 4];
+            stream.read_exact(&mut buf).await.unwrap();
+            at.link.lock_meta().session_grant = Some(at.verified(&at.grant(3, 0, false)));
+            at.hold_back(&[2; 10]);
+            if closed {
+                at.pool.close();
+            } else {
+                at.refuse_another_link();
+            }
+            let read = stream.read(&mut buf).await;
+            assert_eq!(
+                read.unwrap_err().kind(),
+                std::io::ErrorKind::ConnectionReset
+            );
+            let mut lost = Vec::new();
+            while let Some(event) = at.pool.poll_event(Duration::from_millis(100)).await {
+                if let GroupV2Event::Audit(audit) = event
+                    && audit.reason.contains("waiting bytes dropped")
+                {
+                    lost.push(audit.reason);
+                }
+            }
+            assert_eq!(lost.len(), 1, "{lost:?}");
+            assert!(lost[0].starts_with("16 "), "{lost:?}");
+            at.pool.close();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_roster_is_logged_once_however_often_the_pool_is_polled() {
+        let at = EdgeLink::new((104, 105, 106), 1).await;
+        at.receive(b"1");
+        let path = at._dir.path().join("roster.json");
+        let good = std::fs::read(&path).ok();
+        let warnings = crate::test_log::Warnings::default();
+        let _guard = tracing::subscriber::set_default(warnings.clone());
+        std::fs::write(&path, b"unreadable").unwrap();
+        at.pool.inner.changes.note_view();
+        for _ in 0..3 {
+            assert_eq!(at.texts().await, Vec::<Vec<u8>>::new());
+        }
+        let lines = warnings.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("group data waits"), "{lines:?}");
+        match good {
+            Some(good) => std::fs::write(&path, good).unwrap(),
+            None => std::fs::remove_file(&path).unwrap(),
+        }
+        assert_eq!(at.texts().await, [b"1"]);
+        assert_eq!(warnings.lines().len(), 1);
+        at.pool.close();
+    }
+
+    #[tokio::test]
+    async fn a_revoke_between_look_and_pop_drops_the_waiting_message() {
+        let at = EdgeLink::new((116, 117, 118), 1).await;
+        at.receive(b"hello");
+        at.pool.inner.changes.note_view();
+        let store = at.store.clone();
+        let edge_id = at.edge.device_id();
+        let edge_static = *at.edge.static_key().public_bytes();
+        let edge_sig = at.edge.signing_key().public_key().clone();
+        *at.pool.inner.before_pop.lock().unwrap() = Some(Box::new(move || {
+            store
+                .update_roster(|r| {
+                    r.insert_pinned_host(
+                        edge_id.clone(),
+                        "edge".into(),
+                        edge_static,
+                        Some(edge_sig),
+                        0,
+                        vec![],
+                    )?;
+                    r.revoke_peer(&edge_id)?;
+                    Ok(())
+                })
+                .unwrap();
+        }));
+        let mut got = Vec::new();
+        let mut dropped = Vec::new();
+        while let Some(event) = at.pool.poll_event(Duration::from_millis(200)).await {
+            match event {
+                GroupV2Event::AppData { payload, .. } => got.push(payload),
+                GroupV2Event::Audit(audit) if audit.reason.contains("waiting messages dropped") => {
+                    dropped.push(audit.reason);
+                }
+                _ => {}
+            }
+        }
+        assert!(at.pool.inner.before_pop.lock().unwrap().is_none());
+        assert!(got.is_empty(), "{got:?}");
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert!(
+            dropped[0].starts_with("1 waiting messages dropped"),
+            "{dropped:?}"
+        );
+        at.pool.close();
+    }
+
+    #[tokio::test]
+    async fn a_revoke_during_inline_migration_ends_the_stream_read() {
+        use tokio::io::AsyncReadExt;
+
+        let at = EdgeLink::new((119, 120, 121), 1).await;
+        let inner = &at.pool.inner;
+        let mut stream = at.attach_stream();
+        let attach = at.link.stream_attach().unwrap();
+        let source = inner.source_locked(&at.link);
+        attach
+            .tx
+            .send(StreamChunk {
+                bytes: vec![1; 10],
+                source,
+            })
+            .unwrap();
+        let m2 = {
+            let st = inner.lock_state();
+            let gid = inner.group_id.clone();
+            let mut body = st.book.manifest_v2(&gid).unwrap().unsigned();
+            body.seq = 2;
+            body.ts = rfc3339(at.since + 1);
+            body.genesis = None;
+            body.prev_epoch_hash = None;
+            body.root_signing_pubs = None;
+            body.recovery_commitment = None;
+            body.recovery = None;
+            body.members.push(GroupMemberV2::new(
+                at.edge.static_key().public_bytes(),
+                "edge",
+                GroupMemberMode::Mesh,
+                at.edge.signing_key().public_key(),
+                vec!["direct:127.0.0.1:3".into()],
+                vec![format!("group.send:{gid}"), format!("group.recv:{gid}")],
+            ));
+            let share = sign_manifest_share_deterministic(
+                &body,
+                &at.root.device_id(),
+                at.root.signing_key(),
+            )
+            .unwrap();
+            assemble_quorum_manifest(body, vec![share]).unwrap()
+        };
+        group_v2_ingest_manifest(
+            &at.store,
+            &m2,
+            &inner.local_id,
+            &inner.local_static,
+            at.since + 1,
+            None,
+            None,
+        )
+        .unwrap();
+        let store = at.store.clone();
+        let edge_id = at.edge.device_id();
+        let edge_static = *at.edge.static_key().public_bytes();
+        let edge_sig = at.edge.signing_key().public_key().clone();
+        *inner.before_persist_migrated.lock().unwrap() = Some(Box::new(move || {
+            store
+                .update_roster(|r| {
+                    r.insert_pinned_host(
+                        edge_id.clone(),
+                        "edge".into(),
+                        edge_static,
+                        Some(edge_sig),
+                        0,
+                        vec![],
+                    )?;
+                    r.revoke_peer(&edge_id)?;
+                    Ok(())
+                })
+                .unwrap();
+        }));
+        let mut buf = [0u8; 10];
+        let read = stream.read(&mut buf).await;
+        assert!(inner.before_persist_migrated.lock().unwrap().is_none());
+        assert_eq!(
+            read.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionReset
+        );
+        at.pool.close();
+    }
+
+    #[tokio::test]
+    async fn dropped_held_stream_bytes_are_counted_also_beyond_the_budget() {
+        let audit_dropped = async |pool: &GroupPoolV2| {
+            let mut lost = Vec::new();
+            while let Some(event) = pool.poll_event(Duration::from_millis(100)).await {
+                if let GroupV2Event::Audit(audit) = event
+                    && audit.reason.contains("waiting bytes dropped")
+                {
+                    lost.push(audit.reason);
+                }
+            }
+            lost
+        };
+
+        // 1. In-budget hold ended by settle_held_locked.
+        let at = EdgeLink::new((122, 123, 124), 1).await;
+        let _stream = at.attach_stream();
+        at.link.lock_meta().session_grant = Some(at.verified(&at.grant(3, 0, false)));
+        at.hold_back(&[1; 10]);
+        at.hold_back(&[2; 15]);
+        at.link.lock_hold().held.as_mut().unwrap().since =
+            Instant::now() - STREAM_HOLD - Duration::from_secs(1);
+        at.pool.inner.settle_held(&at.link);
+        let lost = audit_dropped(&at.pool).await;
+        assert_eq!(lost.len(), 1, "{lost:?}");
+        assert!(
+            lost[0].starts_with("25 waiting bytes dropped: "),
+            "{lost:?}"
+        );
+        at.pool.close();
+
+        // 2. Budget-outgrown hold ended by settle_held_locked.
+        let at = EdgeLink::new((125, 126, 127), 1).await;
+        let inner = &at.pool.inner;
+        let cap = |name: &str| format!("{name}:{}", inner.group_id);
+        let cfg = TendrilStreamConfig::new().with_max_read_queue_bytes(1);
+        let _stream = inner
+            .attach_stream(&at.link, &cfg, cap("group.send"), cap("group.recv"))
+            .unwrap();
+        at.link.lock_meta().session_grant = Some(at.verified(&at.grant(3, 0, false)));
+        at.hold_back(&[1; 40_000]);
+        at.hold_back(&[2; 40_000]);
+        assert!(at.link.lock_hold().held.as_ref().unwrap().lost);
+        at.link.lock_hold().held.as_mut().unwrap().since =
+            Instant::now() - STREAM_HOLD - Duration::from_secs(1);
+        inner.settle_held(&at.link);
+        let lost = audit_dropped(&at.pool).await;
+        assert_eq!(lost.len(), 1, "{lost:?}");
+        assert!(
+            lost[0].starts_with("80000 waiting bytes dropped: "),
+            "{lost:?}"
+        );
+        at.pool.close();
+
+        // 3. Budget-outgrown hold ended by give_up_held.
+        let at = EdgeLink::new((128, 129, 130), 1).await;
+        let inner = &at.pool.inner;
+        let cap = |name: &str| format!("{name}:{}", inner.group_id);
+        let cfg = TendrilStreamConfig::new().with_max_read_queue_bytes(1);
+        let _stream = inner
+            .attach_stream(&at.link, &cfg, cap("group.send"), cap("group.recv"))
+            .unwrap();
+        at.link.lock_meta().session_grant = Some(at.verified(&at.grant(3, 0, false)));
+        at.hold_back(&[1; 40_000]);
+        at.hold_back(&[2; 40_000]);
+        assert!(at.link.lock_hold().held.as_ref().unwrap().lost);
+        assert_eq!(at.link.give_up_held(), 80_000);
+        at.pool.close();
+    }
+
+    #[tokio::test]
+    async fn a_grant_gives_no_right_to_what_waits_from_a_former_member() {
+        let at = EdgeLink::new((90, 91, 92), 1).await;
+        let inner = &at.pool.inner;
+        // The link of a listed member has no grant.
+        let grant = at.link.lock_meta().session_grant.take().unwrap();
+        {
+            let st = inner.lock_state();
+            let source = inner.source_locked(&at.link);
+            inner.emit_data_locked(&st, inner.changes.store(), source, b"1".to_vec());
+            at.link.lock_meta().session_grant = Some(grant.clone());
+            inner.note_grant(&at.link.peer_id, &at.link.peer_static, &grant);
+        }
+        assert_eq!(at.texts().await, Vec::<Vec<u8>>::new());
+        at.pool.close();
     }
 
     /// The pool has shut the link down, but its own CLOSE has not started yet.
@@ -8707,7 +9664,8 @@ mod round1_tests {
             let link = inner.healthy_link(&pair.peer).unwrap();
             // The peer may send, so the next look would deliver this.
             link.lock_hold().held = Some(HeldData {
-                chunks: vec![b"held".to_vec()],
+                chunks: vec![(b"held".to_vec(), inner.source_locked(&link))],
+                bytes: 4,
                 since: Instant::now(),
                 lost: false,
                 reason: String::new(),
@@ -8744,6 +9702,7 @@ mod round1_tests {
         let link = inner.healthy_link(&pair.peer).unwrap();
         link.lock_hold().held = Some(HeldData {
             chunks: Vec::new(),
+            bytes: 4,
             since: Instant::now(),
             lost: true,
             reason: String::new(),
@@ -8957,5 +9916,171 @@ mod round1_tests {
         assert!(link_a.is_closed(), "revoked peer slot must be closed");
         assert!(pool_a.connected_peers().is_empty());
         pool_a.close();
+    }
+
+    #[tokio::test]
+    async fn a_poll_while_close_is_in_flight_hands_out_no_message() {
+        let at = EdgeLink::new((160, 161, 162), 1).await;
+        at.receive(b"1");
+        at.receive(b"2");
+        assert!(matches!(
+            at.pool.poll_event(Duration::ZERO).await,
+            Some(GroupV2Event::AppData { payload, .. }) if payload == b"1"
+        ));
+        assert!(at.pool.inner.events.data_is_next());
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let host_hold = at.pool.clone();
+        let holder = std::thread::spawn(move || {
+            let _ = host_hold.inner.store.run(|_| {
+                let _ = held_tx.send(());
+                let _ = release_rx.recv();
+                Ok(())
+            });
+        });
+        held_rx.recv().unwrap();
+
+        let rt = tokio::runtime::Handle::current();
+        let host_close = at.pool.clone();
+        let closer = std::thread::spawn(move || {
+            let _guard = rt.enter();
+            host_close.close();
+        });
+        while !at.pool.is_closed() {
+            std::thread::yield_now();
+        }
+
+        let got = at.pool.poll_event(Duration::from_millis(50)).await;
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        closer.join().unwrap();
+        assert!(
+            !matches!(got, Some(GroupV2Event::AppData { .. })),
+            "closed v2 pool handed out {got:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waiting_or_new_poll_waits_for_close_audit_and_handles_repeat_or_drop() {
+        let at = EdgeLink::new((163, 164, 165), 1).await;
+        at.receive(b"1");
+        at.receive(b"2");
+        assert!(matches!(
+            at.pool.poll_event(Duration::ZERO).await,
+            Some(GroupV2Event::AppData { payload, .. }) if payload == b"1"
+        ));
+        assert!(matches!(
+            at.pool.poll_event(Duration::ZERO).await,
+            Some(GroupV2Event::AppData { payload, .. }) if payload == b"2"
+        ));
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let host_hold = at.pool.clone();
+        let holder = std::thread::spawn(move || {
+            let _ = host_hold.inner.store.run(|_| {
+                let _ = held_tx.send(());
+                let _ = release_rx.recv();
+                Ok(())
+            });
+        });
+        held_rx.recv().unwrap();
+
+        let waiting_poll = tokio::spawn({
+            let pool = at.pool.clone();
+            async move { pool.poll_event(Duration::from_secs(5)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let rt = tokio::runtime::Handle::current();
+        let c1 = std::thread::spawn({
+            let pool = at.pool.clone();
+            let rt = rt.clone();
+            move || {
+                let _g = rt.enter();
+                pool.close();
+            }
+        });
+        let c2 = std::thread::spawn({
+            let pool = at.pool.clone();
+            move || {
+                let _g = rt.enter();
+                pool.close();
+            }
+        });
+        while !at.pool.is_closed() {
+            std::thread::yield_now();
+        }
+        at.receive(b"3");
+        let new_poll = tokio::spawn({
+            let pool = at.pool.clone();
+            async move { pool.poll_event(Duration::from_secs(5)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!new_poll.is_finished(), "new poll finished early");
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        c1.join().unwrap();
+        c2.join().unwrap();
+        at.pool.close();
+
+        let first = waiting_poll.await.unwrap();
+        let second = new_poll.await.unwrap();
+        let after = at.pool.poll_event(Duration::ZERO).await;
+        let clone_drop = at.pool.clone();
+        drop(clone_drop);
+        let mut audits = 0usize;
+        let mut data = 0usize;
+        for ev in [first, second, after].into_iter().flatten() {
+            match ev {
+                GroupV2Event::AppData { .. } => data += 1,
+                GroupV2Event::Audit(a) if a.reason.starts_with("1 waiting messages dropped") => {
+                    audits += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!((data, audits), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn a_same_second_wider_grant_does_not_overrule_a_narrower_one() {
+        let at = EdgeLink::new((166, 167, 168), 0).await;
+        at.receive(b"1");
+        at.refuse_another_link();
+        let wider = at.grant(9, 0, true);
+        let verified = at.verified(&wider);
+        {
+            let _st = at.pool.inner.lock_state();
+            at.pool
+                .inner
+                .note_grant(&at.link.peer_id, &at.link.peer_static, &verified);
+        }
+        assert_eq!(at.texts().await, Vec::<Vec<u8>>::new());
+        at.pool.close();
+    }
+
+    #[tokio::test]
+    async fn dropping_waiting_messages_on_a_narrower_grant_emits_an_audit_event() {
+        let at = EdgeLink::new((169, 170, 171), 1).await;
+        at.receive(b"1");
+        at.receive(b"2");
+        at.refuse_another_link();
+        let mut texts = Vec::new();
+        let mut dropped = Vec::new();
+        while let Some(ev) = at.pool.poll_event(Duration::from_millis(100)).await {
+            match ev {
+                GroupV2Event::AppData { payload, .. } => texts.push(payload),
+                GroupV2Event::Audit(a) if a.reason.starts_with("2 waiting messages dropped: ") => {
+                    dropped.push(a.subject);
+                }
+                _ => {}
+            }
+        }
+        assert!(texts.is_empty(), "{texts:?}");
+        assert_eq!(dropped, [at.edge.device_id()]);
+        at.pool.close();
     }
 }

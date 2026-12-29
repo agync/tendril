@@ -5,7 +5,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use tendril_core::v2::MAX_PADDED_PAYLOAD_LEN;
@@ -15,8 +15,9 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::time::timeout;
 
 use super::CLOSE_GRACE;
-use super::v2_pool::{InnerV2, LinkV2, WriteAuthorityV2};
+use super::v2_pool::{InnerV2, LinkV2, SourceV2, StreamLook, WriteAuthorityV2};
 use crate::error::RuntimeError;
+use crate::hand_out::{Key, POOL_CLOSED, RETRY};
 
 /// Default bounded inbound byte queue capacity for [`TendrilStream`].
 pub const DEFAULT_STREAM_READ_QUEUE_BYTES: usize = 512 * 1024;
@@ -76,9 +77,23 @@ impl TendrilStreamConfig {
     }
 }
 
+/// Inbound bytes with the source they came from, which is set when they arrive.
+pub(super) struct StreamChunk {
+    pub(super) bytes: Vec<u8>,
+    pub(super) source: Arc<SourceV2>,
+}
+
+/// What a read does with the bytes that are next.
+enum ReadVerdict {
+    HandOut,
+    /// The stored state cannot be read.
+    Wait,
+    End,
+}
+
 pub(super) struct StreamReadAttach {
     pub(super) id: u64,
-    pub(super) tx: mpsc::UnboundedSender<Vec<u8>>,
+    pub(super) tx: mpsc::UnboundedSender<StreamChunk>,
     pub(super) budget: Arc<Semaphore>,
     pub(super) local_aborted: Arc<AtomicBool>,
     pub(super) peer_closed_cleanly: Arc<AtomicBool>,
@@ -131,6 +146,15 @@ fn make_flush_fut(mut rx: watch::Receiver<u64>, target: u64) -> FlushFut {
 /// `max_read_queue_bytes`. After that, or at once if the peer has none, both sides get
 /// `ConnectionReset`.
 ///
+/// While the state directory cannot be read, bytes that already arrived stay in the stream and a
+/// read waits. It goes on within about 1 s once the directory can be read.
+///
+/// Read what you need before you close or drop the pool, also from a stream that the peer has
+/// finished. After that a read gives no more bytes: if some were left, it fails with
+/// `ConnectionReset`. The number of lost bytes comes in an audit event at the next read, not at
+/// the close, and it can be too low. A finished stream that was read to its last byte still ends
+/// cleanly.
+///
 /// A root or mesh member sends a newer manifest ahead of the data, and a write or flush then takes
 /// longer than the `write_timeout` of the pool. Each record of the manifest has that limit of its
 /// own, at most 9 records with the default padding. The pace of group bundles, four in 11 s, can
@@ -145,8 +169,11 @@ pub struct TendrilStream {
     attach_id: u64,
     max_chunk_len: usize,
     max_read_queue_bytes: usize,
-    rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    cur: Option<(Vec<u8>, usize)>,
+    rx: mpsc::UnboundedReceiver<StreamChunk>,
+    cur: Option<(StreamChunk, usize)>,
+    /// The last check by a read, which holds for all that waits from the same source.
+    looked: Option<(Key, Arc<SourceV2>)>,
+    retry: Option<Pin<Box<tokio::time::Sleep>>>,
     budget: Arc<Semaphore>,
     local_aborted: Arc<AtomicBool>,
     peer_closed_cleanly: Arc<AtomicBool>,
@@ -165,7 +192,7 @@ pub struct TendrilStream {
 pub(super) struct ReservedStreamRead {
     pub(super) attach: Arc<StreamReadAttach>,
     budget_cap: usize,
-    rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    rx: mpsc::UnboundedReceiver<StreamChunk>,
     budget: Arc<Semaphore>,
     local_aborted: Arc<AtomicBool>,
     peer_closed_cleanly: Arc<AtomicBool>,
@@ -238,6 +265,8 @@ impl TendrilStream {
             max_read_queue_bytes: reserved.budget_cap,
             rx: reserved.rx,
             cur: None,
+            looked: None,
+            retry: None,
             budget: reserved.budget,
             local_aborted: reserved.local_aborted,
             peer_closed_cleanly: reserved.peer_closed_cleanly,
@@ -292,6 +321,85 @@ impl TendrilStream {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map(|(kind, msg)| io::Error::new(*kind, msg.clone()))
+    }
+
+    /// Whether the pool is closed or gone while bytes wait. It cannot check them any more, so they are
+    /// dropped and the stream ends.
+    fn lost_with_its_pool(&mut self) -> bool {
+        let pool = self.inner.upgrade();
+        if pool.as_ref().is_some_and(|pool| !pool.is_closed()) {
+            return false;
+        }
+        let waiting = self.drop_waiting();
+        if waiting == 0 {
+            return false;
+        }
+        if let Some(pool) = pool {
+            pool.audit_lost_bytes(&self.link, waiting, POOL_CLOSED);
+        }
+        true
+    }
+
+    /// Ends the stream if bytes wait in it. Returns how many there were, with those that the link
+    /// holds back.
+    fn drop_waiting(&mut self) -> usize {
+        self.rx.close();
+        let mut waiting = self.link.give_up_held();
+        if let Some((chunk, offset)) = self.cur.take() {
+            waiting += chunk.bytes.len() - offset;
+        }
+        while let Ok(chunk) = self.rx.try_recv() {
+            waiting += chunk.bytes.len();
+        }
+        if waiting > 0 {
+            self.local_aborted.store(true, Ordering::Release);
+            self.budget.close();
+        }
+        waiting
+    }
+
+    /// Checks the source of `cur` before its bytes are handed out, if anything has changed since
+    /// the last check. A refusal ends the stream and drops all that waits.
+    fn may_hand_out(&mut self) -> ReadVerdict {
+        let Some((chunk, _)) = self.cur.as_ref() else {
+            return ReadVerdict::HandOut;
+        };
+        let Some(inner) = self.inner.upgrade() else {
+            self.drop_waiting();
+            return ReadVerdict::End;
+        };
+        inner.look_for_other_writers();
+        let key = inner.changes.key();
+        let looked = self
+            .looked
+            .as_ref()
+            .is_some_and(|(of, source)| *of == key && Arc::ptr_eq(source, &chunk.source));
+        if looked {
+            return ReadVerdict::HandOut;
+        }
+        let reason = match inner.look_at_stream(&chunk.source) {
+            StreamLook::Allowed(key) => {
+                self.looked = Some((key, Arc::clone(&chunk.source)));
+                return ReadVerdict::HandOut;
+            }
+            StreamLook::Unreadable => return ReadVerdict::Wait,
+            StreamLook::Refused(reason) => reason,
+        };
+        let waiting = self.drop_waiting();
+        inner.audit_lost_bytes(&self.link, waiting, &reason);
+        if !self.link.is_closed() {
+            inner.remove_slot_and_close(&self.link);
+        }
+        ReadVerdict::End
+    }
+
+    fn poll_retry(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let retry = self
+            .retry
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(RETRY)));
+        ready!(retry.as_mut().poll(cx));
+        self.retry = None;
+        Poll::Ready(())
     }
 
     fn poll_reserve(
@@ -500,17 +608,42 @@ impl AsyncRead for TendrilStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.local_aborted.load(Ordering::Acquire) {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "group v2 link closed",
-            )));
-        }
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
         loop {
-            if let Some((chunk, offset)) = self.cur.as_mut() {
+            if self.lost_with_its_pool() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "group v2 link closed",
+                )));
+            }
+            if self.local_aborted.load(Ordering::Acquire) {
+                let waiting = self.drop_waiting();
+                if waiting > 0
+                    && let Some(pool) = self.inner.upgrade()
+                {
+                    pool.audit_lost_bytes(&self.link, waiting, "the link was closed");
+                }
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "group v2 link closed",
+                )));
+            }
+            if buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            match self.may_hand_out() {
+                ReadVerdict::HandOut => {}
+                ReadVerdict::Wait => {
+                    ready!(self.poll_retry(cx));
+                    continue;
+                }
+                ReadVerdict::End => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "group v2 stream peer may no longer send",
+                    )));
+                }
+            }
+            if let Some((StreamChunk { bytes: chunk, .. }, offset)) = self.cur.as_mut() {
                 let avail = &chunk[*offset..];
                 let n = avail.len().min(buf.remaining());
                 buf.put_slice(&avail[..n]);
@@ -531,21 +664,15 @@ impl AsyncRead for TendrilStream {
             match self.rx.poll_recv(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Some(chunk)) => {
-                    if self.local_aborted.load(Ordering::Acquire) {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::ConnectionReset,
-                            "group v2 link closed",
-                        )));
+                    if !chunk.bytes.is_empty() {
+                        self.cur = Some((chunk, 0));
                     }
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    self.cur = Some((chunk, 0));
                 }
                 Poll::Ready(None) => {
-                    if self.local_aborted.load(Ordering::Acquire)
-                        || !self.peer_closed_cleanly.load(Ordering::Acquire)
-                    {
+                    if self.local_aborted.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if !self.peer_closed_cleanly.load(Ordering::Acquire) {
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::ConnectionReset,
                             "group v2 link closed",

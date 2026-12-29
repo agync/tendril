@@ -7,6 +7,7 @@ use tendril_core::session::StreamClose;
 use tokio::time::sleep;
 
 use super::*;
+use crate::test_log::Warnings;
 use links::{
     Gate, Peer, Session, Wire, Writes, connect, connect_gated_host, connect_sequential, grant,
     identities, now,
@@ -794,36 +795,6 @@ async fn a_grant_beside_a_pending_close_reports_a_closed_session() {
     }
 }
 
-/// Collects the text of every warning.
-#[derive(Clone, Default)]
-struct Warnings(Arc<Mutex<Vec<String>>>);
-
-struct Fields<'a>(&'a mut String);
-
-impl tracing::field::Visit for Fields<'_> {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        self.0.push_str(&format!("{field}={value:?} "));
-    }
-}
-
-impl tracing::Subscriber for Warnings {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        *metadata.level() == tracing::Level::WARN
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, event: &tracing::Event<'_>) {
-        let mut text = String::new();
-        event.record(&mut Fields(&mut text));
-        lock(&self.0).push(text);
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
 /// A host can send as many bad grants as it likes, with any text in them.
 #[tokio::test]
 async fn an_ignored_grant_is_logged_once_without_the_text_of_the_host() {
@@ -840,10 +811,10 @@ async fn an_ignored_grant_is_logged_once_without_the_text_of_the_host() {
         host.session.send(b"last").await.unwrap();
         let event = client.session.next(&client.roster).await.unwrap();
         assert_eq!(event, Some(app_data("last")), "{wire:?}");
-        let logged: Vec<String> = lock(&warnings.0)
-            .iter()
+        let logged: Vec<String> = warnings
+            .lines()
+            .into_iter()
             .filter(|text| text.contains("ignored a delivered grant"))
-            .cloned()
             .collect();
         assert_eq!(logged.len(), 1, "{wire:?}: {logged:?}");
         assert!(logged[0].contains("grant_denied"), "{logged:?}");

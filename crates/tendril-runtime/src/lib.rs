@@ -10,6 +10,7 @@ pub mod announce;
 pub mod driver;
 pub mod error;
 pub mod group;
+mod hand_out;
 mod held_grant;
 pub mod meeting;
 pub mod pair_accept;
@@ -24,6 +25,8 @@ mod session_jobs;
 mod session_stream;
 pub mod store;
 mod stream_slots;
+#[cfg(test)]
+mod test_log;
 pub mod v2_driver;
 pub mod wake;
 pub mod wake_retry;

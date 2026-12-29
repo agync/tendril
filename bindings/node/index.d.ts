@@ -578,6 +578,10 @@ export class Group {
   sync(): Promise<string>;
   pollEvent(timeoutMs?: number | null): Promise<string | null>;
   authorizePeer(peerId: string, cap: string): boolean;
+  /**
+   * Poll what you need before you call close: it drops the messages that you have not polled,
+   * and this binding does not tell you how many.
+   */
   close(): Promise<void>;
 }
 
@@ -593,6 +597,10 @@ export class GroupV2 {
   pushQuorumGrant(peerId: string, grantJson: string): Promise<void>;
   pollEvent(timeoutMs?: number | null): Promise<string | null>;
   authorizePeer(peerId: string, cap: string): boolean;
+  /**
+   * Poll what you need before you call close: it drops the messages that you have not polled,
+   * and this binding does not tell you how many.
+   */
   close(): Promise<void>;
 }
 

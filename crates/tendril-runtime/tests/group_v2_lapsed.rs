@@ -948,6 +948,32 @@ fn grant(m: &GroupManifestV2, root: &Node, subject: &Node, from: u64, until: u64
     assemble_quorum_grant(body, vec![share]).unwrap()
 }
 
+/// Stores `m` and a grant of `root` that is valid from `from` to `until` at `edge`.
+fn give_grant(root: &Node, edge: &Node, m: &GroupManifestV2, from: u64, until: u64) {
+    group_v2_register_pinned_genesis(&edge.store, genesis_of(m), None).unwrap();
+    let batch = EpochBatch {
+        v: 2,
+        group_id: m.group_id.clone(),
+        epoch_manifests: Vec::new(),
+        checkpoint_signing_pubs: None,
+        tip: Some(m.clone()),
+        quorum_grant: Some(grant(m, root, edge, from, until)),
+    };
+    let (id, key) = (edge.id(), edge.static_pub());
+    group_v2_ingest_epoch_batch(&edge.store, 1, &batch, &id, &key, from, None, None, None).unwrap();
+    let secret = *derive_edge_bootstrap(&RV1, &genesis_of(m), &m.group_id).unwrap();
+    group_v2_install_edge_secrets(
+        &edge.store,
+        &m.group_id,
+        &root.id(),
+        &id,
+        &key,
+        V2EdgeSecrets::new(secret, 1),
+        from,
+    )
+    .unwrap();
+}
+
 /// A device that holds the group through a grant comes back while the grant itself is valid.
 async fn grant_holder(seeds: (u8, u8), until: u64) -> (Node, Node, GroupManifestV2) {
     let now = current_unix_secs();
@@ -956,28 +982,7 @@ async fn grant_holder(seeds: (u8, u8), until: u64) -> (Node, Node, GroupManifest
     let m1 = genesis(&root, &[(&root, GroupMemberMode::Root)], 2, then, now - 60);
     root.ingest(&m1, then);
     root.install_rv(&m1, RV1, then);
-    group_v2_register_pinned_genesis(&edge.store, genesis_of(&m1), None).unwrap();
-    let batch = EpochBatch {
-        v: 2,
-        group_id: m1.group_id.clone(),
-        epoch_manifests: Vec::new(),
-        checkpoint_signing_pubs: None,
-        tip: Some(m1.clone()),
-        quorum_grant: Some(grant(&m1, &root, &edge, then, until)),
-    };
-    let (id, key) = (edge.id(), edge.static_pub());
-    group_v2_ingest_epoch_batch(&edge.store, 1, &batch, &id, &key, then, None, None, None).unwrap();
-    let secret = *derive_edge_bootstrap(&RV1, &genesis_of(&m1), &m1.group_id).unwrap();
-    group_v2_install_edge_secrets(
-        &edge.store,
-        &m1.group_id,
-        &root.id(),
-        &id,
-        &key,
-        V2EdgeSecrets::new(secret, 1),
-        then,
-    )
-    .unwrap();
+    give_grant(&root, &edge, &m1, then, until);
     root.ingest(&sign(next(&m1), &root), now);
     (root, edge, m1)
 }
@@ -1006,4 +1011,571 @@ async fn a_grant_holder_comes_back_only_while_its_grant_is_valid() {
         None,
     );
     assert!(opened.is_err());
+}
+
+fn revoke_grant_in_a_list(host: &Node, root: &Node, m: &GroupManifestV2, nonce: [u8; 16]) {
+    store_a_list(host, root, m, (Vec::new(), vec![b64url_encode(&nonce)]));
+}
+
+/// Stores a list of `root` with these devices and nonces at `host`.
+fn store_a_list(
+    host: &Node,
+    root: &Node,
+    m: &GroupManifestV2,
+    (revoked_devices, revoked_nonces): (Vec<String>, Vec<String>),
+) {
+    let body = tendril_core::group_v2::QuorumRevocationListUnsigned {
+        v: 2,
+        group_id: m.group_id.clone(),
+        genesis_hash: m.genesis_hash.clone(),
+        root_epoch: m.root_epoch,
+        seq: 1,
+        revoked_devices,
+        revoked_nonces,
+        ts: time(current_unix_secs()),
+    };
+    let share = tendril_core::group_v2::sign_quorum_crl_deterministic(
+        &body,
+        &root.id(),
+        root.identity.signing_key(),
+    )
+    .unwrap();
+    let crl = tendril_core::group_v2::assemble_quorum_crl(body, vec![share]).unwrap();
+    let (now, id) = (current_unix_secs(), host.id());
+    host.store
+        .update_group_book(|book| book.ingest_quorum_crl(&crl, &id, now).map_err(Into::into))
+        .unwrap();
+}
+
+async fn past(until: u64) {
+    while current_unix_secs() <= until {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A manifest that only ran out takes nothing back that was accepted in time. A revoke does.
+async fn waiting_messages_and_an_expired_manifest(wire: u8) {
+    let (mut root, mem) = (Node::new(0xB1).await, Node::new(0xB2).await);
+    let now = current_unix_secs();
+    let list = [
+        (&root, GroupMemberMode::Root),
+        (&mem, GroupMemberMode::Mesh),
+    ];
+    let m1 = genesis(&root, &list, wire, now, now + 4);
+    for node in [&root, &mem] {
+        node.ingest(&m1, now);
+        if wire == 2 {
+            node.install_rv(&m1, RV1, now);
+        }
+    }
+    pair(&root, &mem, None);
+    let gid = &m1.group_id;
+    let (pool, sender) = (root.serve(gid), mem.open(gid));
+    for text in ["1", "2", "3"] {
+        sender
+            .send_to(&root.id(), None, text.as_bytes())
+            .await
+            .unwrap();
+    }
+    past(now + 4).await;
+    assert_eq!(data(&pool, Duration::from_secs(1)).await.unwrap(), b"1");
+    root.store
+        .update_roster(|r| r.revoke_peer(&mem.id()).map_err(Into::into))
+        .unwrap();
+    assert_eq!(data(&pool, Duration::from_secs(1)).await, None);
+    pool.close();
+    sender.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_messages_outlive_the_manifest_but_no_revoke_on_wire_1() {
+    waiting_messages_and_an_expired_manifest(1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_messages_outlive_the_manifest_but_no_revoke_on_wire_2() {
+    waiting_messages_and_an_expired_manifest(2).await;
+}
+
+/// A root and a device that holds the group through a grant, valid until `until`.
+async fn live_grant_holder(seeds: (u8, u8), until: u64) -> (Node, Node, GroupManifestV2) {
+    let now = current_unix_secs();
+    let (root, edge) = (Node::new(seeds.0).await, Node::new(seeds.1).await);
+    let m1 = genesis(&root, &[(&root, GroupMemberMode::Root)], 2, now, now + DAY);
+    root.ingest(&m1, now);
+    root.install_rv(&m1, RV1, now);
+    give_grant(&root, &edge, &m1, now, until);
+    (root, edge, m1)
+}
+
+/// The device sends to the root: its grant runs out, or the root revokes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_messages_outlive_the_grant_of_the_sender_but_not_its_revocation() {
+    let until = current_unix_secs() + 4;
+    let (mut root, edge, m1) = live_grant_holder((0xB3, 0xB4), until).await;
+    let gid = &m1.group_id;
+    let (pool, sender) = (root.serve(gid), edge.open(gid));
+    for text in ["1", "2", "3"] {
+        sender
+            .send_to(&root.id(), None, text.as_bytes())
+            .await
+            .unwrap();
+    }
+    past(until).await;
+    assert_eq!(data(&pool, Duration::from_secs(1)).await.unwrap(), b"1");
+    revoke_grant_in_a_list(&root, &root, &m1, [9; 16]);
+    assert_eq!(data(&pool, Duration::from_secs(1)).await, None);
+    pool.close();
+    sender.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_messages_fall_when_a_list_names_the_sender() {
+    let now = current_unix_secs();
+    let (mut root, edge, m1) = live_grant_holder((0xDA, 0xDB), now + DAY).await;
+    let gid = &m1.group_id;
+    let (pool, sender) = (root.serve(gid), edge.open(gid));
+    send_three(&sender, &root).await;
+    assert_eq!(data(&pool, Duration::from_secs(1)).await.unwrap(), b"1");
+    store_a_list(&root, &root, &m1, (vec![edge.id()], Vec::new()));
+    assert_eq!(all_data(&pool).await, Vec::<String>::new());
+    pool.close();
+    sender.close();
+}
+
+/// The device receives from the root: storing a manifest after its own grant ran out clears that
+/// grant, which takes nothing back.
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_messages_outlive_the_grant_of_the_receiver_but_not_its_revocation() {
+    let until = current_unix_secs() + 4;
+    let (mut root, edge, m1) = live_grant_holder((0xB5, 0xB6), until).await;
+    let gid = &m1.group_id;
+    let (sender, pool) = (root.serve(gid), edge.open(gid));
+    pool.send_to(&root.id(), None, b"hello").await.unwrap();
+    for text in ["1", "2", "3"] {
+        sender
+            .send_to(&edge.id(), None, text.as_bytes())
+            .await
+            .unwrap();
+    }
+    past(until).await;
+    edge.ingest(&sign(next(&m1), &root), current_unix_secs());
+    assert_eq!(data(&pool, Duration::from_secs(1)).await.unwrap(), b"1");
+    revoke_grant_in_a_list(&edge, &root, &m1, [9; 16]);
+    assert_eq!(data(&pool, Duration::from_secs(1)).await, None);
+    pool.close();
+    sender.close();
+}
+
+/// A grant like [`grant`] with the nonce `[nonce; 16]`, that may send or only receive.
+fn grant_as(
+    (m, root, subject): (&GroupManifestV2, &Node, &Node),
+    from: u64,
+    nonce: u8,
+    may_send: bool,
+) -> QuorumGrant {
+    let mut body = grant(m, root, subject, from, from + DAY).unsigned();
+    body.nonce = b64url_encode(&[nonce; 16]);
+    if !may_send {
+        body.caps.retain(|cap| cap.starts_with("group.recv"));
+    }
+    let share =
+        sign_quorum_grant_deterministic(&body, &root.id(), root.identity.signing_key()).unwrap();
+    assemble_quorum_grant(body, vec![share]).unwrap()
+}
+
+/// The device stores `grant`, as if its root had sent it, and names it on its open links.
+async fn take_grant(pool: &GroupPoolV2, root: &Node, grant: &QuorumGrant) {
+    let root = root.id();
+    let sender = tendril_runtime::GroupV2GrantSender::GroupBound {
+        sender_device_id: &root,
+        sender_is_routed_mesh: false,
+    };
+    pool.ingest_local_grant_v2(grant, sender).await.unwrap();
+}
+
+async fn send_three(pool: &GroupPoolV2, to: &Node) {
+    for text in ["1", "2", "3"] {
+        pool.send_to(&to.id(), None, text.as_bytes()).await.unwrap();
+    }
+}
+
+/// Opens a link with a grant that may not send. What it carries is refused on arrival.
+async fn knock(pool: &GroupPoolV2, to: &Node, gid: &str) {
+    let recv = format!("group.recv:{gid}");
+    pool.send_to(&to.id(), Some(&recv), b"refused")
+        .await
+        .unwrap();
+}
+
+fn may_send(pool: &GroupPoolV2, peer: &str) -> bool {
+    let cap = format!("group.send:{}", pool.group_id());
+    pool.authorize_peer(peer, &cap).is_ok()
+}
+
+async fn gone(pool: &GroupPoolV2) {
+    eventually("the link ends", || pool.connected_peers().is_empty()).await;
+}
+
+async fn all_data(pool: &GroupPoolV2) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Some(text) = data(pool, Duration::from_secs(1)).await {
+        out.push(String::from_utf8(text).unwrap());
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_messages_fall_with_a_narrower_grant_when_the_link_is_gone() {
+    let now = current_unix_secs();
+    let (mut root, edge, m1) = live_grant_holder((0xC1, 0xC2), now + DAY).await;
+    let gid = &m1.group_id;
+    let (pool, sender) = (root.serve(gid), edge.open(gid));
+    send_three(&sender, &root).await;
+    let narrow = grant_as((&m1, &root, &edge), now + 1, 10, false);
+    take_grant(&sender, &root, &narrow).await;
+    eventually("the root has the new grant", || {
+        !may_send(&pool, &edge.id())
+    })
+    .await;
+    sender.close();
+    gone(&pool).await;
+    assert_eq!(all_data(&pool).await, Vec::<String>::new());
+    pool.close();
+}
+
+/// The device takes the grant `(from, nonce, may_send)`, opens a new link with it and leaves.
+async fn come_back_with(
+    pool: &GroupPoolV2,
+    root: &Node,
+    edge: &Node,
+    m: &GroupManifestV2,
+    (from, nonce, allowed): (u64, u8, bool),
+) {
+    let sender = edge.open(&m.group_id);
+    let next = grant_as((m, root, edge), from, nonce, allowed);
+    take_grant(&sender, root, &next).await;
+    knock(&sender, root, &m.group_id).await;
+    eventually("the device is back", || !pool.connected_peers().is_empty()).await;
+    assert_eq!(may_send(pool, &edge.id()), allowed);
+    sender.close();
+    gone(pool).await;
+}
+
+/// The device comes back on a new link with a narrower grant, then with one that may send again.
+async fn a_new_link_with_another_grant(seeds: (u8, u8), widened: bool) -> Vec<String> {
+    let now = current_unix_secs();
+    let (mut root, edge, m1) = live_grant_holder(seeds, now + DAY).await;
+    let (pool, sender) = (root.serve(&m1.group_id), edge.open(&m1.group_id));
+    send_three(&sender, &root).await;
+    sender.close();
+    gone(&pool).await;
+    come_back_with(&pool, &root, &edge, &m1, (now + 1, 10, false)).await;
+    if widened {
+        come_back_with(&pool, &root, &edge, &m1, (now + 2, 11, true)).await;
+    }
+    let out = all_data(&pool).await;
+    pool.close();
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_messages_fall_with_a_narrower_grant_on_a_later_link() {
+    let out = a_new_link_with_another_grant((0xC5, 0xC6), false).await;
+    assert_eq!(out, Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_messages_stay_when_the_newest_grant_may_send_again() {
+    let out = a_new_link_with_another_grant((0xC7, 0xC8), true).await;
+    assert_eq!(out[..3], ["1", "2", "3"], "{out:?}");
+}
+
+/// How the root learns of the narrower grant of a device whose stream has ended.
+#[derive(Clone, Copy, PartialEq)]
+enum Narrowed {
+    OnTheLink,
+    OnALaterLink,
+    /// As above, and the device then gets a grant that may send again.
+    ThenWidened,
+}
+
+/// What a read gives for the bytes that wait in a finished stream.
+async fn read_of_a_finished_stream(seeds: (u8, u8), narrowed: Narrowed) -> std::io::Result<usize> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let now = current_unix_secs();
+    let (mut root, edge, m1) = live_grant_holder(seeds, now + DAY).await;
+    let gid = &m1.group_id;
+    let (pool, sender) = (root.open(gid), edge.open(gid));
+    let mut inbound = pool
+        .inbound_streams(tendril_runtime::TendrilStreamConfig::new())
+        .unwrap();
+    pool.serve(Box::new(root.listener.take().unwrap())).unwrap();
+    let mut client = sender.open_stream(&root.id(), None).await.unwrap();
+    let mut server = tokio::time::timeout(Duration::from_secs(5), inbound.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    client.write_all(&[7; 1000]).await.unwrap();
+    client.flush().await.unwrap();
+    let mut buf = [0u8; 2000];
+    assert_eq!(server.read(&mut buf[..1]).await.unwrap(), 1);
+    if narrowed == Narrowed::OnTheLink {
+        let narrow = grant_as((&m1, &root, &edge), now + 1, 10, false);
+        take_grant(&sender, &root, &narrow).await;
+        eventually("the root has the new grant", || {
+            !may_send(&pool, &edge.id())
+        })
+        .await;
+    }
+    client.shutdown().await.unwrap();
+    gone(&pool).await;
+    sender.close();
+    if narrowed != Narrowed::OnTheLink {
+        come_back_with(&pool, &root, &edge, &m1, (now + 1, 10, false)).await;
+    }
+    if narrowed == Narrowed::ThenWidened {
+        come_back_with(&pool, &root, &edge, &m1, (now + 2, 11, true)).await;
+    }
+    let read = server.read(&mut buf).await;
+    pool.close();
+    read
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_group_stream_is_not_read_after_a_narrower_grant() {
+    let read = read_of_a_finished_stream((0xC9, 0xCA), Narrowed::OnTheLink).await;
+    assert!(read.is_err(), "{read:?} bytes came out");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_group_stream_is_not_read_after_a_narrower_grant_on_a_later_link() {
+    let read = read_of_a_finished_stream((0xCF, 0xD0), Narrowed::OnALaterLink).await;
+    assert!(read.is_err(), "{read:?} bytes came out");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_group_stream_is_read_when_the_newest_grant_may_send_again() {
+    let read = read_of_a_finished_stream((0xD3, 0xD4), Narrowed::ThenWidened).await;
+    assert_eq!(read.unwrap(), 999);
+}
+
+/// The device received under one grant, got a newer one, and a list then revokes the newer one.
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_messages_fall_when_the_newest_grant_of_the_receiver_is_revoked() {
+    let now = current_unix_secs();
+    let (mut root, edge, m1) = live_grant_holder((0xCB, 0xCC), now + DAY).await;
+    let gid = &m1.group_id;
+    let (sender, pool) = (root.serve(gid), edge.open(gid));
+    pool.send_to(&root.id(), None, b"hello").await.unwrap();
+    send_three(&sender, &edge).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let newer = grant_as((&m1, &root, &edge), now + 1, 10, true);
+    take_grant(&pool, &root, &newer).await;
+    revoke_grant_in_a_list(&edge, &root, &m1, [10; 16]);
+    assert_eq!(all_data(&pool).await, Vec::<String>::new());
+    pool.close();
+    sender.close();
+}
+
+/// The device opens a new link with the grant it had before the narrower one, which no list
+/// revokes. What waited stays dropped, and what comes in now is new data under a valid grant.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_grant_on_a_new_link_counts_for_new_messages_only() {
+    let now = current_unix_secs();
+    let (mut root, edge, m1) = live_grant_holder((0xCD, 0xCE), now + DAY).await;
+    let gid = &m1.group_id;
+    let (pool, sender) = (root.serve(gid), edge.open(gid));
+    send_three(&sender, &root).await;
+    let narrow = grant_as((&m1, &root, &edge), now + 1, 10, false);
+    take_grant(&sender, &root, &narrow).await;
+    eventually("the root has the new grant", || {
+        !may_send(&pool, &edge.id())
+    })
+    .await;
+    sender.close();
+    gone(&pool).await;
+
+    let before = Node::new(0xCE).await;
+    assert_eq!(before.id(), edge.id());
+    give_grant(&root, &before, &m1, now, now + DAY);
+    let sender = before.open(gid);
+    sender.send_to(&root.id(), None, b"after").await.unwrap();
+    assert_eq!(all_data(&pool).await, ["after"]);
+    pool.close();
+    sender.close();
+}
+
+/// A member with a low-power pool that does not listen, so that it has no poll of the stored
+/// state, and `roster.json` of another process that has revoked the root.
+struct LowPower {
+    root: Node,
+    mem: Node,
+    gid: String,
+    pool: GroupPoolV2,
+    other: tempfile::TempDir,
+}
+
+impl LowPower {
+    async fn new(seeds: (u8, u8)) -> Self {
+        let now = current_unix_secs();
+        let (root, mem) = (Node::new(seeds.0).await, Node::new(seeds.1).await);
+        let list = [
+            (&root, GroupMemberMode::Root),
+            (&mem, GroupMemberMode::Mesh),
+        ];
+        let m1 = genesis(&root, &list, 2, now, now + DAY);
+        for node in [&root, &mem] {
+            node.ingest(&m1, now);
+            node.install_rv(&m1, RV1, now);
+        }
+        pair(&root, &mem, None);
+        let other = tempfile::tempdir_in(mem._dir.path().parent().unwrap()).unwrap();
+        for file in std::fs::read_dir(mem._dir.path()).unwrap() {
+            let file = file.unwrap();
+            if file.file_type().unwrap().is_file() {
+                std::fs::copy(file.path(), other.path().join(file.file_name())).unwrap();
+            }
+        }
+        StateStore::open_or_create(other.path())
+            .unwrap()
+            .update_roster(|r| r.revoke_peer(&root.id()).map_err(Into::into))
+            .unwrap();
+        let pool = GroupPoolV2::open(
+            mem.store.clone(),
+            Arc::clone(&mem.identity),
+            &m1.group_id,
+            mem.cfg()
+                .with_power_profile(tendril_runtime::PowerProfile::LowPower),
+            None,
+        )
+        .unwrap();
+        Self {
+            root,
+            mem,
+            gid: m1.group_id,
+            pool,
+            other,
+        }
+    }
+
+    /// The file changes, and nothing in this process says so.
+    fn revoke_the_root_by_another_process(&self) {
+        std::fs::rename(
+            self.other.path().join("roster.json"),
+            self.mem._dir.path().join("roster.json"),
+        )
+        .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_messages_of_a_low_power_pool_fall_with_a_revoke_by_another_process() {
+    let mut low = LowPower::new((0xD1, 0xD2)).await;
+    let sender = low.root.serve(&low.gid);
+    let (pool, root) = (&low.pool, low.root.id());
+    pool.send_to(&root, None, b"hello").await.unwrap();
+    send_three(&sender, &low.mem).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(data(pool, Duration::from_secs(1)).await.unwrap(), b"1");
+    low.revoke_the_root_by_another_process();
+    assert_eq!(all_data(pool).await, Vec::<String>::new());
+    pool.close();
+    sender.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_stream_of_a_low_power_pool_ends_with_a_revoke_by_another_process() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut low = LowPower::new((0xD5, 0xD6)).await;
+    let sender = low.root.open(&low.gid);
+    let mut inbound = sender
+        .inbound_streams(tendril_runtime::TendrilStreamConfig::new())
+        .unwrap();
+    sender
+        .serve(Box::new(low.root.listener.take().unwrap()))
+        .unwrap();
+    let mut stream = low.pool.open_stream(&low.root.id(), None).await.unwrap();
+    let mut far = tokio::time::timeout(Duration::from_secs(5), inbound.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    far.write_all(&[7; 1000]).await.unwrap();
+    far.flush().await.unwrap();
+    let mut buf = [0u8; 2000];
+    assert_eq!(stream.read(&mut buf[..1]).await.unwrap(), 1);
+    low.revoke_the_root_by_another_process();
+    let read = stream.read(&mut buf).await;
+    assert!(read.is_err(), "{read:?} bytes came out");
+    low.pool.close();
+    sender.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_messages_of_a_low_power_pool_fall_with_a_group_change_by_another_process() {
+    let now = current_unix_secs();
+    let mut root = Node::new(0xD7).await;
+    let mem = Node::new(0xD8).await;
+    let list = [
+        (&root, GroupMemberMode::Root),
+        (&mem, GroupMemberMode::Mesh),
+    ];
+    let m1 = genesis(&root, &list, 2, now, now + DAY);
+    for node in [&root, &mem] {
+        node.ingest(&m1, now);
+        node.install_rv(&m1, RV1, now);
+    }
+    pair(&root, &mem, None);
+    let other = tempfile::tempdir_in(mem._dir.path().parent().unwrap()).unwrap();
+    for file in std::fs::read_dir(mem._dir.path()).unwrap() {
+        let file = file.unwrap();
+        if file.file_type().unwrap().is_file() {
+            std::fs::copy(file.path(), other.path().join(file.file_name())).unwrap();
+        }
+    }
+    let body = QuorumRevocationListUnsigned {
+        v: 2,
+        group_id: m1.group_id.clone(),
+        genesis_hash: m1.genesis_hash.clone(),
+        root_epoch: m1.root_epoch,
+        seq: 1,
+        revoked_devices: vec![root.id()],
+        revoked_nonces: Vec::new(),
+        ts: time(now),
+    };
+    let share =
+        sign_quorum_crl_deterministic(&body, &root.id(), root.identity.signing_key()).unwrap();
+    let crl = assemble_quorum_crl(body, vec![share]).unwrap();
+    group_v2_ingest_crl(
+        &StateStore::open_or_create(other.path()).unwrap(),
+        &crl,
+        &root.id(),
+        now,
+    )
+    .unwrap();
+
+    let pool = GroupPoolV2::open(
+        mem.store.clone(),
+        Arc::clone(&mem.identity),
+        &m1.group_id,
+        mem.cfg()
+            .with_power_profile(tendril_runtime::PowerProfile::LowPower),
+        None,
+    )
+    .unwrap();
+    let sender = root.serve(&m1.group_id);
+    pool.send_to(&root.id(), None, b"hello").await.unwrap();
+    send_three(&sender, &mem).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(data(&pool, Duration::from_secs(1)).await.unwrap(), b"1");
+    std::fs::rename(
+        other.path().join("groups.json"),
+        mem._dir.path().join("groups.json"),
+    )
+    .unwrap();
+    assert_eq!(all_data(&pool).await, Vec::<String>::new());
+    pool.close();
+    sender.close();
 }

@@ -34,8 +34,8 @@ use super::crypto::{
 use super::grant::{
     EdgeGrantSender, GrantReplacementAction, QuorumGrant, QuorumGrantVerifierRole,
     VerifiedQuorumGrant, check_quorum_grant_replacement, crl_revokes_device, crl_revokes_nonce,
-    recompute_verified_grant_on_reload, reverify_quorum_grant_live, surviving_grant_weight,
-    verify_quorum_grant,
+    recheck_quorum_grant, recompute_verified_grant_on_reload, reverify_quorum_grant_live,
+    surviving_grant_weight, verify_quorum_grant,
 };
 use super::types::{
     CATCHUP_TIMEOUT_SECS, GROUP_V2_VERSION, GroupManifestV2, GroupManifestV2Unsigned,
@@ -3592,6 +3592,44 @@ impl GroupBook {
         }
     }
 
+    /// Checks that `sender_device_id` has not lost the right to send what was accepted from it
+    /// before. Both ends are unrevoked members with the pinned static key, or hold a grant that
+    /// no list revokes and that still has its quorum, and the sender holds
+    /// `group.send:<group_id>`. Unlike [`Self::authorize_group_v2`] it does not ask whether the
+    /// manifest or a grant has ended since, nor whether the modes may connect.
+    ///
+    /// `kept_local_grant` is the local grant at that time. It counts when the book has none, as
+    /// the book also forgets a grant that only ended.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_accepted_data_v2(
+        &self,
+        group_id: &str,
+        local_device_id: &str,
+        local_static_pub: &[u8; 32],
+        kept_local_grant: Option<&VerifiedQuorumGrant>,
+        sender_device_id: &str,
+        sender_static_pub: &[u8; 32],
+        sender_grant: Option<&VerifiedQuorumGrant>,
+    ) -> Result<(), CoreError> {
+        let rec = self
+            .groups_v2
+            .get(group_id)
+            .ok_or_else(|| CoreError::GroupNotFound(group_id.to_owned()))?;
+        let local_grant = rec.verified_local_grant.as_ref().or(kept_local_grant);
+        let standing = |id: &str, key: &[u8; 32], grant| caps_without_time(rec, id, key, grant);
+        standing(local_device_id, local_static_pub, local_grant)?;
+        let caps = standing(sender_device_id, sender_static_pub, sender_grant)?;
+        let cap = Capability::parse(&format!("group.send:{group_id}"))?;
+        if caps_cover(caps, &cap) {
+            Ok(())
+        } else {
+            Err(CoreError::GroupUnauthorized(format!(
+                "{sender_device_id} lacks {cap}"
+            )))
+        }
+    }
+
     /// Returns active verified inline member pins, excluding revoked and CRL-revoked members.
     pub fn verified_member_pins_v2(
         &self,
@@ -3623,6 +3661,36 @@ impl GroupBook {
         }
         Ok(pins)
     }
+}
+
+/// The capabilities of `device_id` as a member, else by `grant`, whatever has run out since.
+fn caps_without_time<'r>(
+    rec: &'r GroupRecordV2,
+    device_id: &str,
+    static_pub: &[u8; 32],
+    grant: Option<&'r VerifiedQuorumGrant>,
+) -> Result<&'r [String], CoreError> {
+    let (manifest, active_crl) = (&rec.manifest, rec.active_crl.as_ref());
+    if is_revoked_v2(manifest, active_crl, device_id) {
+        return Err(CoreError::GroupMemberRevoked(device_id.to_owned()));
+    }
+    let not_the_device =
+        || CoreError::GroupUnauthorized(format!("{device_id} has another static key in the group"));
+    if let Some(member) = manifest.members.iter().find(|m| m.device_id == device_id) {
+        return if matches_member_static_pub(member, static_pub) {
+            Ok(&member.caps)
+        } else {
+            Err(not_the_device())
+        };
+    }
+    let grant = grant.ok_or_else(|| {
+        CoreError::GroupUnauthorized(format!("{device_id} is not a member and has no grant"))
+    })?;
+    recheck_quorum_grant(grant, manifest, active_crl, None)?;
+    if grant.grant.subject != device_id || !bool::from(grant.subject_static_pub.ct_eq(static_pub)) {
+        return Err(not_the_device());
+    }
+    Ok(&grant.grant.caps)
 }
 
 #[cfg(test)]

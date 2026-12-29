@@ -2185,6 +2185,45 @@ async fn group_relay_dialers_omit_p2p_v2_when_p2p_unconfigured() {
     pool.close();
 }
 
+#[tokio::test]
+async fn a_revoke_between_look_and_pop_drops_the_waiting_message() {
+    let mut host = Node::new(112).await;
+    let member = Node::new(113).await;
+    let (gid, _, _) = seed(&host, &[&member], 1);
+    let pool = host.serve(&gid);
+    let sender = open_pool(&member, &gid);
+    sender.broadcast(None, b"msg").await.unwrap();
+    wait_until(|| pool.inner.events.data_is_next()).await;
+    pool.inner.changes.note_view();
+    let host_store = host.store.clone();
+    let host_id = Arc::clone(&host.identity);
+    let member_id = member.id();
+    let gid_for_hook = gid.clone();
+    arm(&pool.inner.hooks.before_pop, move || {
+        super::group_remove_member(&host_store, &host_id, &gid_for_hook, &member_id).unwrap();
+    });
+    let mut got = Vec::new();
+    let mut dropped = Vec::new();
+    while let Some(event) = pool.poll_event(Duration::from_millis(200)).await {
+        match event {
+            GroupEvent::AppData { payload, .. } => got.push(payload),
+            GroupEvent::Audit(audit) if audit.reason.contains("waiting messages dropped") => {
+                dropped.push(audit.reason);
+            }
+            _ => {}
+        }
+    }
+    assert!(hook_fired(&pool.inner.hooks.before_pop));
+    assert!(got.is_empty(), "{got:?}");
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert!(
+        dropped[0].starts_with("1 waiting messages dropped"),
+        "{dropped:?}"
+    );
+    pool.close();
+    sender.close();
+}
+
 /// The side that accepted renews its key; the link of the side that dialed stays up.
 async fn a_dialed_link_survives_a_rekey(seeds: (u8, u8), wire: u8) {
     let mut b = Node::new(seeds.0).await;
@@ -2228,4 +2267,211 @@ async fn a_dialed_wire_1_link_survives_a_rekey_of_its_peer() {
 #[tokio::test]
 async fn a_dialed_wire_2_link_survives_a_rekey_of_its_peer() {
     a_dialed_link_survives_a_rekey((0x73, 0x74), 2).await;
+}
+
+#[tokio::test]
+async fn a_poll_while_close_is_in_flight_hands_out_no_message() {
+    let mut failures = Vec::new();
+    for (idx, wire) in [1u8, 2u8].into_iter().enumerate() {
+        let base = 114 + (idx as u8) * 2;
+        let mut host = Node::new(base).await;
+        let member = Node::new(base + 1).await;
+        let (gid, _, _) = seed(&host, &[&member], wire);
+        let pool = host.serve(&gid);
+        let sender = open_pool(&member, &gid);
+        sender.broadcast(None, b"0").await.unwrap();
+        let mut got_zero = false;
+        while let Some(ev) = pool.poll_event(Duration::from_secs(2)).await {
+            if matches!(ev, GroupEvent::AppData { payload, .. } if payload == b"0") {
+                got_zero = true;
+                break;
+            }
+        }
+        assert!(got_zero, "wire={wire}: setup message missing");
+        let source = Arc::clone(
+            &pool
+                .inner
+                .lock_state()
+                .slots
+                .values()
+                .next()
+                .unwrap()
+                .source,
+        );
+        {
+            let st = pool.inner.lock_state();
+            let store = pool.inner.changes.store();
+            pool.inner
+                .emit_data_locked(&st, store, Arc::clone(&source), b"1".to_vec());
+            pool.inner
+                .emit_data_locked(&st, store, Arc::clone(&source), b"2".to_vec());
+        }
+        assert!(matches!(
+            pool.poll_event(Duration::ZERO).await,
+            Some(GroupEvent::AppData { payload, .. }) if payload == b"1"
+        ));
+        assert!(pool.inner.events.data_is_next());
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let pool_hold = pool.clone();
+        let holder = std::thread::spawn(move || {
+            let _ = pool_hold.inner.store.run(|_| {
+                let _ = held_tx.send(());
+                let _ = release_rx.recv();
+                Ok(())
+            });
+        });
+        held_rx.recv().unwrap();
+
+        let rt = tokio::runtime::Handle::current();
+        let pool_close = pool.clone();
+        let closer = std::thread::spawn(move || {
+            let _guard = rt.enter();
+            pool_close.close();
+        });
+        while !pool.is_closed() {
+            std::thread::yield_now();
+        }
+
+        let got = pool.poll_event(Duration::from_millis(50)).await;
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        closer.join().unwrap();
+        sender.close();
+        if matches!(got, Some(GroupEvent::AppData { .. })) {
+            failures.push(format!("{wire}: closed pool handed out {got:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_or_new_poll_waits_for_close_audit_and_handles_repeat_or_drop() {
+    let mut failures = Vec::new();
+    for (idx, wire) in [1u8, 2u8].into_iter().enumerate() {
+        let base = 130 + (idx as u8) * 2;
+        let mut host = Node::new(base).await;
+        let member = Node::new(base + 1).await;
+        let (gid, _, _) = seed(&host, &[&member], wire);
+        let pool = host.serve(&gid);
+        let sender = open_pool(&member, &gid);
+        sender.broadcast(None, b"0").await.unwrap();
+        while !matches!(
+            pool.poll_event(Duration::from_secs(2)).await,
+            Some(GroupEvent::AppData { payload, .. }) if payload == b"0"
+        ) {}
+        let source = Arc::clone(
+            &pool
+                .inner
+                .lock_state()
+                .slots
+                .values()
+                .next()
+                .unwrap()
+                .source,
+        );
+        {
+            let st = pool.inner.lock_state();
+            let store = pool.inner.changes.store();
+            pool.inner
+                .emit_data_locked(&st, store, Arc::clone(&source), b"1".to_vec());
+            pool.inner
+                .emit_data_locked(&st, store, Arc::clone(&source), b"2".to_vec());
+        }
+        assert!(matches!(
+            pool.poll_event(Duration::ZERO).await,
+            Some(GroupEvent::AppData { payload, .. }) if payload == b"1"
+        ));
+        assert!(matches!(
+            pool.poll_event(Duration::ZERO).await,
+            Some(GroupEvent::AppData { payload, .. }) if payload == b"2"
+        ));
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let pool_hold = pool.clone();
+        let holder = std::thread::spawn(move || {
+            let _ = pool_hold.inner.store.run(|_| {
+                let _ = held_tx.send(());
+                let _ = release_rx.recv();
+                Ok(())
+            });
+        });
+        held_rx.recv().unwrap();
+
+        let waiting_poll = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.poll_event(Duration::from_secs(5)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let rt = tokio::runtime::Handle::current();
+        let c1 = std::thread::spawn({
+            let pool = pool.clone();
+            let rt = rt.clone();
+            move || {
+                let _g = rt.enter();
+                pool.close();
+            }
+        });
+        let c2 = std::thread::spawn({
+            let pool = pool.clone();
+            move || {
+                let _g = rt.enter();
+                pool.close();
+            }
+        });
+        while !pool.is_closed() {
+            std::thread::yield_now();
+        }
+        {
+            let st = pool.inner.lock_state();
+            let store = pool.inner.changes.store();
+            pool.inner
+                .emit_data_locked(&st, store, source, b"3".to_vec());
+        }
+        let new_poll = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.poll_event(Duration::from_secs(5)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !new_poll.is_finished(),
+            "wire={wire}: new poll finished early"
+        );
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        c1.join().unwrap();
+        c2.join().unwrap();
+        pool.close();
+
+        let first = waiting_poll.await.unwrap();
+        let second = new_poll.await.unwrap();
+        let after = pool.poll_event(Duration::ZERO).await;
+        let clone_drop = pool.clone();
+        drop(clone_drop);
+        let mut audits = 0usize;
+        let mut data = 0usize;
+        for ev in [first, second, after].into_iter().flatten() {
+            match ev {
+                GroupEvent::AppData { .. } => data += 1,
+                GroupEvent::Audit(a) if a.reason.starts_with("1 waiting messages dropped") => {
+                    audits += 1;
+                }
+                _ => {}
+            }
+        }
+        if data != 0 || audits != 1 {
+            failures.push(format!("wire={wire}: data={data} audits={audits}"));
+        }
+        sender.close();
+    }
+    let host_open = Node::new(134).await;
+    let member_open = Node::new(135).await;
+    let (gid_open, _, _) = seed(&host_open, &[&member_open], 1);
+    let open = open_pool(&host_open, &gid_open);
+    drop(open);
+    assert!(failures.is_empty(), "{failures:#?}");
 }

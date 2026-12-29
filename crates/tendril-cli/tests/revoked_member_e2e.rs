@@ -7,6 +7,7 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tempfile::TempDir;
@@ -20,7 +21,10 @@ use tendril_core::group_v2::{
     sign_manifest_share,
 };
 use tendril_core::identity::EndpointIdentity;
-use tendril_runtime::{StateStore, default_group_caps, group_v2_install_secrets};
+use tendril_runtime::{
+    DirectDialer, GroupPool, GroupPoolConfig, GroupPoolV2, StateStore, default_group_caps,
+    group_v2_install_secrets,
+};
 
 const EVENT_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -119,6 +123,8 @@ struct Serve {
     child: Child,
     events: Receiver<serde_json::Value>,
     listening: serde_json::Value,
+    /// Nobody reads the output of the process while this is locked.
+    reading: Arc<Mutex<()>>,
 }
 
 impl Drop for Serve {
@@ -141,8 +147,11 @@ impl Serve {
             .expect("spawn serve");
         let stdout = child.stdout.take().expect("serve stdout");
         let (tx, events) = channel();
+        let reading = Arc::new(Mutex::new(()));
+        let gate = Arc::clone(&reading);
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                drop(gate.lock().expect("reading"));
                 if let Ok(value) = serde_json::from_str(&line)
                     && tx.send(value).is_err()
                 {
@@ -154,6 +163,7 @@ impl Serve {
             child,
             events,
             listening: serde_json::Value::Null,
+            reading,
         };
         serve.listening = serve.wait_event("listening");
         assert_eq!(serve.listening["direct_endpoint"], listen);
@@ -776,4 +786,119 @@ fn renew_names_a_v2_member_this_host_revoked_once() {
         Some(serde_json::json!([phone_id]))
     );
     assert_eq!(note(&out, "revoked_here"), None);
+}
+
+/// `serve` cannot print, so group messages wait in it when another process revokes the sender.
+fn waiting_group_lines_fall_with_a_revoke(v2: bool) {
+    const SENT: usize = 200;
+
+    let (laptop, phone) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (laptop, phone) = (laptop.path(), phone.path());
+    let (laptop_addr, phone_addr) = (free_addr(), free_addr());
+    let info = run_ok(laptop, &["init"]);
+    let laptop_id = info["device_id"].as_str().unwrap().to_owned();
+    let serve = Serve::start(laptop, &laptop_addr, &["--allow-enroll"]);
+    enroll_with_root(laptop, &info, &serve, phone);
+    let phone_id = load_id(phone).device_id();
+    let gid = if v2 {
+        let ids = (load_id(laptop), load_id(phone));
+        let member = |id, addr, mode, votes| Member {
+            id,
+            addr,
+            mode,
+            votes,
+        };
+        let members = [
+            member(&ids.0, &laptop_addr, GroupMemberMode::Root, 1),
+            member(&ids.1, &phone_addr, GroupMemberMode::Mesh, 0),
+        ];
+        let (manifest, genesis, key) = build_v2(&members, 1, 1, &ids.0);
+        for dir in [laptop, phone] {
+            store_v2(dir, &manifest, &genesis, key, &laptop_id);
+        }
+        manifest.group_id
+    } else {
+        let hint = format!("direct:{laptop_addr}");
+        let create = ["group", "create", "--name", "home", "--endpoint", &hint];
+        let gid = run_ok(laptop, &create)["group_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let hint = format!("direct:{phone_addr}");
+        let add = ["group", "add", &gid, "--peer", &phone_id, "--endpoint"];
+        run_ok(laptop, &[&add[..], &[hint.as_str()]].concat());
+        let phone_serve = Serve::start(phone, &phone_addr, &[]);
+        run_ok(laptop, &["group", "sync", &gid]);
+        phone_serve.wait_event("group_rendezvous_ingested");
+        phone_serve.stop();
+        gid
+    };
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _entered = runtime.enter();
+    let store = StateStore::open_or_create(phone).unwrap();
+    let config = GroupPoolConfig::new(vec![Arc::new(DirectDialer::new())]);
+    let identity = Arc::new(load_id(phone));
+    let (pool, pool_v2) = if v2 {
+        let pool = GroupPoolV2::open(store, identity, &gid, config, None).unwrap();
+        (None, Some(pool))
+    } else {
+        let pool = GroupPool::open(store, identity, &gid, config, None).unwrap();
+        (Some(pool), None)
+    };
+    let send = |text: String| {
+        let report = runtime.block_on(async {
+            match (&pool, &pool_v2) {
+                (Some(pool), _) => pool.broadcast(None, text.as_bytes()).await,
+                (_, Some(pool)) => pool.broadcast(None, text.as_bytes()).await,
+                _ => unreachable!(),
+            }
+        });
+        report.unwrap().delivered.contains(&laptop_id)
+    };
+    // The running host picks the group up from the store.
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    while !send("first".to_owned()) {
+        assert!(Instant::now() < deadline, "host never served the group");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let data = if v2 { "group_v2_data" } else { "group_data" };
+    serve.wait_matching(data, |e| e["utf8"] == "first");
+
+    let stopped = serve.reading.lock().unwrap();
+    for n in 0..SENT {
+        assert!(send(format!("{n:04}{}", "x".repeat(1000))));
+    }
+    run_ok(laptop, &["revoke", &phone_id]);
+    std::thread::sleep(tendril_runtime::HOST_BOOK_WATCH_FALLBACK + Duration::from_secs(1));
+    drop(stopped);
+
+    let mut printed = 0;
+    let dropped = loop {
+        let event = serve.events.recv_timeout(EVENT_TIMEOUT).unwrap();
+        if event["event"] == data {
+            let expected = format!("{printed:04}");
+            assert!(event["utf8"].as_str().unwrap().starts_with(&expected));
+            printed += 1;
+            assert!(printed < SENT, "every message came out");
+        }
+        let reason = event["reason"].as_str().unwrap_or_default();
+        if let Some((count, _)) = reason.split_once(" waiting messages dropped") {
+            assert_eq!(event["subject"], phone_id);
+            break count.parse::<usize>().unwrap();
+        }
+    };
+    assert_eq!(printed + dropped, SENT);
+    serve.assert_no_group_data(Duration::from_secs(1));
+    serve.stop();
+}
+
+#[test]
+fn waiting_v1_group_lines_of_serve_fall_with_a_revoke() {
+    waiting_group_lines_fall_with_a_revoke(false);
+}
+
+#[test]
+fn waiting_v2_group_lines_of_serve_fall_with_a_revoke() {
+    waiting_group_lines_fall_with_a_revoke(true);
 }

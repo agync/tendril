@@ -8282,6 +8282,9 @@ fn group_event_json(event: GroupEvent) -> serde_json::Value {
 /// [`tendril_group_close`]). Events are `app_data` (`payload_b64`), `manifest_updated`, `member_joined`,
 /// `member_revoked`, and `audit`.
 ///
+/// Poll what you need before [`tendril_endpoint_close`], which drops the messages that still wait.
+/// An `audit` event then gives their number.
+///
 /// # Safety
 /// `group` must be a valid group pointer and `out_event_json` non-null (free with
 /// [`tendril_string_free`]).

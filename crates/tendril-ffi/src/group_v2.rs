@@ -1574,6 +1574,9 @@ pub unsafe extern "C" fn tendril_group_v2_push_quorum_grant(
 
 /// Waits up to `timeout_ms` for the next v2 group event and writes it as JSON.
 ///
+/// Poll what you need before [`crate::tendril_endpoint_close`], which drops the messages that still
+/// wait. An `audit` event then gives their number.
+///
 /// # Safety
 /// `group` must be a valid group v2 pointer and `out_event_json` non-null.
 #[unsafe(no_mangle)]

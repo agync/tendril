@@ -953,10 +953,10 @@ fn a_store_is_loaded_on_a_change_and_its_failure_logged_once() {
     let _guard = tracing::subscriber::set_default(warnings.clone());
     follow();
     assert_eq!(follow(), 5, "a failed load is tried again");
-    assert_eq!(lock(&warnings.0).len(), 1);
+    assert_eq!(warnings.lines().len(), 1);
     std::fs::write(store.roster_path(), good).unwrap();
     assert_eq!(follow(), 6);
-    assert_eq!(lock(&warnings.0).len(), 1);
+    assert_eq!(warnings.lines().len(), 1);
 }
 
 /// Every stream of an endpoint looks at the store, and one of them loads it.

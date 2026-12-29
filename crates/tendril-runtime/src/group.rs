@@ -35,7 +35,7 @@ use tendril_core::v2::{
     MAX_PADDED_PAYLOAD_LEN, PaddingPolicy, V2GroupMsg1Candidate, canonical_relay_host,
 };
 use tendril_core::wire::{Intent, Preamble};
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, timeout};
 use zeroize::Zeroizing;
@@ -45,6 +45,7 @@ use crate::driver::{
     dial_with_policy_verified,
 };
 use crate::error::RuntimeError;
+use crate::hand_out::{self, Changes, HandOut, Key, Next, Refusal};
 use crate::power::PowerProfile;
 use crate::provider::{
     DEFAULT_WRITE_TIMEOUT, PathDialer, PathListener, PathStream, PrefixedPathStream, peek_exact,
@@ -74,8 +75,6 @@ pub const MAX_CONCURRENT_GROUP_DIALS: usize = 8;
 /// Default per-peer dial budget.
 pub const DEFAULT_GROUP_DIAL_BUDGET: Duration = Duration::from_secs(5);
 
-const EVENT_QUEUE_CAP: usize = 1024;
-const CONTROL_EVENT_RESERVE: usize = 64;
 const CLOSE_GRACE: Duration = Duration::from_secs(1);
 /// Earliest respawn of a relay mailbox listener task after it finished.
 pub(super) const MAILBOX_RETRY_DELAY: Duration = Duration::from_secs(5);
@@ -298,9 +297,16 @@ impl LinkIo {
     }
 }
 
+/// Who sent a message that waits in the event queue.
+struct Source {
+    peer_id: String,
+    peer_static: [u8; 32],
+}
+
 struct Link {
     id: u64,
     peer_id: String,
+    source: Arc<Source>,
     peer_static: [u8; 32],
     initiator_id: String,
     io: LinkIo,
@@ -951,6 +957,7 @@ struct TestHooks {
     commit_timeout: Mutex<Option<Duration>>,
     before_mailbox_bind: TestGate,
     after_mailbox_spawn: TestHook,
+    before_pop: TestHook,
 }
 
 /// Test-only async interleave point: `(reached, release)`, used at most once.
@@ -998,14 +1005,15 @@ struct Inner {
     peer_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     dial_sem: Semaphore,
     next_link_id: AtomicU64,
-    events_tx: mpsc::Sender<GroupEvent>,
-    events_rx: AsyncMutex<mpsc::Receiver<GroupEvent>>,
+    events: HandOut<GroupEvent, Source>,
+    changes: Changes,
     v2_state: V2ResponderState,
     admission: PreAuthRateLimiter,
     admin_sessions: Arc<Semaphore>,
     pending_commits: Arc<Semaphore>,
     pending_by_peer: Arc<Mutex<HashMap<String, usize>>>,
     closed: AtomicBool,
+    closing: Mutex<bool>,
     close_notify: Arc<Notify>,
     watcher_started: AtomicBool,
     tasks: Mutex<Vec<AbortHandle>>,
@@ -1073,6 +1081,7 @@ impl Drop for V1MailboxClaim {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        self.close_notify.notify_waiters();
         let state = self
             .state
             .get_mut()
@@ -1214,7 +1223,7 @@ impl GroupPool {
             .ok_or_else(|| CoreError::GroupNotFound(group_id.to_owned()))?;
         let (roster, roster_stamp) = store.load_roster_with_stamp()?;
         let crl = core_group::root_crl(&roster, &root_id, &root_pub, Some(&local_id))?;
-        let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE_CAP);
+        let changes = Changes::new(store.changes());
         let v2_state = V2ResponderState::with_config(crate::v2_driver::V2ResponderConfig {
             padding: config.padding.clone(),
             ..crate::v2_driver::V2ResponderConfig::default()
@@ -1247,10 +1256,11 @@ impl GroupPool {
                 }),
                 peer_locks: Mutex::new(HashMap::new()),
                 next_link_id: AtomicU64::new(1),
-                events_tx,
-                events_rx: AsyncMutex::new(events_rx),
+                events: HandOut::new(),
+                changes,
                 v2_state,
                 closed: AtomicBool::new(false),
+                closing: Mutex::new(false),
                 close_notify: Arc::new(Notify::new()),
                 watcher_started: AtomicBool::new(false),
                 tasks: Mutex::new(Vec::new()),
@@ -1401,6 +1411,9 @@ impl GroupPool {
     /// [`MAX_CONCURRENT_GROUP_DIALS`]). A failing peer is isolated into `offline` or `failed`.
     /// Sender and recipient authority are re-checked right before each write, and a revocation
     /// cancels queued and in-flight writes to the revoked peer.
+    ///
+    /// `delivered` means written to the connection, not received by the app. If a message matters,
+    /// let the receiver answer it.
     pub async fn broadcast(
         &self,
         cap: Option<&str>,
@@ -1475,11 +1488,13 @@ impl GroupPool {
     /// not the current key is onboarded. Any other member is dialed as a sibling.
     ///
     /// Each frame is written only if, under the writer lock, the recipient is still an active,
-    /// CRL-clean member (and, for the key, the local device is still an admin). An ordinary
-    /// session counts as delivered only once the member answers a ping sent after the frames,
-    /// which it does after reading them. A member driven through a host binding answers only
-    /// while the host polls that session, so the host must keep polling until the session
-    /// closes; the wait is bounded (10 s at least, longer when the dial or write budget is).
+    /// CRL-clean member (and, for the key, the local device is still an admin). A member with a
+    /// live pool link counts as delivered once the frames are written to it. Over an ordinary
+    /// session, `delivered` means an answer was awaited: the member counts as delivered only once
+    /// it answers a ping sent after the frames, which it does after reading them. A member driven
+    /// through a host binding answers only while the host polls that session, so the host must
+    /// keep polling until the session closes; the wait is bounded (10 s at least, longer when the
+    /// dial or write budget is).
     pub async fn sync(&self) -> Result<BroadcastReport, RuntimeError> {
         self.inner.ensure_open()?;
         self.ensure_book_watcher();
@@ -1566,24 +1581,39 @@ impl GroupPool {
     }
 
     /// Waits up to `wait` for the next inbound event.
+    ///
+    /// Data is checked when it is handed out. What waits from a member that was revoked or
+    /// removed, or that lost `group.send`, is dropped, and one [`GroupEvent::Audit`] event gives the
+    /// number. A manifest that only ran out since drops nothing.
+    ///
+    /// Poll what you need before you [`Self::close`] the pool: a closed pool hands out no message.
+    /// Its other events still come out, then `None`.
     pub async fn poll_event(&self, wait: Duration) -> Option<GroupEvent> {
         self.ensure_book_watcher();
         let inner = &self.inner;
         let next = async {
-            let mut rx = inner.events_rx.lock().await;
+            tokio::task::consume_budget().await;
+            match inner.take_event() {
+                Next::Event(event) => return Some(event),
+                Next::Closed => return None,
+                Next::Empty | Next::Unsettled => {}
+            }
             loop {
-                let closed = inner.close_notify.notified();
-                tokio::pin!(closed);
-                closed.as_mut().enable();
-                if let Ok(event) = rx.try_recv() {
-                    return Some(event);
-                }
-                if inner.closed.load(Ordering::Acquire) {
-                    return None;
-                }
+                let arrived = inner.events.arrived().notified();
+                let stored = store_change_notifier().notified();
+                tokio::pin!(arrived, stored);
+                arrived.as_mut().enable();
+                stored.as_mut().enable();
+                let unreadable = match inner.take_event() {
+                    Next::Event(event) => return Some(event),
+                    Next::Closed => return None,
+                    Next::Empty => false,
+                    Next::Unsettled => true,
+                };
                 tokio::select! {
-                    event = rx.recv() => return event,
-                    () = &mut closed => {}
+                    () = &mut arrived => {}
+                    () = &mut stored, if unreadable => {}
+                    () = tokio::time::sleep(hand_out::RETRY), if unreadable => {}
                 }
             }
         };
@@ -1659,11 +1689,26 @@ impl GroupPool {
 
     /// Closes every session slot and stops accepting; further operations fail.
     ///
+    /// Poll what you need before you close: the messages that still wait are dropped, and
+    /// [`Self::poll_event`] gives one audit event with their number.
+    ///
+    /// A poll that starts after a revocation is stored or the pool is closed hands out no message
+    /// that the revocation or close refuses. One that runs at that moment can still return what it
+    /// had already taken.
+    ///
     /// Returns only after every in-flight state store access of this pool finished, and the pool
     /// touches the state directory no more afterwards.
     pub fn close(&self) {
         self.inner.closed.store(true, Ordering::Release);
         self.inner.close_notify.notify_waiters();
+        let mut done = self
+            .inner
+            .closing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *done {
+            return;
+        }
         for (_, mailbox) in self
             .inner
             .relay_mailboxes
@@ -1698,6 +1743,8 @@ impl GroupPool {
             task.abort();
         }
         self.inner.store.close();
+        self.inner.close_events(&self.inner.lock_state());
+        *done = true;
     }
 }
 
@@ -3595,6 +3642,12 @@ impl Inner {
     /// slot before it is returned; the roster stamp stays put, so later calls keep failing closed
     /// until it resolves.
     fn refresh_locked(&self, st: &mut PoolState) -> Result<(), RuntimeError> {
+        let refreshed = self.reload_locked(st);
+        self.changes.note_refresh(&self.group_id, &refreshed);
+        refreshed
+    }
+
+    fn reload_locked(&self, st: &mut PoolState) -> Result<(), RuntimeError> {
         let stamp = self.store.groups_stamp()?;
         let roster_stamp = self.store.roster_stamp()?;
         let crl = if roster_stamp == st.roster_stamp {
@@ -3633,6 +3686,7 @@ impl Inner {
                 self.emit_diff(previous.as_ref(), current);
             }
         }
+        self.changes.note_view();
         self.sweep_locked(st);
         Ok(())
     }
@@ -3784,27 +3838,137 @@ impl Inner {
     }
 
     fn emit_control(&self, event: GroupEvent) {
-        if self.events_tx.try_send(event).is_err() {
+        if !self.events.push_control(event) {
             tracing::warn!("group event queue full; dropping control event");
         }
     }
 
     /// Enqueues application data without blocking, keeping room for control events. A full
-    /// queue drops the data and records an `Audit` event instead.
-    fn emit_data(&self, sender: &str, payload: Vec<u8>) {
-        if self.events_tx.capacity() > CONTROL_EVENT_RESERVE {
-            let _ = self.events_tx.try_send(GroupEvent::AppData {
-                sender_device_id: sender.to_owned(),
-                payload,
-            });
+    /// queue drops the data and records an `Audit` event instead. `st` was refreshed after
+    /// `store` was read from [`Changes::store`], and allows the data.
+    fn emit_data_locked(&self, st: &PoolState, store: u64, source: Arc<Source>, payload: Vec<u8>) {
+        if !self.events.has_room_for_data() {
+            self.settle_locked(st, self.changes.key_since(store));
+        }
+        let sender = source.peer_id.clone();
+        let event = GroupEvent::AppData {
+            sender_device_id: sender.clone(),
+            payload,
+        };
+        if !self.events.push_data(event, source) {
+            let ev = self.audit(
+                &sender,
+                &format!("group.send:{}", self.group_id),
+                "event queue full; app data dropped".to_owned(),
+            );
+            self.emit_control(ev);
+        }
+    }
+
+    /// Drops the waiting data of every sender that `st` no longer allows to send.
+    fn settle_locked(&self, st: &PoolState, key: Key) {
+        if self.events.is_settled(key) {
             return;
         }
-        let ev = self.audit(
-            sender,
-            &format!("group.send:{}", self.group_id),
-            "event queue full; app data dropped".to_owned(),
-        );
-        self.emit_control(ev);
+        let look = |source: &Source| {
+            let err = self.may_hand_out(st, source).err()?;
+            Some(Refusal {
+                subject: source.peer_id.clone(),
+                reason: err.to_string(),
+            })
+        };
+        self.events.settle(key, look, |lost, count| {
+            self.audit_dropped(&lost.subject, count, &lost.reason)
+        });
+    }
+
+    /// Drops the messages that wait in a pool whose store gate is shut. One event gives the number,
+    /// with this device as its subject. The state lock keeps new ones out meanwhile.
+    fn close_events(&self, _st: &PoolState) {
+        self.events
+            .close(|count| self.audit_dropped(&self.local_id, count, hand_out::POOL_CLOSED));
+    }
+
+    fn audit_dropped(&self, subject: &str, count: usize, reason: &str) -> GroupEvent {
+        let cap = format!("group.send:{}", self.group_id);
+        self.audit(
+            subject,
+            &cap,
+            hand_out::dropped_text(count, "messages", reason),
+        )
+    }
+
+    fn next_event(&self) -> Next<GroupEvent> {
+        if self.closed.load(Ordering::Acquire) {
+            self.events.next_control()
+        } else {
+            self.events.next(|| self.changes.key())
+        }
+    }
+
+    /// Takes the next event of the queue. Data is checked against the stores as they are now if
+    /// anything has changed since the last check. [`Next::Unsettled`] says that they cannot be
+    /// read, which holds the data back.
+    fn take_event(&self) -> Next<GroupEvent> {
+        if self.closed.load(Ordering::Acquire) {
+            return self.events.next_control();
+        }
+        self.look_for_other_writers();
+        let mut next = self.next_event();
+        while matches!(next, Next::Unsettled) {
+            let mut st = self.lock_state();
+            match self.current_locked(&mut st) {
+                Ok(key) => self.settle_locked(&st, key),
+                Err(RuntimeError::Closed) => {
+                    drop(st);
+                    return self.events.next_control();
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "group data held back");
+                    return Next::Unsettled;
+                }
+            }
+            drop(st);
+            #[cfg(test)]
+            fire(&self.hooks.before_pop);
+            next = self.next_event();
+        }
+        next
+    }
+
+    /// A pool that does not poll its files looks at them before each hand-out of data, as another
+    /// process can have written them.
+    fn look_for_other_writers(&self) {
+        let cfg = &self.cfg;
+        let polls = cfg
+            .power_profile
+            .group_watch_fallback_interval(cfg.relay_listen);
+        if polls.is_some() || !self.events.data_is_next() {
+            return;
+        }
+        let st = self.lock_state();
+        let same_files = self.store.groups_stamp().and_then(|stamp| {
+            Ok(stamp == st.stamp && self.store.roster_stamp()? == st.roster_stamp)
+        });
+        if !matches!(same_files, Ok(true)) {
+            self.changes.note_view();
+        }
+    }
+
+    /// Brings `st` up to date and returns the key of that.
+    fn current_locked(&self, st: &mut PoolState) -> Result<Key, RuntimeError> {
+        let store = self.changes.store();
+        self.refresh_locked(st)?;
+        Ok(self.changes.key_since(store))
+    }
+
+    /// Whether data that was accepted from `source` may still be handed out. A manifest that ran
+    /// out since does not matter.
+    fn may_hand_out(&self, st: &PoolState, source: &Source) -> Result<(), RuntimeError> {
+        self.admit_locked(st, &source.peer_id, &source.peer_static)?;
+        st.book
+            .check_accepted_data(&self.group_id, &source.peer_id, st.crl.as_ref())?;
+        Ok(())
     }
 
     fn peer_lock(&self, peer: &str) -> Arc<AsyncMutex<()>> {
@@ -4482,6 +4646,10 @@ impl Inner {
         } = accepted;
         let link = Arc::new(Link {
             id: self.next_link_id.fetch_add(1, Ordering::Relaxed),
+            source: Arc::new(Source {
+                peer_id: peer_id.clone(),
+                peer_static,
+            }),
             peer_id,
             peer_static,
             initiator_id,
@@ -4886,6 +5054,7 @@ impl Inner {
             SessionEvent::AppData(payload) => {
                 let cap_text = format!("group.send:{}", self.group_id);
                 let mut st = self.lock_state();
+                let store = self.changes.store();
                 let verdict = self.refresh_locked(&mut st).and_then(|()| {
                     let cap = Capability::parse(&cap_text)?;
                     st.book.authorize_group(
@@ -4900,7 +5069,9 @@ impl Inner {
                 let current = !link.is_closed()
                     && st.slots.get(&link.peer_id).is_some_and(|l| l.id == link.id);
                 match verdict {
-                    Ok(()) if current => self.emit_data(&link.peer_id, payload),
+                    Ok(()) if current => {
+                        self.emit_data_locked(&st, store, Arc::clone(&link.source), payload);
+                    }
                     Ok(()) => {}
                     Err(err) => {
                         let ev = self.audit(&link.peer_id, &cap_text, err.to_string());

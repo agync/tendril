@@ -660,6 +660,17 @@ pub fn reverify_quorum_grant_live(
     active_crl: Option<&QuorumRevocationList>,
     now_unix: u64,
 ) -> Result<(), CoreError> {
+    recheck_quorum_grant(verified, local_manifest, active_crl, Some(now_unix))
+}
+
+/// [`reverify_quorum_grant_live`]; without `now_unix` neither the grant nor the manifest is asked
+/// whether it is still in time.
+pub(crate) fn recheck_quorum_grant(
+    verified: &VerifiedQuorumGrant,
+    local_manifest: &GroupManifestV2,
+    active_crl: Option<&QuorumRevocationList>,
+    now_unix: Option<u64>,
+) -> Result<(), CoreError> {
     let grant = &verified.grant;
     let local_genesis = decode_hash32(&local_manifest.genesis_hash, "manifest genesis_hash")?;
     let grant_genesis = decode_hash32(&grant.genesis_hash, "grant genesis_hash")?;
@@ -693,19 +704,21 @@ pub fn reverify_quorum_grant_live(
             "quorum grant nonce is revoked".to_string(),
         ));
     }
-    if !(verified.not_before_unix.saturating_sub(MAX_CLOCK_SKEW_SECS) <= now_unix
-        && now_unix < verified.not_after_unix)
-    {
-        return Err(CoreError::GroupUnauthorized(
-            "quorum grant is outside its validity window".to_string(),
-        ));
-    }
-    let manifest_expires = parse_rfc3339_utc(&local_manifest.expires_at)
-        .map_err(|_| invalid("malformed manifest expires_at"))?;
-    if now_unix >= manifest_expires {
-        return Err(CoreError::GroupUnauthorized(
-            "local manifest has expired".to_string(),
-        ));
+    if let Some(now_unix) = now_unix {
+        if !(verified.not_before_unix.saturating_sub(MAX_CLOCK_SKEW_SECS) <= now_unix
+            && now_unix < verified.not_after_unix)
+        {
+            return Err(CoreError::GroupUnauthorized(
+                "quorum grant is outside its validity window".to_string(),
+            ));
+        }
+        let manifest_expires = parse_rfc3339_utc(&local_manifest.expires_at)
+            .map_err(|_| invalid("malformed manifest expires_at"))?;
+        if now_unix >= manifest_expires {
+            return Err(CoreError::GroupUnauthorized(
+                "local manifest has expired".to_string(),
+            ));
+        }
     }
     if grant.root_epoch > local_manifest.root_epoch {
         return Err(CoreError::GroupUnauthorized(

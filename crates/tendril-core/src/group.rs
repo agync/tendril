@@ -1494,25 +1494,8 @@ impl GroupBook {
             .get(group_id)
             .ok_or_else(|| CoreError::GroupNotFound(group_id.to_string()))?;
         check_group_request(cap, group_id)?;
-        let manifest = &record.manifest;
-        ensure_unexpired(manifest, now_unix)?;
-        if manifest
-            .revoked_members
-            .iter()
-            .any(|id| id == sender_device_id)
-        {
-            return Err(CoreError::GroupMemberRevoked(sender_device_id.to_string()));
-        }
-        if root_crl.is_some_and(|crl| crl.revoked_devices.iter().any(|d| d == sender_device_id)) {
-            return Err(CoreError::GroupMemberRevoked(sender_device_id.to_string()));
-        }
-        let member = manifest
-            .members
-            .iter()
-            .find(|m| m.device_id == sender_device_id)
-            .ok_or_else(|| {
-                CoreError::GroupUnauthorized(format!("{sender_device_id} is not a member"))
-            })?;
+        ensure_unexpired(&record.manifest, now_unix)?;
+        let member = unrevoked_member(&record.manifest, sender_device_id, root_crl)?;
         if cap.namespace == ADMIN_NAMESPACE && cap.verb == ADMIN_VERB {
             if cap.resource.as_deref() != Some(group_id) {
                 return Err(CoreError::GroupUnauthorized(
@@ -1527,18 +1510,28 @@ impl GroupBook {
                 ))
             };
         }
-        let granted = member
-            .caps
-            .iter()
-            .filter_map(|raw| Capability::parse(raw).ok())
-            .any(|held| held.covers(cap));
-        if granted {
-            Ok(())
-        } else {
-            Err(CoreError::GroupUnauthorized(format!(
-                "{sender_device_id} lacks {cap}"
-            )))
-        }
+        member_holds(member, cap)
+    }
+
+    /// Checks that `sender_device_id` has not lost the right to send what was accepted from it
+    /// before: it is an unrevoked member and holds `group.send:<group_id>`. Unlike
+    /// [`Self::authorize_group`] it does not ask whether the manifest has expired since.
+    #[doc(hidden)]
+    pub fn check_accepted_data(
+        &self,
+        group_id: &str,
+        sender_device_id: &str,
+        root_crl: Option<&RevocationList>,
+    ) -> Result<(), CoreError> {
+        let record = self
+            .groups
+            .get(group_id)
+            .ok_or_else(|| CoreError::GroupNotFound(group_id.to_string()))?;
+        let member = unrevoked_member(&record.manifest, sender_device_id, root_crl)?;
+        member_holds(
+            member,
+            &Capability::parse(&format!("group.send:{group_id}"))?,
+        )
     }
 
     /// Accepts a decoded `0x0B` frame from an authenticated `sender_device_id`.
@@ -2209,6 +2202,39 @@ pub fn check_rendezvous_local_membership(
 
 fn is_expired(manifest: &GroupManifest, now_unix: u64) -> Result<bool, CoreError> {
     Ok(now_unix >= parse_rfc3339_utc(&manifest.expires_at)?)
+}
+
+fn unrevoked_member<'m>(
+    manifest: &'m GroupManifest,
+    device_id: &str,
+    root_crl: Option<&RevocationList>,
+) -> Result<&'m GroupMember, CoreError> {
+    if manifest.revoked_members.iter().any(|id| id == device_id)
+        || root_crl.is_some_and(|crl| crl.revoked_devices.iter().any(|d| d == device_id))
+    {
+        return Err(CoreError::GroupMemberRevoked(device_id.to_string()));
+    }
+    manifest
+        .members
+        .iter()
+        .find(|m| m.device_id == device_id)
+        .ok_or_else(|| CoreError::GroupUnauthorized(format!("{device_id} is not a member")))
+}
+
+fn member_holds(member: &GroupMember, cap: &Capability) -> Result<(), CoreError> {
+    let held = member
+        .caps
+        .iter()
+        .filter_map(|raw| Capability::parse(raw).ok())
+        .any(|held| held.covers(cap));
+    if held {
+        Ok(())
+    } else {
+        Err(CoreError::GroupUnauthorized(format!(
+            "{} lacks {cap}",
+            member.device_id
+        )))
+    }
 }
 
 fn ensure_unexpired(manifest: &GroupManifest, now_unix: u64) -> Result<(), CoreError> {

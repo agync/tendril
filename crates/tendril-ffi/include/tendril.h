@@ -756,7 +756,8 @@ int32_t tendril_group_broadcast(
     size_t data_len,
     char **out_report_json
 );
-/* Returns TENDRIL_OK with an event, TENDRIL_WOULD_BLOCK on timeout, TENDRIL_EOF when the pool is closed. */
+/* Returns TENDRIL_OK with an event, TENDRIL_WOULD_BLOCK on timeout, TENDRIL_EOF when the pool is closed.
+ * Poll what you need before tendril_endpoint_close, which drops the messages that still wait. */
 int32_t tendril_group_poll_event(TendrilGroup *group, uint64_t timeout_ms, char **out_event_json);
 /* TENDRIL_OK when peer_id holds cap; any refusal sets the last error. */
 int32_t tendril_group_authorize_peer(const TendrilGroup *group, const char *peer_id, const char *cap);
@@ -902,7 +903,8 @@ int32_t tendril_group_v2_push_quorum_grant(
     const char *grant_json
 );
 /* Returns TENDRIL_OK with an event, TENDRIL_WOULD_BLOCK on timeout, TENDRIL_EOF when a parked
- * poll wakes on close, and TENDRIL_ERR_CLOSED on subsequent calls after close (matching v1). */
+ * poll wakes on close, and TENDRIL_ERR_CLOSED on subsequent calls after close (matching v1).
+ * Poll what you need before tendril_endpoint_close, which drops the messages that still wait. */
 int32_t tendril_group_v2_poll_event(
     TendrilGroupV2 *group,
     uint64_t timeout_ms,

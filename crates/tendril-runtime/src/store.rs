@@ -1,10 +1,11 @@
 //! Atomic, permission-restricted local persistence for endpoint identities and rosters.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -44,9 +45,25 @@ pub fn store_change_seq() -> u64 {
     STORE_CHANGE_SEQ.load(Ordering::Acquire)
 }
 
-fn record_store_change() {
+fn record_store_change(changes: &AtomicU64) {
+    changes.fetch_add(1, Ordering::AcqRel);
     STORE_CHANGE_SEQ.fetch_add(1, Ordering::AcqRel);
     store_change_notifier().notify_waiters();
+}
+
+/// The change count of `dir`, one for all stores that are open on it in this process. `dir` has
+/// to exist, so that two paths to it are seen as one.
+fn dir_changes(dir: &Path) -> Arc<AtomicU64> {
+    static DIRS: Mutex<BTreeMap<PathBuf, Weak<AtomicU64>>> = Mutex::new(BTreeMap::new());
+    let key = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mut dirs = DIRS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(changes) = dirs.get(&key).and_then(Weak::upgrade) {
+        return changes;
+    }
+    dirs.retain(|_, changes| changes.strong_count() > 0);
+    let changes = Arc::new(AtomicU64::new(0));
+    dirs.insert(key, Arc::downgrade(&changes));
+    changes
 }
 
 #[cfg(not(unix))]
@@ -279,6 +296,7 @@ enum Codec {
 pub struct StateStore {
     dir: PathBuf,
     codec: Codec,
+    changes: Arc<AtomicU64>,
 }
 
 impl StateStore {
@@ -287,6 +305,7 @@ impl StateStore {
         let dir = dir.as_ref().to_path_buf();
         create_durable_dir(&dir)?;
         Ok(Self {
+            changes: dir_changes(&dir),
             dir,
             codec: Codec::Plain,
         })
@@ -310,6 +329,7 @@ impl StateStore {
 
     fn init_sealed_store(dir: PathBuf, identity: &EndpointIdentity) -> Result<Self, RuntimeError> {
         let store = Self {
+            changes: dir_changes(&dir),
             dir,
             codec: Codec::Sealed(Arc::new(StateKey::derive(identity.static_key()))),
         };
@@ -407,6 +427,12 @@ impl StateStore {
         Ok(())
     }
 
+    /// Rises whenever a store of this process, not only this one, puts a new file in place in
+    /// [`Self::dir`]: [`store_change_seq`] for one directory.
+    pub(crate) fn changes(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.changes)
+    }
+
     /// Returns the root directory backing this store.
     #[must_use]
     pub fn dir(&self) -> &Path {
@@ -491,6 +517,7 @@ impl StateStore {
 
         let new_key = Arc::new(StateKey::derive(new_identity.static_key()));
         let new_store = Self {
+            changes: self.changes(),
             dir: self.dir.clone(),
             codec: Codec::Sealed(Arc::clone(&new_key)),
         };
@@ -1025,7 +1052,7 @@ impl StateStore {
             let _ = fs::remove_file(&tmp_path);
             return staged;
         }
-        record_store_change();
+        record_store_change(&self.changes);
         sync_dir(&self.dir)
             .map_err(|err| RuntimeError::Storage(format!("state commit not durable: {err}")))
     }
@@ -1546,6 +1573,20 @@ mod tests {
             "the new file is there"
         );
         assert!(store_change_seq() > before);
+    }
+
+    #[test]
+    fn stores_of_one_directory_share_a_change_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = StateStore::open_or_create(tempfile::tempdir().unwrap().path()).unwrap();
+        let first = StateStore::open_or_create(dir.path()).unwrap();
+        let second = StateStore::open_or_create(dir.path().join(".")).unwrap();
+        let counts =
+            || [&first, &second, &other].map(|store| store.changes().load(Ordering::Acquire));
+        let before = counts();
+        second.save_roster(&Roster::new()).unwrap();
+        assert_eq!(counts(), [before[0] + 1, before[1] + 1, before[2]]);
+        assert!(Arc::ptr_eq(&first.changes(), &first.clone().changes()));
     }
 
     #[tokio::test]

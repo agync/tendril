@@ -2550,3 +2550,793 @@ async fn a_list_from_another_host_does_not_cut_a_group_member() {
     pool_a.close();
     pool_b.close();
 }
+
+/// What takes from a member the right to send, or leaves it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    Revoke,
+    Remove,
+    SendTaken,
+    UnrelatedPeer,
+}
+
+impl Change {
+    /// Makes the change in the store of `host`, about the member `peer`.
+    fn make(self, host: &Node, peer: &Node, (m, s): (&GroupManifest, &V2GroupSecrets)) {
+        match self {
+            Self::Revoke => revoke_in_roster(host, peer),
+            Self::Remove => {
+                let signer = GroupSigner::root(host.identity.signing_key());
+                let params = GroupBuildParams::new(now());
+                let (next, key) = remove_member(m, &signer, &peer.id(), s, params).unwrap();
+                store_manifest(host, &next, Some(&key));
+            }
+            Self::SendTaken => {
+                let mut body = m.unsigned();
+                body.seq += 1;
+                for member in &mut body.members {
+                    if member.device_id == peer.id() {
+                        member.caps.retain(|cap| !cap.starts_with("group.send"));
+                    }
+                }
+                let next =
+                    tendril_core::group::sign_group_manifest(body, host.identity.signing_key());
+                store_manifest(host, &next.unwrap(), None);
+            }
+            Self::UnrelatedPeer => {
+                let key = StaticKeypair::from_scalar([0x55; 32]);
+                host.store
+                    .update_roster(|r| {
+                        r.insert_pinned_host(
+                            "x".into(),
+                            "x".into(),
+                            *key.public_bytes(),
+                            None,
+                            0,
+                            vec![],
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        }
+    }
+}
+
+/// Everything `pool` hands out: the messages in order, and the subject and reason of each audit
+/// event about waiting messages.
+async fn take_all(pool: &GroupPool) -> (Vec<String>, Vec<(String, String)>) {
+    let (mut texts, mut dropped) = (Vec::new(), Vec::new());
+    while let Some(event) = pool.poll_event(Duration::from_millis(400)).await {
+        match event {
+            GroupEvent::AppData { payload, .. } => texts.push(String::from_utf8(payload).unwrap()),
+            GroupEvent::Audit(audit) if audit.reason.contains("waiting messages dropped") => {
+                assert!(audit.cap.starts_with("group.send:"), "{audit:?}");
+                dropped.push((audit.subject, audit.reason));
+            }
+            _ => {}
+        }
+    }
+    (texts, dropped)
+}
+
+/// Three messages of C and two of B wait in the pool of A when `change` is made.
+async fn change_while_messages_wait(wire: u8, change: Change) {
+    let mut a = Node::new(0).await;
+    let mut b = Node::new(1).await;
+    let mut c = Node::new(2).await;
+    let (gid, m, s) = seed_group(&[&a, &b, &c], wire, true);
+    pair(&a, &c, None);
+    let pool_a = serve_pool(&mut a, &gid, GroupPoolConfig::new(direct_dialers()));
+    let pool_b = serve_pool(&mut b, &gid, GroupPoolConfig::new(direct_dialers()));
+    let pool_c = serve_pool(&mut c, &gid, GroupPoolConfig::new(direct_dialers()));
+    for (pool, text) in [
+        (&pool_c, "c1"),
+        (&pool_b, "b1"),
+        (&pool_c, "c2"),
+        (&pool_b, "b2"),
+        (&pool_c, "c3"),
+    ] {
+        let report = pool.broadcast(None, text.as_bytes()).await.unwrap();
+        assert!(report.delivered.contains(&a.id()), "{report:?}");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    change.make(&a, &c, (&m, &s));
+
+    let (texts, dropped) = take_all(&pool_a).await;
+    if change == Change::UnrelatedPeer {
+        assert_eq!(texts, ["c1", "b1", "c2", "b2", "c3"]);
+        assert!(dropped.is_empty(), "{dropped:?}");
+    } else {
+        assert_eq!(texts, ["b1", "b2"]);
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert_eq!(dropped[0].0, c.id());
+        assert!(dropped[0].1.starts_with("3 waiting"), "{dropped:?}");
+    }
+    pool_a.close();
+    pool_b.close();
+    pool_c.close();
+}
+
+macro_rules! while_messages_wait {
+    ($($name:ident: $wire:literal, $change:ident;)*) => {$(
+        #[tokio::test]
+        async fn $name() {
+            change_while_messages_wait($wire, Change::$change).await;
+        }
+    )*};
+}
+
+while_messages_wait! {
+    waiting_messages_fall_with_a_revoke_on_wire_1: 1, Revoke;
+    waiting_messages_fall_with_a_revoke_on_wire_2: 2, Revoke;
+    waiting_messages_fall_with_a_removal_on_wire_1: 1, Remove;
+    waiting_messages_fall_with_a_removal_on_wire_2: 2, Remove;
+    waiting_messages_fall_with_a_lost_send_right_on_wire_1: 1, SendTaken;
+    waiting_messages_fall_with_a_lost_send_right_on_wire_2: 2, SendTaken;
+    waiting_messages_outlive_an_unrelated_change: 1, UnrelatedPeer;
+}
+
+/// A manifest that only ran out takes nothing back that was accepted in time. A revoke does.
+async fn waiting_messages_and_an_expired_manifest(wire: u8) {
+    let mut a = Node::new(0).await;
+    let mut c = Node::new(2).await;
+    let (gid, m, s) = seed_group(&[&a, &c], wire, true);
+    pair(&a, &c, None);
+    let until = now() + 4;
+    let short = GroupBuildParams {
+        now_unix: now(),
+        validity_secs: 4,
+    };
+    let signer = GroupSigner::root(a.identity.signing_key());
+    let (m, s) = renew_manifest(&m, &signer, &s, short).unwrap();
+    store_manifest(&a, &m, Some(&s));
+    store_manifest(&c, &m, Some(&s));
+    let pool_a = serve_pool(&mut a, &gid, GroupPoolConfig::new(direct_dialers()));
+    let pool_c = serve_pool(&mut c, &gid, GroupPoolConfig::new(direct_dialers()));
+    for text in ["1", "2", "3"] {
+        pool_c.broadcast(None, text.as_bytes()).await.unwrap();
+    }
+    while now() <= until {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Change::UnrelatedPeer.make(&a, &c, (&m, &s));
+    let first = expect_event(&pool_a, Duration::from_secs(1), |e| {
+        matches!(e, GroupEvent::AppData { .. })
+    })
+    .await;
+    assert!(matches!(first, GroupEvent::AppData { payload, .. } if payload == b"1"));
+    revoke_in_roster(&a, &c);
+    let (texts, dropped) = take_all(&pool_a).await;
+    assert!(texts.is_empty(), "{texts:?}");
+    assert!(
+        dropped.len() == 1 && dropped[0].1.starts_with("2 waiting"),
+        "{dropped:?}"
+    );
+    pool_a.close();
+    pool_c.close();
+}
+
+#[tokio::test]
+async fn waiting_messages_outlive_the_manifest_but_no_revoke_on_wire_1() {
+    waiting_messages_and_an_expired_manifest(1).await;
+}
+
+#[tokio::test]
+async fn waiting_messages_outlive_the_manifest_but_no_revoke_on_wire_2() {
+    waiting_messages_and_an_expired_manifest(2).await;
+}
+
+/// Polls that are dropped at any point and polls side by side get every message once.
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_messages_reach_one_of_several_polls_each_and_none_is_lost() {
+    let mut a = Node::new(0).await;
+    let mut c = Node::new(2).await;
+    let (gid, _, _) = seed_group(&[&a, &c], 2, true);
+    pair(&a, &c, None);
+    let pool_a = serve_pool(&mut a, &gid, GroupPoolConfig::new(direct_dialers()));
+    let pool_c = serve_pool(&mut c, &gid, GroupPoolConfig::new(direct_dialers()));
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let polls: Vec<_> = (0..4u64)
+        .map(|n| {
+            let (pool, got) = (pool_a.clone(), Arc::clone(&got));
+            tokio::spawn(async move {
+                loop {
+                    // Dropped from outside, not by its own limit.
+                    let poll = pool.poll_event(Duration::from_secs(60));
+                    let limit = Duration::from_micros(200 * (n + 1));
+                    if let Ok(Some(GroupEvent::AppData { payload, .. })) =
+                        tokio::time::timeout(limit, poll).await
+                    {
+                        got.lock()
+                            .unwrap()
+                            .push(String::from_utf8(payload).unwrap());
+                    }
+                }
+            })
+        })
+        .collect();
+    let mut sent: Vec<String> = (0..200).map(|n| format!("{n:03}")).collect();
+    for (n, text) in sent.iter().enumerate() {
+        pool_c.broadcast(None, text.as_bytes()).await.unwrap();
+        if n % 20 == 0 {
+            // Moves the change count of the store, so the next poll has to look again.
+            a.store.update_roster(|_| Ok(())).unwrap();
+        }
+    }
+    wait_until(|| got.lock().unwrap().len() >= sent.len()).await;
+    for poll in polls {
+        poll.abort();
+    }
+    let mut got = got.lock().unwrap().clone();
+    got.sort();
+    sent.sort();
+    assert_eq!(got, sent);
+    pool_a.close();
+    pool_c.close();
+}
+
+/// State that cannot be read holds the messages back, and they come out when it can be again.
+#[tokio::test]
+async fn waiting_messages_stay_while_the_store_is_unreadable() {
+    let mut a = Node::new(0).await;
+    let mut c = Node::new(2).await;
+    let (gid, _, _) = seed_group(&[&a, &c], 1, true);
+    pair(&a, &c, None);
+    let pool_a = serve_pool(&mut a, &gid, GroupPoolConfig::new(direct_dialers()));
+    let pool_c = serve_pool(&mut c, &gid, GroupPoolConfig::new(direct_dialers()));
+    for text in ["1", "2"] {
+        pool_c.broadcast(None, text.as_bytes()).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let good = std::fs::read(a.store.roster_path()).unwrap();
+    revoke_in_roster(&a, &c);
+    std::fs::write(a.store.roster_path(), b"unreadable").unwrap();
+    let start = Instant::now();
+    let (texts, dropped) = take_all(&pool_a).await;
+    assert!(
+        texts.is_empty() && dropped.is_empty(),
+        "{texts:?} {dropped:?}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "the limit of the poll holds"
+    );
+    std::fs::write(a.store.roster_path(), good).unwrap();
+    let event = expect_event(&pool_a, Duration::from_secs(5), |e| {
+        matches!(e, GroupEvent::AppData { .. })
+    })
+    .await;
+    assert!(matches!(event, GroupEvent::AppData { payload, .. } if payload == b"1"));
+    assert_eq!(take_all(&pool_a).await.0, ["2"]);
+    pool_a.close();
+    pool_c.close();
+}
+
+/// The bytes of `host`'s roster after `change` in another process. No change count moves here.
+fn roster_of_another_process(host: &Node, change: impl FnOnce(&mut Roster)) -> Vec<u8> {
+    let copy = tempfile::tempdir().unwrap();
+    let store = StateStore::open_or_create(copy.path()).unwrap();
+    std::fs::write(
+        store.roster_path(),
+        std::fs::read(host.store.roster_path()).unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        store.roster_path(),
+        std::fs::metadata(host.store.roster_path())
+            .unwrap()
+            .permissions(),
+    )
+    .unwrap();
+    store
+        .update_roster(|r| {
+            change(r);
+            Ok(())
+        })
+        .unwrap();
+    std::fs::read(store.roster_path()).unwrap()
+}
+
+/// Puts `bytes` in place of the roster and waits until the pool has come across it by its timer.
+async fn replace_roster(host: &Node, bytes: &[u8]) {
+    std::fs::write(host.store.roster_path(), bytes).unwrap();
+    tokio::time::sleep(tendril_runtime::HOST_BOOK_WATCH_FALLBACK + Duration::from_secs(1)).await;
+}
+
+async fn first_message(pool: &GroupPool, text: &str) {
+    let first = expect_event(pool, Duration::from_secs(5), |e| {
+        matches!(e, GroupEvent::AppData { .. })
+    })
+    .await;
+    assert!(
+        matches!(&first, GroupEvent::AppData { payload, .. } if payload == text.as_bytes()),
+        "{first:?}"
+    );
+}
+
+/// Another process stores a roster that this one cannot load. What waits stays until it can, and
+/// what that roster still allows then comes out in order.
+#[tokio::test]
+async fn waiting_messages_stay_while_a_roster_of_another_process_is_unreadable() {
+    let mut a = Node::new(0).await;
+    let mut b = Node::new(1).await;
+    let mut c = Node::new(2).await;
+    let (gid, _, _) = seed_group(&[&a, &b, &c], 1, true);
+    pair(&a, &c, None);
+    let pool_a = serve_pool(&mut a, &gid, GroupPoolConfig::new(direct_dialers()));
+    let pool_b = serve_pool(&mut b, &gid, GroupPoolConfig::new(direct_dialers()));
+    let pool_c = serve_pool(&mut c, &gid, GroupPoolConfig::new(direct_dialers()));
+    for (pool, text) in [
+        (&pool_c, "c1"),
+        (&pool_b, "b1"),
+        (&pool_c, "c2"),
+        (&pool_b, "b2"),
+        (&pool_c, "c3"),
+        (&pool_b, "b3"),
+    ] {
+        let report = pool.broadcast(None, text.as_bytes()).await.unwrap();
+        assert!(report.delivered.contains(&a.id()), "{report:?}");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    first_message(&pool_a, "c1").await;
+
+    let revoked = roster_of_another_process(&a, |r| {
+        r.revoke_peer(&c.id()).unwrap();
+    });
+    replace_roster(&a, b"unreadable").await;
+    let (texts, dropped) = take_all(&pool_a).await;
+    assert!(
+        texts.is_empty() && dropped.is_empty(),
+        "{texts:?} {dropped:?}"
+    );
+
+    replace_roster(&a, &revoked).await;
+    let (texts, dropped) = take_all(&pool_a).await;
+    assert_eq!(texts, ["b1", "b2", "b3"]);
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert_eq!(dropped[0].0, c.id());
+    assert!(dropped[0].1.starts_with("2 waiting"), "{dropped:?}");
+    pool_a.close();
+    pool_b.close();
+    pool_c.close();
+}
+
+/// The roster of another process loads, but the keys of the root have changed in it, so its
+/// revocation list cannot be resolved.
+#[tokio::test]
+async fn waiting_messages_stay_while_the_list_of_the_root_cannot_be_resolved() {
+    let mut a = Node::new(0).await;
+    let mut c = Node::new(2).await;
+    let (gid, _, _) = seed_group(&[&a, &c], 1, true);
+    pair(&a, &c, None);
+    let pool_a = serve_pool(&mut a, &gid, GroupPoolConfig::new(direct_dialers()));
+    let pool_c = serve_pool(&mut c, &gid, GroupPoolConfig::new(direct_dialers()));
+    for text in ["1", "2", "3"] {
+        pool_a.broadcast(None, text.as_bytes()).await.unwrap();
+    }
+    first_message(&pool_c, "1").await;
+
+    let good = std::fs::read(c.store.roster_path()).unwrap();
+    let mut root = EndpointIdentity::from_keys(
+        StaticKeypair::from_scalar([0x61; 32]),
+        SigningKeypair::from_seed([0x71; 32]),
+    );
+    root.rotate(
+        StaticKeypair::from_scalar([0x62; 32]),
+        SigningKeypair::from_seed([0x72; 32]),
+        now(),
+    )
+    .unwrap();
+    let rotated = roster_of_another_process(&c, |r| {
+        r.apply_verified_rotation(
+            &a.id(),
+            root.rotation_chain(),
+            root.static_key().public_bytes(),
+            root.signing_key().public_key(),
+        )
+        .unwrap();
+    });
+    replace_roster(&c, &rotated).await;
+    assert!(pool_c.connected_peers().is_empty(), "the list is resolved");
+    assert_eq!(take_all(&pool_c).await, (Vec::new(), Vec::new()));
+
+    replace_roster(&c, &good).await;
+    assert_eq!(take_all(&pool_c).await.0, ["2", "3"]);
+    pool_a.close();
+    pool_c.close();
+}
+
+/// The bounds of the queue hold while the roster cannot be read: what comes in then is refused
+/// with an audit event as long as there is room for one, and what waits stays whole.
+#[tokio::test]
+async fn a_full_queue_stays_bounded_while_the_roster_is_unreadable() {
+    const DATA: usize = 960;
+    const ALL: usize = 1024;
+
+    let mut a = Node::new(0).await;
+    let mut c = Node::new(2).await;
+    let (gid, _, _) = seed_group(&[&a, &c], 1, true);
+    pair(&a, &c, None);
+    let pool_a = serve_pool(&mut a, &gid, GroupPoolConfig::new(direct_dialers()));
+    let pool_c = serve_pool(&mut c, &gid, GroupPoolConfig::new(direct_dialers()));
+    let send = async |from: usize, to: usize| {
+        for n in from..to {
+            let text = format!("{n:04}");
+            pool_c.broadcast(None, text.as_bytes()).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    send(0, DATA + 10).await;
+    let good = std::fs::read(a.store.roster_path()).unwrap();
+    replace_roster(&a, b"unreadable").await;
+    send(DATA + 10, ALL + 100).await;
+    let held = tokio::time::timeout(Duration::from_millis(300), async {
+        expect_event(&pool_a, Duration::from_secs(5), |e| {
+            matches!(e, GroupEvent::AppData { .. })
+        })
+        .await
+    });
+    assert!(held.await.is_err());
+
+    std::fs::write(a.store.roster_path(), good).unwrap();
+    let (mut texts, mut others) = (Vec::new(), 0);
+    while let Some(event) = pool_a.poll_event(Duration::from_secs(2)).await {
+        match event {
+            GroupEvent::AppData { payload, .. } => texts.push(String::from_utf8(payload).unwrap()),
+            _ => others += 1,
+        }
+    }
+    let sent: Vec<String> = (0..DATA).map(|n| format!("{n:04}")).collect();
+    assert_eq!(texts, sent);
+    assert!(DATA + others <= ALL, "{others} other events");
+    send(0, 1).await;
+    first_message(&pool_a, "0000").await;
+    pool_a.close();
+    pool_c.close();
+}
+
+/// A low-power pool that does not listen has no poll of the stored state. Another process stores
+/// a revoke: the file changes and nothing in this process says so.
+#[tokio::test]
+async fn waiting_messages_of_a_low_power_pool_fall_with_a_revoke_by_another_process() {
+    let mut a = Node::new(0).await;
+    let mut c = Node::new(1).await;
+    let (gid, _, _) = seed_group(&[&a, &c], 1, true);
+    pair(&a, &c, None);
+    let other = tempfile::tempdir_in(a.store.dir().parent().unwrap()).unwrap();
+    std::fs::copy(
+        a.store.dir().join("roster.json"),
+        other.path().join("roster.json"),
+    )
+    .unwrap();
+    StateStore::open_or_create(other.path())
+        .unwrap()
+        .update_roster(|r| r.revoke_peer(&c.id()).map_err(Into::into))
+        .unwrap();
+    let low = GroupPoolConfig::new(direct_dialers())
+        .with_power_profile(tendril_runtime::PowerProfile::LowPower);
+    let pool_a = serve_pool(&mut a, &gid, low);
+    let pool_c = serve_pool(&mut c, &gid, GroupPoolConfig::new(direct_dialers()));
+    assert!(pool_a.poll_event(Duration::ZERO).await.is_none());
+    for text in ["c1", "c2", "c3"] {
+        pool_c.broadcast(None, text.as_bytes()).await.unwrap();
+    }
+    // The pool has taken in every write of this process when the first message comes out.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let first = pool_a.poll_event(Duration::from_secs(5)).await;
+    assert!(
+        matches!(&first, Some(GroupEvent::AppData { payload, .. }) if payload == b"c1"),
+        "{first:?}"
+    );
+    std::fs::rename(
+        other.path().join("roster.json"),
+        a.store.dir().join("roster.json"),
+    )
+    .unwrap();
+    let (texts, dropped) = take_all(&pool_a).await;
+    assert!(texts.is_empty(), "{texts:?}");
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert!(dropped[0].1.starts_with("2 waiting"), "{dropped:?}");
+    pool_a.close();
+    pool_c.close();
+}
+
+/// A revoke by another process that this one can read, on a pool with a poll of the stored state.
+#[tokio::test]
+async fn waiting_messages_fall_with_a_revoke_by_another_process() {
+    let mut a = Node::new(0).await;
+    let mut b = Node::new(1).await;
+    let mut c = Node::new(2).await;
+    let (gid, _, _) = seed_group(&[&a, &b, &c], 1, true);
+    pair(&a, &c, None);
+    let pool_a = serve_pool(&mut a, &gid, GroupPoolConfig::new(direct_dialers()));
+    let pool_b = serve_pool(&mut b, &gid, GroupPoolConfig::new(direct_dialers()));
+    let pool_c = serve_pool(&mut c, &gid, GroupPoolConfig::new(direct_dialers()));
+    for (pool, text) in [
+        (&pool_c, "c1"),
+        (&pool_b, "b1"),
+        (&pool_c, "c2"),
+        (&pool_b, "b2"),
+    ] {
+        pool.broadcast(None, text.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    first_message(&pool_a, "c1").await;
+    let revoked = roster_of_another_process(&a, |r| {
+        r.revoke_peer(&c.id()).unwrap();
+    });
+    replace_roster(&a, &revoked).await;
+    let (texts, dropped) = take_all(&pool_a).await;
+    assert_eq!(texts, ["b1", "b2"]);
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert_eq!(dropped[0].0, c.id());
+    assert!(dropped[0].1.starts_with("1 waiting"), "{dropped:?}");
+    pool_a.close();
+    pool_b.close();
+    pool_c.close();
+}
+
+/// What another process does with the roster of a pool that is closed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Meanwhile {
+    Nothing,
+    UnreadableBefore,
+    RevokeAfter,
+}
+
+/// Four messages and two news of the manifest wait when the pool is closed. No message comes out,
+/// one event gives their number, and the news keep their order.
+async fn close_while_messages_wait(meanwhile: Meanwhile) {
+    let mut a = Node::new(0).await;
+    let mut b = Node::new(1).await;
+    let mut c = Node::new(2).await;
+    let (gid, mut m, mut s) = seed_group(&[&a, &b, &c], 1, true);
+    pair(&a, &c, None);
+    let pool_a = serve_pool(&mut a, &gid, GroupPoolConfig::new(direct_dialers()));
+    let pool_b = serve_pool(&mut b, &gid, GroupPoolConfig::new(direct_dialers()));
+    let pool_c = serve_pool(&mut c, &gid, GroupPoolConfig::new(direct_dialers()));
+    let signer = GroupSigner::root(a.identity.signing_key());
+    let mut news = Vec::new();
+    for (pool, text) in [
+        (&pool_c, "c1"),
+        (&pool_b, "b1"),
+        (&pool_c, "c2"),
+        (&pool_b, "b2"),
+        (&pool_c, "c3"),
+    ] {
+        let report = pool.broadcast(None, text.as_bytes()).await.unwrap();
+        assert!(report.delivered.contains(&a.id()), "{report:?}");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if text.starts_with('b') {
+            (m, s) = renew_manifest(&m, &signer, &s, GroupBuildParams::new(now())).unwrap();
+            store_manifest(&a, &m, Some(&s));
+            news.push(format!("manifest {}", m.seq));
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+    // The pool has looked at its state for this one.
+    first_message(&pool_a, "c1").await;
+    let revoked = roster_of_another_process(&a, |r| {
+        r.revoke_peer(&c.id()).unwrap();
+    });
+    if meanwhile == Meanwhile::UnreadableBefore {
+        std::fs::write(a.store.roster_path(), b"unreadable").unwrap();
+    }
+    pool_a.close();
+    if meanwhile == Meanwhile::RevokeAfter {
+        std::fs::write(a.store.roster_path(), &revoked).unwrap();
+    }
+
+    let mut got = Vec::new();
+    while let Some(event) = pool_a.poll_event(Duration::from_millis(400)).await {
+        match event {
+            GroupEvent::AppData { payload, .. } => got.push(String::from_utf8(payload).unwrap()),
+            GroupEvent::ManifestUpdated { seq } => got.push(format!("manifest {seq}")),
+            GroupEvent::Audit(audit) if audit.reason.contains("waiting") => {
+                assert_eq!(audit.subject, a.id());
+                got.push(audit.reason);
+            }
+            _ => {}
+        }
+    }
+    let mut expected = vec!["4 waiting messages dropped: the pool is closed".to_owned()];
+    expected.extend(news);
+    assert_eq!(got, expected);
+    pool_b.close();
+    pool_c.close();
+}
+
+#[tokio::test]
+async fn a_closed_pool_drops_what_waits_and_gives_the_number() {
+    close_while_messages_wait(Meanwhile::Nothing).await;
+}
+
+#[tokio::test]
+async fn a_pool_closed_with_an_unreadable_roster_hands_out_no_message() {
+    close_while_messages_wait(Meanwhile::UnreadableBefore).await;
+}
+
+#[tokio::test]
+async fn a_closed_pool_hands_out_no_message_after_a_revoke_by_another_process() {
+    close_while_messages_wait(Meanwhile::RevokeAfter).await;
+}
+
+/// Several polls run while the pool is closed. Every message comes out once or is in the number,
+/// and none comes out of a poll that starts after the close.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_message_comes_out_of_a_poll_that_starts_after_close() {
+    const SENT: usize = 200;
+
+    let mut a = Node::new(0).await;
+    let mut c = Node::new(2).await;
+    let (gid, _, _) = seed_group(&[&a, &c], 1, true);
+    pair(&a, &c, None);
+    let pool_a = serve_pool(&mut a, &gid, GroupPoolConfig::new(direct_dialers()));
+    let pool_c = serve_pool(&mut c, &gid, GroupPoolConfig::new(direct_dialers()));
+    for _ in 0..SENT {
+        pool_c.broadcast(None, b"x").await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let taken = Arc::new(AtomicUsize::new(0));
+    let closed = Arc::new(AtomicBool::new(false));
+    let polls: Vec<_> = (0..4)
+        .map(|_| {
+            let (pool, taken, closed) = (pool_a.clone(), Arc::clone(&taken), Arc::clone(&closed));
+            tokio::spawn(async move {
+                let mut dropped = 0;
+                loop {
+                    let after = closed.load(Ordering::SeqCst);
+                    match pool.poll_event(Duration::from_millis(100)).await {
+                        Some(GroupEvent::AppData { .. }) => {
+                            assert!(!after, "a message came out of a closed pool");
+                            taken.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                        Some(GroupEvent::Audit(audit)) if audit.reason.contains("waiting") => {
+                            let number = audit.reason.split(' ').next().unwrap();
+                            dropped += number.parse::<usize>().unwrap();
+                        }
+                        Some(_) => {}
+                        None if after => return dropped,
+                        None => {}
+                    }
+                }
+            })
+        })
+        .collect();
+    while taken.load(Ordering::SeqCst) < 20 {
+        tokio::task::yield_now().await;
+    }
+    pool_a.close();
+    closed.store(true, Ordering::SeqCst);
+    let mut dropped = 0;
+    for poll in polls {
+        dropped += poll.await.unwrap();
+    }
+    assert!(dropped > 0);
+    assert_eq!(taken.load(Ordering::SeqCst) + dropped, SENT);
+    pool_c.close();
+}
+
+#[cfg(unix)]
+async fn poll_data_briefly(pool: &GroupPool) -> Option<String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+    while tokio::time::Instant::now() < deadline {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match pool.poll_event(left).await {
+            Some(GroupEvent::AppData { payload, .. }) => {
+                return Some(String::from_utf8(payload).unwrap());
+            }
+            Some(_) => {}
+            None => return None,
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn waiting_data_is_held_when_revoked_state_file_cannot_be_read() {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut a = Node::new(0).await;
+    let mut c = Node::new(1).await;
+    let (gid, _, _) = seed_group(&[&a, &c], 1, true);
+    pair(&a, &c, None);
+    let other = tempfile::tempdir_in(a.store.dir().parent().unwrap()).unwrap();
+    fs::copy(a.store.roster_path(), other.path().join("roster.json")).unwrap();
+    StateStore::open_or_create(other.path())
+        .unwrap()
+        .update_roster(|r| r.revoke_peer(&c.id()).map_err(Into::into))
+        .unwrap();
+
+    let low = GroupPoolConfig::new(direct_dialers())
+        .with_power_profile(tendril_runtime::PowerProfile::LowPower);
+    let pool_a = serve_pool(&mut a, &gid, low);
+    let pool_c = serve_pool(&mut c, &gid, GroupPoolConfig::new(direct_dialers()));
+    for text in ["c1", "c2", "c3", "c4"] {
+        pool_c.broadcast(None, text.as_bytes()).await.unwrap();
+    }
+    pool_c.close();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !pool_a.connected_peers().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "peer link stayed open"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    first_message(&pool_a, "c1").await;
+
+    let roster_path = a.store.roster_path();
+    let revoked_path = a.store.dir().join("roster.revoked");
+    fs::rename(other.path().join("roster.json"), &roster_path).unwrap();
+    fs::set_permissions(&roster_path, Permissions::from_mode(0o000)).unwrap();
+    let got_0000 = poll_data_briefly(&pool_a).await;
+    fs::set_permissions(&roster_path, Permissions::from_mode(0o644)).unwrap();
+    let got_0644 = poll_data_briefly(&pool_a).await;
+    fs::set_permissions(&roster_path, Permissions::from_mode(0o600)).unwrap();
+    fs::rename(&roster_path, &revoked_path).unwrap();
+    std::os::unix::fs::symlink(&revoked_path, &roster_path).unwrap();
+    let got_symlink = poll_data_briefly(&pool_a).await;
+
+    fs::remove_file(&roster_path).unwrap();
+    fs::rename(&revoked_path, &roster_path).unwrap();
+    fs::set_permissions(&roster_path, Permissions::from_mode(0o600)).unwrap();
+    let (texts, dropped) = take_all(&pool_a).await;
+    pool_a.close();
+    assert_eq!(
+        [
+            got_0000.as_deref(),
+            got_0644.as_deref(),
+            got_symlink.as_deref()
+        ],
+        [None, None, None],
+        "revoked roster.json [0000, 0644, symlink] handed out: [{got_0000:?}, {got_0644:?}, {got_symlink:?}]; after_restore texts={texts:?} dropped={dropped:?}"
+    );
+    assert!(texts.is_empty(), "{texts:?}");
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert!(dropped[0].1.starts_with("3 waiting"), "{dropped:?}");
+}
+
+#[tokio::test]
+async fn waiting_messages_of_a_low_power_pool_fall_with_a_removal_by_another_process() {
+    let mut a = Node::new(0).await;
+    let mut c = Node::new(1).await;
+    let (gid, _, _) = seed_group(&[&a, &c], 1, true);
+    pair(&a, &c, None);
+    let other = tempfile::tempdir_in(a.store.dir().parent().unwrap()).unwrap();
+    for file in ["roster.json", "groups.json"] {
+        std::fs::copy(a.store.dir().join(file), other.path().join(file)).unwrap();
+    }
+    tendril_runtime::group_remove_member(
+        &StateStore::open_or_create(other.path()).unwrap(),
+        &a.identity,
+        &gid,
+        &c.id(),
+    )
+    .unwrap();
+    let low = GroupPoolConfig::new(direct_dialers())
+        .with_power_profile(tendril_runtime::PowerProfile::LowPower);
+    let pool_a = serve_pool(&mut a, &gid, low);
+    let pool_c = serve_pool(&mut c, &gid, GroupPoolConfig::new(direct_dialers()));
+    assert!(pool_a.poll_event(Duration::ZERO).await.is_none());
+    for text in ["c1", "c2", "c3"] {
+        pool_c.broadcast(None, text.as_bytes()).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    first_message(&pool_a, "c1").await;
+    std::fs::rename(
+        other.path().join("groups.json"),
+        a.store.dir().join("groups.json"),
+    )
+    .unwrap();
+    let (texts, dropped) = take_all(&pool_a).await;
+    assert!(texts.is_empty(), "{texts:?}");
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert!(dropped[0].1.starts_with("2 waiting"), "{dropped:?}");
+    pool_a.close();
+    pool_c.close();
+}
