@@ -2,8 +2,8 @@
 import Foundation
 import PackageDescription
 
-let tendrilReleaseVersion = "0.6.2"
-let tendrilXCFrameworkChecksum = "699e1065af86b302b50cf8208e40b1b1030c0d09f2edfa9f9d4b1e81342ec3e0"
+let tendrilReleaseVersion = "0.6.3"
+let tendrilXCFrameworkChecksum = "7080092b359bd54054360c131317d91e78db06030f1204965d89c27371f2e34e"
 
 let useLocalFfi = ProcessInfo.processInfo.environment["TENDRIL_LOCAL_FFI"] == "1"
 
