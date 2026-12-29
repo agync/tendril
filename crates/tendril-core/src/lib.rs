@@ -52,7 +52,10 @@ pub use relay_auth::{
     validate_relay_auth_op, validate_relay_auth_secret, verify_relay_accept,
     verify_relay_auth_hmac, verify_relay_register, verify_relay_ticket,
 };
-pub use roster::{AnchorState, MAX_BURNED_ENROLLMENT_NONCES, TrustAnchor, V2PeerSecrets};
+pub use roster::{
+    AlsoRevoked, AnchorState, MAX_BURNED_ENROLLMENT_NONCES, RevokedKind, RevokedReason,
+    TrustAnchor, V2PeerSecrets,
+};
 pub use routes::{
     MAX_ROUTE_SEQ, MAX_ROUTE_SET_PAYLOAD, MIN_ROUTE_SET_PAYLOAD, ROUTE_SET_DOMAIN, RouteSet,
 };

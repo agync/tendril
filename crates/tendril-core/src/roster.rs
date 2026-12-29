@@ -762,6 +762,59 @@ pub struct TrustAnchor {
     pub state: AnchorState,
 }
 
+/// What an [`AlsoRevoked`] record was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevokedKind {
+    /// A roster entry.
+    Peer,
+    /// A [`TrustAnchor`].
+    TrustAnchor,
+}
+
+impl RevokedKind {
+    /// Snake-case spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Peer => "peer",
+            Self::TrustAnchor => "trust_anchor",
+        }
+    }
+}
+
+/// Why a revocation reached a record the caller did not name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevokedReason {
+    /// It holds the static key of the revoked device: another entry of that device.
+    SameStaticKey,
+    /// It holds the signing key, but not the static key, of the revoked device.
+    SameSigningKey,
+}
+
+impl RevokedReason {
+    /// Snake-case spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SameStaticKey => "same_static_key",
+            Self::SameSigningKey => "same_signing_key",
+        }
+    }
+}
+
+/// A peer or trust anchor that [`Roster::revoke_peer_listing_at`] revoked beside the named one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AlsoRevoked {
+    /// The roster key of a peer, or the id of a trust anchor.
+    pub id: String,
+    /// The name the peer chose (untrusted display text). The anchor id for a trust anchor.
+    pub name: String,
+    pub kind: RevokedKind,
+    pub reason: RevokedReason,
+}
+
 /// Most unconfirmed host claims a roster holds; a new claim evicts the oldest.
 pub const MAX_PENDING_HOSTS: usize = 64;
 
@@ -2221,7 +2274,7 @@ impl Roster {
     /// Silent: it records no refusal notice and clears any notice an earlier revocation
     /// recorded. [`Self::revoke_peer_at`] with `notify: true` records one per the policy.
     pub fn revoke_peer(&mut self, peer_id: &str) -> Result<(), CoreError> {
-        self.revoke_peer_noticed(peer_id, None)
+        self.revoke_peer_noticed(peer_id, None).map(drop)
     }
 
     /// Revokes `peer_id` as [`Self::revoke_peer`] does, and records a refusal notice at
@@ -2240,13 +2293,68 @@ impl Roster {
         now_unix: u64,
     ) -> Result<(), CoreError> {
         self.revoke_peer_noticed(peer_id, notify.then_some(now_unix))
+            .map(drop)
     }
 
+    /// Revokes `peer_id` exactly as [`Self::revoke_peer_at`] does, and returns what else the
+    /// call reached: every other peer and trust anchor that was usable before it and is revoked
+    /// after it, peers first, each in id order. Unconfirmed host claims are not listed.
+    pub fn revoke_peer_listing_at(
+        &mut self,
+        peer_id: &str,
+        notify: bool,
+        now_unix: u64,
+    ) -> Result<Vec<AlsoRevoked>, CoreError> {
+        let peers: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(key, entry)| {
+                key.as_str() != peer_id
+                    && entry.state != PeerState::Revoked
+                    && !self.revokes_entry(entry)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        let anchors: Vec<String> = self
+            .trust_anchors
+            .keys()
+            .filter(|id| self.lookup_active_anchor_key(id).is_some())
+            .cloned()
+            .collect();
+        let static_pub = self.revoke_peer_noticed(peer_id, notify.then_some(now_unix))?;
+        let peers = peers.into_iter().filter_map(|id| {
+            let entry = self.entries.get(&id)?;
+            let reason = if static_pub != [0u8; 32] && entry.static_pub == static_pub {
+                RevokedReason::SameStaticKey
+            } else {
+                RevokedReason::SameSigningKey
+            };
+            (entry.state == PeerState::Revoked).then(|| AlsoRevoked {
+                name: entry.name.clone(),
+                kind: RevokedKind::Peer,
+                reason,
+                id,
+            })
+        });
+        // An anchor has no static key: only the signing key reaches it.
+        let anchors = anchors.into_iter().filter_map(|id| {
+            let anchor = self.trust_anchors.get(&id)?;
+            (anchor.state == AnchorState::Revoked).then(|| AlsoRevoked {
+                name: id.clone(),
+                kind: RevokedKind::TrustAnchor,
+                reason: RevokedReason::SameSigningKey,
+                id,
+            })
+        });
+        Ok(peers.chain(anchors).collect())
+    }
+
+    /// Returns the static key it revoked.
     fn revoke_peer_noticed(
         &mut self,
         peer_id: &str,
         notify_at: Option<u64>,
-    ) -> Result<(), CoreError> {
+    ) -> Result<[u8; 32], CoreError> {
         if self
             .entries
             .get(peer_id)
@@ -2254,19 +2362,22 @@ impl Roster {
         {
             return self.revoke_entry(peer_id, notify_at);
         }
-        if self
+        if let Some(static_pub) = self
             .pending_hosts
             .iter()
-            .any(|e| device_id(&e.static_pub) == peer_id)
+            .map(|e| e.static_pub)
+            .find(|key| device_id(key) == peer_id)
         {
-            return self.revoke_pending_host(peer_id);
+            self.revoke_pending_host(peer_id)?;
+            return Ok(static_pub);
         }
         match self.resolve_peer(peer_id, None)? {
             HostSlot::Entry(key) => self.revoke_entry(&key, notify_at),
             HostSlot::Pending(i) => {
                 let claim = self.pending_hosts.remove(i);
+                let static_pub = claim.static_pub;
                 self.revoke_claim_keys(claim);
-                Ok(())
+                Ok(static_pub)
             }
         }
     }
@@ -2292,7 +2403,7 @@ impl Roster {
         Ok(())
     }
 
-    fn revoke_entry(&mut self, key: &str, notify_at: Option<u64>) -> Result<(), CoreError> {
+    fn revoke_entry(&mut self, key: &str, notify_at: Option<u64>) -> Result<[u8; 32], CoreError> {
         let policy = self.refusal_policy;
         let (revoked_static, revoked_signing) = {
             let entry = self
@@ -2310,7 +2421,7 @@ impl Roster {
             revoked_signing.as_ref(),
             notify_at.is_none(),
         );
-        Ok(())
+        Ok(revoked_static)
     }
 
     /// Records the keys of a dropped claim as `Revoked`. The entry under
