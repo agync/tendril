@@ -610,7 +610,15 @@ pub(crate) fn paginate_epoch_batches(
     Ok(pages)
 }
 
-fn plan_manifest_and_crl_delta(
+/// Whether a bundle of this kind can bring the peer a newer manifest.
+pub(crate) const fn carries_manifest(kind: GroupBundleKind) -> bool {
+    matches!(
+        kind,
+        GroupBundleKind::ManifestV2 | GroupBundleKind::EpochBatch
+    )
+}
+
+pub(crate) fn plan_manifest_and_crl_delta(
     book: &GroupBook,
     group_id: &str,
     peer_epoch: u64,

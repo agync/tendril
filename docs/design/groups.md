@@ -162,6 +162,25 @@ Command-line use is covered in [CLI demo](../usage/cli-demo.md) and host-languag
 
 For weighted multi-root quorum governance (`v: 2`), epoch-chained root rotation, break-glass recovery, topological member modes (`root`, `mesh`, `spoke`, `observer`, `operator`), quorum-signed edge credentials (`QuorumGrant` and `QuorumRevocationList`), and chunked `0x0E`/`0x0F` framing, see [ADR 0007](../adr/0007-groups-v2-quorum.md) and `spec/groups-v2.md`. Groups v1 (`v: 1`) remains frozen and compatible.
 
+### Streams and a changed right to send
+
+A group stream (`TendrilStream` in `tendril-runtime`) delivers a prefix of what was written or all of it, never data with a gap. The receiver checks every chunk against the manifest it has stored itself. After a change of `group.send`, that manifest can be older than the one of the sender.
+
+| Case | What happens |
+|---|---|
+| The right was just given and the sender is a root or mesh member | It sends its newer manifest ahead of the data, so the first stream works. The two rows on a former edge and the one on a broken link are the exceptions. |
+| The link breaks while the sender sends that manifest | On links it dials, the sender does not send it ahead to that receiver again until there is a newer one or the pool starts again, as the receiver may have closed the link over it. A stream that stays open for a round trip still works if the receiver is a root or mesh member, which then asks for the manifest, or if the sender is a root, which sends it to a spoke, observer or operator on each link it dials. A stream that is written and finished at once can read a reset each time, until the receiver has the manifest. `sync()` or a longer stream brings it. |
+| Data arrives before the manifest that allows it | The receiver holds it, within the read queue of the stream and for at most about 11 s (10 s, checked once a second), then delivers it in order. If it does not fit or the manifest does not come, both sides read a reset. |
+| The sender is a spoke, an observer or an operator and is ahead of the receiver | It may not send a manifest. The data waits as above for one from elsewhere, or for the new grant of an operator. |
+| One manifest made the sender a root or mesh member from an edge and gave it the right, and the receiver does not have that manifest | The receiver would refuse a manifest from an edge, so the sender does not send it. The data waits as above for one from elsewhere, and without it every stream reads a reset after about 11 s, or at once if it was finished. |
+| The sender was an edge that could send, became a root or mesh member and restarted, and the receiver does not have that manifest | Streams work by the older manifest of the receiver. If the sender kept no edge bootstrap secret, it cannot tell that it was an edge, and one stream per receiver and manifest version can read a reset after each start of the pool. |
+| The right was taken away | The stream ends as a reset on both sides at the first refused chunk. A chunk is judged when it is received or released from the wait, so data already in the read queue is still delivered. |
+| A message outside a stream is refused | It is dropped with an audit event and the link stays. |
+
+The manifest goes out outside the `write_timeout` of the write that waits for it. Each of its records has that limit of its own: at most 9 records for the largest manifest with the default padding, so 9 s with the default limit of 1 s. The pace of group bundles, four in 11 s, can add up to 11 s for every four bundles. An ordinary change is one bundle and does not wait for the pace.
+
+A successful `shutdown` says that the data was sent, not that the peer accepted it. A receiver on 0.6.0 or older still drops a refused chunk and goes on, so upgrade the receiving side to get the reset.
+
 ### Renewal
 
 Every manifest expires, 30 days after signing by default and 90 days at most, and an expired group authorizes nothing. Expiry bounds how long a device that missed a removal keeps trusting the removed one. Renewing signs the same members again with a higher `seq` and a new expiry: `tendril group renew` for v1, `tendril group v2 renew` for v2 (same epoch and roots), or `group_renew` and `group_v2_renew` in `tendril-runtime`. Renew well before `expires_at`, for example at half of the lifetime. A v2 renewal leaves the revocation list in place. It does not overtake a change the root has signed but not stored unless asked to. The [CLI reference](../usage/cli-demo.md#peer-groups) shows the steps.

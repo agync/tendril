@@ -19,12 +19,13 @@ use tendril_core::error::CoreError;
 use tendril_core::grants::AuditEvent;
 use tendril_core::group::{GroupBook, derive_group_mailbox_secret, derive_pair_bootstrap};
 use tendril_core::group_v2::{
-    EpochBatch, EpochBatchOutcome, GrantIngestOutcome, GrantReplacementAction, GroupBundleArtifact,
-    GroupBundleKind, GroupEdgeBootstrapFrame, GroupManifestV2, GroupMemberMode, GroupSeqV2,
-    GroupSyncSummary, GroupV2IngestOutcome, MAX_PENDING_CATCHUPS, QuorumGrant,
-    QuorumGrantVerifierRole, QuorumRevocationList, VerifiedMemberPinV2, VerifiedQuorumCrl,
-    VerifiedQuorumGrant, check_quorum_grant_replacement, derive_edge_bootstrap,
-    derive_group_edge_mailbox_secret, reverify_quorum_grant_live, verify_quorum_grant,
+    BUNDLE_REASSEMBLY_TIMEOUT_SECS, EpochBatch, EpochBatchOutcome, GrantIngestOutcome,
+    GrantReplacementAction, GroupBundleArtifact, GroupBundleKind, GroupEdgeBootstrapFrame,
+    GroupManifestV2, GroupMemberMode, GroupSeqV2, GroupSyncSummary, GroupV2IngestOutcome,
+    MAX_PENDING_CATCHUPS, QuorumGrant, QuorumGrantVerifierRole, QuorumRevocationList,
+    VerifiedMemberPinV2, VerifiedQuorumCrl, VerifiedQuorumGrant, check_quorum_grant_replacement,
+    derive_edge_bootstrap, derive_group_edge_mailbox_secret, reverify_quorum_grant_live,
+    verify_quorum_grant,
 };
 use tendril_core::identity::EndpointIdentity;
 use tendril_core::policy::CandidateEndpoint;
@@ -39,11 +40,11 @@ use zeroize::Zeroizing;
 use super::admin::{GroupV2GrantSender, group_v2_ingest_local_grant};
 use super::v2_gossip::{
     BundlePacer, PlannedBundle, V2AdmitKind, build_group_v2_msg1_candidates, candidate_revoked,
-    direction_allows_connect, find_clean_roster_entry, find_roster_v2_secret_match,
-    group_seq_v2_for, has_active_roster_pair, is_edge_mode,
+    carries_manifest, direction_allows_connect, find_clean_roster_entry,
+    find_roster_v2_secret_match, group_seq_v2_for, has_active_roster_pair, is_edge_mode,
     is_syntactically_valid_superseded_grant, lapsed_group_mode, local_group_mode, local_v2_groups,
-    member_static_matches_v2, peer_revoked_here, plan_responder_gossip, plan_summary_reply,
-    roster_revokes,
+    member_static_matches_v2, peer_revoked_here, plan_manifest_and_crl_delta,
+    plan_responder_gossip, plan_summary_reply, roster_revokes,
 };
 use super::v2_secrets::EdgePeerSecretCache;
 use super::v2_stream::{
@@ -93,6 +94,10 @@ const CATCH_UP_LIMIT: Duration = Duration::from_secs(300);
 const CATCH_UP_RETRY_MIN: Duration = Duration::from_secs(5);
 const CATCH_UP_RETRY_MAX: Duration = Duration::from_secs(300);
 const CATCH_UP_RETRY_MAX_LOW_POWER: Duration = Duration::from_secs(3_600);
+
+/// How long refused stream data waits for the manifest or grant that may allow it: as long as
+/// one bundle may take to arrive.
+const STREAM_HOLD: Duration = Duration::from_secs(BUNDLE_REASSEMBLY_TIMEOUT_SECS);
 
 /// Unified inbound event surfaced by [`GroupPoolV2::poll_event`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -273,6 +278,64 @@ struct LinkMeta {
     forwarded_local_grant_hash: Option<[u8; 32]>,
     promotion_push_hold: Option<(u64, u64)>,
     evidenced_peer_version: (u64, u64),
+    /// The manifest version the peer named last, unverified. A dialed peer names none at first.
+    claimed_peer_version: Option<(u64, u64)>,
+    /// The newest manifest version sent on this link ahead of stream data or as a push.
+    told_version: (u64, u64),
+}
+
+/// The stored manifest on its way to a peer ahead of stream data.
+struct ManifestTelling {
+    version: (u64, u64),
+    bundles: Vec<PlannedBundle>,
+    /// It is not known what the peer holds.
+    unasked: bool,
+}
+
+/// Stream data that the stored manifest refuses while the peer may know a newer one.
+struct HeldData {
+    chunks: Vec<Vec<u8>>,
+    since: Instant,
+    /// The data outgrew the read budget and is gone. The link stays only for the manifest.
+    lost: bool,
+    reason: String,
+}
+
+#[derive(Default)]
+struct StreamHold {
+    /// Whether the stream got data, so that a refusal now is a right taken away.
+    delivered: bool,
+    held: Option<HeldData>,
+    /// Held data was given up. The stream has a hole and never ends cleanly.
+    broken: bool,
+}
+
+impl HeldData {
+    fn push(&mut self, payload: Vec<u8>, attach: &StreamReadAttach) {
+        let cost = u32::try_from(stream_read_chunk_cost(payload.len())).unwrap_or(u32::MAX);
+        match attach.budget.try_acquire_many(cost) {
+            Ok(permit) if !self.lost => {
+                permit.forget();
+                self.chunks.push(payload);
+            }
+            _ => {
+                self.lost = true;
+                self.chunks = Vec::new();
+            }
+        }
+    }
+
+    fn is_overdue(&self) -> bool {
+        self.since.elapsed() >= STREAM_HOLD
+    }
+}
+
+enum DataVerdict {
+    Deliver(Vec<u8>),
+    /// Held back, or refused outside a stream.
+    Done,
+    /// The stream would go on with a hole, so the link ends.
+    End,
 }
 
 fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
@@ -294,7 +357,10 @@ pub(crate) struct LinkV2 {
     peer_group_seq: Option<GroupSeqV2>,
     meta: Mutex<LinkMeta>,
     bundle_tx: AsyncMutex<BundlePacer>,
+    /// Held while a manifest goes out, so that stream data waits for it.
+    telling: AsyncMutex<()>,
     stream_attach: Mutex<Option<Arc<StreamReadAttach>>>,
+    stream_hold: Mutex<StreamHold>,
     rt: Option<tokio::runtime::Handle>,
     /// Set while the local manifest is expired: the link only takes in what replaces it.
     catch_up: AtomicBool,
@@ -345,6 +411,27 @@ impl LinkV2 {
         {
             meta.promotion_push_hold = None;
         }
+    }
+
+    fn note_told_version(&self, version: (u64, u64)) {
+        let mut meta = self.lock_meta();
+        meta.told_version = meta.told_version.max(version);
+    }
+
+    fn note_claimed_version(&self, root_epoch: u64, seq: u64) {
+        self.lock_meta().claimed_peer_version = Some((root_epoch, seq));
+    }
+
+    fn lock_hold(&self) -> MutexGuard<'_, StreamHold> {
+        self.stream_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether the stream lacks data that came in: it is held back, or it was given up.
+    fn lacks_data(&self) -> bool {
+        let hold = self.lock_hold();
+        hold.held.is_some() || hold.broken
     }
 
     fn stream_attach(&self) -> Option<Arc<StreamReadAttach>> {
@@ -604,6 +691,12 @@ struct PoolStateV2 {
     plan_gen: u64,
     slots: HashMap<String, Arc<LinkV2>>,
     staged_catchups: BTreeMap<u64, StagedCatchup>,
+    /// This pool saw the device become a hub. A peer that has not may still take it for an edge
+    /// and close a link on which it sends a manifest unasked.
+    promoted: bool,
+    /// The newest manifest version sent to a peer without knowing what it holds. It goes out
+    /// once, as the peer has it by now or closed the link over it.
+    told_unasked: HashMap<String, (u64, u64)>,
 }
 
 pub(super) struct InnerV2 {
@@ -820,6 +913,8 @@ impl GroupPoolV2 {
                     plan_gen: 0,
                     slots: HashMap::new(),
                     staged_catchups: BTreeMap::new(),
+                    promoted: false,
+                    told_unasked: HashMap::new(),
                 }),
                 listeners: Mutex::new(ListenerStateV2::new()),
                 reconcile_notify: Arc::new(Notify::new()),
@@ -1376,9 +1471,7 @@ impl GroupPoolV2 {
         let post_now = current_unix_secs();
         let mut close_doomed = false;
         let post_res = self.inner.refresh_with_state(|st| {
-            let current =
-                !link.is_closed() && st.slots.get(&link.peer_id).is_some_and(|l| l.id == link.id);
-            if !current {
+            if !is_current_link(st, &link) {
                 return Err(RuntimeError::Closed);
             }
             let Some((local_mode, local_is_inline)) = local_group_mode(
@@ -2628,6 +2721,7 @@ impl InnerV2 {
                         )
                     );
                     if was_edge && m_self.mode.is_hub() {
+                        st.promoted = true;
                         let target = (current.root_epoch, current.seq);
                         for link in st.slots.values() {
                             let mut meta = link.lock_meta();
@@ -2864,6 +2958,18 @@ impl InnerV2 {
                 link.catch_up.store(false, Ordering::Release);
             }
         }
+        let refused: Vec<_> = st
+            .slots
+            .values()
+            .filter(|link| self.settle_held_locked(st, link))
+            .cloned()
+            .collect();
+        for link in refused {
+            st.slots.remove(&link.peer_id);
+            st.staged_catchups.remove(&link.id);
+            st.book.drop_pending_epoch_catchups_for_session(link.id);
+            link.close_transport();
+        }
         self.publish_pins_locked(st, now);
         migrated
     }
@@ -2923,9 +3029,7 @@ impl InnerV2 {
     fn write_authority(&self, link: &LinkV2, check: &AuthorityCheckV2) -> Result<(), RuntimeError> {
         let now = current_unix_secs();
         self.refresh_with_state(|st| {
-            let current =
-                !link.is_closed() && st.slots.get(&link.peer_id).is_some_and(|l| l.id == link.id);
-            if !current {
+            if !is_current_link(st, link) {
                 Err(RuntimeError::Closed)
             } else {
                 check(&st.book, &st.roster, link, st.mesh_routes_edges, now)
@@ -4581,9 +4685,13 @@ impl InnerV2 {
                 forwarded_local_grant_hash: None,
                 promotion_push_hold: None,
                 evidenced_peer_version: evidenced,
+                claimed_peer_version: (!is_local_initiator).then_some(evidenced),
+                told_version: (0, 0),
             }),
             bundle_tx: AsyncMutex::new(BundlePacer::default()),
+            telling: AsyncMutex::new(()),
             stream_attach: Mutex::new(None),
+            stream_hold: Mutex::new(StreamHold::default()),
             rt: tokio::runtime::Handle::try_current().ok(),
             catch_up: AtomicBool::new(outcome.catch_up),
             closed: AtomicBool::new(false),
@@ -4776,13 +4884,20 @@ impl InnerV2 {
             return Ok(());
         }
         let now = current_unix_secs();
-        let Some((bundles, rv_secret, edge_frame)) = self.refresh_with_state(|st| {
+        // An explicit sync may wait for the bundle pace, and must not keep stream data waiting.
+        let telling = if force_full_sync {
+            None
+        } else {
+            Some(link.telling.lock().await)
+        };
+        let Some((version, bundles, rv_secret, edge_frame)) = self.refresh_with_state(|st| {
             let Some(manifest) = st.book.manifest_v2(&self.group_id).cloned() else {
                 return Ok(None);
             };
             let meta = link.lock_meta();
             let local_mode = meta.local_mode;
             let peer_mode = meta.peer_mode;
+            let told = meta.told_version >= (manifest.root_epoch, manifest.seq);
             drop(meta);
             let root_push_edge =
                 is_initiator && local_mode == GroupMemberMode::Root && is_edge_mode(peer_mode);
@@ -4829,6 +4944,10 @@ impl InnerV2 {
             } else {
                 Vec::new()
             };
+            let bundles: Vec<PlannedBundle> = bundles
+                .into_iter()
+                .filter(|bundle| force_full_sync || !told || !carries_manifest(bundle.kind))
+                .collect();
 
             let is_active_root = local_mode == GroupMemberMode::Root
                 && manifest.roots.iter().any(|r| r.device_id == self.local_id)
@@ -4868,12 +4987,14 @@ impl InnerV2 {
                 None
             };
             let _ = now;
-            Ok(Some((bundles, rv_secret, edge_frame)))
+            let version = (manifest.root_epoch, manifest.seq);
+            Ok(Some((version, bundles, rv_secret, edge_frame)))
         })?
         else {
             return Ok(());
         };
 
+        let mut pushed = false;
         for bundle in bundles {
             if link.is_push_held() || link.is_closed() {
                 return Ok(());
@@ -4881,7 +5002,12 @@ impl InnerV2 {
             let auth = WriteAuthorityV2::new(self, link, self.bundle_send_check(bundle.kind));
             link.send_bundle_paced(bundle.kind, &bundle.payload, &auth)
                 .await?;
+            pushed |= carries_manifest(bundle.kind);
         }
+        if pushed {
+            link.note_told_version(version);
+        }
+        drop(telling);
         if let Some(rv) = rv_secret
             && !link.is_push_held()
             && !link.is_closed()
@@ -4913,6 +5039,73 @@ impl InnerV2 {
             }
         }
         Ok(())
+    }
+
+    /// Sends the stored manifest ahead of stream data unless the peer holds it already, so that
+    /// the peer judges the data by it. A broken link shows in the data write that follows.
+    pub(super) async fn tell_manifest(self: &Arc<Self>, link: &Arc<LinkV2>) {
+        let _telling = link.telling.lock().await;
+        if link.is_push_held() {
+            return;
+        }
+        let planned = self.plan_telling_locked(&mut self.lock_state(), link);
+        let Some(telling) = planned else {
+            return;
+        };
+        for bundle in telling.bundles {
+            let auth = WriteAuthorityV2::new(self, link, self.bundle_send_check(bundle.kind));
+            let sent = link.send_bundle_paced(bundle.kind, &bundle.payload, &auth);
+            let Err(err) = sent.await else {
+                continue;
+            };
+            let nothing_went_out = auth.was_denied() || matches!(err, RuntimeError::Core(_));
+            if telling.unasked && nothing_went_out {
+                self.lock_state().told_unasked.remove(&link.peer_id);
+            }
+            return;
+        }
+        link.note_told_version(telling.version);
+    }
+
+    fn plan_telling_locked(&self, st: &mut PoolStateV2, link: &LinkV2) -> Option<ManifestTelling> {
+        let gid = &self.group_id;
+        let manifest = st.book.manifest_v2(gid)?;
+        let version = (manifest.root_epoch, manifest.seq);
+        let known = {
+            let meta = link.lock_meta();
+            let known = meta.told_version.max(meta.evidenced_peer_version);
+            if !meta.local_mode.is_hub()
+                || known >= version
+                || meta.claimed_peer_version >= Some(version)
+            {
+                return None;
+            }
+            known
+        };
+        let unasked = known == (0, 0);
+        let bundles = if unasked {
+            // The kept edge bootstrap says that no root has confirmed this device as a hub yet.
+            if st.promoted
+                || st.book.edge_secrets_outbound_only(gid)
+                || st.told_unasked.get(&link.peer_id) == Some(&version)
+            {
+                return None;
+            }
+            let payload = manifest.to_wire_bytes().ok()?;
+            st.told_unasked.insert(link.peer_id.clone(), version);
+            let kind = GroupBundleKind::ManifestV2;
+            vec![PlannedBundle { kind, payload }]
+        } else {
+            let mut bundles =
+                plan_manifest_and_crl_delta(&st.book, gid, known.0, known.1, None, None).ok()?;
+            bundles.retain(|bundle| carries_manifest(bundle.kind));
+            bundles
+        };
+        (!bundles.is_empty()).then_some(ManifestTelling {
+            version,
+            bundles,
+            unasked,
+        })
     }
 
     async fn apply_manifest_v2(
@@ -5267,71 +5460,33 @@ impl InnerV2 {
         }
         match event {
             SessionEvent::AppData(payload) => {
-                let cap = format!("group.send:{}", self.group_id);
-                let (deliver, migrated) = {
+                let (stream, verdict, migrated) = {
                     let mut st = self.lock_state();
-                    let migrated = match self.refresh_locked(&mut st) {
-                        Ok(migrated) => migrated,
-                        Err(err) => {
-                            drop(st);
-                            self.emit_control(self.audit(&link.peer_id, &cap, err.to_string()));
-                            // A stream must not lose a chunk in silence: ending the link gives its
-                            // reader an error.
-                            return link.stream_attach().is_none() && !link.is_closed();
+                    let refreshed = self.refresh_locked(&mut st);
+                    let stream = link.stream_attach();
+                    match refreshed {
+                        Ok(migrated) => {
+                            let verdict = match &stream {
+                                Some(attach) => self.judge_chunk_locked(&st, link, attach, payload),
+                                None => self.judge_message_locked(&st, link, payload),
+                            };
+                            (stream, verdict, migrated)
                         }
-                    };
-                    let now = current_unix_secs();
-                    let grant = link.lock_meta().session_grant.clone();
-                    let verdict = st
-                        .book
-                        .manifest_v2(&self.group_id)
-                        .ok_or_else(|| CoreError::GroupNotFound(self.group_id.clone()).into())
-                        .and_then(|m| {
-                            if m.min_wire_version == 1
-                                && grant.is_some()
-                                && find_clean_roster_entry(&st.roster, &link.peer_static, link.wire)
-                                    .is_none()
-                            {
-                                return Err(CoreError::GroupUnauthorized(
-                                    "min_wire_version == 1 QuorumGrant peer missing active Roster entry"
-                                        .to_owned(),
-                                )
-                                .into());
-                            }
-                            Ok(())
-                        })
-                        .and_then(|()| {
-                            st.book
-                                .authorize_group_v2(
-                                    &self.group_id,
-                                    &self.local_id,
-                                    &self.local_static,
-                                    &link.peer_id,
-                                    grant.as_ref(),
-                                    &cap,
-                                    now,
-                                )
-                                .map_err(RuntimeError::from)
-                        });
-                    let current = !link.is_closed()
-                        && st.slots.get(&link.peer_id).is_some_and(|l| l.id == link.id);
-                    let deliver = match verdict {
-                        Ok(()) if current => true,
-                        Ok(()) => false,
                         Err(err) => {
-                            let ev = self.audit(&link.peer_id, &cap, err.to_string());
-                            self.emit_control(ev);
-                            false
+                            self.audit_refused_data(link, err.to_string());
+                            let verdict = match stream {
+                                Some(_) => DataVerdict::End,
+                                None => DataVerdict::Done,
+                            };
+                            (stream, verdict, Vec::new())
                         }
-                    };
-                    (deliver, migrated)
+                    }
                 };
                 self.persist_migrated_inline(migrated);
-                if deliver {
-                    if let Some(attach) = link.stream_attach() {
-                        if payload.is_empty() {
-                            return !link.is_closed();
-                        }
+                match (verdict, stream) {
+                    (DataVerdict::Done, _) => {}
+                    (DataVerdict::End, _) => self.remove_slot_and_close(link),
+                    (DataVerdict::Deliver(payload), Some(attach)) => {
                         let needed = u32::try_from(stream_read_chunk_cost(payload.len()))
                             .unwrap_or(u32::MAX);
                         tokio::select! {
@@ -5354,9 +5509,11 @@ impl InnerV2 {
                                 }
                             }
                         }
-                    } else if link.is_closed() {
-                        return false;
-                    } else {
+                    }
+                    (DataVerdict::Deliver(payload), None) => {
+                        if link.is_closed() {
+                            return false;
+                        }
                         self.emit_data(&link.peer_id, payload);
                     }
                 }
@@ -5408,11 +5565,184 @@ impl InnerV2 {
             }
             SessionEvent::GroupBundleReceived(artifact) => {
                 self.handle_bundle(link, *artifact).await;
+                if link.lacks_data() {
+                    self.settle_held(link);
+                }
                 !link.is_closed()
             }
             SessionEvent::Closed { .. } => false,
             _ => !link.is_closed(),
         }
+    }
+
+    /// Whether the peer of `link` may send application data by what is stored now.
+    fn check_data_locked(&self, st: &PoolStateV2, link: &LinkV2) -> Result<(), RuntimeError> {
+        let grant = link.lock_meta().session_grant.clone();
+        let manifest = st
+            .book
+            .manifest_v2(&self.group_id)
+            .ok_or_else(|| CoreError::GroupNotFound(self.group_id.clone()))?;
+        if manifest.min_wire_version == 1
+            && grant.is_some()
+            && find_clean_roster_entry(&st.roster, &link.peer_static, link.wire).is_none()
+        {
+            return Err(CoreError::GroupUnauthorized(
+                "min_wire_version == 1 QuorumGrant peer missing active Roster entry".to_owned(),
+            )
+            .into());
+        }
+        st.book.authorize_group_v2(
+            &self.group_id,
+            &self.local_id,
+            &self.local_static,
+            &link.peer_id,
+            grant.as_ref(),
+            &format!("group.send:{}", self.group_id),
+            current_unix_secs(),
+        )?;
+        Ok(())
+    }
+
+    fn audit_refused_data(&self, link: &LinkV2, reason: String) {
+        let cap = format!("group.send:{}", self.group_id);
+        self.emit_control(self.audit(&link.peer_id, &cap, reason));
+    }
+
+    fn judge_message_locked(
+        &self,
+        st: &PoolStateV2,
+        link: &LinkV2,
+        payload: Vec<u8>,
+    ) -> DataVerdict {
+        match self.check_data_locked(st, link) {
+            Ok(()) if is_current_link(st, link) => return DataVerdict::Deliver(payload),
+            Ok(()) => {}
+            Err(err) => self.audit_refused_data(link, err.to_string()),
+        }
+        DataVerdict::Done
+    }
+
+    fn judge_chunk_locked(
+        &self,
+        st: &PoolStateV2,
+        link: &LinkV2,
+        attach: &StreamReadAttach,
+        payload: Vec<u8>,
+    ) -> DataVerdict {
+        if link.is_closed() || payload.is_empty() {
+            return DataVerdict::Done;
+        }
+        if !is_current_link(st, link) || self.settle_held_locked(st, link) {
+            return DataVerdict::End;
+        }
+        let mut hold = link.lock_hold();
+        if let Some(held) = hold.held.as_mut() {
+            held.push(payload, attach);
+            return DataVerdict::Done;
+        }
+        match self.check_data_locked(st, link) {
+            Ok(()) => {
+                hold.delivered = true;
+                DataVerdict::Deliver(payload)
+            }
+            Err(err) if self.peer_may_know_more(st, link, hold.delivered) => {
+                let mut held = HeldData {
+                    chunks: Vec::new(),
+                    since: Instant::now(),
+                    lost: false,
+                    reason: err.to_string(),
+                };
+                held.push(payload, attach);
+                hold.held = Some(held);
+                DataVerdict::Done
+            }
+            Err(err) => {
+                self.audit_refused_data(link, err.to_string());
+                DataVerdict::End
+            }
+        }
+    }
+
+    /// Whether a manifest or grant that is not here yet may allow what is refused now.
+    fn peer_may_know_more(&self, st: &PoolStateV2, link: &LinkV2, delivered: bool) -> bool {
+        let stored = st
+            .book
+            .manifest_v2(&self.group_id)
+            .map(|m| (m.root_epoch, m.seq));
+        let meta = link.lock_meta();
+        match meta.claimed_peer_version {
+            claimed @ Some(_) if claimed > stored => true,
+            // Data came through before, so what is stored here has changed since.
+            _ if delivered => false,
+            None => meta.peer_mode.is_hub(),
+            // A new grant travels behind the hello, which had the old one.
+            Some(_) => meta.session_grant.is_some(),
+        }
+    }
+
+    /// Judges the held stream data of `link` again, and delivers it if it is allowed now. Returns
+    /// whether the link has to end.
+    fn settle_held_locked(&self, st: &PoolStateV2, link: &LinkV2) -> bool {
+        let mut hold = link.lock_hold();
+        if hold.broken {
+            return true;
+        }
+        if !is_current_link(st, link) {
+            return false;
+        }
+        let delivered = hold.delivered;
+        let Some(held) = hold.held.as_mut() else {
+            return false;
+        };
+        match self.check_data_locked(st, link) {
+            Ok(()) if !held.lost => {
+                let chunks = std::mem::take(&mut held.chunks);
+                hold.held = None;
+                hold.delivered = true;
+                if let Some(attach) = link.stream_attach() {
+                    for chunk in chunks {
+                        let _ = attach.tx.send(chunk);
+                    }
+                }
+                return false;
+            }
+            Ok(()) => {}
+            Err(err) => {
+                held.reason = err.to_string();
+                if !held.is_overdue() && self.peer_may_know_more(st, link, delivered) {
+                    return false;
+                }
+            }
+        }
+        let reason = std::mem::take(&mut held.reason);
+        hold.held = None;
+        hold.broken = true;
+        self.audit_refused_data(link, reason);
+        true
+    }
+
+    /// [`Self::settle_held_locked`] against the stores as they are now. Ends the link if needed.
+    fn settle_held(&self, link: &Arc<LinkV2>) {
+        let ends = self
+            .refresh_with_state(|st| Ok(self.settle_held_locked(st, link)))
+            .unwrap_or_else(|_| {
+                let hold = link.lock_hold();
+                hold.broken || hold.held.as_ref().is_some_and(HeldData::is_overdue)
+            });
+        if ends {
+            self.remove_slot_and_close(link);
+        }
+    }
+
+    /// The peer sends nothing more on `link`. Returns whether its stream got all the data.
+    fn settle_last(&self, link: &Arc<LinkV2>) -> bool {
+        self.settle_held(link);
+        let mut hold = link.lock_hold();
+        if let Some(held) = hold.held.take() {
+            hold.broken = true;
+            self.audit_refused_data(link, held.reason);
+        }
+        !hold.broken && !link.is_closed()
     }
 
     /// Whether a lapsed pool takes in `event`: only what a quorum signed and core verifies.
@@ -5441,24 +5771,26 @@ impl InnerV2 {
             self.emit_control(ev);
             return;
         }
+        let claimed = match &artifact {
+            GroupBundleArtifact::ManifestV2(m) => Some((m.root_epoch, m.seq)),
+            GroupBundleArtifact::EpochBatch(batch) => {
+                batch.tip.as_ref().map(|tip| (tip.root_epoch, tip.seq))
+            }
+            GroupBundleArtifact::GroupSyncSummary(s) => Some((s.root_epoch, s.seq)),
+            _ => None,
+        };
+        if let Some((root_epoch, seq)) = claimed {
+            link.note_claimed_version(root_epoch, seq);
+        }
         match artifact {
             GroupBundleArtifact::ManifestV2(manifest) => {
+                if self.holds_manifest(&manifest) {
+                    link.note_peer_version(manifest.root_epoch, manifest.seq);
+                    return;
+                }
                 match self.apply_manifest_v2(&manifest, Some(link)).await {
                     Ok(_) => {}
-                    Err(RuntimeError::Core(CoreError::GroupSeqRollback { .. })) => {
-                        let same_as_current = self
-                            .lock_state()
-                            .book
-                            .manifest_v2(&self.group_id)
-                            .is_some_and(|cur| {
-                                cur.root_epoch == manifest.root_epoch
-                                    && cur.seq == manifest.seq
-                                    && cur.to_wire_bytes().ok() == manifest.to_wire_bytes().ok()
-                            });
-                        if same_as_current {
-                            link.note_peer_version(manifest.root_epoch, manifest.seq);
-                        }
-                    }
+                    Err(RuntimeError::Core(CoreError::GroupSeqRollback { .. })) => {}
                     Err(err) => {
                         let ev = self.audit(&link.peer_id, "group.manifest_v2", err.to_string());
                         self.emit_control(ev);
@@ -5507,6 +5839,14 @@ impl InnerV2 {
                 self.handle_sync_summary(link, &summary).await;
             }
         }
+    }
+
+    /// Hubs send their manifest ahead of stream data, so most arrive at a peer that has them.
+    fn holds_manifest(&self, manifest: &GroupManifestV2) -> bool {
+        self.lock_state()
+            .book
+            .manifest_v2(&self.group_id)
+            .is_some_and(|stored| stored == manifest)
     }
 
     async fn handle_grant_bundle(self: &Arc<Self>, link: &Arc<LinkV2>, grant: &QuorumGrant) {
@@ -5730,6 +6070,10 @@ impl InnerV2 {
     }
 }
 
+fn is_current_link(st: &PoolStateV2, link: &LinkV2) -> bool {
+    !link.is_closed() && st.slots.get(&link.peer_id).is_some_and(|l| l.id == link.id)
+}
+
 fn lapse_reason(since: &str) -> String {
     format!("group manifest expired at {since} and no newer one was reached")
 }
@@ -5896,6 +6240,7 @@ impl Drop for AbortOnDrop {
 
 async fn run_link_v2(weak: Weak<InnerV2>, link: Arc<LinkV2>) {
     let tick_link = Arc::clone(&link);
+    let tick_weak = Weak::clone(&weak);
     let _tick_guard = AbortOnDrop(
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -5915,6 +6260,11 @@ async fn run_link_v2(weak: Weak<InnerV2>, link: Arc<LinkV2>) {
                             tick_link.shutdown();
                             break;
                         }
+                        if tick_link.lacks_data()
+                            && let Some(inner) = tick_weak.upgrade()
+                        {
+                            inner.settle_held(&tick_link);
+                        }
                     }
                 }
             }
@@ -5924,13 +6274,16 @@ async fn run_link_v2(weak: Weak<InnerV2>, link: Arc<LinkV2>) {
     let mut clean_eof = false;
     loop {
         let event = match link.io.next_event(&link.roster).await {
+            Ok(Some(SessionEvent::Closed { code, .. })) => {
+                clean_eof = code == 1000;
+                if link.lacks_data() {
+                    clean_eof &= weak.upgrade().is_some_and(|inner| inner.settle_last(&link));
+                }
+                break;
+            }
             Ok(Some(ev)) => ev,
             Ok(None) | Err(_) => break,
         };
-        if let SessionEvent::Closed { code, .. } = event {
-            clean_eof = code == 1000;
-            break;
-        }
         let Some(inner) = weak.upgrade() else {
             break;
         };
@@ -5974,10 +6327,11 @@ mod round1_tests {
     use tendril_core::group::V2GroupSecrets;
     use tendril_core::group_v2::{
         GenesisAnchor, GenesisRoot, GroupManifestV2Unsigned, GroupMemberV2, GroupRootV2,
-        QuorumGrantUnsigned, SIG_SCHEME_HYBRID_V1, V2EdgeSecrets, assemble_quorum_grant,
-        assemble_quorum_manifest, derive_edge_bootstrap, derive_genesis_hash,
-        edge_bootstrap_hash_b64url, group_id_from_genesis_hash, rendezvous_key_hash_b64url,
-        sign_manifest_share_deterministic, sign_quorum_grant_deterministic,
+        MAX_BUNDLE_COMPLETIONS_PER_10S, QuorumGrantUnsigned, SIG_SCHEME_HYBRID_V1, V2EdgeSecrets,
+        assemble_quorum_grant, assemble_quorum_manifest, derive_edge_bootstrap,
+        derive_genesis_hash, edge_bootstrap_hash_b64url, group_id_from_genesis_hash,
+        rendezvous_key_hash_b64url, sign_manifest_share_deterministic,
+        sign_quorum_grant_deterministic,
     };
     use tendril_core::v2::PaddingPolicy;
 
@@ -8341,6 +8695,122 @@ mod round1_tests {
             end.expect_err("the pool closed first").kind(),
             std::io::ErrorKind::BrokenPipe
         );
+        pair.pool_a.close();
+        pair.pool_b.close();
+    }
+
+    #[tokio::test]
+    async fn held_data_stays_back_on_a_link_that_is_closed_or_replaced() {
+        for replaced in [false, true] {
+            let mut pair = open_stream_pair().await;
+            let inner = &pair.pool_a.inner;
+            let link = inner.healthy_link(&pair.peer).unwrap();
+            // The peer may send, so the next look would deliver this.
+            link.lock_hold().held = Some(HeldData {
+                chunks: vec![b"held".to_vec()],
+                since: Instant::now(),
+                lost: false,
+                reason: String::new(),
+            });
+            if replaced {
+                inner.lock_state().slots.remove(&pair.peer);
+            } else {
+                link.closed.store(true, Ordering::Release);
+            }
+            inner.settle_held(&link);
+            assert!(link.lacks_data(), "replaced: {replaced}");
+            link.shutdown();
+            let mut got = Vec::new();
+            let read = tokio::io::AsyncReadExt::read_to_end(&mut pair.stream, &mut got).await;
+            assert_eq!(
+                read.unwrap_err().kind(),
+                std::io::ErrorKind::ConnectionReset
+            );
+            assert!(got.is_empty());
+            pair.pool_a.close();
+            pair.pool_b.close();
+        }
+    }
+
+    /// What the reader gets when its peer ends the stream after held data was given up, but before
+    /// the link is taken down for it. `replaced`: the link has lost its slot by then. `late`: the
+    /// peer sends one more chunk first, which is allowed.
+    async fn read_after_held_data_was_given_up(
+        replaced: bool,
+        late: bool,
+    ) -> (Vec<u8>, std::io::Result<usize>) {
+        let mut pair = open_stream_pair().await;
+        let inner = &pair.pool_a.inner;
+        let link = inner.healthy_link(&pair.peer).unwrap();
+        link.lock_hold().held = Some(HeldData {
+            chunks: Vec::new(),
+            since: Instant::now(),
+            lost: true,
+            reason: String::new(),
+        });
+        {
+            let mut st = inner.lock_state();
+            assert!(inner.settle_held_locked(&st, &link));
+            if replaced {
+                st.slots.remove(&pair.peer);
+            }
+        }
+        let sender = pair.pool_b.inner.healthy_link(&inner.local_id).unwrap();
+        if late {
+            let sent = sender.send_data_authorized(b"late", || Ok(()));
+            sent.await.unwrap();
+        }
+        // The reader may have closed the link over the late chunk.
+        let _ = sender.send_close(1000, "stream shutdown").await;
+        let mut got = Vec::new();
+        let read = tokio::io::AsyncReadExt::read_to_end(&mut pair.stream, &mut got);
+        let read = timeout(Duration::from_secs(10), read).await;
+        pair.pool_a.close();
+        pair.pool_b.close();
+        (got, read.expect("the reader did not see the end"))
+    }
+
+    #[tokio::test]
+    async fn stream_finished_after_held_data_was_given_up_reads_reset() {
+        for replaced in [false, true] {
+            let (got, read) = read_after_held_data_was_given_up(replaced, false).await;
+            let err = read.expect_err("a stream with a hole looked complete");
+            assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+            assert!(got.is_empty(), "replaced: {replaced}");
+        }
+    }
+
+    #[tokio::test]
+    async fn allowed_chunk_after_held_data_was_given_up_is_not_delivered() {
+        let (got, read) = read_after_held_data_was_given_up(false, true).await;
+        assert!(got.is_empty(), "a chunk came after the hole");
+        assert_eq!(
+            read.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionReset
+        );
+    }
+
+    #[tokio::test]
+    async fn manifest_that_could_not_be_sent_is_sent_again() {
+        let pair = open_stream_pair().await;
+        let inner = &pair.pool_a.inner;
+        let link = inner.healthy_link(&pair.peer).unwrap();
+        let manifest = {
+            let st = inner.lock_state();
+            st.book.manifest_v2(&inner.group_id).unwrap().clone()
+        };
+        // The session refuses one more bundle now, and the pool has not counted these.
+        let payload = manifest.to_wire_bytes().unwrap();
+        for _ in 0..MAX_BUNDLE_COMPLETIONS_PER_10S {
+            let kind = GroupBundleKind::ManifestV2;
+            let sent = link.io.send_bundle_authorized(kind, &payload, || Ok(()));
+            sent.await.unwrap();
+        }
+        inner.tell_manifest(&link).await;
+        assert!(!link.is_closed());
+        assert_eq!(link.lock_meta().told_version, (0, 0));
+        let again = inner.plan_telling_locked(&mut inner.lock_state(), &link);
+        assert!(again.is_some(), "the manifest is given up");
         pair.pool_a.close();
         pair.pool_b.close();
     }

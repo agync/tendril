@@ -126,6 +126,16 @@ fn make_flush_fut(mut rx: watch::Receiver<u64>, target: u64) -> FlushFut {
 /// timeout expires. Local revocation, manifest expiry, and `close()` still preempt immediately
 /// via `link.cancelled()`.
 ///
+/// The bytes read are always a prefix of the bytes written. If the stored manifest does not allow
+/// the peer to send, its data waits up to about 11 s for a newer manifest that does, within
+/// `max_read_queue_bytes`. After that, or at once if the peer has none, both sides get
+/// `ConnectionReset`.
+///
+/// A root or mesh member sends a newer manifest ahead of the data, and a write or flush then takes
+/// longer than the `write_timeout` of the pool. Each record of the manifest has that limit of its
+/// own, at most 9 records with the default padding. The pace of group bundles, four in 11 s, can
+/// add up to 11 s for every four bundles; one new manifest is one bundle.
+///
 /// `AsyncWrite::shutdown` performs full-duplex `0x07 CLOSE(1000)` teardown (not a TCP
 /// write-half-close), closing the link once queued frames flush.
 pub struct TendrilStream {
@@ -383,7 +393,12 @@ async fn run_stream_writer(ctx: StreamWriterCtx, mut write_rx: mpsc::Receiver<Wr
                         store_err(&write_err, io::ErrorKind::BrokenPipe, "group v2 link closed".to_owned());
                         break;
                     }
-                    res = timeout(write_timeout, link.send_data_authorized(&payload, || auth.verify())) => res,
+                    res = async {
+                        if let Some(inner) = inner.upgrade() {
+                            inner.tell_manifest(&link).await;
+                        }
+                        timeout(write_timeout, link.send_data_authorized(&payload, || auth.verify())).await
+                    } => res,
                 };
                 match res {
                     Ok(Ok(())) => {

@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tempfile::TempDir;
@@ -11,25 +12,26 @@ use tendril_core::crypto::{SigningKeypair, StaticKeypair, b64url_encode};
 use tendril_core::error::CoreError;
 use tendril_core::group::{V2GroupSecrets, derive_group_mailbox_secret, derive_pair_bootstrap};
 use tendril_core::group_v2::{
-    EpochBatch, GenesisAnchor, GenesisRoot, GroupManifestV2, GroupManifestV2Unsigned,
-    GroupMemberMode, GroupMemberV2, GroupRootV2, GroupSeqV2, QuorumGrant, QuorumGrantUnsigned,
-    QuorumRevocationList, QuorumRevocationListUnsigned, SIG_SCHEME_HYBRID_V1, V2EdgeSecrets,
-    assemble_quorum_crl, assemble_quorum_grant, assemble_quorum_manifest, derive_edge_bootstrap,
-    derive_genesis_hash, derive_group_edge_mailbox_secret, edge_bootstrap_hash_b64url,
-    epoch_hash_from_signed_bytes, group_id_from_genesis_hash, manifest_v2_signed_bytes,
-    rendezvous_key_hash_b64url, sign_manifest_share_deterministic, sign_quorum_crl_deterministic,
+    EpochBatch, GenesisAnchor, GenesisRoot, GroupBundleArtifact, GroupBundleKind, GroupManifestV2,
+    GroupManifestV2Unsigned, GroupMemberMode, GroupMemberV2, GroupRootV2, GroupSeqV2,
+    GroupSyncSummary, QuorumGrant, QuorumGrantUnsigned, QuorumRevocationList,
+    QuorumRevocationListUnsigned, SIG_SCHEME_HYBRID_V1, V2EdgeSecrets, assemble_quorum_crl,
+    assemble_quorum_grant, assemble_quorum_manifest, derive_edge_bootstrap, derive_genesis_hash,
+    derive_group_edge_mailbox_secret, edge_bootstrap_hash_b64url, epoch_hash_from_signed_bytes,
+    group_id_from_genesis_hash, manifest_v2_signed_bytes, rendezvous_key_hash_b64url,
+    sign_manifest_share_deterministic, sign_quorum_crl_deterministic,
     sign_quorum_grant_deterministic,
 };
 use tendril_core::identity::EndpointIdentity;
 use tendril_core::relay_auth::RelayAuthScope;
 use tendril_core::roster::{Roster, V2PeerSecrets};
-use tendril_core::v2::{PaddingPolicy, epoch_for_unix};
+use tendril_core::v2::{PaddingPolicy, V2GroupMsg1Candidate, epoch_for_unix};
 use tendril_relay::RelayConfig;
 use tendril_runtime::{
     DirectDialer, DirectListener, EmbeddedRelay, GroupHub, GroupPoolConfig, GroupPoolV2,
     GroupV2Event, InboundSession, PathDialer, PathListener, PowerProfile, RelayClientAuth,
-    RelayV2Dialer, RelayV2Listener, RuntimeError, StateStore, TendrilStream, TendrilStreamConfig,
-    V2GroupV2Init, V2ResponderConfig, V2ResponderState, V2SessionDriver,
+    RelayV2Dialer, RelayV2Listener, RuntimeError, SessionEvent, StateStore, TendrilStream,
+    TendrilStreamConfig, V2GroupV2Init, V2ResponderConfig, V2ResponderState, V2SessionDriver,
     group_v2_ingest_epoch_batch, group_v2_ingest_manifest, group_v2_install_edge_secrets,
     group_v2_install_secrets, group_v2_register_pinned_genesis,
 };
@@ -230,6 +232,28 @@ fn build_grant(
     nonce: [u8; 16],
     not_after: u64,
 ) -> QuorumGrant {
+    let caps = ["recv", "send"].map(|cap| format!("group.{cap}:{}", m.group_id));
+    let from = now().saturating_sub(10);
+    sign_grant(
+        m,
+        root,
+        subject,
+        mode,
+        nonce,
+        (from, not_after),
+        caps.into(),
+    )
+}
+
+fn sign_grant(
+    m: &GroupManifestV2,
+    root: &Node,
+    subject: &Node,
+    mode: GroupMemberMode,
+    nonce: [u8; 16],
+    (not_before, not_after): (u64, u64),
+    caps: Vec<String>,
+) -> QuorumGrant {
     let body = QuorumGrantUnsigned {
         v: 2,
         group_id: m.group_id.clone(),
@@ -238,11 +262,8 @@ fn build_grant(
         subject: subject.id(),
         mode,
         subject_static_pub: b64url_encode(subject.static_pub()),
-        caps: vec![
-            format!("group.recv:{}", m.group_id),
-            format!("group.send:{}", m.group_id),
-        ],
-        not_before: rfc3339(now().saturating_sub(10)),
+        caps,
+        not_before: rfc3339(not_before),
         not_after: rfc3339(not_after),
         nonce: b64url_encode(&nonce),
     };
@@ -3026,6 +3047,49 @@ async fn tendril_stream_reads_reset_when_the_peer_closes_before_all_data_is_sent
     stream.assert_reads_reset().await;
 }
 
+#[tokio::test]
+async fn tendril_stream_is_reset_on_both_sides_at_the_first_refused_chunk() {
+    let mut stream = OpenStream::new(now() + 3600).await;
+    // The reader takes `group.send` from the sender, which has not heard of it.
+    let m1 = &stream.manifest;
+    let members = |sender_caps: Vec<String>| {
+        let mut members = m1.members.clone();
+        let sender = members.iter_mut().find(|m| m.device_id == stream.root.id());
+        sender.unwrap().caps = sender_caps;
+        members
+    };
+    let gid = &stream.gid;
+    let gh = derive_genesis_hash(m1.genesis.as_ref().unwrap()).unwrap();
+    let next = |prev: &GroupManifestV2, caps| {
+        let until = now() + 3600;
+        build_next(prev, &stream.root, &gh, 1, RV, members(caps), vec![], until)
+    };
+    let taken = next(m1, vec![format!("group.recv:{gid}")]);
+    let given_back = next(
+        &taken,
+        vec![format!("group.recv:{gid}"), format!("group.send:{gid}")],
+    );
+    stream.pool_mesh.ingest_manifest_v2(&taken).await.unwrap();
+
+    stream.sender.write_all(b"refused").await.unwrap();
+    let _ = stream.sender.flush().await;
+    let started = Instant::now();
+    let mut end = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(5), stream.sender.read(&mut end)).await;
+    let err = read.expect("the sender did not see the end").unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::ConnectionReset);
+    assert!(started.elapsed() < Duration::from_secs(3));
+
+    // The right comes back too late for this stream.
+    stream
+        .pool_mesh
+        .ingest_manifest_v2(&given_back)
+        .await
+        .unwrap();
+    assert!(stream.sender.write_all(b"more").await.is_err());
+    stream.assert_reads_reset().await;
+}
+
 /// The host does not serve the group any more, but still knows the device as an ordinary peer.
 #[tokio::test]
 async fn tendril_stream_reads_reset_when_the_hub_refuses_the_session() {
@@ -3089,4 +3153,776 @@ async fn finished_tendril_stream_reads_clean_eof_when_the_peer_then_closes_its_p
     stream.pool_root.close();
     assert_eq!(stream.read_rest().await.unwrap(), rest);
     stream.pool_mesh.close();
+}
+
+/// `mesh` dials `root`. Manifest `m2` gives one of them `group.send`, which `m1` does not, and
+/// only that one holds `m2`.
+struct Behind {
+    root: Node,
+    mesh: Node,
+    gid: String,
+    m1: GroupManifestV2,
+    m2: GroupManifestV2,
+    secrets: V2PeerSecrets,
+    listener: Option<DirectListener>,
+    addr: String,
+}
+
+impl Behind {
+    async fn new(seed: u8, right_for_root: bool) -> Self {
+        let this = Self::level(seed, right_for_root, GroupMemberMode::Mesh).await;
+        let ahead = if right_for_root {
+            &this.root
+        } else {
+            &this.mesh
+        };
+        ingest(ahead, &this.m2);
+        this
+    }
+
+    /// Both hold `m1`, in which `mesh` has `mesh_mode`.
+    async fn level(seed: u8, right_for_root: bool, mesh_mode: GroupMemberMode) -> Self {
+        let listener = DirectListener::bind("127.0.0.1:0".parse().unwrap(), None)
+            .await
+            .unwrap();
+        let addr = listener.local_addr().to_string();
+        let (root, mesh) = (Node::new(seed), Node::new(seed + 1));
+        let (_, gid, _) = build_genesis(&root, vec![], RV, now() + 3600);
+        let member = |node: &Node, mode, may_send: bool| {
+            let hints = match mode {
+                GroupMemberMode::Root => vec![format!("direct:{addr}")],
+                _ => vec![],
+            };
+            let mut caps = vec![format!("group.recv:{gid}")];
+            if may_send {
+                caps.push(format!("group.send:{gid}"));
+            }
+            node.member_with_caps(mode, hints, caps)
+        };
+        let before = vec![
+            member(&root, GroupMemberMode::Root, !right_for_root),
+            member(&mesh, mesh_mode, right_for_root),
+        ];
+        let after = vec![
+            member(&root, GroupMemberMode::Root, true),
+            member(&mesh, GroupMemberMode::Mesh, true),
+        ];
+        let (gh, _, m1) = build_genesis(&root, before, RV, now() + 3600);
+        let m2 = build_next(&m1, &root, &gh, 1, RV, after, vec![], now() + 3600);
+        let secrets = V2PeerSecrets::new([seed; 32], [0x5E; 32]);
+        for (node, peer) in [(&root, &mesh), (&mesh, &root)] {
+            let hub = node.id() == root.id() || mesh_mode == GroupMemberMode::Mesh;
+            seed_member(node, &gh, &m1, hub.then_some((RV, 1)), None);
+            node.store
+                .update_group_book(|book| {
+                    book.set_pairwise_secrets_v2(&gid, &peer.id(), secrets.clone())?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        Self {
+            root,
+            mesh,
+            gid,
+            m1,
+            m2,
+            secrets,
+            listener: Some(listener),
+            addr,
+        }
+    }
+
+    fn open(&self, node: &Node) -> GroupPoolV2 {
+        let cfg = GroupPoolConfig::new(vec![Arc::new(DirectDialer::new())]);
+        open(node, &self.gid, cfg)
+    }
+
+    /// The pool of `root`, which accepts, and its streams.
+    fn serve_root(
+        &mut self,
+        cfg: TendrilStreamConfig,
+    ) -> (GroupPoolV2, tokio::sync::mpsc::Receiver<TendrilStream>) {
+        let pool = self.open(&self.root);
+        let inbound = pool.inbound_streams(cfg).unwrap();
+        let listener = self.listener.take().unwrap();
+        pool.serve(Box::new(listener)).unwrap();
+        (pool, inbound)
+    }
+
+    /// `root` as a device that accepts one session and then does only what the test tells it to.
+    fn accept_raw(&mut self) -> tokio::task::JoinHandle<Raw> {
+        let mut listener = self.listener.take().unwrap();
+        let identity = Arc::clone(&self.root.identity);
+        let secret = *self.secrets.reconnect_secret();
+        let gid = self.gid.clone();
+        tokio::spawn(async move {
+            let state = V2ResponderState::new();
+            let roster = std::sync::Mutex::new(Roster::new());
+            loop {
+                let accepted = V2SessionDriver::accept_locked_with_group_v2(
+                    listener.accept().await.unwrap(),
+                    &identity,
+                    &roster,
+                    now(),
+                    &state,
+                    None,
+                    None,
+                    Duration::from_secs(5),
+                    None,
+                    vec![V2GroupMsg1Candidate::from_secret(secret, None)],
+                );
+                // Not every connection to a loopback port is a session.
+                if let Ok(session) = accepted.await {
+                    let modes = (GroupMemberMode::Root, GroupMemberMode::Mesh);
+                    return Raw::new(session, roster, &gid, modes);
+                }
+            }
+        })
+    }
+
+    /// `mesh` as a device that holds `m2` and does only what the test tells it to.
+    async fn dial_raw(&self) -> Raw {
+        let hello = V2GroupV2Init::group(group_seq(&self.m2), None);
+        let secret = *self.secrets.reconnect_secret();
+        let bound = (self.gid.as_str(), GroupMemberMode::Mesh);
+        dial_raw(&self.mesh, &self.root, &self.addr, secret, hello, bound).await
+    }
+}
+
+fn ingest(node: &Node, m: &GroupManifestV2) {
+    let (id, key) = (node.id(), node.static_pub());
+    group_v2_ingest_manifest(&node.store, m, &id, key, now(), None, None).unwrap();
+}
+
+fn group_seq(m: &GroupManifestV2) -> GroupSeqV2 {
+    GroupSeqV2 {
+        group_id: m.group_id.clone(),
+        seq: m.seq,
+        root_epoch: m.root_epoch,
+        crl_epoch: None,
+        crl_seq: None,
+    }
+}
+
+/// One end of a link without a pool. It does only what the test tells it to.
+struct Raw {
+    session: V2SessionDriver,
+    roster: std::sync::Mutex<Roster>,
+}
+
+impl Raw {
+    fn new(
+        mut session: V2SessionDriver,
+        roster: std::sync::Mutex<Roster>,
+        gid: &str,
+        modes: (GroupMemberMode, GroupMemberMode),
+    ) -> Self {
+        session.set_group_session_binding(Some(gid.to_owned()), Some(modes.0), Some(modes.1));
+        Self { session, roster }
+    }
+
+    /// Reads events until `wanted` accepts one.
+    async fn event(&mut self, wanted: impl Fn(&SessionEvent) -> bool) {
+        let found = async {
+            loop {
+                let event = self.session.next_event_locked_now(&self.roster).await;
+                if wanted(&event.unwrap().expect("the session ended first")) {
+                    return;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(14), found)
+            .await
+            .expect("the event did not come");
+    }
+
+    /// Returns once the peer has handled everything sent so far.
+    async fn settle(&mut self) {
+        self.session.send_ping(7).await.unwrap();
+        self.event(|e| matches!(e, SessionEvent::PongReceived(7)))
+            .await;
+    }
+
+    async fn data(&mut self, data: &[u8]) {
+        self.session.send_data(data).await.unwrap();
+    }
+
+    async fn bundle(&mut self, kind: GroupBundleKind, bytes: &[u8]) {
+        let sent = self
+            .session
+            .send_group_bundle_authorized(kind, bytes, || Ok(()));
+        sent.await.unwrap();
+    }
+
+    async fn manifest(&mut self, m: &GroupManifestV2) {
+        self.bundle(GroupBundleKind::ManifestV2, &m.to_wire_bytes().unwrap())
+            .await;
+    }
+
+    async fn finish(&mut self) {
+        self.session
+            .send_close(1000, "stream shutdown")
+            .await
+            .unwrap();
+    }
+}
+
+async fn dial_raw(
+    from: &Node,
+    to: &Node,
+    addr: &str,
+    secret: [u8; 32],
+    hello: V2GroupV2Init,
+    (gid, mode): (&str, GroupMemberMode),
+) -> Raw {
+    let mut roster = Roster::new();
+    roster
+        .insert_pinned_host(
+            to.id(),
+            "host".to_owned(),
+            *to.static_pub(),
+            Some(to.identity.signing_key().public_key().clone()),
+            0,
+            Vec::new(),
+        )
+        .unwrap();
+    let roster = std::sync::Mutex::new(roster);
+    let session = V2SessionDriver::connect_with_group_v2(
+        DirectDialer::new().dial(addr).await.unwrap(),
+        &from.identity,
+        &to.id(),
+        secret,
+        PaddingPolicy::v2_default(),
+        &roster,
+        hello,
+        now(),
+    )
+    .await
+    .unwrap();
+    Raw::new(session, roster, gid, (mode, GroupMemberMode::Root))
+}
+
+fn is_summary(event: &SessionEvent) -> bool {
+    matches!(event, SessionEvent::GroupBundleReceived(b)
+        if matches!(**b, GroupBundleArtifact::GroupSyncSummary(_)))
+}
+
+async fn next_stream(inbound: &mut tokio::sync::mpsc::Receiver<TendrilStream>) -> TendrilStream {
+    tokio::time::timeout(Duration::from_secs(5), inbound.recv())
+        .await
+        .expect("no stream came")
+        .unwrap()
+}
+
+async fn read_all(stream: &mut TendrilStream) -> (Vec<u8>, std::io::Result<usize>) {
+    let mut got = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(14), stream.read_to_end(&mut got))
+        .await
+        .expect("the reader did not see the end");
+    (got, read)
+}
+
+fn assert_reset(read: std::io::Result<usize>) {
+    let err = read.expect_err("a stream with a hole looked complete");
+    assert_eq!(err.kind(), ErrorKind::ConnectionReset);
+}
+
+/// More than the reader buffers, and no two parts alike.
+fn long_payload() -> Vec<u8> {
+    (0..500_000u32).flat_map(u32::to_be_bytes).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_stream_works_when_the_accepting_reader_has_not_heard_of_the_right() {
+    for payload in [b"short".to_vec(), long_payload()] {
+        let mut pair = Behind::new(140, false).await;
+        let (pool_root, mut inbound) = pair.serve_root(TendrilStreamConfig::new());
+        let pool_mesh = pair.open(&pair.mesh);
+
+        let mut writer = pool_mesh.open_stream(&pair.root.id(), None).await.unwrap();
+        let write = async {
+            writer.write_all(&payload).await.unwrap();
+            writer.shutdown().await.unwrap();
+        };
+        let read = async { read_all(&mut next_stream(&mut inbound).await).await };
+        let ((), (got, read)) = tokio::join!(write, read);
+        read.expect("the first stream was cut");
+        assert!(got == payload);
+        pool_mesh.close();
+        pool_root.close();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_stream_works_when_the_dialing_reader_has_not_heard_of_the_right() {
+    for payload in [b"short".to_vec(), long_payload()] {
+        let mut pair = Behind::new(142, true).await;
+        let (pool_root, mut inbound) = pair.serve_root(TendrilStreamConfig::new());
+        let pool_mesh = pair.open(&pair.mesh);
+
+        // The reader has no `group.send` in its own manifest, and needs none to read.
+        let recv = format!("group.recv:{}", pair.gid);
+        let root = pair.root.id();
+        let mut reader = pool_mesh.open_stream(&root, Some(&recv)).await.unwrap();
+        let mut writer = next_stream(&mut inbound).await;
+        let write = async {
+            writer.write_all(&payload).await.unwrap();
+            writer.shutdown().await.unwrap();
+        };
+        let ((), (got, read)) = tokio::join!(write, read_all(&mut reader));
+        read.expect("the first stream was cut");
+        assert!(got == payload);
+        pool_mesh.close();
+        pool_root.close();
+    }
+}
+
+/// A manifest of a new root epoch only verifies with the opening of that epoch.
+#[tokio::test(flavor = "multi_thread")]
+async fn first_stream_works_when_the_right_comes_with_a_new_root_epoch() {
+    let mut pair = Behind::level(168, true, GroupMemberMode::Mesh).await;
+    let mut body = pair.m2.unsigned();
+    body.root_epoch += 1;
+    body.recovery_commitment = Some(b64url_encode(&[0x3C; 32]));
+    body.prev_epoch_hash = Some(b64url_encode(&epoch_hash_from_signed_bytes(
+        &manifest_v2_signed_bytes(&pair.m1.unsigned()).unwrap(),
+    )));
+    let key = pair.root.identity.signing_key();
+    let share = sign_manifest_share_deterministic(&body, &pair.root.id(), key).unwrap();
+    ingest(
+        &pair.root,
+        &assemble_quorum_manifest(body, vec![share]).unwrap(),
+    );
+    let (pool_root, mut inbound) = pair.serve_root(TendrilStreamConfig::new());
+    let pool_mesh = pair.open(&pair.mesh);
+    let recv = format!("group.recv:{}", pair.gid);
+    let root = pair.root.id();
+    let mut reader = pool_mesh.open_stream(&root, Some(&recv)).await.unwrap();
+    let mut writer = next_stream(&mut inbound).await;
+    writer.write_all(b"new epoch").await.unwrap();
+    writer.shutdown().await.unwrap();
+    let (got, read) = read_all(&mut reader).await;
+    read.expect("the first stream was cut");
+    assert_eq!(got, b"new epoch");
+    pool_mesh.close();
+    pool_root.close();
+}
+
+#[tokio::test]
+async fn first_stream_works_when_the_right_comes_on_a_live_link() {
+    let mut pair = Behind::level(144, false, GroupMemberMode::Mesh).await;
+    let (pool_root, mut inbound) = pair.serve_root(TendrilStreamConfig::new());
+    let pool_mesh = pair.open(&pair.mesh);
+    let recv = format!("group.recv:{}", pair.gid);
+    let root = pair.root.id();
+    let mut mesh_side = pool_mesh.open_stream(&root, Some(&recv)).await.unwrap();
+    let mut root_side = next_stream(&mut inbound).await;
+    root_side.write_all(FIRST).await.unwrap();
+    let mut got = [0u8; FIRST.len()];
+    mesh_side.read_exact(&mut got).await.unwrap();
+
+    pool_mesh.ingest_manifest_v2(&pair.m2).await.unwrap();
+    mesh_side.write_all(b"answer").await.unwrap();
+    mesh_side.shutdown().await.unwrap();
+    let (got, read) = read_all(&mut root_side).await;
+    read.expect("the stream was cut");
+    assert_eq!(got, b"answer");
+    pool_mesh.close();
+    pool_root.close();
+}
+
+/// The dialer was a spoke in the manifest its host still has, and may not send it a newer one.
+#[tokio::test]
+async fn first_stream_works_for_a_new_mesh_member_whose_host_has_not_heard_of_it() {
+    let mut pair = Behind::level(146, true, GroupMemberMode::Spoke).await;
+    let (pool_root, mut inbound) = pair.serve_root(TendrilStreamConfig::new());
+    let pool_mesh = pair.open(&pair.mesh);
+    let outcome = pool_mesh.ingest_manifest_v2(&pair.m2).await.unwrap();
+    assert!(outcome.promoted_to_hub);
+
+    let mut writer = pool_mesh.open_stream(&pair.root.id(), None).await.unwrap();
+    writer.write_all(b"from the new mesh").await.unwrap();
+    writer.shutdown().await.unwrap();
+    let mut reader = next_stream(&mut inbound).await;
+    let (got, read) = read_all(&mut reader).await;
+    read.expect("the first stream was cut");
+    assert_eq!(got, b"from the new mesh");
+    pool_mesh.close();
+    pool_root.close();
+}
+
+/// A spoke that may send becomes a mesh member and restarts. Its host has not heard of that and
+/// takes the data by its own older manifest. Returns which of six streams came through.
+async fn streams_after_promotion_and_restart(seed: u8, keeps_bootstrap: bool) -> Vec<bool> {
+    let mut pair = Behind::level(seed, true, GroupMemberMode::Spoke).await;
+    if keeps_bootstrap {
+        let gh = derive_genesis_hash(pair.m1.genesis.as_ref().unwrap()).unwrap();
+        let edge = derive_edge_bootstrap(&RV, &gh, &pair.gid).unwrap();
+        group_v2_install_edge_secrets(
+            &pair.mesh.store,
+            &pair.gid,
+            &pair.root.id(),
+            &pair.mesh.id(),
+            pair.mesh.static_pub(),
+            V2EdgeSecrets::new(*edge, 1),
+            now(),
+        )
+        .unwrap();
+    }
+    ingest(&pair.mesh, &pair.m2);
+    let book = pair.mesh.store.load_group_book().unwrap();
+    assert_eq!(book.edge_secrets_outbound_only(&pair.gid), keeps_bootstrap);
+    let (pool_root, mut inbound) = pair.serve_root(TendrilStreamConfig::new());
+    let pool_mesh = pair.open(&pair.mesh);
+    let mut complete = Vec::new();
+    for _ in 0..6 {
+        let mut writer = pool_mesh.open_stream(&pair.root.id(), None).await.unwrap();
+        let mut reader = next_stream(&mut inbound).await;
+        let write = async {
+            let _ = writer.write_all(b"data").await;
+            let _ = writer.flush().await;
+            let _ = writer.shutdown().await;
+        };
+        let ((), (got, read)) = tokio::join!(write, read_all(&mut reader));
+        complete.push(read.is_ok() && got == b"data");
+        wait_until(|| {
+            pool_mesh.connected_peers().is_empty() && pool_root.connected_peers().is_empty()
+        })
+        .await;
+    }
+    let book = pair.root.store.load_group_book().unwrap();
+    assert_eq!(book.manifest_v2(&pair.gid), Some(&pair.m1));
+    pool_mesh.close();
+    pool_root.close();
+    complete
+}
+
+#[tokio::test]
+async fn streams_of_a_restarted_new_mesh_member_work_with_a_host_that_is_behind() {
+    let complete = streams_after_promotion_and_restart(170, true).await;
+    assert_eq!(complete, [true; 6]);
+}
+
+/// Nothing on disk tells this device that it was an edge.
+#[tokio::test]
+async fn host_that_is_behind_refuses_at_most_the_first_stream_of_a_new_mesh_member() {
+    let complete = streams_after_promotion_and_restart(172, false).await;
+    assert_eq!(complete[1..], [true; 5]);
+}
+
+#[tokio::test]
+async fn sender_tells_its_manifest_before_the_first_stream_data() {
+    let mut pair = Behind::new(148, false).await;
+    let host = pair.accept_raw();
+    let pool_mesh = pair.open(&pair.mesh);
+    let mut writer = pool_mesh.open_stream(&pair.root.id(), None).await.unwrap();
+    writer.write_all(b"data").await.unwrap();
+    writer.flush().await.unwrap();
+
+    let told = AtomicBool::new(false);
+    let mut raw = host.await.unwrap();
+    raw.event(|event| match event {
+        SessionEvent::GroupBundleReceived(b) => {
+            assert!(matches!(&**b, GroupBundleArtifact::ManifestV2(m) if **m == pair.m2));
+            told.store(true, Ordering::Relaxed);
+            false
+        }
+        SessionEvent::AppData(data) => {
+            assert_eq!(data, b"data");
+            true
+        }
+        _ => false,
+    })
+    .await;
+    assert!(told.into_inner(), "the data came before the manifest");
+    pool_mesh.close();
+}
+
+#[tokio::test]
+async fn dialing_reader_holds_data_of_a_host_that_sends_its_manifest_late() {
+    let mut pair = Behind::new(166, true).await;
+    let host = pair.accept_raw();
+    let pool_mesh = pair.open(&pair.mesh);
+    let recv = format!("group.recv:{}", pair.gid);
+    let root = pair.root.id();
+    let mut reader = pool_mesh.open_stream(&root, Some(&recv)).await.unwrap();
+    let mut raw = host.await.unwrap();
+    raw.data(b"early, ").await;
+    raw.settle().await;
+    raw.manifest(&pair.m2).await;
+    raw.data(b"late").await;
+    raw.finish().await;
+    let (got, read) = read_all(&mut reader).await;
+    read.expect("the stream was cut");
+    assert_eq!(got, b"early, late");
+    pool_mesh.close();
+}
+
+fn summary(m: &GroupManifestV2) -> Vec<u8> {
+    let summary = GroupSyncSummary {
+        v: 2,
+        group_id: m.group_id.clone(),
+        root_epoch: m.root_epoch,
+        seq: m.seq,
+        crl_epoch: None,
+        crl_seq: None,
+    };
+    summary.to_wire_bytes().unwrap()
+}
+
+#[tokio::test]
+async fn sender_keeps_its_manifest_from_a_host_that_named_a_newer_one() {
+    let mut pair = Behind::level(174, true, GroupMemberMode::Mesh).await;
+    let host = pair.accept_raw();
+    let pool_mesh = pair.open(&pair.mesh);
+    let mut writer = pool_mesh.open_stream(&pair.root.id(), None).await.unwrap();
+    let mut raw = host.await.unwrap();
+    raw.bundle(GroupBundleKind::GroupSyncSummary, &summary(&pair.m2))
+        .await;
+    raw.settle().await;
+    writer.write_all(b"data").await.unwrap();
+    raw.event(|event| match event {
+        SessionEvent::GroupBundleReceived(b) => panic!("the host was sent {b:?}"),
+        SessionEvent::AppData(data) => {
+            assert_eq!(data, b"data");
+            true
+        }
+        _ => false,
+    })
+    .await;
+    pool_mesh.close();
+}
+
+/// The right is taken away after the first data, and the host names the manifest that gives it
+/// back in a summary only.
+#[tokio::test]
+async fn reader_holds_data_for_a_manifest_that_only_a_summary_named() {
+    let mut pair = Behind::level(176, false, GroupMemberMode::Mesh).await;
+    let gh = derive_genesis_hash(pair.m1.genesis.as_ref().unwrap()).unwrap();
+    let next = |prev: &GroupManifestV2, caps: &[&str]| {
+        let mut members = pair.m1.members.clone();
+        let host = members.iter_mut().find(|m| m.device_id == pair.root.id());
+        let caps = caps.iter().map(|cap| format!("group.{cap}:{}", pair.gid));
+        host.unwrap().caps = caps.collect();
+        let until = now() + 3600;
+        build_next(prev, &pair.root, &gh, 1, RV, members, vec![], until)
+    };
+    let taken = next(&pair.m1, &["recv"]);
+    let given_back = next(&taken, &["recv", "send"]);
+
+    let host = pair.accept_raw();
+    let pool_mesh = pair.open(&pair.mesh);
+    let recv = format!("group.recv:{}", pair.gid);
+    let root = pair.root.id();
+    let mut reader = pool_mesh.open_stream(&root, Some(&recv)).await.unwrap();
+    let mut raw = host.await.unwrap();
+    raw.data(FIRST).await;
+    let mut got = [0u8; FIRST.len()];
+    reader.read_exact(&mut got).await.unwrap();
+
+    pool_mesh.ingest_manifest_v2(&taken).await.unwrap();
+    raw.bundle(GroupBundleKind::GroupSyncSummary, &summary(&given_back))
+        .await;
+    raw.data(b"held, ").await;
+    raw.settle().await;
+    raw.manifest(&given_back).await;
+    raw.data(b"then allowed").await;
+    raw.finish().await;
+    let (got, read) = read_all(&mut reader).await;
+    read.expect("the stream was cut");
+    assert_eq!(got, b"held, then allowed");
+    pool_mesh.close();
+}
+
+#[tokio::test]
+async fn held_stream_data_of_a_replaced_link_is_never_delivered() {
+    let mut pair = Behind::new(178, false).await;
+    let (pool_root, mut inbound) = pair.serve_root(TendrilStreamConfig::new());
+    let mut old = pair.dial_raw().await;
+    old.data(b"held").await;
+    old.event(is_summary).await;
+    old.settle().await;
+    let mut old_reader = next_stream(&mut inbound).await;
+    let mut new = pair.dial_raw().await;
+    let mut new_reader = next_stream(&mut inbound).await;
+    pool_root.ingest_manifest_v2(&pair.m2).await.unwrap();
+    let (got, read) = read_all(&mut old_reader).await;
+    assert_reset(read);
+    assert!(got.is_empty());
+
+    new.data(b"second link").await;
+    new.finish().await;
+    let (got, read) = read_all(&mut new_reader).await;
+    read.expect("the stream of the new link was cut");
+    assert_eq!(got, b"second link");
+    pool_root.close();
+}
+
+#[tokio::test]
+async fn stream_data_ahead_of_the_manifest_waits_for_it_in_order() {
+    let mut pair = Behind::new(150, false).await;
+    let (pool_root, mut inbound) = pair.serve_root(TendrilStreamConfig::new());
+    let mut raw = pair.dial_raw().await;
+    raw.data(b"one ").await;
+    raw.data(b"two ").await;
+    raw.event(is_summary).await;
+    let mut reader = next_stream(&mut inbound).await;
+    // The answer to a ping comes from the same reader that holds the data.
+    raw.settle().await;
+    let mut byte = [0u8; 1];
+    let early = tokio::time::timeout(Duration::from_millis(100), reader.read(&mut byte)).await;
+    assert!(
+        early.is_err(),
+        "data came through before the right was known"
+    );
+
+    raw.manifest(&pair.m2).await;
+    raw.data(b"three").await;
+    raw.finish().await;
+    let (got, read) = read_all(&mut reader).await;
+    read.expect("the stream was cut");
+    assert_eq!(got, b"one two three");
+    pool_root.close();
+}
+
+#[tokio::test]
+async fn stream_is_reset_in_time_when_the_right_never_comes() {
+    let mut pair = Behind::new(152, false).await;
+    let (pool_root, mut inbound) = pair.serve_root(TendrilStreamConfig::new());
+    let mut raw = pair.dial_raw().await;
+    raw.data(b"never allowed").await;
+    let mut reader = next_stream(&mut inbound).await;
+    let ended = raw.event(|event| match event {
+        SessionEvent::Closed { code, .. } => {
+            assert_ne!(*code, 1000);
+            true
+        }
+        _ => false,
+    });
+    let ((got, read), ()) = tokio::join!(read_all(&mut reader), ended);
+    assert_reset(read);
+    assert!(got.is_empty());
+    assert!(pool_root.connected_peers().is_empty());
+    pool_root.close();
+}
+
+#[tokio::test]
+async fn stream_that_outgrows_the_read_budget_is_reset_and_the_next_one_works() {
+    let mut pair = Behind::new(154, false).await;
+    let small = TendrilStreamConfig::new().with_max_read_queue_bytes(1);
+    let (pool_root, mut inbound) = pair.serve_root(small);
+    let mut raw = pair.dial_raw().await;
+    let mut reader = next_stream(&mut inbound).await;
+    for _ in 0..8 {
+        raw.data(&[0x11; 16 * 1024]).await;
+    }
+    raw.manifest(&pair.m2).await;
+    let started = Instant::now();
+    let (got, read) = read_all(&mut reader).await;
+    assert_reset(read);
+    assert!(got.is_empty(), "a part of the data came through");
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    let mut raw = pair.dial_raw().await;
+    raw.data(b"second stream").await;
+    raw.finish().await;
+    let mut reader = next_stream(&mut inbound).await;
+    let (got, read) = read_all(&mut reader).await;
+    read.expect("the second stream was cut");
+    assert_eq!(got, b"second stream");
+    pool_root.close();
+}
+
+#[tokio::test]
+async fn stream_finished_before_its_right_is_known_reads_reset() {
+    let mut pair = Behind::new(156, false).await;
+    let (pool_root, mut inbound) = pair.serve_root(TendrilStreamConfig::new());
+    let mut raw = pair.dial_raw().await;
+    raw.data(b"all of it").await;
+    raw.finish().await;
+    let mut reader = next_stream(&mut inbound).await;
+    let (got, read) = read_all(&mut reader).await;
+    assert_reset(read);
+    assert!(got.is_empty());
+    pool_root.close();
+}
+
+#[tokio::test]
+async fn held_stream_data_of_a_revoked_member_is_never_delivered() {
+    let mut pair = Behind::new(158, false).await;
+    let (pool_root, mut inbound) = pair.serve_root(TendrilStreamConfig::new());
+    let mut raw = pair.dial_raw().await;
+    raw.data(b"held").await;
+    raw.event(is_summary).await;
+    raw.settle().await;
+    let mut reader = next_stream(&mut inbound).await;
+    let crl = build_crl(&pair.m1, &pair.root, 1, vec![pair.mesh.id()]);
+    pool_root.ingest_crl_v2(&crl).await.unwrap();
+    let started = Instant::now();
+    let (got, read) = read_all(&mut reader).await;
+    assert_reset(read);
+    assert!(got.is_empty());
+    assert!(started.elapsed() < Duration::from_secs(3));
+    pool_root.close();
+}
+
+#[tokio::test]
+async fn stream_data_of_an_operator_waits_for_the_new_grant_behind_it() {
+    let mut pair = Behind::level(160, true, GroupMemberMode::Mesh).await;
+    let (pool_root, mut inbound) = pair.serve_root(TendrilStreamConfig::new());
+    let op = Node::new(162);
+    let grant = |nonce, from, caps: &[&str]| {
+        let caps = caps.iter().map(|cap| format!("group.{cap}:{}", pair.gid));
+        let valid = (from, now() + 600);
+        let mode = GroupMemberMode::Operator;
+        let (m1, root) = (&pair.m1, &pair.root);
+        sign_grant(m1, root, &op, mode, nonce, valid, caps.collect())
+    };
+    let first = grant([1; 16], now() - 20, &["recv"]);
+    let second = grant([2; 16], now() - 10, &["recv", "send"]);
+    let gh = derive_genesis_hash(pair.m1.genesis.as_ref().unwrap()).unwrap();
+    let edge = derive_edge_bootstrap(&RV, &gh, &pair.gid).unwrap();
+    let hello = V2GroupV2Init::group(group_seq(&pair.m1), Some(first));
+    let bound = (pair.gid.as_str(), GroupMemberMode::Operator);
+    let mut raw = dial_raw(&op, &pair.root, &pair.addr, *edge, hello, bound).await;
+    raw.session.send_commit_cover().await.unwrap();
+    raw.data(b"sent too early, ").await;
+    let newer = second.to_wire_bytes().unwrap();
+    raw.bundle(GroupBundleKind::QuorumGrant, &newer).await;
+    raw.data(b"then allowed").await;
+    raw.finish().await;
+    let mut reader = next_stream(&mut inbound).await;
+    let (got, read) = read_all(&mut reader).await;
+    read.expect("the stream was cut");
+    assert_eq!(got, b"sent too early, then allowed");
+    pool_root.close();
+}
+
+#[tokio::test]
+async fn refused_message_outside_a_stream_is_dropped_and_the_link_stays() {
+    let mut pair = Behind::new(164, false).await;
+    let pool_root = pair.open(&pair.root);
+    pool_root
+        .serve(Box::new(pair.listener.take().unwrap()))
+        .unwrap();
+    let mut raw = pair.dial_raw().await;
+    raw.data(b"refused").await;
+    raw.event(is_summary).await;
+    raw.manifest(&pair.m2).await;
+    raw.data(b"allowed").await;
+    let mut refused = 0;
+    loop {
+        match pool_root.poll_event(Duration::from_secs(5)).await {
+            Some(GroupV2Event::Audit(_)) => refused += 1,
+            Some(GroupV2Event::AppData { payload, .. }) => {
+                assert_eq!(payload, b"allowed");
+                break;
+            }
+            Some(_) => {}
+            None => panic!("the allowed message did not arrive"),
+        }
+    }
+    assert_eq!(refused, 1);
+    assert_eq!(pool_root.connected_peers(), vec![pair.mesh.id()]);
+    pool_root.close();
 }
