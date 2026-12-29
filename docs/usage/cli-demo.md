@@ -537,7 +537,7 @@ tendril --state-dir ./host-state clear-refusal-notice <client_device_id>
 
 | Command | Effect |
 |---|---|
-| `revoke <peer_id> [--no-notify]` | Revokes the peer. Prints `{"revoked": "<peer_id>", "notice": true|false, "groups": [...]}`, where `notice` is `true` when a notice was recorded and `groups` lists the groups that still contain the device (see [below](#revoked-devices-in-groups)). `--no-notify` and a policy TTL of `0` record none. |
+| `revoke <peer_id> [--no-notify]` | Revokes the peer. Prints `{"revoked": "<peer_id>", "notice": true|false, "groups": [...], "also_revoked": [...]}`, where `notice` is `true` when a notice was recorded, `also_revoked` names [what else was revoked](#find-every-entry-of-a-device) and `groups` lists the groups that still contain the device (see [below](#revoked-devices-in-groups)). `--no-notify` and a policy TTL of `0` record none. |
 | `refusal-policy [--pending <bool>] [--revoked-ttl-secs <u64>]` | Without flags, prints the stored policy. With flags, replaces only the given fields, persists the policy and prints it. Notices already recorded keep their expiry. |
 | `clear-refusal-notice <peer_id>` | Drops the peer's notice and prints `{"cleared": <peer_id>}`. The peer stays `Revoked`. |
 
@@ -555,7 +555,7 @@ tendril --state-dir ./host-state revoke <peer_id>   # to block the device: once 
 
 A revoke is permanent. **To keep the device** and drop only an old key, first connect to the device once (`tendril dial`). The entry you connected to then has the current key. Revoke only an entry that shares neither `static_pub` nor `signing_pub` with it: revoking any other one blocks the device.
 
-**Before you revoke a peer that shares a signing key with another entry:** two entries can share a signing key and still belong to different peers. Revoking one then blocks the other as well. To see it, compare the start of `signing_pub` that the command prints, not the whole value in the file. To keep the other device, give it new keys first:
+**Before you revoke a peer that shares a signing key with another entry:** two entries can share a signing key and still belong to different peers. Revoking one then blocks the other as well. A revoke reaches every entry and trust anchor with the same signing key or static key. It names each of them in `also_revoked` (`id`, `name`, `kind` of `peer` or `trust_anchor`, `reason` of `same_static_key` or `same_signing_key`) and in one line on stderr. To see it before you revoke, compare the start of `signing_pub` that the command prints, not the whole value in the file. To keep the other device, give it new keys first:
 
 1. On that device, run `tendril rotate` and restart `tendril serve`.
 2. Dial it once from this host (`tendril dial --target <peer_id>`). If it only connects to this host, pair it again.

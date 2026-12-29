@@ -30,7 +30,10 @@ use tendril_core::pairing::{
 };
 use tendril_core::policy::ProviderId;
 use tendril_core::relay_auth::{RelayAuthRole, RelayAuthSecret, RelayTicket, origin_allowed};
-use tendril_core::roster::{AnchorState, PeerState, Roster, RouteSource, StoredRoute};
+use tendril_core::roster::{
+    AlsoRevoked, AnchorState, PeerState, RevokedKind, RevokedReason, Roster, RouteSource,
+    StoredRoute,
+};
 use tendril_core::session::SessionPeer;
 use tendril_core::v2::{V2PairOutcome, canonical_relay_host, derive_epoch_mailbox_window};
 use tendril_runtime::provider::DEFAULT_SESSION_WRITE_TIMEOUT;
@@ -616,6 +619,9 @@ enum Command {
     ///
     /// Unless `--no-notify` is given, the roster's refusal policy decides whether the peer is
     /// told it is revoked when it next connects (a zero notice TTL tells it nothing).
+    ///
+    /// Every other entry and trust anchor with the same signing or static key is revoked too.
+    /// `also_revoked` in the output and one line each on stderr name them.
     Revoke {
         peer_id: String,
         /// Revoke silently: record no refusal notice for this peer.
@@ -739,6 +745,26 @@ fn note_revoked_members(store: &StateStore, group_id: &str) {
         Err(err) => {
             eprintln!("members of {group_id} revoked on this host could not be checked: {err}");
         }
+    }
+}
+
+/// What `revoke` says about a record it reached beside the named peer.
+fn also_revoked_line(also: &AlsoRevoked) -> String {
+    let AlsoRevoked { id, name, .. } = also;
+    match (also.kind, also.reason) {
+        (RevokedKind::TrustAnchor, _) => format!(
+            "also revoked trust anchor {id}: it has the same signing key; to trust a signer \
+             again, add a new key under another id"
+        ),
+        (RevokedKind::Peer, RevokedReason::SameStaticKey) => format!(
+            "also revoked {id} ({name:?}): it has the same static key, so it is another entry of \
+             the same device"
+        ),
+        (RevokedKind::Peer, RevokedReason::SameSigningKey) => format!(
+            "also revoked {id} ({name:?}): it has the same signing key; if it is another device, \
+             it needs new keys before it can pair again (run `tendril rotate` on it; a host that \
+             you dial needs a new identity)"
+        ),
     }
 }
 
@@ -4638,12 +4664,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::Pipe(args) => std::process::exit(pipe::run(Arc::clone(&store), args).await),
         Command::Revoke { peer_id, no_notify } => {
             let now = now_unix();
-            let notice = store.update_roster(|roster| {
-                roster.revoke_peer_at(&peer_id, !no_notify, now)?;
-                Ok(roster
+            let (notice, also_revoked) = store.update_roster(|roster| {
+                let also = roster.revoke_peer_listing_at(&peer_id, !no_notify, now)?;
+                let notice = roster
                     .get(&peer_id)
-                    .is_some_and(|e| roster.refusal_for_static(&e.static_pub, now).is_some()))
+                    .is_some_and(|e| roster.refusal_for_static(&e.static_pub, now).is_some());
+                Ok((notice, also))
             })?;
+            for also in &also_revoked {
+                eprintln!("{}", also_revoked_line(also));
+            }
             let groups = match groups_listing_revoked_peer(&store, &peer_id) {
                 Ok(groups) => serde_json::Value::Array(groups),
                 Err(err) => {
@@ -4655,6 +4685,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "revoked": peer_id,
                 "notice": notice,
                 "groups": groups,
+                "also_revoked": also_revoked,
             }));
         }
         Command::RefusalPolicy {
