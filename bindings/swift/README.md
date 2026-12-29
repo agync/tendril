@@ -6,7 +6,7 @@ Swift package over the `tendril-ffi` C ABI for iOS 16 and macOS 13 or later.
 
 <!-- x-release-please-start-version -->
 ```swift
-.package(url: "https://github.com/agync/tendril", from: "0.7.0")
+.package(url: "https://github.com/agync/tendril", from: "0.7.1")
 ```
 <!-- x-release-please-end -->
 
