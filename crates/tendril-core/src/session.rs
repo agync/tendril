@@ -2384,9 +2384,9 @@ impl SessionMachine {
         }
     }
 
-    /// Fails when the peer is no longer admitted. A grant that no longer verifies is dropped and
-    /// left for [`Self::take_rejected_grant`]; the session goes on without it.
-    fn recheck_authority(&mut self, now_unix: u64, roster: &Roster) -> Result<(), CoreError> {
+    /// Fails when the authenticated peer is no longer an active, unrevoked roster entry, or
+    /// when the root revocation list revokes this device or its root.
+    pub fn check_peer_active(&self, roster: &Roster) -> Result<(), CoreError> {
         self.ensure_peer_active_in_roster(roster)?;
         let root_id = self.authoritative_root_id()?.to_string();
         let crl = roster.crl(&root_id);
@@ -2402,6 +2402,13 @@ impl SessionMachine {
                     .unwrap_or_else(|| self.local_device_id.clone()),
             ));
         }
+        Ok(())
+    }
+
+    /// Fails when the peer is no longer admitted. A grant that no longer verifies is dropped and
+    /// left for [`Self::take_rejected_grant`]; the session goes on without it.
+    fn recheck_authority(&mut self, now_unix: u64, roster: &Roster) -> Result<(), CoreError> {
+        self.check_peer_active(roster)?;
         self.recheck_grant(now_unix, roster)
     }
 

@@ -672,6 +672,46 @@ test("Wire v2 upgradeToWebRtc rejects cleanly while keeping relay alive and auto
       (err) => err.code === "host_key_unverified"
     );
     await peer.recv();
+
+    // 4. A revoke during the upgrade offer rejects connectV2 with peer_revoked.
+    await client.addTrustAnchor("upgrade-anchor", peerInit.signing_pub);
+    const origCreateOffer = MockPeerConnection.prototype.createOffer;
+    let offerReached = null;
+    let releaseOffer = null;
+    const reachedOffer = new Promise((r) => {
+      offerReached = r;
+    });
+    const holdOffer = new Promise((r) => {
+      releaseOffer = r;
+    });
+    MockPeerConnection.prototype.createOffer = async function () {
+      offerReached();
+      await holdOffer;
+      throw new Error("webrtc dial failed");
+    };
+    try {
+      peer.send({ op: "accept_v2", timeout_ms: 10000 });
+      const connecting = client.connectV2({
+        relayUrl: v2RelayUrl,
+        targetPub: peerInit.relay_pub,
+        expectedHost: "127.0.0.1",
+        targetHostId: "webrtc-v2-node-test",
+        grantJson: JSON.stringify(grant),
+        useRelayV2: true,
+        allowInsecureWs: true,
+        autoUpgradeWebRtc: true,
+      });
+      const accepted = await peer.recv();
+      assert.equal(accepted.ok, true);
+      await reachedOffer;
+      await client.revokeTrustAnchor("upgrade-anchor");
+      releaseOffer();
+      await assert.rejects(() => connecting, (err) => err.code === "peer_revoked");
+      await peer.call({ op: "recv", timeout_ms: 2000 }).catch(() => {});
+    } finally {
+      releaseOffer?.();
+      MockPeerConnection.prototype.createOffer = origCreateOffer;
+    }
   } finally {
     globalThis.RTCPeerConnection = origRtc;
     client?.free();

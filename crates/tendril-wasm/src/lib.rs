@@ -53,7 +53,7 @@ use tendril_core::roster::{
 };
 use tendril_core::routes::RouteSet;
 use tendril_core::session::{
-    RouteExpectation, SessionAction, SessionMachine, check_peer_allows_wire_v1,
+    RouteExpectation, SessionAction, SessionMachine, SessionPeer, check_peer_allows_wire_v1,
 };
 use tendril_core::v2::{
     MeetingPairAction, PaddingPolicy, PakeArgon2Params, RELAY_V2_EPOCH_SECS, V2MeetingInitiator,
@@ -2027,6 +2027,14 @@ impl WasmRoster {
         copy_zeroizing_bytes_to_js(serialized)
     }
 
+    /// Monotonic counter that moves when entries, revocation lists, trust anchors or their
+    /// scopes change. Not stored.
+    #[wasm_bindgen]
+    #[must_use]
+    pub fn revision(&self) -> f64 {
+        u64_to_f64(self.inner.revision()).unwrap_or(f64::NAN)
+    }
+
     #[wasm_bindgen]
     pub fn replace_from_json(&mut self, json: &str) -> Result<(), JsValue> {
         self.inner = serde_json::from_str(json).map_err(to_js_err)?;
@@ -3519,6 +3527,15 @@ impl WasmSessionClient {
         Ok(collect_session_writes(actions))
     }
 
+    /// Fails when the authenticated peer is no longer an active, unrevoked roster entry.
+    #[wasm_bindgen]
+    pub fn check_peer_active(&self, roster: &WasmRoster) -> Result<(), JsValue> {
+        self.machine()
+            .map_err(to_js_err)?
+            .check_peer_active(&roster.inner)
+            .map_err(to_js_err)
+    }
+
     #[wasm_bindgen]
     #[must_use]
     pub fn authorize(&self, requested_cap: &str, now_unix: f64, roster: &WasmRoster) -> bool {
@@ -4370,6 +4387,7 @@ fn collect_v2_writes(actions: Vec<V2SessionAction>) -> Vec<u8> {
 pub struct WasmV2SessionInitiator {
     phase: V2WasmSessionPhase,
     target_host_id: String,
+    local_device_id: String,
     peer_device_id: Option<String>,
     pending_rendezvous: Vec<GroupRendezvousFrame>,
     pending_v2_bundles: Vec<(u64, GroupBundleArtifact)>,
@@ -4412,6 +4430,7 @@ impl WasmV2SessionInitiator {
         Ok(Self {
             phase: V2WasmSessionPhase::Active(Box::new(machine)),
             target_host_id: target_host_id.to_owned(),
+            local_device_id: identity.inner.device_id(),
             peer_device_id: None,
             pending_rendezvous: Vec::new(),
             pending_v2_bundles: Vec::new(),
@@ -4798,6 +4817,28 @@ impl WasmV2SessionInitiator {
         };
         let actions = machine.seal_ping(c, now_m).map_err(to_js_err)?;
         Ok(collect_v2_writes(actions))
+    }
+
+    /// Fails when the authenticated peer is no longer an active, unrevoked roster entry.
+    #[wasm_bindgen]
+    pub fn check_peer_active(&self, roster: &WasmRoster) -> Result<(), JsValue> {
+        if let V2WasmSessionPhase::Active(ref machine) = self.phase {
+            return machine.check_peer_active(&roster.inner).map_err(to_js_err);
+        }
+        SessionPeer::Host(&self.target_host_id)
+            .check_active(&roster.inner)
+            .map_err(to_js_err)?;
+        let local_revoked = roster.inner.crl(&self.target_host_id).is_some_and(|list| {
+            list.revoked_devices
+                .iter()
+                .any(|d| d == &self.local_device_id)
+        });
+        if local_revoked {
+            return Err(to_js_err(tendril_core::error::CoreError::PeerRevoked(
+                self.local_device_id.clone(),
+            )));
+        }
+        Ok(())
     }
 
     #[wasm_bindgen]
@@ -7306,6 +7347,80 @@ mod route_tests {
             roster.inner.get(rh.host.host_id()).unwrap().state,
             PeerState::Revoked
         );
+    }
+
+    #[test]
+    fn roster_revision_moves_for_each_admission_change() {
+        let rh = rotated_host();
+        let host_id = rh.host.host_id();
+
+        let mut roster = client_roster(&rh);
+        let before = roster.revision();
+        roster.inner.revoke_peer(host_id).unwrap();
+        assert_ne!(roster.revision(), before, "entry state");
+
+        let mut roster = client_roster(&rh);
+        let before = roster.revision();
+        roster
+            .inner
+            .add_trust_anchor(
+                "anchor".into(),
+                identity(0x40).signing_key().public_key().clone(),
+            )
+            .unwrap();
+        assert_ne!(roster.revision(), before, "trust anchor");
+
+        let mut main = client_roster(&rh);
+        let mut clone = main.clone_roster();
+        let crl = sign_crl(
+            RevocationListUnsigned {
+                v: 1,
+                issuer: host_id.to_owned(),
+                seq: 1,
+                ts: "2026-11-21T12:00:00Z".to_owned(),
+                revoked_devices: vec!["victim".to_owned()],
+                revoked_nonces: Vec::new(),
+            },
+            &SigningKeypair::from_seed([0x21; 32]),
+        )
+        .unwrap();
+        clone
+            .inner
+            .ingest_crl(crl, host_id, &rh.old_signing)
+            .unwrap();
+        let exported = serde_json::to_string(&clone.export_crls_inner()).unwrap();
+        let before = main.revision();
+        assert_eq!(main.merge_crl_evidence_inner(&exported).unwrap(), 1.0);
+        assert_ne!(main.revision(), before, "merged list");
+
+        let mut roster = client_roster(&rh);
+        let snap = roster.pin_snapshot_inner(host_id).unwrap();
+        let mut sibling = identity(0x20).with_host_id("host-route");
+        sibling
+            .rotate(
+                StaticKeypair::from_scalar([0x32; 32]),
+                SigningKeypair::from_seed([0x33; 32]),
+                NOW,
+            )
+            .unwrap();
+        let mut records = rh.host.rotation_chain().to_vec();
+        records.extend_from_slice(sibling.rotation_chain());
+        let before = roster.revision();
+        let err = roster
+            .reconcile_rotation_evidence_inner(
+                host_id,
+                &snap,
+                &serde_json::to_string(&records).unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "rotation_fork_detected");
+        assert_ne!(roster.revision(), before, "rotation fork");
+
+        let mut roster = client_roster(&rh);
+        let json = serde_json::to_string(&roster.inner).unwrap();
+        let before = roster.revision();
+        roster.replace_from_json(&json).unwrap();
+        assert_ne!(roster.revision(), before, "replaced roster");
     }
 
     #[test]

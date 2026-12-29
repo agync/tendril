@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { TendrilWebClient, initTendril } from "../src/index.js";
 import { RelayStream } from "../src/relay.js";
-import { buildUri, cliOnCopy, deadPort, liveHost } from "./live_peer.mjs";
+import { b64url, buildUri, cliOnCopy, deadPort, liveHost, spawnPeer, spawnRelay } from "./live_peer.mjs";
 import "./grants_live.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -115,6 +117,12 @@ async function waitFor(pred, label, timeoutMs = 2000) {
   while (!pred()) {
     if (Date.now() > end) throw new Error(`timed out waiting for ${label}`);
     await delay(5);
+  }
+}
+
+async function flushMicrotasks(turns = 20) {
+  for (let i = 0; i < turns; i += 1) {
+    await Promise.resolve();
   }
 }
 
@@ -333,6 +341,209 @@ test("pair and connect never hold the roster lock across socket I/O", async () =
 });
 
 const PKG = "../pkg/tendril_wasm.js";
+
+async function identityBundle(hostId) {
+  const { WasmIdentity } = await import(PKG);
+  const id = WasmIdentity.generate(hostId);
+  try {
+    return { info: JSON.parse(id.info_json()), identityJson: id.to_json() };
+  } finally {
+    id.free();
+  }
+}
+
+function manualRosterEntry(wire, label, info, secrets = null) {
+  return {
+    device_id: label,
+    name: label,
+    kind: "host",
+    static_pub: Array.from(Buffer.from(info.static_pub, "base64url")),
+    signing_pub: info.signing_pub,
+    rotation_seq: 0,
+    state: "active",
+    min_wire_version: wire,
+    ...(secrets ? { v2_secrets: secrets } : {}),
+  };
+}
+
+/** One real conformance host and its own relay, with the client already pinned in its roster. */
+async function manualLiveHost(wire, hostId, clientInfo) {
+  const relay = await spawnRelay();
+  const peer = spawnPeer();
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), `tendril-web-manual-${wire}-`));
+  const secrets = {
+    reconnect_secret: b64url(crypto.randomBytes(32)),
+    mailbox_secret: b64url(crypto.randomBytes(32)),
+  };
+  const hostRoster = {
+    entries: {
+      [clientInfo.host_id]: manualRosterEntry(
+        wire,
+        clientInfo.host_id,
+        clientInfo,
+        wire === 2 ? secrets : null
+      ),
+    },
+    crls: {},
+  };
+  const rosterFile = path.join(stateDir, "roster.json");
+  fs.writeFileSync(rosterFile, JSON.stringify(hostRoster));
+  fs.chmodSync(rosterFile, 0o600);
+  try {
+    const hostInfo = await peer.call({ op: "init", state_dir: stateDir, host_id: hostId });
+    const seedB64 = JSON.parse(
+      fs.readFileSync(path.join(stateDir, "identity.json"), "utf8")
+    ).signing_seed_b64;
+    const relayUrl = wire === 2 ? relay.wsUrl.replace("/v1/relay", "/v2/relay") : relay.wsUrl;
+    const fields = {
+      host: hostId,
+      code: "TND-AAAA-BBBB-CCCC",
+      k: hostInfo.static_pub,
+      sh: hostInfo.signing_pub_hash,
+      id: hostId,
+      rp: hostInfo.relay_pub,
+    };
+    await peer.call(
+      wire === 2
+        ? { op: "serve_relay_v2", relay_url: relayUrl, expected_host: "127.0.0.1" }
+        : { op: "serve_relay", relay_url: relayUrl, expected_host: "127.0.0.1" }
+    );
+    return {
+      hostInfo,
+      peer,
+      stateDir,
+      seedB64,
+      fields,
+      relayUrl,
+      secrets,
+      rosterEntry: manualRosterEntry(wire, hostInfo.host_id, hostInfo, wire === 2 ? secrets : null),
+      async connect(client, extra = {}) {
+        const opts = {
+          targetHostId: hostInfo.host_id,
+          targetPub: hostInfo.relay_pub,
+          relayUrl,
+          expectedHost: "127.0.0.1",
+          allowInsecureWs: true,
+          ...(wire === 2 ? { useRelayV2: true } : {}),
+          ...extra,
+        };
+        const accepted = peer
+          .call(wire === 2 ? { op: "accept_v2", timeout_ms: 8000 } : { op: "connect" })
+          .catch((err) => err);
+        const sessionP = wire === 2 ? client.connectV2(opts) : client.connect(opts);
+        const [session] = await Promise.all([sessionP, accepted]);
+        return session;
+      },
+      close() {
+        peer.close();
+        relay.child.kill();
+        fs.rmSync(stateDir, { recursive: true, force: true });
+      },
+    };
+  } catch (err) {
+    peer.close();
+    relay.child.kill();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
+async function manualClient(wire, hostIds, options = {}) {
+  const { rosterMutate = null, ...clientOptions } = options;
+  const clientId = await identityBundle("manual-client");
+  const hosts = [];
+  try {
+    for (const hostId of hostIds) {
+      hosts.push(await manualLiveHost(wire, hostId, clientId.info));
+    }
+    const entries = Object.fromEntries(hosts.map((h) => [h.hostInfo.host_id, h.rosterEntry]));
+    const roster = { entries, crls: {} };
+    if (rosterMutate) {
+      rosterMutate(roster, hosts);
+    }
+    const client = await TendrilWebClient.create({
+      identityJson: clientId.identityJson,
+      rosterJson: JSON.stringify(roster),
+      ...clientOptions,
+    });
+    return {
+      client,
+      hosts,
+      close() {
+        client.free();
+        for (const h of hosts) h.close();
+      },
+    };
+  } catch (err) {
+    for (const h of hosts) h.close();
+    throw err;
+  }
+}
+
+async function drainInitial(session) {
+  for (;;) {
+    const ev = await session.pollEvent(0);
+    if (ev.status === "would_block") return;
+    if (ev.status === "eof") return;
+  }
+}
+
+async function pairedV2Host(hostId, clientOptions = {}) {
+  const relay = await spawnRelay();
+  const peer = spawnPeer();
+  let client = null;
+  try {
+    const peerInit = await peer.call({ op: "init", host_id: hostId });
+    client = await TendrilWebClient.create({
+      hostId: `${hostId}-client`,
+      ...clientOptions,
+    });
+    const v2Relay = relay.wsUrl.replace("/v1/relay", "/v2/relay");
+    await peer.call({ op: "serve_relay", relay_url: relay.wsUrl, expected_host: "127.0.0.1" });
+    const code = (await peer.call({ op: "issue_code", kind: "remote" })).code;
+    peer.send({ op: "pair_v2_accept", timeout_ms: 10000 });
+    const browserPair = await client.pairV2({
+      relayUrl: relay.wsUrl,
+      targetPub: peerInit.relay_pub,
+      expectedHost: "127.0.0.1",
+      code,
+      allowInsecureWs: true,
+    });
+    const peerPair = await peer.recv();
+    if (!peerPair.ok) throw new Error(`pair_v2_accept failed: ${JSON.stringify(peerPair)}`);
+    await peer.call({ op: "confirm", peer_id: peerPair.device_id, sas: peerPair.sas });
+    await client.confirmPeer(hostId, browserPair.sas);
+    const grant = (
+      await peer.call({ op: "mint", peer_id: peerPair.device_id, caps: ["fs.read"] })
+    ).grant;
+    await peer.call({
+      op: "serve_relay_v2",
+      relay_url: v2Relay,
+      expected_host: "127.0.0.1",
+      peer_id: peerPair.device_id,
+    });
+    return {
+      client,
+      peer,
+      relay,
+      hostId,
+      v2Relay,
+      peerInit,
+      grantJson: JSON.stringify(grant),
+      close() {
+        client?.free();
+        peer.close();
+        relay.child.kill();
+      },
+    };
+  } catch (err) {
+    client?.free();
+    peer.close();
+    relay.child.kill();
+    throw err;
+  }
+}
+
 
 /**
  * Pairs `client` with a new live host over a signed URI (`rq` 3, one relay route), confirmed and
@@ -562,6 +773,7 @@ test("live: fork records from two candidates fail rotation_fork_detected after p
     assert.deepEqual(order, ["candidate", "winner-rotated:true", "candidate", "rejected:1"]);
     assert.equal(fx.persist.log.at(-1).entries[fx.hostId].state, "revoked");
     assert.equal(fx.client.getPeer(fx.hostId).state, "revoked");
+
     assert.deepEqual(
       err.failures.map((f) => f.hint),
       [dead]
@@ -1368,3 +1580,1579 @@ test("lowPower option, LKG route affinity, and app-data idleTimeoutMs", async ()
     fx.close();
   }
 });
+
+for (const wire of [1, 2]) {
+  test(`live w${wire}: revoking the peer ends its open session at once and leaves another session alone`, async () => {
+    await ensureWasm();
+    const fx = await manualClient(wire, [`end-host-${wire}`, `keep-host-${wire}`]);
+    const [hostEnd, hostKeep] = fx.hosts;
+    try {
+      await fx.client.addTrustAnchor("end-anchor", hostEnd.hostInfo.signing_pub);
+      const ending = await hostEnd.connect(fx.client);
+      const keeping = await hostKeep.connect(fx.client);
+      await drainInitial(ending);
+      await drainInitial(keeping);
+
+      const waitingEnd = ending.pollEvent(5000);
+      const waitingKeep = keeping.pollEvent(5000);
+      await fx.client.revokeTrustAnchor("end-anchor");
+      assert.equal(ending.isClosed(), true);
+      await assert.rejects(() => waitingEnd, (err) => err.code === "peer_revoked");
+      await assert.rejects(async () => ending.pollEvent(50), (err) => err.code === "peer_revoked");
+      await assert.rejects(
+        async () => ending.sendData("after-revoke"),
+        (err) => err.code === "peer_revoked"
+      );
+      await assert.rejects(async () => ending.tick(), (err) => err.code === "peer_revoked");
+
+      // The honest session carries on, including its already waiting poll and its order.
+      assert.equal(keeping.isClosed(), false);
+      await hostKeep.peer.call({ op: "send", data_utf8: "keep-1" });
+      const first = await waitingKeep;
+      assert.equal(first.status, "event");
+      assert.equal(first.event, "data");
+      assert.equal(Buffer.from(first.data_b64, "base64url").toString(), "keep-1");
+      await hostKeep.peer.call({ op: "send", data_utf8: "keep-2" });
+      const second = await keeping.pollEvent(2000);
+      assert.equal(second.event, "data");
+      assert.equal(Buffer.from(second.data_b64, "base64url").toString(), "keep-2");
+      await keeping.sendData("from-keep");
+      const got = await hostKeep.peer.call({ op: "recv", timeout_ms: 2000 });
+      assert.equal(got.data_utf8, "from-keep");
+    } finally {
+      fx.close();
+    }
+  });
+
+  test(`live w${wire}: queued session messages do not surface after a revoke`, async () => {
+    await ensureWasm();
+    const { WasmSessionClient, WasmV2SessionInitiator } = await import(PKG);
+    const fx = await manualClient(wire, [`queue-host-${wire}`]);
+    const [host] = fx.hosts;
+    const realFeed = WasmSessionClient.prototype.feed_bytes;
+    const realV2Feed = WasmV2SessionInitiator.prototype.feed_bytes;
+    const realDrain = WasmV2SessionInitiator.prototype.drain_events_json;
+    const queued = { event: "data", data_b64: Buffer.from("queued").toString("base64url") };
+    let injected = false;
+    const injectFeed = (real) =>
+      function (...args) {
+        const res = JSON.parse(real.apply(this, args));
+        if (!injected) {
+          injected = true;
+          res.events = [...(res.events ?? []), queued];
+        }
+        return JSON.stringify(res);
+      };
+    try {
+      await fx.client.addTrustAnchor("queue-anchor", host.hostInfo.signing_pub);
+      const session = await host.connect(fx.client);
+      await drainInitial(session);
+      WasmSessionClient.prototype.feed_bytes = injectFeed(realFeed);
+      WasmV2SessionInitiator.prototype.feed_bytes = injectFeed(realV2Feed);
+      WasmV2SessionInitiator.prototype.drain_events_json = function () {
+        const events = JSON.parse(realDrain.call(this));
+        if (injected) {
+          injected = false;
+          events.push(queued);
+        }
+        return JSON.stringify(events);
+      };
+      await host.peer.call({ op: "send", data_utf8: "was-waiting" });
+      const first = await session.pollEvent(2000);
+      assert.equal(first.event, "data");
+      assert.equal(Buffer.from(first.data_b64, "base64url").toString(), "was-waiting");
+      await fx.client.revokeTrustAnchor("queue-anchor");
+      await assert.rejects(
+        async () => session.pollEvent(100),
+        (err) => err.code === "peer_revoked"
+      );
+      await assert.rejects(
+        async () => session.pollEvent(100),
+        (err) => err.code === "peer_revoked"
+      );
+    } finally {
+      WasmSessionClient.prototype.feed_bytes = realFeed;
+      WasmV2SessionInitiator.prototype.feed_bytes = realV2Feed;
+      WasmV2SessionInitiator.prototype.drain_events_json = realDrain;
+      fx.close();
+    }
+  });
+
+  test(`live w${wire}: a failed roster save leaves active sessions open`, async () => {
+    await ensureWasm();
+    let failPersist = false;
+    const fx = await manualClient(wire, [`save-host-${wire}`, `other-host-${wire}`], {
+      onPersistRoster: async () => {
+        if (failPersist) throw new Error("disk full");
+      },
+    });
+    const [host, other] = fx.hosts;
+    try {
+      await fx.client.addTrustAnchor("save-anchor", host.hostInfo.signing_pub);
+      const session = await host.connect(fx.client);
+      const sibling = await other.connect(fx.client);
+      await drainInitial(session);
+      await drainInitial(sibling);
+      failPersist = true;
+      await assert.rejects(() => fx.client.revokeTrustAnchor("save-anchor"), /disk full/);
+      assert.equal(session.isClosed(), false);
+      assert.equal(
+        JSON.parse(fx.client.exportRosterJson()).trust_anchors["save-anchor"].state,
+        "active"
+      );
+      await host.peer.call({ op: "send", data_utf8: "still-open" });
+      const ev = await session.pollEvent(2000);
+      assert.equal(ev.event, "data");
+      assert.equal(Buffer.from(ev.data_b64, "base64url").toString(), "still-open");
+      failPersist = false;
+      await fx.client.revokeTrustAnchor("save-anchor");
+      assert.equal(session.isClosed(), true);
+      assert.equal(sibling.isClosed(), false);
+    } finally {
+      fx.close();
+    }
+  });
+
+  test(`live w${wire}: a hanging send does not hold up the revoke or other sessions`, async () => {
+    await ensureWasm();
+    const fx = await manualClient(wire, [`hang-host-${wire}`, `live-host-${wire}`]);
+    const [hangingHost, liveHostPeer] = fx.hosts;
+    try {
+      await fx.client.addTrustAnchor("hang-anchor", hangingHost.hostInfo.signing_pub);
+      const hangingSession = await hangingHost.connect(fx.client);
+      const liveSession = await liveHostPeer.connect(fx.client);
+      await drainInitial(hangingSession);
+      await drainInitial(liveSession);
+
+      const realSend = RelayStream.prototype.send;
+      let enteredResolve;
+      const entered = new Promise((r) => {
+        enteredResolve = r;
+      });
+      let releaseGate;
+      const gate = new Promise((r) => {
+        releaseGate = r;
+      });
+      let calls = 0;
+      RelayStream.prototype.send = function (bytes) {
+        calls += 1;
+        if (calls === 1) {
+          enteredResolve();
+          return gate;
+        }
+        return realSend.call(this, bytes);
+      };
+      const hangingSend = hangingSession.sendData("blocked");
+      hangingSend.catch(() => {});
+      try {
+        await entered;
+        const revoke = fx.client.revokeTrustAnchor("hang-anchor");
+        const outcome = await Promise.race([
+          revoke.then(() => "resolved"),
+          delay(1000).then(() => "timeout"),
+        ]);
+        assert.equal(outcome, "resolved");
+        assert.equal(hangingSession.isClosed(), true);
+        await liveHostPeer.peer.call({ op: "send", data_utf8: "other-lives" });
+        const ev = await liveSession.pollEvent(2000);
+        assert.equal(ev.event, "data");
+        assert.equal(Buffer.from(ev.data_b64, "base64url").toString(), "other-lives");
+      } finally {
+        releaseGate();
+        RelayStream.prototype.send = realSend;
+      }
+    } finally {
+      fx.close();
+    }
+  });
+
+  test(`live w${wire}: app close racing a revoke settles cleanly`, async () => {
+    await ensureWasm();
+    const fx = await manualClient(wire, [`race-close-host-${wire}`]);
+    const [host] = fx.hosts;
+    try {
+      await fx.client.addTrustAnchor("race-anchor", host.hostInfo.signing_pub);
+      const session = await host.connect(fx.client);
+      await drainInitial(session);
+      const [revoked, closed] = await Promise.allSettled([
+        fx.client.revokeTrustAnchor("race-anchor"),
+        session.close(1000, "app-close"),
+      ]);
+      assert.equal(revoked.status, "fulfilled");
+      assert.equal(closed.status, "fulfilled");
+      assert.equal(session.isClosed(), true);
+      await session.close(1000, "again");
+      fx.client.free();
+    } finally {
+      fx.close();
+    }
+  });
+}
+
+
+for (const wire of [1, 2]) {
+  test(`live w${wire}: revoking a pending host claim sharing the peer keys ends its open session`, async () => {
+    await ensureWasm();
+    const fx = await manualClient(wire, [`pending-peer-${wire}`], {
+      rosterMutate: (roster, hosts) => {
+        const host = hosts[0];
+        roster.pending_hosts = [
+          {
+            ...manualRosterEntry(wire, host.hostInfo.host_id, host.hostInfo, null),
+            state: "pending",
+          },
+        ];
+      },
+    });
+    const [host] = fx.hosts;
+    try {
+      const session = await host.connect(fx.client);
+      await drainInitial(session);
+      const waiting = session.pollEvent(5000);
+      await fx.client.revokePendingHost(host.hostInfo.device_id);
+      assert.equal(session.isClosed(), true);
+      await assert.rejects(() => waiting, (err) => err.code === "peer_revoked");
+      await assert.rejects(
+        async () => session.sendData("after-pending-revoke"),
+        (err) => err.code === "peer_revoked"
+      );
+      assert.equal(fx.client.pendingHosts().length, 0);
+    } finally {
+      fx.close();
+    }
+  });
+
+  test(`live w${wire}: a revocation list learned on another session ends the affected session`, async () => {
+    await ensureWasm();
+    const vectors = JSON.parse(
+      fs.readFileSync(path.resolve(__dirname, "..", "..", "..", "spec", "vectors", "grants.json"), "utf8")
+    );
+    const issuerId = vectors.root_issuer_id;
+    const issuerPub = Buffer.from(vectors.root_signing_pub_hex, "hex").toString("base64url");
+    const crl = vectors.revocation_list;
+    const fx = await manualClient(wire, ["dev_deadbeefcafebabe", `crl-other-${wire}`]);
+    const [targetHost, otherHost] = fx.hosts;
+    const { WasmSessionClient, WasmV2SessionInitiator } = await import(PKG);
+    const realFeed = WasmSessionClient.prototype.feed_bytes;
+    const realV2Feed = WasmV2SessionInitiator.prototype.feed_bytes;
+    const realDrain = WasmV2SessionInitiator.prototype.drain_events_json;
+    const revocationEvent = { event: "revocation_updated", issuer: issuerId, seq: crl.seq };
+    let injected = false;
+    let drained = false;
+    const injectFeed = (real) =>
+      function (...args) {
+        const res = JSON.parse(real.apply(this, args));
+        if (!injected) {
+          injected = true;
+          const applied = args[3].merge_crl_evidence(JSON.stringify([{ issuer: issuerId, crl }]));
+          assert.equal(applied, 1);
+          res.events = [...(res.events ?? []), revocationEvent];
+        }
+        return JSON.stringify(res);
+      };
+    try {
+      await fx.client.addTrustAnchor(issuerId, issuerPub);
+      const target = await targetHost.connect(fx.client);
+      const other = await otherHost.connect(fx.client);
+      await drainInitial(target);
+      await drainInitial(other);
+      const waitingTarget = target.pollEvent(5000);
+      WasmSessionClient.prototype.feed_bytes = injectFeed(realFeed);
+      WasmV2SessionInitiator.prototype.feed_bytes = injectFeed(realV2Feed);
+      WasmV2SessionInitiator.prototype.drain_events_json = function () {
+        const events = JSON.parse(realDrain.call(this));
+        if (injected && !drained) {
+          drained = true;
+          events.push(revocationEvent);
+        }
+        return JSON.stringify(events);
+      };
+      await otherHost.peer.call({ op: "send", data_utf8: "trigger" });
+      let trigger = await other.pollEvent(5000);
+      for (let i = 0; i < 3 && trigger.event !== "data"; i += 1) {
+        trigger = await other.pollEvent(5000);
+      }
+      assert.equal(trigger.status, "event");
+      assert.equal(trigger.event, "data");
+      assert.equal(target.isClosed(), true);
+      await assert.rejects(() => waitingTarget, (err) => err.code === "peer_revoked");
+      assert.equal(other.isClosed(), false);
+      assert.equal(JSON.parse(fx.client.exportRosterJson()).entries[targetHost.hostInfo.host_id].state, "revoked");
+      await assert.rejects(
+        async () => target.sendData("after-crl"),
+        (err) => err.code === "peer_revoked"
+      );
+      await otherHost.peer.call({ op: "send", data_utf8: "after-crl" });
+      let after = await other.pollEvent(2000);
+      for (let i = 0; i < 3 && after.event !== "data"; i += 1) {
+        after = await other.pollEvent(2000);
+      }
+      assert.equal(after.event, "data");
+      assert.equal(Buffer.from(after.data_b64, "base64url").toString(), "after-crl");
+    } finally {
+      WasmSessionClient.prototype.feed_bytes = realFeed;
+      WasmV2SessionInitiator.prototype.feed_bytes = realV2Feed;
+      WasmV2SessionInitiator.prototype.drain_events_json = realDrain;
+      fx.close();
+    }
+  });
+}
+
+
+for (const wire of [1, 2]) {
+  test(`live w${wire}: rotation fork evidence persisted on another session ends the affected session`, async () => {
+    await ensureWasm();
+    const fx = await manualClient(wire, [`fork-target-${wire}`, `fork-other-${wire}`]);
+    const [targetHost, otherHost] = fx.hosts;
+    const records = ["fork-a", "fork-b"].map(() => {
+      const { dir } = cliOnCopy(targetHost.stateDir, ["rotate"]);
+      try {
+        return JSON.parse(fs.readFileSync(path.join(dir, "identity.json"), "utf8")).rotation_chain;
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+    const { WasmSessionClient, WasmV2SessionInitiator } = await import(PKG);
+    const realFeed = WasmSessionClient.prototype.feed_bytes;
+    const realV2Feed = WasmV2SessionInitiator.prototype.feed_bytes;
+    let injected = false;
+    const injectFeed = (real) =>
+      function (...args) {
+        const res = real.apply(this, args);
+        if (!injected) {
+          injected = true;
+          const snapshot = args[3].pin_snapshot(targetHost.hostInfo.host_id);
+          try {
+            args[3].reconcile_rotation_evidence(
+              targetHost.hostInfo.host_id,
+              snapshot,
+              JSON.stringify(records.flat())
+            );
+          } finally {
+            snapshot.free();
+          }
+        }
+        return res;
+      };
+    try {
+      const target = await targetHost.connect(fx.client);
+      const other = await otherHost.connect(fx.client);
+      await drainInitial(target);
+      await drainInitial(other);
+      WasmSessionClient.prototype.feed_bytes = injectFeed(realFeed);
+      WasmV2SessionInitiator.prototype.feed_bytes = injectFeed(realV2Feed);
+      await otherHost.peer.call({ op: "send", data_utf8: "fork-evidence" });
+      await assert.rejects(() => other.pollEvent(5000), (err) => err.code === "rotation_fork_detected");
+      assert.equal(target.isClosed(), true);
+      await assert.rejects(async () => target.pollEvent(100), (err) => err.code === "peer_revoked");
+      assert.equal(other.isClosed(), false);
+      await assert.rejects(
+        async () => target.sendData("after-fork"),
+        (err) => err.code === "peer_revoked"
+      );
+      await otherHost.peer.call({ op: "send", data_utf8: "other-still-open" });
+      const textOf = (ev) => (ev?.event === "data" ? Buffer.from(ev.data_b64, "base64url").toString() : null);
+      let after = await other.pollEvent(2000);
+      for (let i = 0; i < 3 && textOf(after) !== "other-still-open"; i += 1) {
+        after = await other.pollEvent(2000);
+      }
+      assert.equal(textOf(after), "other-still-open");
+    } finally {
+      WasmSessionClient.prototype.feed_bytes = realFeed;
+      WasmV2SessionInitiator.prototype.feed_bytes = realV2Feed;
+      fx.close();
+    }
+  });
+}
+
+
+for (const wire of [1, 2]) {
+  test(`live w${wire}: a second client on the same saved roster keeps its open session after a revoke`, async () => {
+    await ensureWasm();
+    const shared = await identityBundle("shared-tab");
+    const host = await manualLiveHost(wire, `shared-host-${wire}`, shared.info);
+    let saved = JSON.stringify({
+      entries: { [host.hostInfo.host_id]: host.rosterEntry },
+      crls: {},
+    });
+    const makeClient = () =>
+      TendrilWebClient.create({
+        identityJson: shared.identityJson,
+        rosterJson: saved,
+        onPersistRoster: async (json) => {
+          saved = json;
+        },
+      });
+    let first = null;
+    let second = null;
+    let reloaded = null;
+    try {
+      first = await makeClient();
+      await first.addTrustAnchor("shared-anchor", host.hostInfo.signing_pub);
+      second = await makeClient();
+      const open = await host.connect(second);
+      await drainInitial(open);
+      await first.revokeTrustAnchor("shared-anchor");
+      assert.equal(open.isClosed(), false);
+      const rosterSecond = JSON.parse(second.exportRosterJson());
+      assert.equal(rosterSecond.trust_anchors["shared-anchor"].state, "active");
+      await host.peer.call({ op: "send", data_utf8: "second-tab" });
+      const ev = await open.pollEvent(2000);
+      assert.equal(ev.event, "data");
+      assert.equal(Buffer.from(ev.data_b64, "base64url").toString(), "second-tab");
+      await open.sendData("second-tab-alive");
+      const got = await host.peer.call({ op: "recv", timeout_ms: 2000 });
+      assert.equal(got.data_utf8, "second-tab-alive");
+      reloaded = await makeClient();
+      const rosterReloaded = JSON.parse(reloaded.exportRosterJson());
+      assert.equal(rosterReloaded.trust_anchors["shared-anchor"].state, "revoked");
+      assert.equal(rosterReloaded.entries[host.hostInfo.host_id].state, "revoked");
+    } finally {
+      reloaded?.free();
+      second?.free();
+      first?.free();
+      host.close();
+    }
+  });
+}
+
+
+for (const wire of [1, 2]) {
+  for (const mode of ["explicit", "stored"]) {
+    const modeLabel = mode === "explicit" ? "an explicit" : "a stored";
+    test(`live w${wire}: a revoke saved during ${modeLabel} connect rejects it with peer_revoked`, async () => {
+      await ensureWasm();
+      const { WasmSessionClient, WasmV2SessionInitiator } = await import(PKG);
+      const sessionProto = wire === 2 ? WasmV2SessionInitiator.prototype : WasmSessionClient.prototype;
+      const realFree = sessionProto.free;
+      let freeCalls = 0;
+      sessionProto.free = function () {
+        freeCalls += 1;
+        return realFree.call(this);
+      };
+      let release = null;
+      let reached = null;
+      let entered = false;
+      const holding = new Promise((resolve) => {
+        release = resolve;
+      });
+      const gate = new Promise((resolve) => {
+        reached = resolve;
+      });
+      let hold = false;
+      const fx = await manualClient(wire, [`race-connect-${wire}-${mode}`], {
+        onPersistRoster: async () => {
+          if (hold) {
+            hold = false;
+            entered = true;
+            reached();
+            await holding;
+          }
+        },
+      });
+      const [host] = fx.hosts;
+      try {
+        await fx.client.addTrustAnchor("race-anchor", host.hostInfo.signing_pub);
+        if (mode === "stored") {
+          await fx.client.setPeerRoutes(host.hostInfo.host_id, [host.relayUrl]);
+        }
+        const moved = buildUri({
+          ...host.fields,
+          ep: [host.relayUrl, "wss://moved.example.test/v1/relay"],
+          rq: 4,
+          seedB64: host.seedB64,
+        });
+        hold = true;
+        const extra =
+          mode === "explicit"
+            ? { recoveryUri: moved }
+            : {
+                relayUrl: null,
+                targetPub: null,
+                recoveryUri: moved,
+              };
+        const connecting = host.connect(fx.client, extra);
+        await gate;
+        assert.equal(entered, true);
+        const revoking = fx.client.revokeTrustAnchor("race-anchor");
+        release();
+        const result = await connecting.then(
+          (session) => ({ session }),
+          (error) => ({ error })
+        );
+        await revoking;
+        assert.ok(result.error, "connect resolved instead of rejecting");
+        assert.equal(result.error.code, "peer_revoked");
+        assert.equal(freeCalls, 1, "session was not released exactly once");
+        assert.equal(fx.client.exportRosterJson().includes("race-connect"), true);
+      } finally {
+        release?.();
+        sessionProto.free = realFree;
+        fx.close();
+      }
+    });
+  }
+}
+
+
+for (const wire of [1, 2]) {
+  test(`live w${wire}: a session that learns its own peer revoke rejects polls and sends with peer_revoked`, async () => {
+    await ensureWasm();
+    const { WasmSessionClient, WasmV2SessionInitiator } = await import(PKG);
+    const proto = wire === 2 ? WasmV2SessionInitiator.prototype : WasmSessionClient.prototype;
+    const realFeed = proto.feed_bytes;
+    const realFree = proto.free;
+    const fx = await manualClient(wire, [`self-revoke-${wire}`], {
+      onPersistRoster: async () => {},
+    });
+    const [host] = fx.hosts;
+    let freeCalls = 0;
+    try {
+      const session = await host.connect(fx.client);
+      await drainInitial(session);
+      proto.free = function () {
+        freeCalls += 1;
+        return realFree.call(this);
+      };
+      let injected = false;
+      proto.feed_bytes = function (bytes, now, elapsed, roster) {
+        if (!injected) {
+          injected = true;
+          if (wire === 2) {
+            this.close(1008, "revoked", elapsed);
+          } else {
+            this.send_close(1008, "revoked");
+          }
+          const json = JSON.parse(roster.to_json());
+          json.entries[host.hostInfo.host_id].state = "revoked";
+          roster.replace_from_json(JSON.stringify(json));
+          throw Object.assign(new Error("peer is revoked"), { code: "peer_revoked" });
+        }
+        return realFeed.apply(this, arguments);
+      };
+      await host.peer.call({ op: "send", data_utf8: "revoke-now" });
+      await assert.rejects(() => session.pollEvent(5000), (err) => err.code === "peer_revoked");
+      await assert.rejects(async () => session.pollEvent(100), (err) => err.code === "peer_revoked");
+      await assert.rejects(async () => session.sendData("after"), (err) => err.code === "peer_revoked");
+      await flushMicrotasks();
+      assert.equal(freeCalls, 1);
+    } finally {
+      proto.feed_bytes = realFeed;
+      proto.free = realFree;
+      fx.close();
+    }
+  });
+
+  test(`live w${wire}: tick queued behind a revoke rejects peer_revoked`, async () => {
+    await ensureWasm();
+    const { WasmSessionClient, WasmV2SessionInitiator } = await import(PKG);
+    const proto = wire === 2 ? WasmV2SessionInitiator.prototype : WasmSessionClient.prototype;
+    const realFree = proto.free;
+    let freeCalls = 0;
+    let releasePersist = null;
+    let persistReached = null;
+    const hold = new Promise((r) => {
+      releasePersist = r;
+    });
+    const reached = new Promise((r) => {
+      persistReached = r;
+    });
+    let holding = false;
+    const fx = await manualClient(wire, [`tick-race-${wire}`], {
+      onPersistRoster: async () => {
+        if (holding) {
+          holding = false;
+          persistReached();
+          await hold;
+        }
+      },
+    });
+    const [host] = fx.hosts;
+    try {
+      await fx.client.addTrustAnchor("tick-anchor", host.hostInfo.signing_pub);
+      const session = await host.connect(fx.client);
+      await drainInitial(session);
+      proto.free = function () {
+        freeCalls += 1;
+        return realFree.call(this);
+      };
+      holding = true;
+      const revoking = fx.client.revokeTrustAnchor("tick-anchor");
+      await reached;
+      const tickP = session.tick().then(
+        () => ({}),
+        (e) => ({ e })
+      );
+      await flushMicrotasks();
+      releasePersist();
+      await revoking;
+      const { e } = await tickP;
+      assert.ok(e);
+      assert.equal(e.code, "peer_revoked");
+      await flushMicrotasks();
+      assert.equal(freeCalls, 1);
+    } finally {
+      releasePersist?.();
+      proto.free = realFree;
+      fx.close();
+    }
+  });
+
+  test(`live w${wire}: pollEvent queued behind a revoke rejects peer_revoked`, async () => {
+    await ensureWasm();
+    let releasePersist = null;
+    let persistReached = null;
+    const hold = new Promise((r) => {
+      releasePersist = r;
+    });
+    const reached = new Promise((r) => {
+      persistReached = r;
+    });
+    let holding = false;
+    const fx = await manualClient(wire, [`poll-race-${wire}`], {
+      onPersistRoster: async () => {
+        if (holding) {
+          holding = false;
+          persistReached();
+          await hold;
+        }
+      },
+    });
+    const [host] = fx.hosts;
+    const realRecv = RelayStream.prototype.recv;
+    let frameSeen = false;
+    let markFrame = null;
+    const frameReached = new Promise((r) => {
+      markFrame = r;
+    });
+    try {
+      await fx.client.addTrustAnchor("poll-anchor", host.hostInfo.signing_pub);
+      const session = await host.connect(fx.client);
+      await drainInitial(session);
+      RelayStream.prototype.recv = async function (...args) {
+        const res = await realRecv.apply(this, args);
+        if (!frameSeen && res && res.status !== "would_block") {
+          frameSeen = true;
+          markFrame();
+        }
+        return res;
+      };
+      holding = true;
+      const revoking = fx.client.revokeTrustAnchor("poll-anchor");
+      await reached;
+      const pollP = session.pollEvent(5000).then(
+        () => ({}),
+        (e) => ({ e })
+      );
+      await host.peer.call({ op: "send", data_utf8: "race-poll" });
+      await frameReached;
+      await flushMicrotasks();
+      releasePersist();
+      await revoking;
+      const { e } = await pollP;
+      assert.ok(e);
+      assert.equal(e.code, "peer_revoked");
+    } finally {
+      releasePersist?.();
+      RelayStream.prototype.recv = realRecv;
+      fx.close();
+    }
+  });
+
+  test(`live w${wire}: an in-flight send rejects peer_revoked when the revoke closes its stream`, async () => {
+    await ensureWasm();
+    const fx = await manualClient(wire, [`send-race-${wire}`]);
+    const [host] = fx.hosts;
+    const realSend = RelayStream.prototype.send;
+    const realClose = RelayStream.prototype.close;
+    let sendStarted = null;
+    let rejectPending = null;
+    let blocked = false;
+    const started = new Promise((r) => {
+      sendStarted = r;
+    });
+    try {
+      await fx.client.addTrustAnchor("send-anchor", host.hostInfo.signing_pub);
+      const session = await host.connect(fx.client);
+      await drainInitial(session);
+      RelayStream.prototype.send = function (bytes) {
+        if (!blocked) {
+          blocked = true;
+          return new Promise((_, reject) => {
+            rejectPending = reject;
+            sendStarted();
+          });
+        }
+        return realSend.call(this, bytes);
+      };
+      RelayStream.prototype.close = function (...args) {
+        if (rejectPending) {
+          const reject = rejectPending;
+          rejectPending = null;
+          reject(new Error("stream closed during write"));
+        }
+        return realClose.apply(this, args);
+      };
+      const sendP = session.sendData("blocked").then(
+        () => ({}),
+        (e) => ({ e })
+      );
+      await started;
+      await fx.client.revokeTrustAnchor("send-anchor");
+      const { e } = await sendP;
+      assert.ok(e);
+      assert.equal(e.code, "peer_revoked");
+    } finally {
+      rejectPending?.(new Error("test cleanup"));
+      RelayStream.prototype.send = realSend;
+      RelayStream.prototype.close = realClose;
+      fx.close();
+    }
+  });
+
+  test(`live w${wire}: close on a hanging socket ends when the device is revoked`, async () => {
+    await ensureWasm();
+    const fx = await manualClient(wire, [`hang-close-${wire}`]);
+    const [host] = fx.hosts;
+    const realSend = RelayStream.prototype.send;
+    const realClose = RelayStream.prototype.close;
+    let sendStarted = null;
+    let rejectPending = null;
+    let blocked = false;
+    const started = new Promise((r) => {
+      sendStarted = r;
+    });
+    try {
+      await fx.client.addTrustAnchor("close-anchor", host.hostInfo.signing_pub);
+      const session = await host.connect(fx.client);
+      await drainInitial(session);
+      RelayStream.prototype.send = function (bytes) {
+        if (!blocked) {
+          blocked = true;
+          return new Promise((_, reject) => {
+            rejectPending = reject;
+            sendStarted();
+          });
+        }
+        return realSend.call(this, bytes);
+      };
+      RelayStream.prototype.close = function (...args) {
+        if (rejectPending) {
+          const reject = rejectPending;
+          rejectPending = null;
+          reject(new Error("stream closed during write"));
+        }
+        return realClose.apply(this, args);
+      };
+      const sendP = session.sendData("blocked").catch(() => {});
+      await started;
+      const closeP = session.close(1000, "app-close");
+      await fx.client.revokeTrustAnchor("close-anchor");
+      await within(closeP, 1000, "session.close() after a revoke");
+      await assert.rejects(async () => session.pollEvent(100), (err) => err.code === "peer_revoked");
+      await assert.rejects(
+        async () => session.sendData("after-close"),
+        (err) => err.code === "peer_revoked"
+      );
+      await sendP;
+    } finally {
+      rejectPending?.(new Error("test cleanup"));
+      RelayStream.prototype.send = realSend;
+      RelayStream.prototype.close = realClose;
+      fx.close();
+    }
+  });
+}
+
+
+for (const wire of [1, 2]) {
+  test(`live w${wire}: a revoke during initial events rejects ${wire === 2 ? "connectV2" : "connect"} with peer_revoked`, async () => {
+    await ensureWasm();
+    const { WasmSessionClient, WasmV2SessionInitiator } = await import(PKG);
+    let releasePersist = null;
+    let persistReached = null;
+    const hold = new Promise((r) => {
+      releasePersist = r;
+    });
+    const reached = new Promise((r) => {
+      persistReached = r;
+    });
+    let holding = false;
+    const clientOptions = {
+      onPersistGroupBook: async () => {
+        if (holding) {
+          holding = false;
+          persistReached();
+          await hold;
+        }
+      },
+    };
+    const fx =
+      wire === 2
+        ? await pairedV2Host(`initial-revoke-${wire}`, clientOptions)
+        : await livePair(`initial-revoke-${wire}`, clientOptions);
+    const client = fx.client;
+    const targetHostId = fx.hostId;
+    const proto = wire === 2 ? WasmV2SessionInitiator.prototype : WasmSessionClient.prototype;
+    const realFeed = proto.feed_bytes;
+    const realDrain = wire === 2 ? proto.drain_events_json : null;
+    const realApplyV2 = proto.apply_group_v2_frames;
+    const initialEvent = {
+      event: "group_v2_edge_bootstrap_unverified",
+      group_id: "grp_initial_race",
+      rv_seq: 1,
+    };
+    let injected = false;
+    let pendingEvent = false;
+    try {
+      const entry = JSON.parse(client.exportRosterJson()).entries[targetHostId];
+      await client.addTrustAnchor("race-anchor", entry.signing_pub);
+      proto.apply_group_v2_frames = function () {
+        return JSON.stringify({
+          applied: [{ kind: "edge_bootstrap", outcome: null }],
+          rejected: [],
+        });
+      };
+      if (wire === 1) {
+        proto.feed_bytes = function (bytes, now, elapsed, roster) {
+          const res = JSON.parse(realFeed.call(this, bytes, now, elapsed, roster));
+          if (res.established && !injected) {
+            injected = true;
+            res.events = [...(res.events ?? []), initialEvent];
+          }
+          return JSON.stringify(res);
+        };
+      } else {
+        proto.feed_bytes = function (bytes, now, elapsed, roster) {
+          const out = realFeed.call(this, bytes, now, elapsed, roster);
+          if (!injected && JSON.parse(out).established) {
+            pendingEvent = true;
+          }
+          return out;
+        };
+        proto.drain_events_json = function () {
+          const events = JSON.parse(realDrain.call(this));
+          if (pendingEvent) {
+            pendingEvent = false;
+            injected = true;
+            events.push(initialEvent);
+          }
+          return JSON.stringify(events);
+        };
+      }
+      holding = true;
+      let accepted;
+      let connecting;
+      if (wire === 1) {
+        accepted = fx.host.peer.call({ op: "connect" }).catch((err) => err);
+        connecting = client
+          .connect({ targetHostId: targetHostId, grantJson: fx.grantJson })
+          .then((session) => ({ session }), (error) => ({ error }));
+      } else {
+        accepted = fx.peer.call({ op: "accept_v2", timeout_ms: 8000 }).catch((err) => err);
+        connecting = client
+          .connectV2({
+            targetHostId: targetHostId,
+            relayUrl: fx.v2Relay,
+            targetPub: fx.peerInit.relay_pub,
+            expectedHost: "127.0.0.1",
+            useRelayV2: true,
+            allowInsecureWs: true,
+          })
+          .then((session) => ({ session }), (error) => ({ error }));
+      }
+      await reached;
+      const revoking = client.revokeTrustAnchor("race-anchor");
+      await revoking;
+      releasePersist();
+      const result = await connecting;
+      await accepted;
+      assert.ok(result.error, "connect resolved instead of rejecting");
+      assert.equal(result.error.code, "peer_revoked");
+    } finally {
+      releasePersist?.();
+      proto.feed_bytes = realFeed;
+      if (wire === 2) proto.drain_events_json = realDrain;
+      proto.apply_group_v2_frames = realApplyV2;
+      fx.close();
+    }
+  });
+}
+
+async function queuedPollEof(wire, action, hostId) {
+  await ensureWasm();
+  let releasePersist = null;
+  let persistReached = null;
+  const hold = new Promise((r) => {
+    releasePersist = r;
+  });
+  const reached = new Promise((r) => {
+    persistReached = r;
+  });
+  let holding = false;
+  const fx = await manualClient(wire, [hostId], {
+    onPersistRoster: async () => {
+      if (holding) {
+        holding = false;
+        persistReached();
+        await hold;
+      }
+    },
+  });
+  const [host] = fx.hosts;
+  const anchor = await identityInfo(`${hostId}-anchor`);
+  const realRecv = RelayStream.prototype.recv;
+  let frameSeen = false;
+  let markFrame = null;
+  const frameReached = new Promise((r) => {
+    markFrame = r;
+  });
+  try {
+    await fx.client.addTrustAnchor("poll-anchor", host.hostInfo.signing_pub);
+    const session = await host.connect(fx.client, action === "idle" ? { idleTimeoutMs: 100 } : {});
+    await drainInitial(session);
+    RelayStream.prototype.recv = async function (...args) {
+      const res = await realRecv.apply(this, args);
+      if (!frameSeen && res && res.status !== "would_block") {
+        frameSeen = true;
+        markFrame();
+      }
+      return res;
+    };
+    holding = true;
+    const mutation = fx.client.addTrustAnchor("slow-anchor", anchor.signing_pub);
+    await reached;
+    const pollP = session.pollEvent(5000).then(
+      (res) => ({ res }),
+      (e) => ({ e })
+    );
+    await host.peer.call({ op: "send", data_utf8: "race-eof" });
+    await frameReached;
+    await flushMicrotasks();
+    let closeP = null;
+    if (action === "close") {
+      closeP = session.close(1000, "app-close");
+      await flushMicrotasks();
+    } else if (action === "idle") {
+      await waitFor(() => session.isClosed(), "idle session close", 3000);
+    } else {
+      fx.client.free();
+      await flushMicrotasks();
+    }
+    releasePersist();
+    const outcome = await within(pollP, 2000, "queued poll");
+    assert.equal(outcome.e?.message, undefined, `poll rejected: ${outcome.e?.message}`);
+    assert.equal(outcome.res?.status, "event");
+    assert.equal(outcome.res?.event, "data");
+    assert.equal(Buffer.from(outcome.res.data_b64, "base64url").toString(), "race-eof");
+    if (closeP) {
+      await within(closeP, 2000, "session close");
+    }
+    await mutation.catch(() => {});
+  } finally {
+    releasePersist?.();
+    RelayStream.prototype.recv = realRecv;
+    fx.close();
+  }
+}
+
+for (const wire of [1, 2]) {
+  for (const action of ["close", "idle", "free"]) {
+    test(`live w${wire}: a poll queued behind the roster lock keeps its message on ${action}`, async () => {
+      await queuedPollEof(wire, action, `poll-eof-${action}-${wire}`);
+    });
+  }
+
+  test(`live w${wire}: a revoke saved during an initial held grant rejects ${wire === 2 ? "connectV2" : "connect"}`, async () => {
+    await ensureWasm();
+    const { WasmSessionClient, WasmV2SessionInitiator } = await import(PKG);
+    const proto = wire === 2 ? WasmV2SessionInitiator.prototype : WasmSessionClient.prototype;
+    const realFeed = proto.feed_bytes;
+    const realDrain = wire === 2 ? proto.drain_events_json : null;
+    let releasePersist = null;
+    let persistReached = null;
+    const hold = new Promise((r) => {
+      releasePersist = r;
+    });
+    const reached = new Promise((r) => {
+      persistReached = r;
+    });
+    let holding = false;
+    const persistGate = async () => {
+      if (holding) {
+        holding = false;
+        persistReached();
+        await hold;
+      }
+    };
+    const fx =
+      wire === 2
+        ? await pairedV2Host(`initial-grant-${wire}`, { onPersistRoster: persistGate })
+        : await livePair(`initial-grant-${wire}`, { onPersistRoster: persistGate });
+    const client = fx.client;
+    const targetHostId = fx.hostId;
+    try {
+      const entry = JSON.parse(client.exportRosterJson()).entries[targetHostId];
+      await client.addTrustAnchor("grant-anchor", entry.signing_pub);
+      const grantEvent = { event: "grant_updated", grant: JSON.parse(fx.grantJson) };
+      let injected = false;
+      if (wire === 1) {
+        proto.feed_bytes = function (bytes, now, elapsed, roster) {
+          const res = JSON.parse(realFeed.call(this, bytes, now, elapsed, roster));
+          if (res.established && !injected) {
+            injected = true;
+            res.events = [...(res.events ?? []), grantEvent];
+          }
+          return JSON.stringify(res);
+        };
+      } else {
+        let pendingEvent = false;
+        proto.feed_bytes = function (bytes, now, elapsed, roster) {
+          const out = realFeed.call(this, bytes, now, elapsed, roster);
+          if (!injected && JSON.parse(out).established) {
+            pendingEvent = true;
+          }
+          return out;
+        };
+        proto.drain_events_json = function () {
+          const events = JSON.parse(realDrain.call(this));
+          if (pendingEvent) {
+            pendingEvent = false;
+            injected = true;
+            events.push(grantEvent);
+          }
+          return JSON.stringify(events);
+        };
+      }
+      holding = true;
+      let accepted;
+      let connecting;
+      if (wire === 1) {
+        accepted = fx.host.peer.call({ op: "connect" }).catch((err) => err);
+        connecting = client
+          .connect({ targetHostId, grantJson: fx.grantJson })
+          .then((session) => ({ session }), (error) => ({ error }));
+      } else {
+        accepted = fx.peer.call({ op: "accept_v2", timeout_ms: 8000 }).catch((err) => err);
+        connecting = client
+          .connectV2({
+            targetHostId,
+            relayUrl: fx.v2Relay,
+            targetPub: fx.peerInit.relay_pub,
+            expectedHost: "127.0.0.1",
+            useRelayV2: true,
+            allowInsecureWs: true,
+          })
+          .then((session) => ({ session }), (error) => ({ error }));
+      }
+      await reached;
+      const revoking = client.revokeTrustAnchor("grant-anchor");
+      releasePersist();
+      await revoking;
+      const result = await connecting;
+      await accepted;
+      assert.ok(result.error, `connect resolved with closed=${result.session?.isClosed?.()}`);
+      assert.equal(result.error.code, "peer_revoked");
+    } finally {
+      releasePersist?.();
+      proto.feed_bytes = realFeed;
+      if (wire === 2) proto.drain_events_json = realDrain;
+      fx.close();
+    }
+  });
+
+  test(`live w${wire}: a revoke settles send, tick and close when a write never settles`, async () => {
+    await ensureWasm();
+    const { WasmSessionClient, WasmV2SessionInitiator } = await import(PKG);
+    const proto = wire === 2 ? WasmV2SessionInitiator.prototype : WasmSessionClient.prototype;
+    const realFree = proto.free;
+    let freeCalls = 0;
+    const fx = await manualClient(wire, [`wedge-host-${wire}`], {
+      onPersistRoster: async () => {},
+    });
+    const [host] = fx.hosts;
+    const realSend = RelayStream.prototype.send;
+    let enteredSend = null;
+    const sendEntered = new Promise((r) => {
+      enteredSend = r;
+    });
+    try {
+      await fx.client.addTrustAnchor("wedge-anchor", host.hostInfo.signing_pub);
+      const session = await host.connect(fx.client);
+      await drainInitial(session);
+      proto.free = function () {
+        freeCalls += 1;
+        return realFree.call(this);
+      };
+      let hung = false;
+      RelayStream.prototype.send = function () {
+        if (!hung) {
+          hung = true;
+          enteredSend();
+        }
+        return new Promise(() => {});
+      };
+      const inFlight = session.sendData("wedged").then(
+        () => ({}),
+        (e) => ({ e })
+      );
+      const queued = session.sendData("queued").then(
+        () => ({}),
+        (e) => ({ e })
+      );
+      const ticked = session.tick().then(
+        () => ({}),
+        (e) => ({ e })
+      );
+      await sendEntered;
+      const closeP = session.close(1000, "app-close");
+      await fx.client.revokeTrustAnchor("wedge-anchor");
+      const [rIn, rQ, rT] = await within(
+        Promise.all([inFlight, queued, ticked]),
+        4000,
+        "send, queued send and tick"
+      );
+      assert.equal(rIn.e?.code, "peer_revoked");
+      assert.equal(rQ.e?.code, "peer_revoked");
+      assert.equal(rT.e?.code, "peer_revoked");
+      await within(closeP, 2000, "session close");
+      await flushMicrotasks();
+      assert.equal(freeCalls, 1);
+    } finally {
+      RelayStream.prototype.send = realSend;
+      proto.free = realFree;
+      fx.close();
+    }
+  });
+
+  test(`live w${wire}: a poll reply write that never settles rejects peer_revoked on revoke`, async () => {
+    await ensureWasm();
+    const { WasmSessionClient, WasmV2SessionInitiator } = await import(PKG);
+    const proto = wire === 2 ? WasmV2SessionInitiator.prototype : WasmSessionClient.prototype;
+    const realFeed = proto.feed_bytes;
+    const realPollWrite = proto.poll_write;
+    const realFree = proto.free;
+    let freeCalls = 0;
+    const fx = await manualClient(wire, [`reply-host-${wire}`], {
+      onPersistRoster: async () => {},
+    });
+    const [host] = fx.hosts;
+    const realSend = RelayStream.prototype.send;
+    let sendEntered = null;
+    const entered = new Promise((r) => {
+      sendEntered = r;
+    });
+    let reply = false;
+    let hung = false;
+    try {
+      await fx.client.addTrustAnchor("reply-anchor", host.hostInfo.signing_pub);
+      const session = await host.connect(fx.client);
+      await drainInitial(session);
+      proto.free = function () {
+        freeCalls += 1;
+        return realFree.call(this);
+      };
+      if (wire === 1) {
+        proto.feed_bytes = function (...args) {
+          const res = JSON.parse(realFeed.apply(this, args));
+          if (reply) res.write_b64 = Buffer.from([7, 7]).toString("base64url");
+          return JSON.stringify(res);
+        };
+      } else {
+        proto.poll_write = function (...args) {
+          const out = realPollWrite.apply(this, args);
+          return reply ? Uint8Array.from([7, 7]) : out;
+        };
+      }
+      RelayStream.prototype.send = function () {
+        if (!hung) {
+          hung = true;
+          sendEntered();
+        }
+        return new Promise(() => {});
+      };
+      reply = true;
+      const pollP = session.pollEvent(5000).then(
+        () => ({}),
+        (e) => ({ e })
+      );
+      await host.peer.call({ op: "send", data_utf8: "reply-trigger" });
+      await entered;
+      await fx.client.revokeTrustAnchor("reply-anchor");
+      const { e } = await within(pollP, 4000, "poll reply write");
+      assert.equal(e?.code, "peer_revoked");
+      await flushMicrotasks();
+      assert.equal(freeCalls, 1);
+    } finally {
+      reply = false;
+      proto.feed_bytes = realFeed;
+      proto.poll_write = realPollWrite;
+      proto.free = realFree;
+      RelayStream.prototype.send = realSend;
+      fx.close();
+    }
+  });
+}
+
+test("live w1: revoking an idle session leaves no unhandled rejection", async () => {
+  await ensureWasm();
+  const fx = await manualClient(1, ["idle-unhandled"], {
+    onPersistRoster: async () => {},
+  });
+  const [host] = fx.hosts;
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    await fx.client.addTrustAnchor("idle-anchor", host.hostInfo.signing_pub);
+    const session = await host.connect(fx.client);
+    await drainInitial(session);
+    await fx.client.revokeTrustAnchor("idle-anchor");
+    await new Promise((r) => setImmediate(r));
+    await flushMicrotasks();
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    fx.close();
+  }
+});
+
+for (const wire of [1, 2]) {
+  test(`live w${wire}: an open session locked by a failed save keeps the persist error and cause`, async () => {
+    await ensureWasm();
+    let failPersist = false;
+    const fx = await manualClient(wire, [`persist-target-${wire}`, `persist-other-${wire}`], {
+      onPersistRoster: async () => {
+        if (failPersist) throw new Error("disk full");
+      },
+    });
+    const [targetHost, otherHost] = fx.hosts;
+    const records = ["fork-a", "fork-b"].map(() => {
+      const { dir } = cliOnCopy(targetHost.stateDir, ["rotate"]);
+      try {
+        return JSON.parse(fs.readFileSync(path.join(dir, "identity.json"), "utf8")).rotation_chain;
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+    const { WasmSessionClient, WasmV2SessionInitiator } = await import(PKG);
+    const realFeed = WasmSessionClient.prototype.feed_bytes;
+    const realV2Feed = WasmV2SessionInitiator.prototype.feed_bytes;
+    let injected = false;
+    const injectFeed = (real) =>
+      function (...args) {
+        const res = real.apply(this, args);
+        if (!injected) {
+          injected = true;
+          const snapshot = args[3].pin_snapshot(targetHost.hostInfo.host_id);
+          try {
+            args[3].reconcile_rotation_evidence(
+              targetHost.hostInfo.host_id,
+              snapshot,
+              JSON.stringify(records.flat())
+            );
+          } finally {
+            snapshot.free();
+          }
+        }
+        return res;
+      };
+    try {
+      const target = await targetHost.connect(fx.client);
+      const other = await otherHost.connect(fx.client);
+      await drainInitial(target);
+      await drainInitial(other);
+      WasmSessionClient.prototype.feed_bytes = injectFeed(realFeed);
+      WasmV2SessionInitiator.prototype.feed_bytes = injectFeed(realV2Feed);
+      failPersist = true;
+      await otherHost.peer.call({ op: "send", data_utf8: "fork-evidence" });
+      await assert.rejects(
+        () => other.pollEvent(5000),
+        /failed to persist roster update: disk full/
+      );
+      const lockedError = (err) =>
+        /session locked after roster persistence failure: disk full/.test(err.message) &&
+        err.cause?.message === "disk full";
+      await assert.rejects(async () => target.pollEvent(100), lockedError);
+      assert.throws(() => target.sendData("after-fork"), lockedError);
+    } finally {
+      WasmSessionClient.prototype.feed_bytes = realFeed;
+      WasmV2SessionInitiator.prototype.feed_bytes = realV2Feed;
+      fx.close();
+    }
+  });
+
+  test(`live w${wire}: a revoke whose save rolls back while a connect finishes leaves it open`, async () => {
+    await ensureWasm();
+    const { WasmSessionClient, WasmV2SessionInitiator } = await import(PKG);
+    const proto = wire === 2 ? WasmV2SessionInitiator.prototype : WasmSessionClient.prototype;
+    const realFeed = proto.feed_bytes;
+    const realDrain = wire === 2 ? proto.drain_events_json : null;
+    const realApplyV2 = proto.apply_group_v2_frames;
+    let releaseGroup = null;
+    let groupReached = null;
+    const groupHold = new Promise((r) => {
+      releaseGroup = r;
+    });
+    const groupAt = new Promise((r) => {
+      groupReached = r;
+    });
+    let groupHolding = false;
+    let rejectRoster = null;
+    const rosterHold = new Promise((_, reject) => {
+      rejectRoster = reject;
+    });
+    let rosterReached = null;
+    const rosterAt = new Promise((r) => {
+      rosterReached = r;
+    });
+    let rosterHolding = false;
+    const clientOptions = {
+      onPersistGroupBook: async () => {
+        if (groupHolding) {
+          groupHolding = false;
+          groupReached();
+          await groupHold;
+        }
+      },
+      onPersistRoster: async () => {
+        if (rosterHolding) {
+          rosterHolding = false;
+          rosterReached();
+          await rosterHold;
+        }
+      },
+    };
+    const fx =
+      wire === 2
+        ? await pairedV2Host(`rollback-connect-${wire}`, clientOptions)
+        : await livePair(`rollback-connect-${wire}`, clientOptions);
+    const client = fx.client;
+    const targetHostId = fx.hostId;
+    const initialEvent = {
+      event: "group_v2_edge_bootstrap_unverified",
+      group_id: "grp_rollback_race",
+      rv_seq: 1,
+    };
+    let injected = false;
+    let pendingEvent = false;
+    try {
+      const entry = JSON.parse(client.exportRosterJson()).entries[targetHostId];
+      await client.addTrustAnchor("race-anchor", entry.signing_pub);
+      proto.apply_group_v2_frames = function () {
+        return JSON.stringify({
+          applied: [{ kind: "edge_bootstrap", outcome: null }],
+          rejected: [],
+        });
+      };
+      if (wire === 1) {
+        proto.feed_bytes = function (bytes, now, elapsed, roster) {
+          const res = JSON.parse(realFeed.call(this, bytes, now, elapsed, roster));
+          if (res.established && !injected) {
+            injected = true;
+            res.events = [...(res.events ?? []), initialEvent];
+          }
+          return JSON.stringify(res);
+        };
+      } else {
+        proto.feed_bytes = function (bytes, now, elapsed, roster) {
+          const out = realFeed.call(this, bytes, now, elapsed, roster);
+          if (!injected && JSON.parse(out).established) {
+            pendingEvent = true;
+          }
+          return out;
+        };
+        proto.drain_events_json = function () {
+          const events = JSON.parse(realDrain.call(this));
+          if (pendingEvent) {
+            pendingEvent = false;
+            injected = true;
+            events.push(initialEvent);
+          }
+          return JSON.stringify(events);
+        };
+      }
+      groupHolding = true;
+      let accepted;
+      let connecting;
+      if (wire === 1) {
+        accepted = fx.host.peer.call({ op: "connect" }).catch((err) => err);
+        connecting = client
+          .connect({ targetHostId, grantJson: fx.grantJson })
+          .then((session) => ({ session }), (error) => ({ error }));
+      } else {
+        accepted = fx.peer.call({ op: "accept_v2", timeout_ms: 8000 }).catch((err) => err);
+        connecting = client
+          .connectV2({
+            targetHostId,
+            relayUrl: fx.v2Relay,
+            targetPub: fx.peerInit.relay_pub,
+            expectedHost: "127.0.0.1",
+            useRelayV2: true,
+            allowInsecureWs: true,
+          })
+          .then((session) => ({ session }), (error) => ({ error }));
+      }
+      await groupAt;
+      rosterHolding = true;
+      const revoking = client
+        .revokeTrustAnchor("race-anchor")
+        .then(() => ({}), (e) => ({ e }));
+      await rosterAt;
+      releaseGroup();
+      await flushMicrotasks();
+      rejectRoster(new Error("disk full"));
+      const [connected, revoked] = await Promise.all([connecting, revoking]);
+      await accepted;
+      assert.ok(revoked.e, "revoke save should fail");
+      assert.ok(connected.session, `connect rejected: ${connected.error?.message}`);
+      assert.equal(connected.session.isClosed(), false);
+      assert.equal(connected.session.isEstablished(), true);
+    } finally {
+      releaseGroup?.();
+      rejectRoster?.(new Error("cleanup"));
+      proto.feed_bytes = realFeed;
+      if (wire === 2) proto.drain_events_json = realDrain;
+      proto.apply_group_v2_frames = realApplyV2;
+      fx.close();
+    }
+  });
+
+  test(`live w${wire}: sends hold no abort promise per message and a late write failure is handled`, async () => {
+    await ensureWasm();
+    const fx = await manualClient(wire, [`mem-host-${wire}`], {
+      onPersistRoster: async () => {},
+    });
+    const [host] = fx.hosts;
+    const realSend = RelayStream.prototype.send;
+    const realRace = Promise.race;
+    const seen = new WeakSet();
+    let reused = 0;
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      await fx.client.addTrustAnchor("mem-anchor", host.hostInfo.signing_pub);
+      const session = await host.connect(fx.client);
+      await drainInitial(session);
+      Promise.race = function (promises) {
+        if (Array.isArray(promises) && promises.length === 2) {
+          const slot = promises[1];
+          if (slot instanceof Promise) {
+            if (seen.has(slot)) reused += 1;
+            else seen.add(slot);
+          }
+        }
+        return realRace.call(this, promises);
+      };
+      for (let i = 0; i < 1000; i += 1) {
+        await session.sendData(`m-${i}`);
+      }
+      Promise.race = realRace;
+      assert.equal(reused, 0, "reused one abort promise across sends");
+      let enteredSend = null;
+      const sendEntered = new Promise((r) => {
+        enteredSend = r;
+      });
+      let rejectWrite = null;
+      let hung = false;
+      RelayStream.prototype.send = function (bytes) {
+        if (!hung) {
+          hung = true;
+          return new Promise((_, reject) => {
+            rejectWrite = reject;
+            enteredSend();
+          });
+        }
+        return realSend.call(this, bytes);
+      };
+      const sending = session.sendData("wedged").then(
+        () => ({}),
+        (e) => ({ e })
+      );
+      await sendEntered;
+      await fx.client.revokeTrustAnchor("mem-anchor");
+      const { e } = await within(sending, 2000, "hanging send after revoke");
+      assert.equal(e?.code, "peer_revoked");
+      rejectWrite(new Error("late write failure"));
+      await new Promise((r) => setImmediate(r));
+      await flushMicrotasks();
+      assert.deepEqual(unhandled, []);
+    } finally {
+      Promise.race = realRace;
+      RelayStream.prototype.send = realSend;
+      process.off("unhandledRejection", onUnhandled);
+      fx.close();
+    }
+  });
+
+  test(`live w${wire}: close right after a revoke settles, hides data and releases once`, async () => {
+    await ensureWasm();
+    const { WasmSessionClient, WasmV2SessionInitiator } = await import(PKG);
+    const proto = wire === 2 ? WasmV2SessionInitiator.prototype : WasmSessionClient.prototype;
+    const realFree = proto.free;
+    const realFeed = proto.feed_bytes;
+    let freeCalls = 0;
+    const fx = await manualClient(
+      wire,
+      [`close-anchor-${wire}`, `close-peer-${wire}`],
+      { onPersistRoster: async () => {} }
+    );
+    const [anchorHost, peerHost] = fx.hosts;
+    try {
+      await fx.client.addTrustAnchor("close-anchor", anchorHost.hostInfo.signing_pub);
+      const localRevoked = await anchorHost.connect(fx.client);
+      const peerRevoked = await peerHost.connect(fx.client);
+      await drainInitial(localRevoked);
+      await drainInitial(peerRevoked);
+      proto.free = function () {
+        freeCalls += 1;
+        return realFree.call(this);
+      };
+      await fx.client.revokeTrustAnchor("close-anchor");
+      await within(localRevoked.close(1000, "after-revoke"), 2000, "close after revokeTrustAnchor");
+      let laterLocal;
+      try {
+        laterLocal = await localRevoked.pollEvent(50);
+      } catch (err) {
+        laterLocal = { error: err };
+      }
+      assert.notEqual(laterLocal?.event, "data");
+      assert.equal(laterLocal?.sender_device_id, undefined);
+      let injected = false;
+      proto.feed_bytes = function (bytes, now, elapsed, roster) {
+        if (!injected) {
+          injected = true;
+          if (wire === 2) {
+            this.close(1008, "revoked", elapsed);
+          } else {
+            this.send_close(1008, "revoked");
+          }
+          const json = JSON.parse(roster.to_json());
+          json.entries[peerHost.hostInfo.host_id].state = "revoked";
+          roster.replace_from_json(JSON.stringify(json));
+          throw Object.assign(new Error("peer is revoked"), { code: "peer_revoked" });
+        }
+        return realFeed.apply(this, arguments);
+      };
+      await peerHost.peer.call({ op: "send", data_utf8: "revoke-now" });
+      await assert.rejects(() => peerRevoked.pollEvent(5000), (err) => err.code === "peer_revoked");
+      proto.feed_bytes = realFeed;
+      await within(peerRevoked.close(1000, "after-peer-revoke"), 2000, "close after peer revoke");
+      let laterPeer;
+      try {
+        laterPeer = await peerRevoked.pollEvent(50);
+      } catch (err) {
+        laterPeer = { error: err };
+      }
+      assert.notEqual(laterPeer?.event, "data");
+      assert.equal(laterPeer?.sender_device_id, undefined);
+      await flushMicrotasks();
+      assert.equal(freeCalls, 2);
+    } finally {
+      proto.feed_bytes = realFeed;
+      proto.free = realFree;
+      fx.close();
+    }
+  });
+}

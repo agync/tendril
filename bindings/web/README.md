@@ -129,6 +129,8 @@ The web client sets no write limit: a send waits until the browser transport tak
 
 A host that knows this device and refuses it says so. A refused Wire v2 `connectV2` rejects with a `TendrilAttemptError` whose `code` is `refused_revoked` (the host blocks this device key for good, so re-pairing needs a new device identity), `refused_pending` (the host has not confirmed this device yet, so retry with backoff) or `refused`. A Wire v1 `connect` resolves before the refusal arrives and never rejects with it: `session.pollEvent()` then returns a `closed` event whose `refusal` is `"revoked"`, `"pending"` or `"other"`. A host sends at most one notice per peer in a short window, so a rapid retry can fail with another code.
 
+A local revoke (`revokeTrustAnchor`, `revokePendingHost`, a learned revocation list or a rotation fork) ends that peer's open sessions at once with code `peer_revoked`: a waiting or later poll and a later send reject with `peer_revoked`, queued events are dropped, and other sessions stay open. A second client loaded from the same stored roster keeps its own in-memory roster and open sessions until it is recreated from the updated storage.
+
 ## Links
 
 - Documentation: https://tendril.agync.dev

@@ -3545,7 +3545,9 @@ impl V2SessionInitiator {
         Ok(())
     }
 
-    fn check_peer(&self, roster: &Roster) -> Result<(), CoreError> {
+    /// Fails when the authenticated peer is no longer an active, unrevoked roster entry, or
+    /// when the root revocation list revokes this device.
+    pub fn check_peer_active(&self, roster: &Roster) -> Result<(), CoreError> {
         SessionPeer::Host(&self.target_host_id).check_active(roster)?;
         let crl = roster.crl(&self.target_host_id);
         let local_revoked = crl.is_some_and(|list| {
@@ -3557,6 +3559,10 @@ impl V2SessionInitiator {
             return Err(CoreError::PeerRevoked(self.local_device_id.clone()));
         }
         Ok(())
+    }
+
+    fn check_peer(&self, roster: &Roster) -> Result<(), CoreError> {
+        self.check_peer_active(roster)
     }
 
     /// Fails when the peer is no longer admitted. A grant that no longer verifies is dropped and

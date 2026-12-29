@@ -1100,6 +1100,7 @@ export class TendrilWebClient {
   #rosterPending = 0;
   #inPersistCallback = 0;
   #rosterFailedErr = null;
+  #sweptRosterRevision;
   #lkgRoutes = new Map();
 
   constructor(
@@ -1117,6 +1118,7 @@ export class TendrilWebClient {
     }
     this.#identity = identity;
     this.#roster = roster;
+    this.#sweptRosterRevision = roster.revision();
     this.#groups = groups;
     this.#onPersistRoster = onPersistRoster;
     this.#onPersistRosterBytes = onPersistRosterBytes;
@@ -1334,8 +1336,10 @@ export class TendrilWebClient {
     if (prevBytes && !this.#wasmFreed) {
       try {
         this.#roster.replace_from_json_bytes(prevBytes);
+        return true;
       } catch {}
     }
+    return false;
   }
 
   /**
@@ -1401,7 +1405,9 @@ export class TendrilWebClient {
     const restore = () => {
       if (!restored && !keep) {
         restored = true;
-        this.#restoreRosterBytes(prev);
+        if (this.#restoreRosterBytes(prev)) {
+          this.#sweptRosterRevision = this.#roster.revision();
+        }
       }
     };
     const tx = {
@@ -1411,6 +1417,7 @@ export class TendrilWebClient {
         }
         try {
           await this.#persistRoster();
+          restored = false;
         } catch (err) {
           if (rollback) {
             restore();
@@ -1420,16 +1427,45 @@ export class TendrilWebClient {
       },
     };
     try {
-      return await fn(tx);
+      const result = await fn(tx);
+      if (!restored) {
+        this.#sweepRosterRevision();
+      }
+      return result;
     } catch (err) {
       if (prev) {
         restore();
+      }
+      if (!restored) {
+        this.#sweepRosterRevision();
       }
       throw err;
     } finally {
       if (prev) {
         prev.fill(0);
       }
+    }
+  }
+
+  #sweepRosterRevision() {
+    if (this.#rosterFailedErr) {
+      return;
+    }
+    const revision = this.#roster.revision();
+    if (revision === this.#sweptRosterRevision) {
+      return;
+    }
+    this.#sweptRosterRevision = revision;
+    this.#endSessionsRevokedByRoster();
+  }
+
+  /** Ends active sessions whose peer the saved roster now revokes. Runs under the roster lock. */
+  #endSessionsRevokedByRoster() {
+    if (this.#activeSessions.size === 0) {
+      return;
+    }
+    for (const sess of [...this.#activeSessions]) {
+      sess._endIfRosterRevokes(this.#roster);
     }
   }
 
@@ -3361,87 +3397,88 @@ export class TendrilWebClient {
           grantJson: ctx.grantJson ?? null,
           grantWriter: new HeldGrantWriter((json) => this.#storeHeldGrant(ctx.peer, json)),
           idleTimeoutMs: ctx.idleTimeoutMs ?? null,
-          dialUpgradeSession: async (newStream, deadlineMs, expectedPeerDeviceId) => {
-            this.#ensureOpen();
-            const upgradeCtx = {
-              ...ctx,
-              crlSeq: null,
-              recoveryUri: null,
-              grantJson: webSession._currentGrantJson(),
-              webrtcUpgrade: false,
-            };
-            const newSession = await this.#withRoster(
-              () => this.#newSession(upgradeCtx, this.#roster, null, null, null),
-              { readOnly: true }
-            );
-            let committed = false;
-            try {
-              const newStartedMs = performance.now();
-              const newInitialEvents = await this.#driveHandshake(
-                upgradeCtx,
-                newSession,
-                newStream,
-                this.#roster,
-                deadlineMs,
-                newStartedMs,
-                true,
-                null
+          dialUpgradeSession: (newStream, deadlineMs, expectedPeerDeviceId) =>
+            this.#withHold(async () => {
+              this.#ensureOpen();
+              const upgradeCtx = {
+                ...ctx,
+                crlSeq: null,
+                recoveryUri: null,
+                grantJson: webSession._currentGrantJson(),
+                webrtcUpgrade: false,
+              };
+              const newSession = await this.#withRoster(
+                () => this.#newSession(upgradeCtx, this.#roster, null, null, null),
+                { readOnly: true }
               );
-              await this.#withRoster(
-                async (tx) => {
-                  const prev = this.#snapshotRosterBytes();
-                  let checkErr = null;
-                  try {
-                    this.#checkWinner(upgradeCtx, newSession, true);
-                    const newPeerDevId =
-                      typeof newSession.peer_device_id === "function"
-                        ? (newSession.peer_device_id() ?? null)
-                        : null;
-                    if (
-                      typeof expectedPeerDeviceId !== "string" ||
-                      expectedPeerDeviceId.length === 0 ||
-                      typeof newPeerDevId !== "string" ||
-                      newPeerDevId.length === 0 ||
-                      newPeerDevId !== expectedPeerDeviceId
-                    ) {
-                      throw codedError(
-                        "host_key_unverified",
-                        "upgraded WebRTC peer device identity mismatch"
-                      );
-                    }
-                  } catch (err) {
-                    checkErr = err;
-                  }
-                  if (this.#rosterChangedSince(prev)) {
+              let committed = false;
+              try {
+                const newStartedMs = performance.now();
+                const newInitialEvents = await this.#driveHandshake(
+                  upgradeCtx,
+                  newSession,
+                  newStream,
+                  this.#roster,
+                  deadlineMs,
+                  newStartedMs,
+                  true,
+                  null
+                );
+                await this.#withRoster(
+                  async (tx) => {
+                    const prev = this.#snapshotRosterBytes();
+                    let checkErr = null;
                     try {
-                      await tx.persist({ rollback: false });
-                    } catch (persistErr) {
-                      this.#lockClient(persistErr);
-                      prev?.fill(0);
-                      throw codedError(
-                        checkErr?.code,
-                        checkErr
-                          ? `${errorText(checkErr)}; failed to persist roster update: ${errorText(persistErr)}`
-                          : `failed to persist roster update: ${errorText(persistErr)}`,
-                        { cause: persistErr }
-                      );
+                      this.#checkWinner(upgradeCtx, newSession, true);
+                      const newPeerDevId =
+                        typeof newSession.peer_device_id === "function"
+                          ? (newSession.peer_device_id() ?? null)
+                          : null;
+                      if (
+                        typeof expectedPeerDeviceId !== "string" ||
+                        expectedPeerDeviceId.length === 0 ||
+                        typeof newPeerDevId !== "string" ||
+                        newPeerDevId.length === 0 ||
+                        newPeerDevId !== expectedPeerDeviceId
+                      ) {
+                        throw codedError(
+                          "host_key_unverified",
+                          "upgraded WebRTC peer device identity mismatch"
+                        );
+                      }
+                    } catch (err) {
+                      checkErr = err;
                     }
-                  }
-                  prev?.fill(0);
-                  if (checkErr) {
-                    throw checkErr;
-                  }
-                },
-                { snapshot: false }
-              );
-              committed = true;
-              return { newSession, newStartedMs, newInitialEvents };
-            } finally {
-              if (!committed) {
-                newSession.free();
+                    if (this.#rosterChangedSince(prev)) {
+                      try {
+                        await tx.persist({ rollback: false });
+                      } catch (persistErr) {
+                        this.#lockClient(persistErr);
+                        prev?.fill(0);
+                        throw codedError(
+                          checkErr?.code,
+                          checkErr
+                            ? `${errorText(checkErr)}; failed to persist roster update: ${errorText(persistErr)}`
+                            : `failed to persist roster update: ${errorText(persistErr)}`,
+                          { cause: persistErr }
+                        );
+                      }
+                    }
+                    prev?.fill(0);
+                    if (checkErr) {
+                      throw checkErr;
+                    }
+                  },
+                  { snapshot: false }
+                );
+                committed = true;
+                return { newSession, newStartedMs, newInitialEvents };
+              } finally {
+                if (!committed) {
+                  newSession.free();
+                }
               }
-            }
-          },
+            }),
         },
         [],
         () => {
@@ -3454,7 +3491,12 @@ export class TendrilWebClient {
         this.#groupHook(this.#nextGroupV2SessionId++)
       );
       releaseSession = this.#attachSession(webSession);
+      await this.#withRoster(
+        () => webSession._assertRosterAdmits(this.#roster),
+        { readOnly: true }
+      );
       await webSession._applyInitialEvents(initialEvents);
+      webSession._throwIfStopped();
       return webSession;
     } catch (err) {
       if (webSession) {
@@ -4368,14 +4410,18 @@ export class TendrilWebSession {
   #groupHook;
   #sendChain = Promise.resolve();
   #recvChain = Promise.resolve();
+  #sendAbortReject = null;
+  #pendingSends = 0;
   #epoch = 0;
   #nextUpgradeId = 0;
   #upgradePromise = null;
   #pendingUpgrade = null;
   #closing = false;
   #freed = false;
+  #released = false;
   #closePromise = null;
   #persistFailedErr = null;
+  #terminalErr = null;
   #failureClosed = false;
   #idleTimeoutMs = null;
   #idleTimer = null;
@@ -4579,6 +4625,7 @@ export class TendrilWebSession {
       await this.#applyGroupEvents(v2Events);
     }
     await this.#keepGrant(events);
+    this.#throwIfStopped();
     this.#queue.push(...events);
   }
 
@@ -4629,22 +4676,169 @@ export class TendrilWebSession {
     return Math.max(0, Math.floor(performance.now() - this.#startedMs));
   }
 
-  #ensureOpen() {
+  #throwIfStopped() {
+    if (this.#terminalErr) {
+      throw this.#terminalErr;
+    }
     if (this.#persistFailedErr) {
       throw new Error(
         `session locked after roster persistence failure: ${this.#persistFailedErr.message || this.#persistFailedErr}`,
         { cause: this.#persistFailedErr }
       );
     }
+  }
+
+  #ensureOpen() {
+    this.#throwIfStopped();
     if (this.#closing || this.#freed) {
       throw new Error("session has been freed");
     }
   }
 
   #enqueueSend(fn) {
-    const run = this.#sendChain.then(fn, fn);
+    this.#pendingSends += 1;
+    const run = this.#sendChain
+      .then(fn, fn)
+      .finally(() => {
+        this.#pendingSends -= 1;
+      });
     this.#sendChain = run.catch(() => {});
     return run;
+  }
+
+  async #sendStreamBytes(bytes) {
+    if (this.#terminalErr) {
+      throw this.#terminalErr;
+    }
+    let rejectAbort;
+    const abort = new Promise((_, reject) => {
+      rejectAbort = reject;
+    });
+    this.#sendAbortReject = rejectAbort;
+    let write;
+    try {
+      write = Promise.resolve(sendProtocolBytes(this.#stream, bytes));
+      write.catch(() => {});
+      await Promise.race([write, abort]);
+    } catch (err) {
+      throw this.#terminalErr ?? err;
+    } finally {
+      if (this.#sendAbortReject === rejectAbort) {
+        this.#sendAbortReject = null;
+      }
+    }
+    if (this.#terminalErr) {
+      throw this.#terminalErr;
+    }
+  }
+
+  /** Fails when the saved client roster revokes this session's peer. Called under its lock. */
+  _endIfRosterRevokes(roster) {
+    if (this.#terminalErr || this.#persistFailedErr || this.#freed) {
+      return false;
+    }
+    let error;
+    try {
+      this.#session.check_peer_active(roster);
+      return false;
+    } catch (err) {
+      error = err;
+    }
+    if (!error || error.code !== "peer_revoked") {
+      return false;
+    }
+    this.#endPeerRevoked(codedError("peer_revoked", errorText(error)));
+    return true;
+  }
+
+  _throwIfStopped() {
+    this.#throwIfStopped();
+  }
+
+  /** Ends and throws when the current roster no longer admits this session's peer. */
+  _assertRosterAdmits(roster) {
+    if (this.#terminalErr) {
+      throw this.#terminalErr;
+    }
+    let error;
+    try {
+      this.#session.check_peer_active(roster);
+      return;
+    } catch (err) {
+      error = err;
+    }
+    if (error && error.code === "peer_revoked") {
+      const terminal = codedError("peer_revoked", errorText(error));
+      this.#endPeerRevoked(terminal);
+      throw terminal;
+    }
+    throw error;
+  }
+
+  /** Ends the session at once on a roster revoke, without waiting for the send queue. */
+  #endPeerRevoked(error) {
+    if (this.#terminalErr || this.#freed) {
+      return;
+    }
+    this.#terminalErr = error;
+    this.#sendAbortReject?.(error);
+    this.#closing = true;
+    this.#queue.length = 0;
+    this.#clearIdleTimer();
+    this.#rejectPendingUpgrade(error);
+    if (!this.#session.is_closed()) {
+      let out = null;
+      try {
+        out = this.#isV2
+          ? this.#session.close(1008, "", this.#elapsedMs())
+          : this.#session.send_close(1008, "");
+      } catch {}
+      if (out && out.length > 0 && this.#pendingSends === 0) {
+        try {
+          const sent = this.#stream.send(out);
+          if (sent && typeof sent.catch === "function") {
+            sent.catch(() => {});
+          }
+        } catch {}
+      }
+    }
+    try {
+      const closed = this.#stream.close();
+      if (closed && typeof closed.catch === "function") {
+        closed.catch(() => {});
+      }
+    } catch {}
+    if (!this.#closePromise) {
+      this.#closePromise = this.#finishRevokedClose();
+    }
+  }
+
+  async #finishRevokedClose() {
+    await this.#recvChain.catch(() => {});
+    await this.#sendChain.catch(() => {});
+    try {
+      await this.#grantWriter.flush();
+    } catch {}
+    this.#releaseResources();
+  }
+
+  #releaseResources() {
+    if (this.#released) {
+      return;
+    }
+    this.#released = true;
+    if (!this.#freed) {
+      this.#freed = true;
+      try {
+        this.#session.free();
+      } catch {}
+    }
+    this.#groupHook?.dropPendingCatchups?.();
+    if (typeof this.#onRelease === "function") {
+      const rel = this.#onRelease;
+      this.#onRelease = null;
+      rel();
+    }
   }
 
   #failPersistAndClose(persistErr) {
@@ -4687,7 +4881,7 @@ export class TendrilWebSession {
     return this.#enqueueSend(async () => {
       this.#ensureOpen();
       const out = this.#session.send_data(bytes, this.#elapsedMs());
-      await sendProtocolBytes(this.#stream, out);
+      await this.#sendStreamBytes(out);
       this.#armIdleTimer();
     });
   }
@@ -4700,7 +4894,7 @@ export class TendrilWebSession {
     return this.#enqueueSend(async () => {
       this.#ensureOpen();
       const out = this.#session.send_dummy_cover(bucketSize, this.#elapsedMs());
-      await sendProtocolBytes(this.#stream, out);
+      await this.#sendStreamBytes(out);
     });
   }
 
@@ -4719,7 +4913,7 @@ export class TendrilWebSession {
       const out = this.#isV2
         ? this.#session.rekey(this.#elapsedMs())
         : this.#session.send_rekey(this.#elapsedMs());
-      await sendProtocolBytes(this.#stream, out);
+      await this.#sendStreamBytes(out);
     });
   }
 
@@ -4728,7 +4922,7 @@ export class TendrilWebSession {
     return this.#enqueueSend(async () => {
       this.#ensureOpen();
       const out = this.#session.send_ping(cookie, this.#elapsedMs());
-      await sendProtocolBytes(this.#stream, out);
+      await this.#sendStreamBytes(out);
     });
   }
 
@@ -4738,14 +4932,17 @@ export class TendrilWebSession {
       this.#ensureOpen();
       // `tick` reads the roster and never changes it.
       const out = await this.#rosterSection(
-        () => this.#session.tick(nowUnixSecs(), this.#elapsedMs(), this.#roster),
+        () => {
+          this.#throwIfStopped();
+          return this.#session.tick(nowUnixSecs(), this.#elapsedMs(), this.#roster);
+        },
         { readOnly: true }
       );
       const reason = this.#session.take_rejected_grant_code();
       if (reason) {
         this.#queue.push({ event: "grant_rejected", reason });
       }
-      await sendProtocolBytes(this.#stream, out);
+      await this.#sendStreamBytes(out);
     });
   }
 
@@ -4963,15 +5160,22 @@ export class TendrilWebSession {
         rtcPeerConnectionImpl,
         sendOfferAndWaitAnswer,
       });
+      this.#throwIfStopped();
     } catch (err) {
+      if (newStream) {
+        try {
+          await newStream.close();
+        } catch {}
+      }
       if (
+        this.#terminalErr ||
         this.#persistFailedErr ||
         this.#closing ||
         this.#freed ||
         signal?.aborted ||
         isFatalUpgradeError(err, this.#persistFailedErr)
       ) {
-        throw signal?.aborted ? makeAbortError(signal) : err;
+        throw this.#terminalErr ?? (signal?.aborted ? makeAbortError(signal) : err);
       }
       const reason =
         err instanceof UpgradeDeclinedError
@@ -4993,13 +5197,14 @@ export class TendrilWebSession {
         await newStream.close();
       } catch {}
       if (
+        this.#terminalErr ||
         this.#persistFailedErr ||
         this.#closing ||
         this.#freed ||
         signal?.aborted ||
         isFatalUpgradeError(err, this.#persistFailedErr)
       ) {
-        throw signal?.aborted ? makeAbortError(signal) : err;
+        throw this.#terminalErr ?? (signal?.aborted ? makeAbortError(signal) : err);
       }
       const reason = err?.code || errorText(err) || "webrtc_handshake_failed";
       return { upgraded: false, reason, route: this.route ?? null };
@@ -5036,6 +5241,7 @@ export class TendrilWebSession {
           await this._applyInitialEvents(filteredEvents);
         }
       });
+      this.#throwIfStopped();
       return { upgraded: true, route: this.route };
     } finally {
       if (oldStream) {
@@ -5084,6 +5290,9 @@ export class TendrilWebSession {
       if (upgradePump && isSettled?.()) {
         return { status: "would_block" };
       }
+      if (this.#terminalErr) {
+        throw this.#terminalErr;
+      }
       if (this.#persistFailedErr) {
         throw new Error(
           `session locked after roster persistence failure: ${this.#persistFailedErr.message || this.#persistFailedErr}`,
@@ -5103,6 +5312,9 @@ export class TendrilWebSession {
       try {
         frame = await this.#stream.recv(timeoutMs);
       } catch (recvErr) {
+        if (this.#terminalErr) {
+          throw this.#terminalErr;
+        }
         if (!upgradePump && this.#upgradePromise) {
           try {
             await this.#upgradePromise;
@@ -5116,6 +5328,9 @@ export class TendrilWebSession {
         }
         this.#rejectPendingUpgrade(recvErr);
         throw recvErr;
+      }
+      if (this.#terminalErr) {
+        throw this.#terminalErr;
       }
       if (this.#persistFailedErr) {
         throw new Error(
@@ -5149,6 +5364,9 @@ export class TendrilWebSession {
         return { status: "eof" };
       }
       const outcome = await this.#enqueueSend(async () => {
+        if (this.#terminalErr) {
+          throw this.#terminalErr;
+        }
         if (this.#persistFailedErr) {
           throw new Error(
             `session locked after roster persistence failure: ${this.#persistFailedErr.message || this.#persistFailedErr}`,
@@ -5162,6 +5380,10 @@ export class TendrilWebSession {
           return { epochChanged: true };
         }
         const step = await this.#rosterSection(async (tx) => {
+          this.#throwIfStopped();
+          if (this.#freed) {
+            return null;
+          }
           let res;
           const prev = this.#snapshotRoster();
           try {
@@ -5209,8 +5431,17 @@ export class TendrilWebSession {
           }
           return { closed: Boolean(res.closed), out, events, routeSets };
         });
+        if (this.#terminalErr) {
+          throw this.#terminalErr;
+        }
+        if (!step) {
+          return { eof: true };
+        }
         if (step.out && step.out.length > 0) {
-          await sendProtocolBytes(this.#stream, step.out);
+          await this.#sendStreamBytes(step.out);
+        }
+        if (this.#terminalErr) {
+          throw this.#terminalErr;
         }
         const keptEvents = [];
         let matchedUpgradeMsg = null;
@@ -5235,6 +5466,9 @@ export class TendrilWebSession {
         if (keptEvents.length > 0) {
           await this.#applyGroupEvents(keptEvents);
           await this.#keepGrant(keptEvents);
+          if (this.#terminalErr) {
+            throw this.#terminalErr;
+          }
           if (keptEvents.some((ev) => APP_ACTIVITY_EVENTS.has(ev?.event))) {
             this.#armIdleTimer();
           }
@@ -5281,7 +5515,7 @@ export class TendrilWebSession {
             const out = this.#isV2
               ? this.#session.close(code, reason, this.#elapsedMs())
               : this.#session.send_close(code, reason);
-            await sendProtocolBytes(this.#stream, out);
+            await this.#sendStreamBytes(out);
           }
         }).catch(() => {});
       } finally {
@@ -5292,16 +5526,7 @@ export class TendrilWebSession {
           await this.#recvChain.catch(() => {});
         } catch {}
         await this.#grantWriter.flush();
-        if (!this.#freed) {
-          this.#freed = true;
-          this.#session.free();
-        }
-        this.#groupHook?.dropPendingCatchups?.();
-        if (typeof this.#onRelease === "function") {
-          const rel = this.#onRelease;
-          this.#onRelease = null;
-          rel();
-        }
+        this.#releaseResources();
       }
     })();
     return this.#closePromise;

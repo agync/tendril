@@ -888,6 +888,7 @@ export class WasmV2SessionInitiator {
   send_ping(cookie: number, now_ms: number): Uint8Array;
   authorize(requested_cap: string, now_unix: number, roster: unknown): boolean;
   authorize_path(action: string, path: string, now_unix: number, roster: unknown): boolean;
+  check_peer_active(roster: unknown): void;
   rekey(now_ms: number): Uint8Array;
   close(code: number, reason: string, now_ms: number): Uint8Array;
   tick(now_unix: number, now_ms: number, roster: unknown): Uint8Array;
