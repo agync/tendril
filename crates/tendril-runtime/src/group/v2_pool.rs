@@ -69,7 +69,7 @@ use crate::driver::{
     current_unix_secs, dial_with_policy_verified,
 };
 use crate::error::RuntimeError;
-use crate::hand_out::{self, Changes, HandOut, Key, Leftovers, Next, Readers, Refusal, Turn};
+use crate::hand_out::{self, Changes, HandOut, Key, Leftovers, Lost, Next, Readers, Refusal, Turn};
 use crate::power::PowerProfile;
 use crate::provider::{PathDialer, PathListener, PathStream, PrefixedPathStream, peek_exact};
 #[cfg(feature = "p2p-iroh")]
@@ -161,6 +161,13 @@ enum LinkV2Io {
 }
 
 impl LinkV2Io {
+    fn open_rest(&self) {
+        match self {
+            Self::V1(s) => s.shared.open_rest(),
+            Self::V2(s) => s.shared.open_rest(),
+        }
+    }
+
     fn take_waiting_data(&self) -> Leftovers {
         match self {
             Self::V1(s) => s.shared.take_waiting_data(),
@@ -453,6 +460,13 @@ pub(crate) struct LinkV2 {
 }
 
 impl LinkV2 {
+    /// Opens what the session of a link that is over still holds.
+    fn open_rest(&self) {
+        if !self.carried_stream.load(Ordering::Acquire) {
+            self.io.open_rest();
+        }
+    }
+
     /// Takes the messages of a link that is over: those its session holds, after the one its reader
     /// had in work. The bytes of a stream are none: its reader sees the loss as an error.
     fn take_leftovers(&self) -> Leftovers {
@@ -465,6 +479,7 @@ impl LinkV2 {
         Leftovers {
             messages: in_work.into_iter().chain(waiting.messages).collect(),
             dropped: waiting.dropped,
+            more: waiting.more,
         }
     }
 
@@ -2752,13 +2767,18 @@ impl InnerV2 {
             })
         };
         self.events.settle(key, look, |lost, count| {
-            self.audit_dropped(&lost.subject, count, &lost.reason)
+            self.audit_dropped(&lost.subject, count.into(), &lost.reason)
         });
     }
 
     /// Drops the messages that wait in a closed pool, also in its sessions. One event gives the
-    /// number, with this device as its subject. The state lock keeps new ones out meanwhile.
+    /// number, with this device as its subject. Opening remaining frames runs outside `state`.
     fn close_events(&self) {
+        let links: Vec<Arc<LinkV2>> = self.lock_state().readers.links().cloned().collect();
+        for link in &links {
+            link.shutdown();
+            link.open_rest();
+        }
         let mut st = self.lock_state();
         let in_sessions = st
             .readers
@@ -2776,12 +2796,12 @@ impl InnerV2 {
         });
     }
 
-    fn audit_dropped(&self, subject: &str, count: usize, reason: &str) -> GroupV2Event {
+    fn audit_dropped(&self, subject: &str, lost: Lost, reason: &str) -> GroupV2Event {
         let cap = format!("group.send:{}", self.group_id);
         self.audit(
             subject,
             &cap,
-            hand_out::dropped_text(count, "messages", reason),
+            hand_out::dropped_text(lost, "messages", reason),
         )
     }
 
@@ -3016,7 +3036,7 @@ impl InnerV2 {
     }
 
     pub(super) fn audit_lost_bytes(&self, link: &LinkV2, count: usize, reason: &str) {
-        self.audit_refused_data(link, hand_out::dropped_text(count, "bytes", reason));
+        self.audit_refused_data(link, hand_out::dropped_text(count.into(), "bytes", reason));
     }
 
     pub(super) fn is_closed(&self) -> bool {
@@ -3038,14 +3058,19 @@ impl InnerV2 {
     /// checked as if it had just come in and queued, if it is the `turn` of the link. One event
     /// gives the number of what is dropped. Readers of later links of the peer go on after this.
     fn finish_reader(&self, link: &LinkV2, turn: bool) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        // Not under the state lock, which other links wait for.
+        link.open_rest();
         let mut st = self.lock_state();
         if self.closed.load(Ordering::Acquire) {
             return;
         }
         let mut migrated = Vec::new();
         let data = link.take_leftovers();
-        let total = data.lost();
-        if total > 0 {
+        let mut lost = data.lost();
+        if !lost.is_none() {
             let store = self.changes.store();
             let allowed = self
                 .refresh_locked(&mut st)
@@ -3063,7 +3088,7 @@ impl InnerV2 {
                     self.check_data_with_grant_locked(&st, link, grant.as_ref())
                 })
                 .and_then(|()| self.may_hand_out(&st, &link.leftovers));
-            let refused = match allowed {
+            let reason = match allowed {
                 Ok(()) if turn => {
                     self.settle_locked(&st, self.changes.key_since(store));
                     let events = data
@@ -3076,15 +3101,22 @@ impl InnerV2 {
                     let (full, reason) = self
                         .events
                         .push_all(events.collect(), &link.leftovers)
-                        .unwrap_or((0, hand_out::NOT_CHECKED));
-                    let dropped = full + data.dropped;
-                    (dropped > 0).then(|| (dropped, reason.to_owned()))
+                        .unwrap_or((
+                            0,
+                            if data.dropped > 0 && !lost.more {
+                                hand_out::NOT_CHECKED
+                            } else {
+                                hand_out::NOT_OPENED
+                            },
+                        ));
+                    lost.count = full + data.dropped;
+                    reason.to_owned()
                 }
-                Ok(()) => Some((total, hand_out::LINK_REFUSED.to_owned())),
-                Err(err) => Some((total, err.to_string())),
+                Ok(()) => hand_out::LINK_REFUSED.to_owned(),
+                Err(err) => err.to_string(),
             };
-            if let Some((count, reason)) = refused {
-                self.emit_control(self.audit_dropped(&link.peer_id, count, &reason));
+            if !lost.is_none() {
+                self.emit_control(self.audit_dropped(&link.peer_id, lost, &reason));
             }
         }
         st.readers.remove(link.id);
@@ -9292,7 +9324,8 @@ mod round1_tests {
         }
     }
 
-    /// `pool_b` has the first message of `pool_a`, and its session holds more.
+    /// `pool_b` has the first messages of `pool_a`, and its session holds more, not opened yet, with
+    /// other frames between them.
     struct Waiting {
         _dirs: (tempfile::TempDir, tempfile::TempDir),
         sender: GroupPoolV2,
@@ -9318,31 +9351,50 @@ mod round1_tests {
             let report = sender.broadcast(None, n.to_string().as_bytes()).await;
             assert_eq!(report.unwrap().delivered.len(), 1);
         };
+        let next_is_data = async || {
+            while !host.inner.events.data_is_next() {
+                if host.poll_event(Duration::ZERO).await.is_none() {
+                    return false;
+                }
+            }
+            true
+        };
+        let (mut reached, mut release) = arm();
         send(0).await;
-        while !matches!(
-            host.poll_event(Duration::from_secs(5)).await.unwrap(),
-            GroupV2Event::AppData { .. }
-        ) {}
-        let (mut reached, mut read_on) = arm();
-        send(1).await;
         reached.await.unwrap();
-        while !host.inner.events.data_is_next() {
-            let rel = read_on;
-            (reached, read_on) = arm();
-            rel.send(()).unwrap();
-            reached.await.unwrap();
+        // The reader stands still behind the first message, and then one read takes all that has
+        // come.
+        for later in [false, true] {
+            if later {
+                assert!(host.poll_event(Duration::ZERO).await.is_some());
+                for n in 1..=SENT {
+                    send(n).await;
+                    if n == SENT / 2 {
+                        let link = sender.inner.lock_state().slots.values().next().cloned();
+                        let LinkV2Io::V2(session) = &link.unwrap().io else {
+                            panic!("the group needs wire v2");
+                        };
+                        session.send_rekey().await.unwrap();
+                        session.send_ping(7).await.unwrap();
+                    }
+                }
+            }
+            while !next_is_data().await {
+                let read_on = release;
+                (reached, release) = arm();
+                read_on.send(()).unwrap();
+                reached.await.unwrap();
+            }
         }
         let old = host.inner.lock_state().slots.values().next().cloned();
         let old = old.unwrap();
-        old.io
-            .add_waiting_data((2..=SENT).map(|n| n.to_string().into_bytes()));
         Waiting {
             _dirs: mesh.dirs,
             sender,
             host,
             a: mesh.a,
             old,
-            read_on,
+            read_on: release,
         }
     }
 
@@ -10363,6 +10415,24 @@ mod round1_tests {
         pool_a.close();
     }
 
+    #[derive(Default)]
+    struct FlagWaker {
+        woke: Mutex<bool>,
+        cv: std::sync::Condvar,
+    }
+
+    impl std::task::Wake for FlagWaker {
+        fn wake(self: Arc<Self>) {
+            *self.woke.lock().unwrap() = true;
+            self.cv.notify_all();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            *self.woke.lock().unwrap() = true;
+            self.cv.notify_all();
+        }
+    }
+
     #[tokio::test]
     async fn a_poll_while_close_is_in_flight_hands_out_no_message() {
         let at = EdgeLink::new((160, 161, 162), 1).await;
@@ -10490,63 +10560,6 @@ mod round1_tests {
         assert_eq!((data, audits), (0, 1));
     }
 
-    #[tokio::test]
-    async fn a_same_second_wider_grant_does_not_overrule_a_narrower_one() {
-        let at = EdgeLink::new((166, 167, 168), 0).await;
-        at.receive(b"1");
-        at.refuse_another_link();
-        let wider = at.grant(9, 0, true);
-        let verified = at.verified(&wider);
-        {
-            let _st = at.pool.inner.lock_state();
-            at.pool
-                .inner
-                .note_grant(&at.link.peer_id, &at.link.peer_static, &verified);
-        }
-        assert_eq!(at.texts().await, Vec::<Vec<u8>>::new());
-        at.pool.close();
-    }
-
-    #[tokio::test]
-    async fn dropping_waiting_messages_on_a_narrower_grant_emits_an_audit_event() {
-        let at = EdgeLink::new((169, 170, 171), 1).await;
-        at.receive(b"1");
-        at.receive(b"2");
-        at.refuse_another_link();
-        let mut texts = Vec::new();
-        let mut dropped = Vec::new();
-        while let Some(ev) = at.pool.poll_event(Duration::from_millis(100)).await {
-            match ev {
-                GroupV2Event::AppData { payload, .. } => texts.push(payload),
-                GroupV2Event::Audit(a) if a.reason.starts_with("2 waiting messages dropped: ") => {
-                    dropped.push(a.subject);
-                }
-                _ => {}
-            }
-        }
-        assert!(texts.is_empty(), "{texts:?}");
-        assert_eq!(dropped, [at.edge.device_id()]);
-        at.pool.close();
-    }
-
-    #[derive(Default)]
-    struct FlagWaker {
-        woke: Mutex<bool>,
-        cv: std::sync::Condvar,
-    }
-
-    impl std::task::Wake for FlagWaker {
-        fn wake(self: Arc<Self>) {
-            *self.woke.lock().unwrap() = true;
-            self.cv.notify_all();
-        }
-
-        fn wake_by_ref(self: &Arc<Self>) {
-            *self.woke.lock().unwrap() = true;
-            self.cv.notify_all();
-        }
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_waiting_poll_gets_the_close_audit_before_none() {
         let w = messages_wait_in_the_session().await;
@@ -10650,17 +10663,23 @@ mod round1_tests {
         }
         w.read_on.send(()).unwrap();
 
+        let mut events_in_order = Vec::new();
         let mut texts = Vec::new();
         let mut dropped_audits = Vec::new();
         while let Some(event) = w.host.poll_event(Duration::from_millis(300)).await {
             match event {
                 GroupV2Event::AppData { payload, .. } => {
-                    texts.push(String::from_utf8(payload).unwrap());
+                    let text = String::from_utf8(payload).unwrap();
+                    events_in_order.push(format!("data:{text}"));
+                    texts.push(text);
                 }
-                GroupV2Event::Audit(audit) if audit.reason.contains("waiting messages dropped") => {
-                    dropped_audits.push(audit.reason);
+                GroupV2Event::Audit(audit) => {
+                    events_in_order.push(format!("audit:{}", audit.reason));
+                    if audit.reason.contains("waiting messages dropped") {
+                        dropped_audits.push(audit.reason);
+                    }
                 }
-                _ => {}
+                other => events_in_order.push(format!("other:{other:?}")),
             }
         }
         again.close();
@@ -10670,7 +10689,7 @@ mod round1_tests {
         expected.push("again".to_owned());
         assert!(
             texts == expected && dropped_audits.is_empty(),
-            "texts={texts:?} dropped={dropped_audits:?}"
+            "texts={texts:?} dropped={dropped_audits:?} events={events_in_order:?}"
         );
     }
 
@@ -10728,6 +10747,10 @@ mod round1_tests {
             now,
             now + 3600,
         );
+        let sender_role = GroupV2GrantSender::GroupBound {
+            sender_device_id: &root.device_id(),
+            sender_is_routed_mesh: false,
+        };
         for (store, grant) in [(&store_e1, &g1), (&store_e2, &g2)] {
             group_v2_register_pinned_genesis(store, gh, None).unwrap();
             let batch = EpochBatch {
@@ -10761,6 +10784,7 @@ mod round1_tests {
             )
             .unwrap();
         }
+        let _ = sender_role;
         let cfg_r = GroupPoolConfig::new(vec![Arc::new(DirectDialer::new())]);
         let pool_root = GroupPoolV2::open(store_r, Arc::clone(&root), &gid, cfg_r, None).unwrap();
         pool_root.serve(Box::new(listener)).unwrap();
@@ -10788,19 +10812,15 @@ mod round1_tests {
             pool_root.poll_event(Duration::ZERO).await,
             Some(GroupV2Event::AppData { payload, .. }) if payload == b"0"
         ));
-        sender1
-            .send_to(&root.device_id(), None, b"1")
-            .await
-            .unwrap();
-        let (mut reached, mut read_on) = arm();
+        for text in ["1", "2", "3"] {
+            sender1
+                .send_to(&root.device_id(), None, text.as_bytes())
+                .await
+                .unwrap();
+        }
+        let (reached, read_on) = arm();
         release.send(()).unwrap();
         reached.await.unwrap();
-        while !pool_root.inner.events.data_is_next() {
-            let rel = read_on;
-            (reached, read_on) = arm();
-            rel.send(()).unwrap();
-            reached.await.unwrap();
-        }
         let old = pool_root
             .inner
             .lock_state()
@@ -10808,8 +10828,6 @@ mod round1_tests {
             .get(&edge.device_id())
             .cloned()
             .unwrap();
-        old.io
-            .add_waiting_data([b"2".to_vec(), b"3".to_vec()].into_iter());
 
         while now_secs() <= until {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -10834,6 +10852,16 @@ mod round1_tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        let meta_not_after = old
+            .lock_meta()
+            .session_grant
+            .as_ref()
+            .map(VerifiedQuorumGrant::not_after_unix);
+        let leftovers_not_after = old
+            .leftovers
+            .lock_grant()
+            .as_ref()
+            .map(|g| g.not_after_unix());
         read_on.send(()).unwrap();
 
         let mut texts = Vec::new();
@@ -10854,8 +10882,345 @@ mod round1_tests {
         pool_root.close();
         assert!(
             texts == ["1", "2", "3", "4"] && dropped_audits.is_empty(),
-            "texts={texts:?} dropped={dropped_audits:?}"
+            "texts={texts:?} dropped={dropped_audits:?} meta_not_after={meta_not_after:?} leftovers_not_after={leftovers_not_after:?}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wire_v2_leftover_message_after_narrower_grant_in_same_read_is_not_handed_out() {
+        let mut at = EdgeLink::new((141, 142, 143), 1).await;
+        at._far.set_group_session_binding(
+            Some(at.pool.group_id().to_owned()),
+            Some(GroupMemberMode::Spoke),
+            Some(GroupMemberMode::Mesh),
+        );
+        let arm = || {
+            let (reached_tx, reached) = tokio::sync::oneshot::channel();
+            let (release, release_rx) = tokio::sync::oneshot::channel();
+            *at.pool.inner.before_read.lock().unwrap() = Some((reached_tx, release_rx));
+            (reached, release)
+        };
+        let (mut at1, mut rel1) = arm();
+        at._far.send_data(b"0").await.unwrap();
+        at1.await.unwrap();
+        while !at.pool.inner.events.data_is_next() {
+            let read_on = rel1;
+            (at1, rel1) = arm();
+            read_on.send(()).unwrap();
+            at1.await.unwrap();
+        }
+        assert!(matches!(
+            at.pool.poll_event(Duration::ZERO).await,
+            Some(GroupV2Event::AppData { payload, .. }) if payload == b"0"
+        ));
+        at._far.send_data(b"1").await.unwrap();
+        at._far.send_data(b"before").await.unwrap();
+        at._far
+            .send_group_bundle_authorized(
+                GroupBundleKind::QuorumGrant,
+                &at.narrower.to_wire_bytes().unwrap(),
+                || Ok(()),
+            )
+            .await
+            .unwrap();
+        at._far.send_data(b"after").await.unwrap();
+        let (mut at2, mut rel2) = arm();
+        rel1.send(()).unwrap();
+        at2.await.unwrap();
+        while !at.pool.inner.events.data_is_next() {
+            let read_on = rel2;
+            (at2, rel2) = arm();
+            read_on.send(()).unwrap();
+            at2.await.unwrap();
+        }
+        assert!(matches!(
+            at.pool.poll_event(Duration::ZERO).await,
+            Some(GroupV2Event::AppData { payload, .. }) if payload == b"1"
+        ));
+        at.pool.disconnect_all();
+        rel2.send(()).unwrap();
+
+        let mut texts = Vec::new();
+        let mut audits = Vec::new();
+        while let Some(event) = at.pool.poll_event(Duration::from_millis(300)).await {
+            match event {
+                GroupV2Event::AppData { payload, .. } => {
+                    texts.push(String::from_utf8(payload).unwrap());
+                }
+                GroupV2Event::Audit(audit) => audits.push(audit.reason),
+                _ => {}
+            }
+        }
+        at.pool.close();
+        assert!(
+            texts == ["before"]
+                && audits
+                    .iter()
+                    .any(|r| r.starts_with("an unknown number of waiting messages dropped")),
+            "texts={texts:?}; audits={audits:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wire_v2_leftover_message_after_revocation_in_same_read_is_not_handed_out() {
+        let now = now_secs();
+        let (_, _, root) = make_node(144);
+        let (_dir_h, store_h, hub) = make_node(145);
+        let (_, _, peer) = make_node(146);
+        let rv = [0x92; 32];
+        let ep = |port: u16| format!("direct:127.0.0.1:{port}");
+        let list = [
+            (&*root, GroupMemberMode::Root, ep(1)),
+            (&*hub, GroupMemberMode::Mesh, ep(2)),
+            (&*peer, GroupMemberMode::Mesh, ep(3)),
+        ];
+        let (gh, gid, m1) = build_m1(&root, &list, rv, now);
+        let (id, key) = (hub.device_id(), *hub.static_key().public_bytes());
+        group_v2_register_pinned_genesis(&store_h, gh, None).unwrap();
+        group_v2_ingest_manifest(&store_h, &m1, &id, &key, now, None, None).unwrap();
+        group_v2_install_secrets(
+            &store_h,
+            &gid,
+            &root.device_id(),
+            &id,
+            &key,
+            V2GroupSecrets::new(rv, 1),
+            now,
+        )
+        .unwrap();
+        let cfg = GroupPoolConfig::new(vec![Arc::new(DirectDialer::new())]);
+        let pool = GroupPoolV2::open(store_h.clone(), Arc::clone(&hub), &gid, cfg, None).unwrap();
+        let pair_secret = *derive_pair_bootstrap(&rv, 1, &hub.device_id(), &peer.device_id());
+        let (mut far, near) = make_raw_v2_pair(&peer, &hub, pair_secret, &gid, now).await;
+        far.set_group_session_binding(
+            Some(gid.clone()),
+            Some(GroupMemberMode::Mesh),
+            Some(GroupMemberMode::Mesh),
+        );
+        let version = GroupSeqV2 {
+            group_id: gid.clone(),
+            seq: 1,
+            root_epoch: 1,
+            crl_epoch: None,
+            crl_seq: None,
+        };
+        let accepted = AcceptedV2 {
+            io: AcceptedV2Io::V2(near),
+            peer_id: peer.device_id(),
+            peer_static: *peer.static_key().public_bytes(),
+            peer_group_v2: Some(true),
+            peer_groups_v2: Some(vec![version.clone()]),
+            peer_quorum_grant: None,
+            peer_v1_groups_present: false,
+            has_v1_grant: false,
+            exported: Some(V2PeerSecrets::new([0xD1; 32], [0xD2; 32])),
+            matched: Some(Zeroizing::new(pair_secret)),
+            dialed_host: None,
+        };
+        let kind = V2AdmitKind::WireV2PairBootstrap {
+            peer_device_id: peer.device_id(),
+            seq: 1,
+        };
+        let (_link, kept) = pool
+            .inner
+            .install(accepted, peer.device_id(), false, kind, version, None)
+            .unwrap();
+        assert!(kept);
+
+        let body = tendril_core::group_v2::QuorumRevocationListUnsigned {
+            v: 2,
+            group_id: m1.group_id.clone(),
+            genesis_hash: m1.genesis_hash.clone(),
+            root_epoch: m1.root_epoch,
+            seq: 1,
+            revoked_devices: vec![peer.device_id()],
+            revoked_nonces: Vec::new(),
+            ts: rfc3339(now),
+        };
+        let share = tendril_core::group_v2::sign_quorum_crl_deterministic(
+            &body,
+            &root.device_id(),
+            root.signing_key(),
+        )
+        .unwrap();
+        let crl = tendril_core::group_v2::assemble_quorum_crl(body, vec![share]).unwrap();
+        let arm = || {
+            let (reached_tx, reached) = tokio::sync::oneshot::channel();
+            let (release, release_rx) = tokio::sync::oneshot::channel();
+            *pool.inner.before_read.lock().unwrap() = Some((reached_tx, release_rx));
+            (reached, release)
+        };
+        let (mut at1, mut rel1) = arm();
+        far.send_data(b"0").await.unwrap();
+        at1.await.unwrap();
+        while !pool.inner.events.data_is_next() {
+            let read_on = rel1;
+            (at1, rel1) = arm();
+            read_on.send(()).unwrap();
+            at1.await.unwrap();
+        }
+        assert!(matches!(
+            pool.poll_event(Duration::ZERO).await,
+            Some(GroupV2Event::AppData { payload, .. }) if payload == b"0"
+        ));
+        far.send_data(b"1").await.unwrap();
+        far.send_data(b"before").await.unwrap();
+        far.send_group_bundle_authorized(
+            GroupBundleKind::QuorumCrl,
+            &crl.to_wire_bytes().unwrap(),
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+        far.send_data(b"after").await.unwrap();
+        let (mut at2, mut rel2) = arm();
+        rel1.send(()).unwrap();
+        at2.await.unwrap();
+        while !pool.inner.events.data_is_next() {
+            let read_on = rel2;
+            (at2, rel2) = arm();
+            read_on.send(()).unwrap();
+            at2.await.unwrap();
+        }
+        assert!(matches!(
+            pool.poll_event(Duration::ZERO).await,
+            Some(GroupV2Event::AppData { payload, .. }) if payload == b"1"
+        ));
+        pool.disconnect_all();
+        rel2.send(()).unwrap();
+
+        let mut texts = Vec::new();
+        let mut audits = Vec::new();
+        while let Some(event) = pool.poll_event(Duration::from_millis(300)).await {
+            match event {
+                GroupV2Event::AppData { payload, .. } => {
+                    texts.push(String::from_utf8(payload).unwrap());
+                }
+                GroupV2Event::Audit(audit) => audits.push(audit.reason),
+                _ => {}
+            }
+        }
+        pool.close();
+        assert!(
+            texts == ["before"]
+                && audits
+                    .iter()
+                    .any(|r| r.starts_with("an unknown number of waiting messages dropped")),
+            "texts={texts:?}; audits={audits:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wire_v2_close_while_frame_is_taken_and_unfed_reports_valid_count() {
+        let mut failures = Vec::new();
+        for extra_in_framing in [1usize, 2usize] {
+            let mesh = open_mesh().await;
+            let (sender, host) = (mesh.pool_a, mesh.pool_b);
+            host.serve(Box::new(mesh.listener)).unwrap();
+            let arm = || {
+                let (reached_tx, reached) = tokio::sync::oneshot::channel();
+                let (release, release_rx) = tokio::sync::oneshot::channel();
+                *host.inner.before_read.lock().unwrap() = Some((reached_tx, release_rx));
+                (reached, release)
+            };
+            let send = async |text: &str| {
+                let report = sender.broadcast(None, text.as_bytes()).await.unwrap();
+                assert_eq!(report.delivered.len(), 1);
+            };
+            let (mut at_gate, mut release) = arm();
+            send("0").await;
+            at_gate.await.unwrap();
+            while !host.inner.events.data_is_next() {
+                let read_on = release;
+                (at_gate, release) = arm();
+                read_on.send(()).unwrap();
+                at_gate.await.unwrap();
+            }
+            assert!(matches!(
+                host.poll_event(Duration::ZERO).await,
+                Some(GroupV2Event::AppData { payload, .. }) if payload == b"0"
+            ));
+            let total = 1 + extra_in_framing;
+            for n in 1..=total {
+                send(&n.to_string()).await;
+            }
+            let (mut at2, mut read_on) = arm();
+            release.send(()).unwrap();
+            at2.await.unwrap();
+            while !host.inner.events.data_is_next() {
+                let next_rel = read_on;
+                (at2, read_on) = arm();
+                next_rel.send(()).unwrap();
+                at2.await.unwrap();
+            }
+            assert!(host.inner.events.data_is_next());
+            let old = host
+                .inner
+                .lock_state()
+                .slots
+                .values()
+                .next()
+                .cloned()
+                .unwrap();
+            let old_reader = Arc::clone(&old);
+            let rt = tokio::runtime::Handle::current();
+            let (taken_tx, taken_rx) = std::sync::mpsc::channel();
+            let (feed_tx, feed_rx) = std::sync::mpsc::channel();
+            let reader_thread = std::thread::spawn(move || {
+                let LinkV2Io::V2(session) = &old_reader.io else {
+                    panic!("wire v2 required");
+                };
+                let mut calls = 0usize;
+                rt.block_on(session.next_event_with_clock(&old_reader.roster, move || {
+                    calls += 1;
+                    if calls == 2 {
+                        let _ = taken_tx.send(());
+                        let _ = feed_rx.recv();
+                    }
+                    current_unix_secs()
+                }))
+            });
+            taken_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("reader paused between next_input and feed");
+            host.close();
+            tokio::task::yield_now().await;
+            let _ = feed_tx.send(());
+            let reader_res = reader_thread.join().unwrap();
+            drop(read_on);
+            sender.close();
+
+            let mut texts = Vec::new();
+            let mut dropped = Vec::new();
+            while let Some(event) = host.poll_event(Duration::from_millis(200)).await {
+                match event {
+                    GroupV2Event::AppData { payload, .. } => {
+                        texts.push(String::from_utf8(payload).unwrap());
+                    }
+                    GroupV2Event::Audit(audit)
+                        if audit.reason.contains("waiting messages dropped") =>
+                    {
+                        dropped.push(audit.reason);
+                    }
+                    _ => {}
+                }
+            }
+            let exact = format!("{total} waiting messages dropped");
+            let valid = reader_res.is_ok()
+                && texts.is_empty()
+                && dropped.len() == 1
+                && (dropped[0].starts_with(&exact)
+                    || dropped[0].contains("an unknown number of waiting messages dropped")
+                    || (1..=total).any(|n| {
+                        dropped[0].starts_with(&format!("at least {n} waiting messages dropped"))
+                    }));
+            if !valid {
+                failures.push(format!(
+                    "extra_in_framing={extra_in_framing} total={total} reader_res={reader_res:?} texts={texts:?} dropped={dropped:?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10894,6 +11259,45 @@ mod round1_tests {
                 && dropped[0].starts_with("1 waiting messages dropped"),
             "texts={texts:?} dropped={dropped:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_same_second_wider_grant_does_not_overrule_a_narrower_one() {
+        let at = EdgeLink::new((166, 167, 168), 0).await;
+        at.receive(b"1");
+        at.refuse_another_link();
+        let wider = at.grant(9, 0, true);
+        let verified = at.verified(&wider);
+        {
+            let _st = at.pool.inner.lock_state();
+            at.pool
+                .inner
+                .note_grant(&at.link.peer_id, &at.link.peer_static, &verified);
+        }
+        assert_eq!(at.texts().await, Vec::<Vec<u8>>::new());
+        at.pool.close();
+    }
+
+    #[tokio::test]
+    async fn dropping_waiting_messages_on_a_narrower_grant_emits_an_audit_event() {
+        let at = EdgeLink::new((169, 170, 171), 1).await;
+        at.receive(b"1");
+        at.receive(b"2");
+        at.refuse_another_link();
+        let mut texts = Vec::new();
+        let mut dropped = Vec::new();
+        while let Some(ev) = at.pool.poll_event(Duration::from_millis(100)).await {
+            match ev {
+                GroupV2Event::AppData { payload, .. } => texts.push(payload),
+                GroupV2Event::Audit(a) if a.reason.starts_with("2 waiting messages dropped: ") => {
+                    dropped.push(a.subject);
+                }
+                _ => {}
+            }
+        }
+        assert!(texts.is_empty(), "{texts:?}");
+        assert_eq!(dropped, [at.edge.device_id()]);
+        at.pool.close();
     }
 
     #[tokio::test]
@@ -10949,6 +11353,7 @@ mod round1_tests {
         let link = Arc::clone(&at.link);
         let pool = at.pool.clone();
 
+        // (a) Aborted reader task releases waiter.
         let (r1, mut r2) = {
             let mut st = pool.inner.lock_state();
             let t1 = st.readers.add(link.id, &link.peer_id, Arc::clone(&link));
@@ -10986,6 +11391,7 @@ mod round1_tests {
             .unwrap();
         pool.inner.lock_state().readers.remove(u64::MAX - 1);
 
+        // (c) Dropped runtime releases waiter on this runtime.
         let rt1 = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -11028,6 +11434,7 @@ mod round1_tests {
             .unwrap();
         pool.inner.lock_state().readers.remove(u64::MAX - 2);
 
+        // (b) Closing the pool releases waiter with false.
         let mut r2 = {
             let mut st = pool.inner.lock_state();
             let _t1 = st.readers.add(link.id, &link.peer_id, Arc::clone(&link));

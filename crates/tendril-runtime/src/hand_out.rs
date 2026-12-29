@@ -8,6 +8,7 @@
 //! data.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -101,6 +102,9 @@ pub(crate) const POOL_CLOSED: &str = "the pool is closed";
 /// Why data is dropped for want of room.
 const QUEUE_FULL: &str = "event queue full";
 
+/// Why data is dropped that a link had received and that was not opened.
+pub(crate) const NOT_OPENED: &str = "the link ended before they were opened";
+
 /// Why data is dropped that followed a frame that can change a right when a link ended.
 pub(crate) const NOT_CHECKED: &str = "the link ended before they were checked";
 
@@ -111,12 +115,56 @@ pub(crate) const LINK_REFUSED: &str = "the link was not kept";
 #[derive(Debug, Default)]
 pub(crate) struct Leftovers {
     pub(crate) messages: Vec<Vec<u8>>,
+    /// Messages that followed a frame that can change a right and were not handed out.
     pub(crate) dropped: usize,
+    /// It held more that was not opened, and nobody knows how many messages that was.
+    pub(crate) more: bool,
 }
 
 impl Leftovers {
-    pub(crate) const fn lost(&self) -> usize {
-        self.messages.len() + self.dropped
+    pub(crate) const fn lost(&self) -> Lost {
+        Lost {
+            count: self.messages.len() + self.dropped,
+            more: self.more,
+        }
+    }
+}
+
+/// How many messages are dropped. With `more` there were others that could not be counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Lost {
+    pub(crate) count: usize,
+    pub(crate) more: bool,
+}
+
+impl Lost {
+    pub(crate) const fn is_none(self) -> bool {
+        self.count == 0 && !self.more
+    }
+}
+
+impl From<usize> for Lost {
+    fn from(count: usize) -> Self {
+        Self { count, more: false }
+    }
+}
+
+impl std::iter::Sum for Lost {
+    fn sum<I: Iterator<Item = Self>>(parts: I) -> Self {
+        parts.fold(Self::default(), |sum, part| Self {
+            count: sum.count + part.count,
+            more: sum.more || part.more,
+        })
+    }
+}
+
+impl fmt::Display for Lost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.count, self.more) {
+            (0, true) => f.write_str("an unknown number of"),
+            (count, true) => write!(f, "at least {count}"),
+            (count, false) => write!(f, "{count}"),
+        }
     }
 }
 
@@ -179,9 +227,9 @@ pub(crate) struct Refusal {
     pub(crate) reason: String,
 }
 
-/// The text of the audit event about `count` dropped `what`.
-pub(crate) fn dropped_text(count: usize, what: &str, reason: &str) -> String {
-    format!("{count} waiting {what} dropped: {reason}")
+/// The text of the audit event about `lost` dropped `what`.
+pub(crate) fn dropped_text(lost: Lost, what: &str, reason: &str) -> String {
+    format!("{lost} waiting {what} dropped: {reason}")
 }
 
 pub(crate) enum Next<E> {
@@ -306,7 +354,7 @@ impl<E, S> HandOut<E, S> {
 
     /// Drops the data that waits, for good. The `notice` with the number, which `elsewhere` adds to,
     /// takes the place of the first message, and all else keeps its order.
-    pub(crate) fn close(&self, elsewhere: usize, notice: impl FnOnce(usize) -> E) {
+    pub(crate) fn close(&self, elsewhere: Lost, notice: impl FnOnce(Lost) -> E) {
         let mut queue = self.lock();
         if queue.closed {
             drop(queue);
@@ -317,8 +365,9 @@ impl<E, S> HandOut<E, S> {
         let waiting = queue.events.len();
         let first = queue.events.iter().position(|(_, source)| source.is_some());
         queue.events.retain(|(_, source)| source.is_none());
-        let lost = waiting - queue.events.len() + elsewhere;
-        if lost > 0 {
+        let here = Lost::from(waiting - queue.events.len());
+        let lost: Lost = [here, elsewhere].into_iter().sum();
+        if !lost.is_none() {
             let at = first.unwrap_or(queue.events.len());
             queue.events.insert(at, (notice(lost), None));
         }
@@ -455,7 +504,7 @@ mod tests {
         queue.push_data("a2".into(), Arc::clone(&a));
         settle(&queue, key(1), &[]);
         for _ in 0..2 {
-            queue.close(0, |count| format!("lost: {count}"));
+            queue.close(Lost::default(), |lost| format!("lost: {lost}"));
             assert!(!queue.push_data("a3".into(), Arc::clone(&a)));
         }
         assert!(queue.push_control("end".into()));
@@ -506,7 +555,7 @@ mod tests {
         queue.push_data("a1".into(), Arc::new("a"));
         assert!(matches!(queue.next_control(), Next::Event(e) if e == "joined"));
         assert!(matches!(queue.next_control(), Next::Empty));
-        queue.close(0, |count| format!("lost: {count}"));
+        queue.close(Lost::default(), |lost| format!("lost: {lost}"));
         assert!(matches!(queue.next_control(), Next::Event(e) if e == "lost: 1"));
         assert!(matches!(queue.next_control(), Next::Closed));
         assert!(matches!(queue.next(|| key(1)), Next::Closed));
@@ -516,8 +565,8 @@ mod tests {
     fn close_is_idempotent_with_nonzero_elsewhere() {
         let queue = Q::new();
         queue.push_data("a1".into(), Arc::new("a"));
-        queue.close(3, |count| format!("lost: {count}"));
-        queue.close(5, |count| format!("second: {count}"));
+        queue.close(Lost::from(3), |lost| format!("lost: {lost}"));
+        queue.close(Lost::from(5), |lost| format!("lost: {lost}"));
         assert_eq!(drain(&queue, key(1)), ["lost: 4"]);
         assert!(matches!(queue.next(|| key(1)), Next::Closed));
     }

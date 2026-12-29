@@ -298,6 +298,42 @@ async fn each_end_from_the_peer_has_its_cause() {
     }
 }
 
+#[tokio::test]
+async fn a_stream_frame_with_a_pending_close_does_not_deliver_or_change_the_error() {
+    for wire in WIRES {
+        let (host, client) = pair(wire).await;
+        let host = Arc::new(host);
+        let host_poll = tokio::spawn({
+            let host = Arc::clone(&host);
+            async move { host.rest().await }
+        });
+        client.frame(OPEN).await.unwrap();
+        client.session.ping(7).await.unwrap();
+        assert_eq!(client.next().await, "pong 7", "{wire:?}");
+        with_end!(host, |shared| {
+            let mut core = lock(&shared.core);
+            core.fail_stream(StreamError::PeerRevoked);
+            core.request_close(StreamClose {
+                code: 4001,
+                reason: "",
+            });
+        });
+        client.frame(StreamFrame::Bytes(b"late")).await.unwrap();
+        client.frame(StreamFrame::Fin).await.unwrap();
+        assert_eq!(
+            host_poll.await.unwrap(),
+            (vec![], "peer_revoked"),
+            "{wire:?}"
+        );
+        assert!(
+            with_end!(host, |shared| lock(&shared.unfed).is_some()),
+            "{wire:?}"
+        );
+        let (events, _) = client.rest().await;
+        assert_eq!(events, ["closed 4001 "], "{wire:?}");
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Revoke {
     Notified,

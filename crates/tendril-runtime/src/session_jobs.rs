@@ -11,7 +11,7 @@
 
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -139,7 +139,7 @@ pub(crate) struct Fed {
 /// It is the only gate before sealing; once closed, every seal fails.
 pub(crate) trait SessionCore: Send + 'static {
     /// Splits received bytes into inputs.
-    type Framing: Send;
+    type Framing: Default + Send;
     /// What one [`Self::feed`] takes.
     type Input: Send;
     /// What takes back a grant whose frame was not written.
@@ -164,9 +164,14 @@ pub(crate) trait SessionCore: Send + 'static {
         roster: &mut Roster,
     ) -> Fed;
 
-    /// Takes a message that was opened before the first feed.
-    fn take_staged_data(&mut self) -> Option<Vec<u8>> {
-        None
+    /// Opens what a session that is over still holds: a frame that was opened before the first feed,
+    /// `unfed`, then the whole frames in `framing`, up to a CLOSE or the first that does not open.
+    /// Only messages are kept. It reads nothing from the transport.
+    fn open_rest(&mut self, _framing: &mut Self::Framing, unfed: Option<Self::Input>) -> Leftovers {
+        Leftovers {
+            more: unfed.is_some(),
+            ..Leftovers::default()
+        }
     }
 
     fn is_closed(&self) -> bool;
@@ -396,6 +401,14 @@ enum CloseStep {
 pub(crate) struct Shared<C: SessionCore> {
     pub(crate) core: Mutex<C>,
     writer: Arc<AsyncMutex<Writer>>,
+    /// Received bytes that are no whole input yet, or not fed yet. Locked after the core.
+    framing: Mutex<C::Framing>,
+    /// An input that a feed did not take, as the session ended just before.
+    unfed: Mutex<Option<C::Input>>,
+    /// An input failed, so what came with it and after it is lost.
+    input_failed: AtomicBool,
+    /// A reader has taken an input and has not put its events in `pending_events` (or `unfed`) yet.
+    input_in_hand: AtomicBool,
     pending_events: Mutex<VecDeque<SessionEvent>>,
     event_notify: Notify,
     stop: watch::Sender<Stop>,
@@ -428,8 +441,9 @@ pub(crate) struct Shared<C: SessionCore> {
 }
 
 /// What [`Shared::new`] takes over from a session that is split.
-pub(crate) struct SplitFrom<C> {
+pub(crate) struct SplitFrom<C: SessionCore> {
     pub(crate) core: C,
+    pub(crate) framing: C::Framing,
     pub(crate) writer: Writer,
     pub(crate) pending_events: VecDeque<SessionEvent>,
     pub(crate) write_limit: Duration,
@@ -449,6 +463,10 @@ impl<C: SessionCore> Shared<C> {
             is_stream: from.core.is_stream(),
             stream_permit: Mutex::new(from.stream_permit.filter(|_| !closed)),
             core: Mutex::new(from.core),
+            framing: Mutex::new(from.framing),
+            unfed: Mutex::new(None),
+            input_failed: AtomicBool::new(false),
+            input_in_hand: AtomicBool::new(false),
             writer: Arc::new(AsyncMutex::new(from.writer)),
             pending_events: Mutex::new(from.pending_events),
             event_notify: Notify::new(),
@@ -547,37 +565,69 @@ impl<C: SessionCore> Shared<C> {
         until.is_some_and(|until| TokioInstant::now() >= *until)
     }
 
+    /// Lets the messages in the frames that a session which is over still holds wait for a poll.
+    /// One read at most is held, and the transport is not read.
+    pub(crate) fn open_rest(&self) {
+        self.try_open_rest();
+    }
+
+    /// Opens remaining frames unless a reader holds an input; returns whether one did.
+    fn try_open_rest(&self) -> bool {
+        if self.is_stream {
+            return false;
+        }
+        let mut core = lock(&self.core);
+        if self.input_in_hand.load(Ordering::Acquire) {
+            return true;
+        }
+        let unfed = lock(&self.unfed).take();
+        let rest = core.open_rest(&mut lock(&self.framing), unfed);
+        if rest.more {
+            self.input_failed.store(true, Ordering::Release);
+        }
+        lock(&self.pending_events).extend(rest.messages.into_iter().map(SessionEvent::AppData));
+        false
+    }
+
+    /// Nothing that came after an input that failed is opened, as it need not be from the peer.
+    fn fail_input(&self) {
+        *lock(&self.framing) = C::Framing::default();
+        self.input_failed.store(true, Ordering::Release);
+    }
+
+    fn keep_unfed(&self, input: C::Input) {
+        let prev = lock(&self.unfed).replace(input);
+        self.input_in_hand.store(false, Ordering::Release);
+        debug_assert!(prev.is_none(), "feed sets aside at most one input");
+    }
+
     /// Takes the messages that wait for a poll, for the owner of a session that is over.
     pub(crate) fn take_waiting_data(&self) -> Leftovers {
-        let events = {
+        let in_hand = self.try_open_rest();
+        let (events, withheld) = {
             let mut events = lock(&self.pending_events);
+            let waiting = events.len();
             self.peer.withhold(&mut events);
-            std::mem::take(&mut *events)
+            let withheld = waiting > events.len();
+            (std::mem::take(&mut *events), withheld)
         };
         let mut messages = Vec::new();
         let mut dropped = 0usize;
         let mut blocked = false;
-        let mut closed = false;
         for event in events {
             match event {
                 SessionEvent::AppData(payload) if !blocked => messages.push(payload),
                 SessionEvent::AppData(_) => dropped += 1,
-                SessionEvent::Closed { .. } => {
-                    closed = true;
-                    break;
-                }
+                SessionEvent::Closed { .. } => break,
                 event if changes_right(&event) => blocked = true,
                 _ => {}
             }
         }
-        if !closed && let Some(staged) = lock(&self.core).take_staged_data() {
-            if blocked {
-                dropped += 1;
-            } else {
-                messages.push(staged);
-            }
+        Leftovers {
+            messages,
+            dropped,
+            more: self.input_failed.swap(false, Ordering::AcqRel) || withheld || in_hand,
         }
-        Leftovers { messages, dropped }
     }
 
     /// How many messages wait for a poll.
@@ -901,7 +951,7 @@ impl<C: SessionCore> Shared<C> {
     }
 
     /// Waits for what an earlier poll left to finish. An end stays in `read`.
-    pub(crate) async fn settle_reader(self: &Arc<Self>, read: &mut ReadHalf<C>) {
+    pub(crate) async fn settle_reader(self: &Arc<Self>, read: &mut ReadHalf) {
         let mut stop = self.stop.subscribe();
         read.after.settle(self, &mut stop).await;
     }
@@ -1380,7 +1430,7 @@ impl<C: SessionCore> Shared<C> {
     /// has to finish stays in `read`.
     pub(crate) async fn next_event(
         self: &Arc<Self>,
-        read: &mut ReadHalf<C>,
+        read: &mut ReadHalf,
         ctx: &PollContext<'_>,
         roster: &Mutex<Roster>,
         now_fn: impl FnMut() -> u64,
@@ -1392,7 +1442,7 @@ impl<C: SessionCore> Shared<C> {
     /// leaving the returned `AppData` vec empty.
     pub(crate) async fn next_event_saving_data(
         self: &Arc<Self>,
-        read: &mut ReadHalf<C>,
+        read: &mut ReadHalf,
         ctx: &PollContext<'_>,
         roster: &Mutex<Roster>,
         now_fn: impl FnMut() -> u64,
@@ -1404,7 +1454,7 @@ impl<C: SessionCore> Shared<C> {
 
     async fn next_event_inner(
         self: &Arc<Self>,
-        read: &mut ReadHalf<C>,
+        read: &mut ReadHalf,
         ctx: &PollContext<'_>,
         roster: &Mutex<Roster>,
         mut now_fn: impl FnMut() -> u64,
@@ -1554,6 +1604,7 @@ impl<C: SessionCore> Shared<C> {
                 Ok(Some(input)) => self.feed(read, ctx, input, now_fn(), roster),
                 Ok(None) => {}
                 Err(err) => {
+                    self.fail_input();
                     {
                         let mut core = lock(&self.core);
                         if !core.is_closed() {
@@ -1592,10 +1643,15 @@ impl<C: SessionCore> Shared<C> {
 
     fn next_input(
         &self,
-        read: &mut ReadHalf<C>,
+        read: &ReadHalf,
         received: Option<usize>,
     ) -> Result<Option<C::Input>, RuntimeError> {
-        lock(&self.core).next_input(&mut read.framing, &read.recv_buf, received)
+        let mut core = lock(&self.core);
+        let input = core.next_input(&mut lock(&self.framing), &read.recv_buf, received)?;
+        if input.is_some() {
+            self.input_in_hand.store(true, Ordering::Release);
+        }
+        Ok(input)
     }
 
     /// Runs right before `event` is handed to the application.
@@ -1619,10 +1675,11 @@ impl<C: SessionCore> Shared<C> {
     }
 
     /// Takes one input from the read half into the session. Not `async`, so nothing can be
-    /// dropped half way. What arrived before another task closed the session is ignored.
+    /// dropped half way. What arrived before another task closed the session is kept for
+    /// [`Self::open_rest`].
     fn feed(
         self: &Arc<Self>,
-        read: &mut ReadHalf<C>,
+        read: &mut ReadHalf,
         ctx: &PollContext<'_>,
         input: C::Input,
         now_unix: u64,
@@ -1633,22 +1690,30 @@ impl<C: SessionCore> Shared<C> {
         let (fed, wake) = {
             let mut core = lock(&self.core);
             if core.is_closed() {
+                self.keep_unfed(input);
                 return;
             }
             let mut roster = lock(roster);
-            let fed = match self.peer.check(&mut *core, || now_unix, &roster) {
-                Ok(()) => {
-                    let before = roster.revision();
-                    let fed = core.feed(input, &read.recv_buf, now_unix, now_ms, &mut roster);
-                    // A received list can revoke the peers of other sessions.
-                    changed_peers = roster.revision() != before;
-                    if fed.events.iter().any(is_grant) {
-                        self.note_grant_change();
-                    }
-                    fed
+            let checked = self.peer.check(&mut *core, || now_unix, &roster);
+            let fed = if checked.is_err() || core.close_is_pending() {
+                self.keep_unfed(input);
+                Fed::default()
+            } else {
+                let before = roster.revision();
+                let fed = core.feed(input, &read.recv_buf, now_unix, now_ms, &mut roster);
+                // A received list can revoke the peers of other sessions.
+                changed_peers = roster.revision() != before;
+                if fed.events.iter().any(is_grant) {
+                    self.note_grant_change();
                 }
-                Err(_) => Fed::default(),
+                fed
             };
+            let is_close = |event: &SessionEvent| matches!(event, SessionEvent::Closed { .. });
+            if fed.error.is_some() {
+                self.fail_input();
+            } else if fed.events.iter().any(is_close) {
+                *lock(&self.framing) = C::Framing::default();
+            }
             // No CLOSE of ours may come between this error and the end.
             if fed.error.is_some() && !core.close_is_pending() {
                 core.mark_closed();
@@ -1668,7 +1733,7 @@ impl<C: SessionCore> Shared<C> {
     /// Stores what one feed returned in the session and starts the jobs it asks for.
     fn keep(
         self: &Arc<Self>,
-        read: &mut ReadHalf<C>,
+        read: &mut ReadHalf,
         ingest: &IngestSlot,
         store: Option<&StateStore>,
         fed: Fed,
@@ -1700,6 +1765,7 @@ impl<C: SessionCore> Shared<C> {
         self.held.received(&fed.events);
         if store.is_none() && !ingest.has_work(&fed.route_sets) {
             self.push_events(fed.events);
+            self.input_in_hand.store(false, Ordering::Release);
             read.after = After::next(close, end);
             return;
         }
@@ -1745,9 +1811,8 @@ impl RosterView<'_> {
 }
 
 /// The read half of a session, used by whoever holds its lock.
-pub(crate) struct ReadHalf<C: SessionCore> {
+pub(crate) struct ReadHalf {
     reader: Box<dyn PathReader>,
-    framing: C::Framing,
     recv_buf: Vec<u8>,
     after: After,
     /// Set by the first poll that finds the drain time over: until when it still waits.
@@ -1758,14 +1823,13 @@ pub(crate) struct ReadHalf<C: SessionCore> {
     admissions: watch::Receiver<()>,
 }
 
-impl<C: SessionCore> ReadHalf<C> {
-    pub(crate) fn new(reader: Box<dyn PathReader>, framing: C::Framing, recv_buf: Vec<u8>) -> Self {
+impl ReadHalf {
+    pub(crate) fn new(reader: Box<dyn PathReader>, recv_buf: Vec<u8>) -> Self {
         let mut admissions = admission_changes();
         admissions.mark_changed();
         Self {
             admissions,
             reader,
-            framing,
             recv_buf,
             after: After::Reading,
             last_look: None,
@@ -1902,10 +1966,12 @@ impl After {
             // First, or a CLOSE that cannot be sealed could open the session again.
             lock(&shared.core).mark_closed();
             shared.start_close(CloseFrame::Bare);
+            shared.fail_input();
             end = Some(Some(err));
         } else {
             shared.push_stored_events(events);
         }
+        shared.input_in_hand.store(false, Ordering::Release);
         *self = Self::next(close, end);
     }
 }

@@ -4,10 +4,12 @@ use std::sync::atomic::Ordering;
 
 use tendril_core::crypto::StaticKeypair;
 use tendril_core::session::StreamClose;
+use tendril_core::wire::InnerFrameType;
 use tokio::time::sleep;
 
 use super::*;
 use crate::test_log::Warnings;
+use crate::v2_driver::V2Input;
 use links::{
     Gate, Peer, Session, Wire, Writes, connect, connect_gated_host, connect_sequential, grant,
     identities, now,
@@ -852,6 +854,255 @@ async fn a_host_that_shares_a_revoked_signing_identity_is_cut_off() {
 mod streams;
 
 #[tokio::test]
+async fn a_session_that_is_over_opens_the_frames_that_it_holds_up_to_their_end() {
+    enum Held {
+        Data(&'static str),
+        Ping,
+        Pong,
+        Rekey,
+        Padding,
+        Close,
+        Kind(InnerFrameType),
+        Broken,
+        Part,
+    }
+    use Held::{Broken, Close, Data, Kind, Padding, Part, Ping, Pong, Rekey};
+    let cases = [
+        (
+            &[Data("a"), Ping, Pong, Padding, Rekey, Data("b"), Part][..],
+            &["a", "b"][..],
+            "2",
+        ),
+        (&[Data("a"), Close, Data("b")], &["a"], "1"),
+        (&[Data("a"), Broken, Data("b")], &["a"], "at least 1"),
+        (&[Broken, Data("a")], &[], "an unknown number of"),
+        (
+            &[Data("a"), Kind(InnerFrameType::Grant), Data("b")],
+            &["a"],
+            "at least 1",
+        ),
+        (&[Data("a"), Kind(InnerFrameType::Grant)], &["a"], "1"),
+        (
+            &[Data("a"), Kind(InnerFrameType::Revocation), Data("b")],
+            &["a"],
+            "at least 1",
+        ),
+        (
+            &[Data("a"), Kind(InnerFrameType::GroupManifest), Data("b")],
+            &["a"],
+            "at least 1",
+        ),
+        (
+            &[Data("a"), Kind(InnerFrameType::GroupRendezvous), Data("b")],
+            &["a"],
+            "at least 1",
+        ),
+        (
+            &[Data("a"), Kind(InnerFrameType::GroupBundle), Data("b")],
+            &["a"],
+            "at least 1",
+        ),
+        (
+            &[
+                Data("a"),
+                Kind(InnerFrameType::GroupEdgeBootstrap),
+                Data("b"),
+            ],
+            &["a"],
+            "at least 1",
+        ),
+        (
+            &[Kind(InnerFrameType::GroupBundle), Data("b")],
+            &[],
+            "an unknown number of",
+        ),
+        (&[], &[], "0"),
+    ];
+    for (held, messages, lost) in cases {
+        let (host, client) = connect(Wire::V2, None, |listen| listen).await;
+        let (Session::V2(host), Session::V2(client)) = (&*host.session, &*client.session) else {
+            unreachable!("both speak wire v2");
+        };
+        let mut sealer = lock(&client.shared.core);
+        let mut seal = |kind, payload: &[u8]| {
+            let mut batch = match kind {
+                InnerFrameType::Rekey => SessionCore::seal_rekey(&mut *sealer, 0),
+                InnerFrameType::Padding => sealer.seal_dummy_cover_for_test(0),
+                _ => sealer.seal_any_for_test(kind, payload, 0),
+            };
+            batch.as_mut().unwrap().records.remove(0)
+        };
+        host.shutdown();
+        // The first was taken out to be fed, and the session ended before that.
+        let mut framing = lock(&host.shared.framing);
+        for (n, frame) in held.iter().enumerate() {
+            let record = match frame {
+                Data(text) => seal(InnerFrameType::Data, text.as_bytes()),
+                Ping => seal(InnerFrameType::Ping, &[0; 8]),
+                Pong => seal(InnerFrameType::Pong, &[0; 8]),
+                Rekey => seal(InnerFrameType::Rekey, &[]),
+                Padding => seal(InnerFrameType::Padding, &[0; 8]),
+                Close => seal(InnerFrameType::Close, &1000_u16.to_be_bytes()),
+                Kind(k) => seal(*k, &[0; 60]),
+                Broken => vec![
+                    0, 20, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0,
+                ],
+                Part => vec![0, 20, 1],
+            };
+            if n == 0 {
+                *lock(&host.shared.unfed) = Some(V2Input::Sealed(record[2..].to_vec()));
+            } else {
+                framing.push(&record).unwrap();
+            }
+        }
+        drop(framing);
+        host.shared.open_rest();
+        let rest = host.shared.take_waiting_data();
+        assert_eq!(rest.lost().to_string(), lost);
+        let messages: Vec<_> = messages.iter().map(|text| text.as_bytes()).collect();
+        assert_eq!(rest.messages, messages);
+        assert!(
+            host.shared.take_waiting_data().lost().is_none(),
+            "only once"
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+#[should_panic(expected = "feed sets aside at most one input")]
+async fn a_second_unfed_input_triggers_the_invariant() {
+    let (_host, client) = connect(Wire::V2, None, |listen| listen).await;
+    let Session::V2(session) = &*client.session else {
+        unreachable!("both speak wire v2");
+    };
+    let shared = &session.shared;
+    let read = &mut *session.reader.lock().await;
+    lock(&shared.core).mark_closed();
+    let ctx = PollContext {
+        activity: &IdleActivity::new(None),
+        ingest: &IngestSlot::default(),
+        store: None,
+        #[cfg(feature = "webrtc")]
+        webrtc: &Mutex::new(None),
+    };
+    shared.feed(read, &ctx, V2Input::Sealed(vec![1]), now(), &client.roster);
+    shared.feed(read, &ctx, V2Input::Sealed(vec![2]), now(), &client.roster);
+}
+
+#[tokio::test]
+async fn a_pending_close_sets_aside_at_most_one_input_across_polls() {
+    for wire in WIRES {
+        let gate = Gate::default();
+        let (host, client) = connect(wire, Some(&gate), |listen| listen).await;
+        let client = Arc::new(client);
+        host.session.send(b"setup").await.unwrap();
+        let setup = timeout(WAIT, client.session.next(&client.roster)).await;
+        assert_eq!(show(&setup.unwrap()), "setup", "{wire:?}");
+        gate.set(Writes::Hold);
+        let held = send(&client, b"held");
+        gate.held().await;
+        let close = StreamClose {
+            code: 1002,
+            reason: "pending",
+        };
+        with_shared!(client, |shared| lock(&shared.core).request_close(close));
+        for msg in [b"one".as_slice(), b"two", b"three"] {
+            host.session.send(msg).await.unwrap();
+        }
+        let poll_end = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { show_to_end(&client).await }
+        });
+        until!(client, |shared| lock(&shared.unfed).is_some());
+        gate.set(Writes::Pass);
+        assert_eq!(poll_end.await.unwrap(), ["end"], "{wire:?}");
+        assert!(held.await.unwrap().is_ok(), "{wire:?}");
+        assert_eq!(show_to_end(&client).await, ["end"], "{wire:?}");
+        assert_eq!(
+            show_to_end(&host).await,
+            ["held", "closed 1002 pending", "end"],
+            "{wire:?}"
+        );
+        let lost = with_shared!(client, |shared| {
+            shared.open_rest();
+            shared.take_waiting_data()
+        })
+        .lost()
+        .to_string();
+        assert_eq!(lost, "an unknown number of", "{wire:?}");
+
+        let gate = Gate::default();
+        let (host, client) = connect(wire, Some(&gate), |listen| listen).await;
+        host.session.send(b"setup").await.unwrap();
+        let setup = timeout(WAIT, client.session.next(&client.roster)).await;
+        assert_eq!(show(&setup.unwrap()), "setup", "{wire:?}");
+        gate.set(Writes::Fail);
+        assert!(send(&client, b"held").await.unwrap().is_err(), "{wire:?}");
+        until!(client, |shared| shared.is_lost());
+        with_shared!(client, |shared| lock(&shared.core).request_close(close));
+        host.session.send(b"one").await.unwrap();
+        host.session.send(b"two").await.unwrap();
+        assert_eq!(
+            show_to_end(&client).await,
+            ["closed 1011 write failed", "end"],
+            "{wire:?}"
+        );
+        assert_eq!(show_to_end(&client).await, ["end"], "{wire:?}");
+    }
+}
+
+#[tokio::test]
+async fn inputs_arriving_with_a_pending_close_have_no_effect() {
+    for wire in WIRES {
+        let gate = Gate::default();
+        let (host, client) = connect(wire, Some(&gate), |listen| listen).await;
+        let client = Arc::new(client);
+        host.session.send(b"setup").await.unwrap();
+        let setup = timeout(WAIT, client.session.next(&client.roster)).await;
+        assert_eq!(show(&setup.unwrap()), "setup", "{wire:?}");
+        client.session.ping(42).await.unwrap();
+        client.session.send(b"ping-done").await.unwrap();
+        let done = timeout(WAIT, host.session.next(&host.roster)).await;
+        assert_eq!(show(&done.unwrap()), "ping-done", "{wire:?}");
+        until!(host, |shared| !lock(&shared.core).owes_pong()
+            && !*lock(&shared.pong_busy));
+        gate.set(Writes::Hold);
+        let held = send(&client, b"held");
+        gate.held().await;
+        let close = StreamClose {
+            code: 1002,
+            reason: "pending",
+        };
+        with_shared!(client, |shared| lock(&shared.core).request_close(close));
+        host.session.send(b"late").await.unwrap();
+        host.session.rekey().await.unwrap();
+        host.session.send_grant(&grant()).await.unwrap();
+        host.session
+            .revoke(&links::revocation(1, &["other"]))
+            .await
+            .unwrap();
+        host.session.send_close(4001, "bye").await.unwrap();
+        let poll_end = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { show_to_end(&client).await }
+        });
+        until!(client, |shared| lock(&shared.unfed).is_some());
+        gate.set(Writes::Pass);
+        assert_eq!(poll_end.await.unwrap(), ["end"], "{wire:?}");
+        assert!(held.await.unwrap().is_ok(), "{wire:?}");
+        assert!(
+            lock(&client.roster).crl(identities().0.host_id()).is_none(),
+            "{wire:?}"
+        );
+        assert!(
+            !client.session.authorizes("files.read", &client.roster),
+            "{wire:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn take_waiting_data_stops_at_a_frame_that_can_change_a_right() {
     use tendril_core::crypto::SigningKeypair;
     use tendril_core::group::{
@@ -955,6 +1206,239 @@ async fn take_waiting_data_stops_at_a_frame_that_can_change_a_right() {
             "neutral_and_close: messages={got:?} lost={}",
             neutral.lost()
         ));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_rest_while_input_is_in_hand_skips_opening_without_decrypt_error() {
+    let mut failures = Vec::new();
+    for wire in WIRES {
+        // 1. Reader held between next_input and feed with two frames in the socket buffer.
+        let (host, client) = connect(wire, None, |listen| listen).await;
+        host.session.send(b"setup").await.unwrap();
+        let setup = timeout(WAIT, client.session.next(&client.roster)).await;
+        if show(&setup.unwrap()) != "setup" {
+            failures.push(format!("{wire:?} subcase1: setup failed"));
+        }
+        host.session.send(b"one").await.unwrap();
+        host.session.send(b"two").await.unwrap();
+        sleep(Duration::from_millis(20)).await;
+
+        let client = Arc::new(client);
+        let rt = tokio::runtime::Handle::current();
+        let (taken_tx, taken_rx) = std::sync::mpsc::channel();
+        let (feed_tx, feed_rx) = std::sync::mpsc::channel();
+        let reader_client = Arc::clone(&client);
+        let reader_thread = std::thread::spawn(move || {
+            let mut paused = false;
+            macro_rules! run_next {
+                ($session:expr) => {{
+                    let shared = &$session.shared;
+                    let shared_for_clock = Arc::clone(shared);
+                    rt.block_on(async {
+                        let ctx = PollContext {
+                            activity: &IdleActivity::new(None),
+                            ingest: &IngestSlot::default(),
+                            store: None,
+                            #[cfg(feature = "webrtc")]
+                            webrtc: &Mutex::new(None),
+                        };
+                        let mut read = $session.reader.lock().await;
+                        shared
+                            .next_event(&mut read, &ctx, &reader_client.roster, move || {
+                                if !paused && shared_for_clock.input_in_hand.load(Ordering::Acquire)
+                                {
+                                    paused = true;
+                                    let _ = taken_tx.send(());
+                                    let _ = feed_rx.recv();
+                                }
+                                now()
+                            })
+                            .await
+                    })
+                }};
+            }
+            match &*reader_client.session {
+                Session::V1(session) => run_next!(session),
+                Session::V2(session) => run_next!(session),
+            }
+        });
+        taken_rx
+            .recv_timeout(WAIT)
+            .expect("reader paused between next_input and feed");
+        let (in_hand_before, failed_after_open, lost_msgs, lost_text, failed_after_take) =
+            with_shared!(client, |shared| {
+                let in_hand = shared.input_in_hand.load(Ordering::Acquire);
+                shared.open_rest();
+                let failed_open = shared.input_failed.load(Ordering::Acquire);
+                let lost = shared.take_waiting_data();
+                let failed_take = shared.input_failed.load(Ordering::Acquire);
+                let lost_text = lost.lost().to_string();
+                (in_hand, failed_open, lost.messages, lost_text, failed_take)
+            });
+        if !in_hand_before
+            || failed_after_open
+            || !lost_msgs.is_empty()
+            || lost_text != "an unknown number of"
+            || failed_after_take
+        {
+            failures.push(format!(
+                "{wire:?} subcase1 held: in_hand={in_hand_before} failed_open={failed_after_open} msgs={lost_msgs:?} lost={lost_text} failed_take={failed_after_take}"
+            ));
+        }
+        let _ = feed_tx.send(());
+        let first = reader_thread.join().unwrap();
+        let in_hand_after_first = with_shared!(client, |shared| shared
+            .input_in_hand
+            .load(Ordering::Acquire));
+        if show(&first) != "one" || in_hand_after_first {
+            failures.push(format!(
+                "{wire:?} subcase1 first: got={} in_hand={in_hand_after_first}",
+                show(&first)
+            ));
+        }
+        let second = timeout(WAIT, client.session.next(&client.roster))
+            .await
+            .unwrap();
+        let in_hand_after_second = with_shared!(client, |shared| shared
+            .input_in_hand
+            .load(Ordering::Acquire));
+        if show(&second) != "two" || in_hand_after_second {
+            failures.push(format!(
+                "{wire:?} subcase1 second: got={} in_hand={in_hand_after_second}",
+                show(&second)
+            ));
+        }
+
+        // 2. Reader held in After::Storing with dropped future, then resumed.
+        let (host, client) = connect(wire, None, |listen| listen).await;
+        host.session.send(b"setup").await.unwrap();
+        let setup = timeout(WAIT, client.session.next(&client.roster)).await;
+        if show(&setup.unwrap()) != "setup" {
+            failures.push(format!("{wire:?} subcase2: setup failed"));
+        }
+        host.session.send(b"after-store").await.unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        with_reader!(client, |shared, read| {
+            read.after = After::Storing {
+                job: tokio::spawn(async move { done_rx.await.unwrap() }),
+                must_store: true,
+                events: vec![app_data("stored")],
+                close: None,
+                end: None,
+            };
+            shared.input_in_hand.store(true, Ordering::Release);
+        });
+        let dropped = timeout(
+            Duration::from_millis(30),
+            client.session.next(&client.roster),
+        )
+        .await;
+        if dropped.is_ok() {
+            failures.push(format!("{wire:?} subcase2: poll did not wait for store"));
+        }
+        let (in_hand_s2, failed_open_s2, msgs_s2, lost_s2) = with_shared!(client, |shared| {
+            let in_hand = shared.input_in_hand.load(Ordering::Acquire);
+            shared.open_rest();
+            let failed_open = shared.input_failed.load(Ordering::Acquire);
+            let lost = shared.take_waiting_data();
+            let lost_text = lost.lost().to_string();
+            (in_hand, failed_open, lost.messages, lost_text)
+        });
+        if !in_hand_s2 || failed_open_s2 || !msgs_s2.is_empty() || lost_s2 != "an unknown number of"
+        {
+            failures.push(format!(
+                "{wire:?} subcase2 held: in_hand={in_hand_s2} failed_open={failed_open_s2} msgs={msgs_s2:?} lost={lost_s2}"
+            ));
+        }
+        done_tx.send(Ok(())).unwrap();
+        let stored = timeout(WAIT, client.session.next(&client.roster))
+            .await
+            .unwrap();
+        let in_hand_after_s2 = with_shared!(client, |shared| shared
+            .input_in_hand
+            .load(Ordering::Acquire));
+        let after = timeout(WAIT, client.session.next(&client.roster))
+            .await
+            .unwrap();
+        if show(&stored) != "stored" || in_hand_after_s2 || show(&after) != "after-store" {
+            failures.push(format!(
+                "{wire:?} subcase2 resumed: stored={} in_hand={in_hand_after_s2} after={}",
+                show(&stored),
+                show(&after)
+            ));
+        }
+
+        // 3. Error in After::Storing clears input_in_hand and sets input_failed.
+        let (_host, client) = connect(wire, None, |listen| listen).await;
+        with_reader!(client, |shared, read| {
+            read.after = After::Storing {
+                job: tokio::spawn(async { Err(RuntimeError::Storage("store failed".to_owned())) }),
+                must_store: true,
+                events: vec![app_data("lost")],
+                close: None,
+                end: None,
+            };
+            shared.input_in_hand.store(true, Ordering::Release);
+        });
+        let err = timeout(WAIT, client.session.next(&client.roster))
+            .await
+            .unwrap();
+        let (in_hand_s3, lost_s3) = with_shared!(client, |shared| {
+            let in_hand = shared.input_in_hand.load(Ordering::Acquire);
+            let lost = shared.take_waiting_data().lost().to_string();
+            (in_hand, lost)
+        });
+        if !matches!(err, Err(RuntimeError::Storage(_)))
+            || in_hand_s3
+            || lost_s3 != "an unknown number of"
+        {
+            failures.push(format!(
+                "{wire:?} subcase3: err={err:?} in_hand={in_hand_s3} lost={lost_s3}"
+            ));
+        }
+
+        // 4. Session closed between next_input and feed clears input_in_hand via keep_unfed.
+        let (host, client) = connect(wire, None, |listen| listen).await;
+        host.session.send(b"setup").await.unwrap();
+        let setup = timeout(WAIT, client.session.next(&client.roster)).await;
+        if show(&setup.unwrap()) != "setup" {
+            failures.push(format!("{wire:?} subcase4: setup failed"));
+        }
+        host.session.send(b"closed-msg").await.unwrap();
+        let (in_hand_before_s4, in_hand_after_s4, msgs_s4, lost_s4) =
+            with_reader!(client, |shared, read| {
+                let received = timeout(WAIT, read.reader.recv_chunk(&mut read.recv_buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let input = shared.next_input(read, Some(received)).unwrap().unwrap();
+                let before = shared.input_in_hand.load(Ordering::Acquire);
+                lock(&shared.core).mark_closed();
+                let ctx = PollContext {
+                    activity: &IdleActivity::new(None),
+                    ingest: &IngestSlot::default(),
+                    store: None,
+                    #[cfg(feature = "webrtc")]
+                    webrtc: &Mutex::new(None),
+                };
+                shared.feed(read, &ctx, input, now(), &client.roster);
+                let after = shared.input_in_hand.load(Ordering::Acquire);
+                shared.open_rest();
+                let lost = shared.take_waiting_data();
+                let lost_text = lost.lost().to_string();
+                (before, after, lost.messages, lost_text)
+            });
+        let expected_ok = match wire {
+            Wire::V2 => msgs_s4 == [b"closed-msg".to_vec()] && lost_s4 == "1",
+            Wire::V1 => msgs_s4.is_empty() && lost_s4 == "an unknown number of",
+        };
+        if !in_hand_before_s4 || in_hand_after_s4 || !expected_ok {
+            failures.push(format!(
+                "{wire:?} subcase4: before={in_hand_before_s4} after={in_hand_after_s4} msgs={msgs_s4:?} lost={lost_s4}"
+            ));
+        }
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }

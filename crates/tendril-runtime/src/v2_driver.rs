@@ -62,6 +62,7 @@ use crate::driver::{
     rejected_event, reply_by, sleep_until_some, write_failed_event, write_protocol_bytes,
 };
 use crate::error::RuntimeError;
+use crate::hand_out::Leftovers;
 use crate::held_grant::{HeldGrants, Offer, warn_ignored};
 use crate::peer_check::{PeerCheck, Waiting, data_is_next};
 use crate::power::IdleActivity;
@@ -1803,6 +1804,18 @@ impl V2TransportCore {
 
     /// Seals a frame this side would refuse to send.
     #[cfg(test)]
+    pub(crate) fn seal_dummy_cover_for_test(&mut self, now_ms: u64) -> Result<Batch, CoreError> {
+        let bucket = self
+            .sealed
+            .padding()
+            .buckets()
+            .first()
+            .copied()
+            .unwrap_or(256);
+        self.seal_dummy_cover(bucket, now_ms).map(into_batch)
+    }
+
+    #[cfg(test)]
     pub(crate) fn seal_any_for_test(
         &mut self,
         kind: InnerFrameType,
@@ -2148,13 +2161,56 @@ impl SessionCore for V2TransportCore {
         Ok(framing.next_frame()?.map(V2Input::Sealed))
     }
 
-    fn take_staged_data(&mut self) -> Option<Vec<u8>> {
-        match self.staged.take()? {
-            V2InnerFrame::Frame {
-                kind: InnerFrameType::Data,
-                mut payload,
-            } => Some(std::mem::take(&mut *payload)),
-            _ => None,
+    fn open_rest(
+        &mut self,
+        framing: &mut ResumableFrameReader,
+        unfed: Option<V2Input>,
+    ) -> Leftovers {
+        let mut rest = Leftovers::default();
+        let mut framing = std::mem::take(framing);
+        let mut held = self.staged.take().map(V2Input::Staged).or(unfed);
+        loop {
+            let input = held.take().map_or_else(
+                || framing.next_frame().map(|body| body.map(V2Input::Sealed)),
+                |input| Ok(Some(input)),
+            );
+            let opened = match input {
+                Ok(Some(V2Input::Staged(frame))) => Ok(frame),
+                Ok(Some(V2Input::Sealed(body))) => self.sealed.unseal(&body),
+                Ok(None) => return rest,
+                Err(err) => Err(err),
+            };
+            match opened {
+                Ok(V2InnerFrame::Frame {
+                    kind: InnerFrameType::Data,
+                    mut payload,
+                }) => rest.messages.push(std::mem::take(&mut *payload)),
+                Ok(V2InnerFrame::Frame {
+                    kind: InnerFrameType::Close,
+                    ..
+                }) => return rest,
+                Ok(
+                    V2InnerFrame::DummyCover { .. }
+                    | V2InnerFrame::Frame {
+                        kind:
+                            InnerFrameType::Padding
+                            | InnerFrameType::Ping
+                            | InnerFrameType::Pong
+                            | InnerFrameType::Rekey,
+                        ..
+                    },
+                ) => {}
+                Ok(_) => {
+                    if held.is_some() || !matches!(framing.next_frame(), Ok(None)) {
+                        rest.more = true;
+                    }
+                    return rest;
+                }
+                Err(_) => {
+                    rest.more = true;
+                    return rest;
+                }
+            }
         }
     }
 
@@ -4883,6 +4939,7 @@ impl V2SessionDriver {
         ConcurrentV2Session {
             shared: Arc::new(Shared::new(SplitFrom {
                 core: self.core,
+                framing: self.frame_reader,
                 writer,
                 pending_events: self.pending_events,
                 write_limit,
@@ -4894,7 +4951,6 @@ impl V2SessionDriver {
             })),
             reader: Arc::new(AsyncMutex::new(ReadHalf::new(
                 reader,
-                self.frame_reader,
                 vec![0u8; MAX_OUTER_FRAME_LEN],
             ))),
             provider_id,
@@ -4980,7 +5036,7 @@ enum V2AcceptBackend<'a> {
 /// `driver::IngestSlot`).
 pub struct ConcurrentV2Session {
     pub(crate) shared: Arc<Shared<V2TransportCore>>,
-    pub(crate) reader: Arc<AsyncMutex<ReadHalf<V2TransportCore>>>,
+    pub(crate) reader: Arc<AsyncMutex<ReadHalf>>,
     provider_id: ProviderId,
     peer_device_id: String,
     peer_groups: Option<Vec<GroupSeq>>,

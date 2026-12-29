@@ -835,15 +835,20 @@ fn renew_for(member: &Path, root: &Path, gid: &str, v2: bool) {
 }
 
 /// `serve` cannot print, so group messages wait in it when another process revokes the sender.
-fn waiting_group_lines_fall_with_a_revoke(v2: bool) {
+fn waiting_group_lines_fall_with_a_revoke(v2: bool, wire: u8) {
     const SENT: usize = 200;
 
+    let wire_flags: &[&str] = if wire == 2 { &["--wire-v2"] } else { &[] };
     let (laptop, phone) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let (laptop, phone) = (laptop.path(), phone.path());
     let (laptop_addr, phone_addr) = (free_addr(), free_addr());
     let info = run_ok(laptop, &["init"]);
     let laptop_id = info["device_id"].as_str().unwrap().to_owned();
-    let serve = Serve::start(laptop, &laptop_addr, &["--allow-enroll"]);
+    let serve = Serve::start(
+        laptop,
+        &laptop_addr,
+        &[&["--allow-enroll"], wire_flags].concat(),
+    );
     enroll_with_root(laptop, &info, &serve, phone);
     let phone_id = load_id(phone).device_id();
     let gid = if v2 {
@@ -858,7 +863,7 @@ fn waiting_group_lines_fall_with_a_revoke(v2: bool) {
             member(&ids.0, &laptop_addr, GroupMemberMode::Root, 1),
             member(&ids.1, &phone_addr, GroupMemberMode::Mesh, 0),
         ];
-        let (manifest, genesis, key) = build_v2(&members, 1, 1, &ids.0);
+        let (manifest, genesis, key) = build_v2(&members, 1, wire, &ids.0);
         for dir in [laptop, phone] {
             store_v2(dir, &manifest, &genesis, key, &laptop_id);
         }
@@ -866,14 +871,14 @@ fn waiting_group_lines_fall_with_a_revoke(v2: bool) {
     } else {
         let hint = format!("direct:{laptop_addr}");
         let create = ["group", "create", "--name", "home", "--endpoint", &hint];
-        let gid = run_ok(laptop, &create)["group_id"]
+        let gid = run_ok(laptop, &[&create[..], wire_flags].concat())["group_id"]
             .as_str()
             .unwrap()
             .to_owned();
         let hint = format!("direct:{phone_addr}");
         let add = ["group", "add", &gid, "--peer", &phone_id, "--endpoint"];
         run_ok(laptop, &[&add[..], &[hint.as_str()]].concat());
-        let phone_serve = Serve::start(phone, &phone_addr, &[]);
+        let phone_serve = Serve::start(phone, &phone_addr, wire_flags);
         run_ok(laptop, &["group", "sync", &gid]);
         phone_serve.wait_event("group_rendezvous_ingested");
         phone_serve.stop();
@@ -956,10 +961,20 @@ fn waiting_group_lines_fall_with_a_revoke(v2: bool) {
 
 #[test]
 fn waiting_v1_group_lines_of_serve_fall_with_a_revoke() {
-    waiting_group_lines_fall_with_a_revoke(false);
+    waiting_group_lines_fall_with_a_revoke(false, 1);
+}
+
+#[test]
+fn waiting_v1_group_lines_of_serve_fall_with_a_revoke_on_wire_2() {
+    waiting_group_lines_fall_with_a_revoke(false, 2);
 }
 
 #[test]
 fn waiting_v2_group_lines_of_serve_fall_with_a_revoke() {
-    waiting_group_lines_fall_with_a_revoke(true);
+    waiting_group_lines_fall_with_a_revoke(true, 1);
+}
+
+#[test]
+fn waiting_v2_group_lines_of_serve_fall_with_a_revoke_on_wire_2() {
+    waiting_group_lines_fall_with_a_revoke(true, 2);
 }

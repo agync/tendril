@@ -2964,6 +2964,7 @@ impl SessionDriver {
         ConcurrentSession {
             shared: Arc::new(Shared::new(SplitFrom {
                 core: self.machine,
+                framing: (),
                 writer,
                 pending_events: self.pending_events,
                 write_limit,
@@ -2973,7 +2974,7 @@ impl SessionDriver {
                 peer: self.peer,
                 stream_permit: self.stream_permit,
             })),
-            reader: Arc::new(AsyncMutex::new(ReadHalf::new(reader, (), self.recv_buf))),
+            reader: Arc::new(AsyncMutex::new(ReadHalf::new(reader, self.recv_buf))),
             provider_id,
             _half_open: self._half_open,
             route_ingest: self.route_ingest,
@@ -3506,7 +3507,7 @@ impl SessionDriver {
 /// its blocking task takes the ingest, then the roster file lock, then the in-memory roster.
 pub struct ConcurrentSession {
     pub(crate) shared: Arc<Shared<SessionMachine>>,
-    pub(crate) reader: Arc<AsyncMutex<ReadHalf<SessionMachine>>>,
+    pub(crate) reader: Arc<AsyncMutex<ReadHalf>>,
     provider_id: ProviderId,
     _half_open: Option<HalfOpenGuard>,
     route_ingest: IngestSlot,

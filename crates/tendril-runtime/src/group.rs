@@ -45,7 +45,7 @@ use crate::driver::{
     dial_with_policy_verified,
 };
 use crate::error::RuntimeError;
-use crate::hand_out::{self, Changes, HandOut, Key, Leftovers, Next, Readers, Refusal, Turn};
+use crate::hand_out::{self, Changes, HandOut, Key, Leftovers, Lost, Next, Readers, Refusal, Turn};
 use crate::power::PowerProfile;
 use crate::provider::{
     DEFAULT_WRITE_TIMEOUT, PathDialer, PathListener, PathStream, PrefixedPathStream, peek_exact,
@@ -274,6 +274,13 @@ enum LinkIo {
 }
 
 impl LinkIo {
+    fn open_rest(&self) {
+        match self {
+            Self::V1(s) => s.shared.open_rest(),
+            Self::V2(s) => s.shared.open_rest(),
+        }
+    }
+
     fn take_waiting_data(&self) -> Leftovers {
         match self {
             Self::V1(s) => s.shared.take_waiting_data(),
@@ -341,6 +348,11 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Link {
+    /// Opens what the session of a link that is over still holds.
+    fn open_rest(&self) {
+        self.io.open_rest();
+    }
+
     /// Takes the messages of a link that is over: those its session holds, after the one its reader
     /// had in work.
     fn take_leftovers(&self) -> Leftovers {
@@ -349,6 +361,7 @@ impl Link {
         Leftovers {
             messages: in_work.into_iter().chain(waiting.messages).collect(),
             dropped: waiting.dropped,
+            more: waiting.more,
         }
     }
 
@@ -3932,13 +3945,18 @@ impl Inner {
             })
         };
         self.events.settle(key, look, |lost, count| {
-            self.audit_dropped(&lost.subject, count, &lost.reason)
+            self.audit_dropped(&lost.subject, count.into(), &lost.reason)
         });
     }
 
     /// Drops the messages that wait in a closed pool, also in its sessions. One event gives the
-    /// number, with this device as its subject. The state lock keeps new ones out meanwhile.
+    /// number, with this device as its subject. Opening remaining frames runs outside `state`.
     fn close_events(&self) {
+        let links: Vec<Arc<Link>> = self.lock_state().readers.links().cloned().collect();
+        for link in &links {
+            link.shutdown();
+            link.open_rest();
+        }
         let mut st = self.lock_state();
         let in_sessions = st
             .readers
@@ -3956,12 +3974,12 @@ impl Inner {
         });
     }
 
-    fn audit_dropped(&self, subject: &str, count: usize, reason: &str) -> GroupEvent {
+    fn audit_dropped(&self, subject: &str, lost: Lost, reason: &str) -> GroupEvent {
         let cap = format!("group.send:{}", self.group_id);
         self.audit(
             subject,
             &cap,
-            hand_out::dropped_text(count, "messages", reason),
+            hand_out::dropped_text(lost, "messages", reason),
         )
     }
 
@@ -4042,19 +4060,24 @@ impl Inner {
     /// checked as if it had just come in and queued, if it is the `turn` of the link. One event
     /// gives the number of what is dropped. Readers of later links of the peer go on after this.
     fn finish_reader(&self, link: &Link, turn: bool) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        // Not under the state lock, which other links wait for.
+        link.open_rest();
         let mut st = self.lock_state();
         if self.closed.load(Ordering::Acquire) {
             return;
         }
         let data = link.take_leftovers();
-        let total = data.lost();
-        if total > 0 {
+        let mut lost = data.lost();
+        if !lost.is_none() {
             let store = self.changes.store();
             let allowed = self
                 .refresh_locked(&mut st)
                 .and_then(|()| self.check_data_locked(&st, link))
                 .and_then(|()| self.may_hand_out(&st, &link.source));
-            let refused = match allowed {
+            let reason = match allowed {
                 Ok(()) if turn => {
                     self.settle_locked(&st, self.changes.key_since(store));
                     let events = data
@@ -4067,15 +4090,22 @@ impl Inner {
                     let (full, reason) = self
                         .events
                         .push_all(events.collect(), &link.source)
-                        .unwrap_or((0, hand_out::NOT_CHECKED));
-                    let dropped = full + data.dropped;
-                    (dropped > 0).then(|| (dropped, reason.to_owned()))
+                        .unwrap_or((
+                            0,
+                            if data.dropped > 0 && !lost.more {
+                                hand_out::NOT_CHECKED
+                            } else {
+                                hand_out::NOT_OPENED
+                            },
+                        ));
+                    lost.count = full + data.dropped;
+                    reason.to_owned()
                 }
-                Ok(()) => Some((total, hand_out::LINK_REFUSED.to_owned())),
-                Err(err) => Some((total, err.to_string())),
+                Ok(()) => hand_out::LINK_REFUSED.to_owned(),
+                Err(err) => err.to_string(),
             };
-            if let Some((count, reason)) = refused {
-                self.emit_control(self.audit_dropped(&link.peer_id, count, &reason));
+            if !lost.is_none() {
+                self.emit_control(self.audit_dropped(&link.peer_id, lost, &reason));
             }
         }
         st.readers.remove(link.id);

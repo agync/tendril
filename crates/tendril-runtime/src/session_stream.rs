@@ -692,7 +692,7 @@ impl Drop for Claim<'_> {
 /// reader task queues. An open that needs the read half does not end a poll.
 pub(crate) async fn next_event<C: SessionCore>(
     shared: &Arc<Shared<C>>,
-    reader: &AsyncMutex<ReadHalf<C>>,
+    reader: &AsyncMutex<ReadHalf>,
     ctx: &PollContext<'_>,
     roster: &Mutex<tendril_core::roster::Roster>,
     mut now_fn: impl FnMut() -> u64,
@@ -726,7 +726,7 @@ pub(crate) async fn next_event<C: SessionCore>(
 /// What a session gives to [`open`].
 pub(crate) struct Opener<C: SessionCore> {
     pub(crate) shared: Arc<Shared<C>>,
-    pub(crate) reader: Arc<AsyncMutex<ReadHalf<C>>>,
+    pub(crate) reader: Arc<AsyncMutex<ReadHalf>>,
     pub(crate) activity: IdleActivity,
     pub(crate) ingest: IngestSlot,
     pub(crate) store: Option<StateStore>,
@@ -1000,7 +1000,7 @@ impl<C: SessionCore> Pump<C> {
 
     fn start(
         self: &Arc<Self>,
-        read: OwnedMutexGuard<ReadHalf<C>>,
+        read: OwnedMutexGuard<ReadHalf>,
         ingest: IngestSlot,
         store: Option<StateStore>,
     ) {
@@ -1085,7 +1085,7 @@ struct ReaderTask<C: SessionCore>(Arc<Pump<C>>);
 impl<C: SessionCore> ReaderTask<C> {
     async fn run(
         self,
-        mut read: OwnedMutexGuard<ReadHalf<C>>,
+        mut read: OwnedMutexGuard<ReadHalf>,
         ingest: IngestSlot,
         store: Option<StateStore>,
     ) {
