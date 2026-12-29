@@ -593,17 +593,30 @@ async function wakeServer(onWake = null) {
     let raw = "";
     req.on("data", (chunk) => (raw += chunk));
     req.on("end", async () => {
-      requests.push(JSON.parse(raw));
-      if (onWake !== null) await onWake();
-      res.writeHead(202, { "Content-Length": "0" });
-      res.end();
+      // Another process on the machine may reach a new port. Only a wake request counts.
+      if (req.method !== "POST" || req.url !== "/wake") {
+        res.writeHead(404, { "Content-Length": "0" });
+        res.end();
+        return;
+      }
+      try {
+        requests.push(JSON.parse(raw));
+        if (onWake !== null) await onWake();
+      } finally {
+        res.writeHead(202, { "Content-Length": "0" });
+        res.end();
+      }
     });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   return {
     requests,
     url: `http://127.0.0.1:${server.address().port}/wake`,
-    close: () => new Promise((resolve) => server.close(resolve)),
+    close: () =>
+      new Promise((resolve) => {
+        server.close(resolve);
+        server.closeAllConnections();
+      }),
   };
 }
 
@@ -624,11 +637,17 @@ function configureWake(cli, wake, preWake) {
 async function wakePair(preWake) {
   const [host, cli] = newPair("node-wake");
   const wake = await wakeServer();
-  configureWake(cli, wake, preWake);
-  const addr = await host.serveDirect("127.0.0.1:0");
-  const { uri } = await issue(host);
-  const res = await pairOverUri(host, cli, uri, { v2: true });
-  return { host, cli, wake, addr, res };
+  try {
+    configureWake(cli, wake, preWake);
+    const addr = await host.serveDirect("127.0.0.1:0");
+    const { uri } = await issue(host);
+    const res = await pairOverUri(host, cli, uri, { v2: true });
+    return { host, cli, wake, addr, res };
+  } catch (err) {
+    // The caller has no handle to close yet, and an open server keeps the run alive.
+    await wake.close();
+    throw err;
+  }
 }
 
 async function wakeOptions(host, res, endpoint) {
@@ -638,7 +657,8 @@ async function wakeOptions(host, res, endpoint) {
 }
 
 async function freePort() {
-  const probe = net.createServer();
+  // A foreign connection left open would hold up the close.
+  const probe = net.createServer((socket) => socket.destroy());
   await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve));
   const { port } = probe.address();
   await new Promise((resolve) => probe.close(resolve));
