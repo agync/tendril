@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 
 use ed25519_dalek::{Signature as Ed25519Signature, Signer as _, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -120,12 +121,20 @@ impl Default for PairingConfig {
 }
 
 struct IssuedCode {
-    code: Zeroizing<String>,
+    /// Shared with the claims that are being checked. The allocation also tells this code from
+    /// every other one, a later one with the same text included.
+    code: Arc<Zeroizing<String>>,
     kind: PairingCodeKind,
     expires_at: u64,
     failed_attempts: u32,
     burned: bool,
     expired: bool,
+}
+
+impl IssuedCode {
+    const fn is_live(&self) -> bool {
+        !self.burned && !self.expired
+    }
 }
 
 impl fmt::Debug for IssuedCode {
@@ -284,7 +293,7 @@ impl PairingManager {
 
         let expires_at = now_unix.saturating_add(self.config.ttl_secs);
         self.codes.push(IssuedCode {
-            code: Zeroizing::new(code.clone()),
+            code: Arc::new(Zeroizing::new(code.clone())),
             kind,
             expires_at,
             failed_attempts: 0,
@@ -299,6 +308,8 @@ impl PairingManager {
     ///
     /// Burns a matched code immediately (single-use) and increments failure counters on every
     /// live code on mismatch, burning codes that hit `max_failed_attempts`.
+    ///
+    /// Hashes once per live code. A host that serves others meanwhile uses [`Self::begin_claim`].
     pub fn verify_claim(
         &mut self,
         handshake_hash: &[u8; 32],
@@ -306,34 +317,49 @@ impl PairingManager {
         path: PairingPathKind,
         now_unix: u64,
     ) -> Result<(), CoreError> {
-        for c in &mut self.codes {
-            if !c.burned && now_unix >= c.expires_at {
-                c.expired = true;
-            }
+        let check = self.begin_claim(handshake_hash, candidate_mac, now_unix);
+        self.finish_claim(check.run(), path, now_unix)
+    }
+
+    /// Takes the live codes that a `PairClaim.code_mac` is checked against. Run the check without
+    /// a lock on this manager, then call [`Self::finish_claim`] before the peer gets an answer.
+    pub fn begin_claim(
+        &mut self,
+        handshake_hash: &[u8; 32],
+        candidate_mac: &[u8; 32],
+        now_unix: u64,
+    ) -> ClaimCheck {
+        self.mark_expired(now_unix);
+        ClaimCheck {
+            handshake_hash: *handshake_hash,
+            candidate_mac: *candidate_mac,
+            codes: self
+                .codes
+                .iter()
+                .filter(|c| c.is_live())
+                .map(|c| Arc::clone(&c.code))
+                .collect(),
         }
+    }
 
-        let live_indices: Vec<usize> = self
-            .codes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, c)| (!c.burned && !c.expired).then_some(i))
-            .collect();
+    /// Decides a checked claim by the codes as they are now, with the effects of
+    /// [`Self::verify_claim`]. A code that ended since [`Self::begin_claim`] matches nothing, and
+    /// a code issued since then is not charged.
+    pub fn finish_claim(
+        &mut self,
+        checked: CheckedClaim,
+        path: PairingPathKind,
+        now_unix: u64,
+    ) -> Result<(), CoreError> {
+        let matched = checked.matched?;
+        self.mark_expired(now_unix);
 
-        if live_indices.is_empty() {
-            let _ = verify_code_mac("TND-AAAA-AAAA-AAAA", handshake_hash, candidate_mac);
-            return Err(CoreError::PairingCodeInvalid);
-        }
-
-        let mut matched_idx: Option<usize> = None;
-        for &idx in &live_indices {
-            if verify_code_mac(&self.codes[idx].code, handshake_hash, candidate_mac)?
-                && matched_idx.is_none()
-            {
-                matched_idx = Some(idx);
-            }
-        }
-
-        if let Some(idx) = matched_idx {
+        let live = |entry: &IssuedCode, code: &Arc<Zeroizing<String>>| {
+            entry.is_live() && Arc::ptr_eq(&entry.code, code)
+        };
+        if let Some(code) = matched
+            && let Some(idx) = self.codes.iter().position(|c| live(c, &code))
+        {
             let allows = self.allows_code_on_path(self.codes[idx].kind, path);
             self.codes[idx].burned = true;
             self.burn_unreported = false;
@@ -345,8 +371,10 @@ impl PairingManager {
             return Ok(());
         }
 
-        for &idx in &live_indices {
-            let entry = &mut self.codes[idx];
+        for entry in &mut self.codes {
+            if !checked.codes.iter().any(|code| live(entry, code)) {
+                continue;
+            }
             entry.failed_attempts = entry.failed_attempts.saturating_add(1);
             if entry.failed_attempts >= self.config.max_failed_attempts {
                 entry.burned = true;
@@ -355,6 +383,14 @@ impl PairingManager {
         }
 
         Err(CoreError::PairingCodeInvalid)
+    }
+
+    fn mark_expired(&mut self, now_unix: u64) {
+        for c in &mut self.codes {
+            if !c.burned && now_unix >= c.expires_at {
+                c.expired = true;
+            }
+        }
     }
 
     /// Returns `true` when a code of `kind` may be used on `path` under this manager's policy.
@@ -384,7 +420,7 @@ impl PairingManager {
         self.codes
             .iter()
             .filter(|c| !c.burned && !c.expired && self.allows_code_on_path(c.kind, path))
-            .map(|c| c.code.clone())
+            .map(|c| Zeroizing::clone(&c.code))
             .collect()
     }
 
@@ -457,6 +493,68 @@ impl PairingManager {
             ));
         }
         Ok(())
+    }
+}
+
+/// The hashing part of checking one claim, from [`PairingManager::begin_claim`]. It holds the
+/// pairing codes themselves.
+#[must_use]
+pub struct ClaimCheck {
+    handshake_hash: [u8; 32],
+    candidate_mac: [u8; 32],
+    codes: Vec<Arc<Zeroizing<String>>>,
+}
+
+/// A [`ClaimCheck`] that has run. Only [`PairingManager::finish_claim`] says whether the claim is
+/// good.
+#[must_use]
+pub struct CheckedClaim {
+    handshake_hash: [u8; 32],
+    codes: Vec<Arc<Zeroizing<String>>>,
+    matched: Result<Option<Arc<Zeroizing<String>>>, CoreError>,
+}
+
+impl ClaimCheck {
+    /// Runs one 64 MiB Argon2id per code, or one for nothing when no code was live, so that the
+    /// time does not tell. Keep it off async threads, hold no lock that others need, and
+    /// bound how many run at once.
+    pub fn run(self) -> CheckedClaim {
+        CheckedClaim {
+            matched: self.matching_code(),
+            handshake_hash: self.handshake_hash,
+            codes: self.codes,
+        }
+    }
+
+    fn matching_code(&self) -> Result<Option<Arc<Zeroizing<String>>>, CoreError> {
+        let matches = |code: &str| {
+            #[cfg(test)]
+            tests::HASHES.set(tests::HASHES.get() + 1);
+            verify_code_mac(code, &self.handshake_hash, &self.candidate_mac)
+        };
+        if self.codes.is_empty() {
+            let _ = matches("TND-AAAA-AAAA-AAAA");
+            return Ok(None);
+        }
+        let mut matched = None;
+        for code in &self.codes {
+            if matches(code)? && matched.is_none() {
+                matched = Some(Arc::clone(code));
+            }
+        }
+        Ok(matched)
+    }
+}
+
+impl fmt::Debug for ClaimCheck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClaimCheck").finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for CheckedClaim {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CheckedClaim").finish_non_exhaustive()
     }
 }
 
@@ -4221,6 +4319,21 @@ impl PairingInitiator {
     }
 }
 
+fn check_wire_floor(roster: &Roster, peer_static: &[u8; 32]) -> Result<(), CoreError> {
+    let floor = roster
+        .entries()
+        .filter(|(_, e)| e.static_pub == *peer_static && e.min_wire_version > WIRE_VERSION)
+        .map(|(_, e)| e.min_wire_version)
+        .max();
+    match floor {
+        Some(peer_min) => Err(CoreError::VersionDowngrade {
+            peer_min,
+            negotiated: WIRE_VERSION,
+        }),
+        None => Ok(()),
+    }
+}
+
 enum ResponderPhase {
     AwaitPreamble(Box<NoiseHfsHandshake>),
     AwaitMsg1(Box<NoiseHfsHandshake>),
@@ -4228,10 +4341,83 @@ enum ResponderPhase {
         hs: Box<NoiseHfsHandshake>,
         post_msg2_hash: [u8; 32],
     },
+    Claimed(Box<ReceivedClaim>),
     Closed,
 }
 
+/// A decrypted `msg3` whose claim is not decided yet.
+struct ReceivedClaim {
+    transport: NoiseTransport,
+    post_msg2_hash: [u8; 32],
+    peer_static: [u8; 32],
+    /// `None` when it is malformed.
+    claim: Option<WellFormedClaim>,
+}
+
+struct WellFormedClaim {
+    name: String,
+    kind: String,
+    proof: ClaimProof,
+}
+
+enum ClaimProof {
+    Code {
+        mac: [u8; 32],
+        /// `signing_pub` and `enroll_proof`.
+        signing_key: Option<(String, String)>,
+    },
+    Token {
+        token: Box<Grant>,
+        signing_pub: String,
+        enroll_proof: String,
+        route_seq: Option<u64>,
+    },
+}
+
+impl WellFormedClaim {
+    fn parse(plaintext: &[u8]) -> Option<Self> {
+        let claim: PairClaim = serde_json::from_slice(plaintext).ok()?;
+        if claim.name.is_empty()
+            || claim.kind.is_empty()
+            || claim.name.len() > 256
+            || claim.kind.len() > 64
+            || has_control_chars(&claim.name)
+            || has_control_chars(&claim.kind)
+        {
+            return None;
+        }
+        let key = (claim.signing_pub, claim.enroll_proof);
+        let proof = match (claim.code_mac, claim.enrollment_token, key) {
+            (Some(code_mac), None, key) if claim.route_seq.is_none() => ClaimProof::Code {
+                mac: b64url_decode_array(&code_mac).ok()?,
+                signing_key: match key {
+                    (Some(signing_pub), Some(proof)) => Some((signing_pub, proof)),
+                    (None, None) => None,
+                    _ => return None,
+                },
+            },
+            (None, Some(token), (Some(signing_pub), Some(enroll_proof))) => ClaimProof::Token {
+                token: Box::new(token),
+                signing_pub,
+                enroll_proof,
+                route_seq: claim.route_seq,
+            },
+            _ => return None,
+        };
+        Some(Self {
+            name: claim.name,
+            kind: claim.kind,
+            proof,
+        })
+    }
+}
+
 /// Sans-I/O pairing responder state machine (`intent = 0x02`).
+///
+/// [`Self::feed_bytes`] does everything at once and hashes while it borrows the manager and the
+/// roster. A host that serves others meanwhile calls [`Self::receive`] and, once
+/// [`Self::claims_code`], [`Self::claim_check`], [`ClaimCheck::run`] with no lock held, and
+/// [`Self::finish_claim`].
 pub struct PairingResponder {
     phase: ResponderPhase,
     reader: ResumableFrameReader,
@@ -4338,11 +4524,66 @@ impl PairingResponder {
         manager: &mut PairingManager,
         roster: &mut Roster,
     ) -> Result<Vec<PairAction>, CoreError> {
+        let mut actions = self.receive(chunk)?;
+        if self.has_claim() {
+            let checked = self.claim_check(manager, now_unix).map(ClaimCheck::run);
+            actions.extend(self.finish_claim(checked, now_unix, manager, roster)?);
+        }
+        Ok(actions)
+    }
+
+    /// Whether a claim was received and waits for [`Self::finish_claim`].
+    #[must_use]
+    pub const fn has_claim(&self) -> bool {
+        matches!(self.phase, ResponderPhase::Claimed(_))
+    }
+
+    /// Whether the claim that waits proves a pairing code, so [`Self::finish_claim`] needs the
+    /// result of [`Self::claim_check`].
+    #[must_use]
+    pub fn claims_code(&self) -> bool {
+        self.code_mac().is_some()
+    }
+
+    /// Refuses the claim that waits when `roster` holds its peer to a newer wire version.
+    /// [`Self::finish_claim`] checks this too; a host calls it first to save the hash.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::VersionDowngrade`] when the peer's entry has a higher `min_wire_version`.
+    pub fn check_claim_floor(&self, roster: &Roster) -> Result<(), CoreError> {
+        match &self.phase {
+            ResponderPhase::Claimed(received) => check_wire_floor(roster, &received.peer_static),
+            _ => Ok(()),
+        }
+    }
+
+    fn code_mac(&self) -> Option<(&[u8; 32], &[u8; 32])> {
+        let ResponderPhase::Claimed(received) = &self.phase else {
+            return None;
+        };
+        match &received.claim.as_ref()?.proof {
+            ClaimProof::Code { mac, .. } => Some((&received.post_msg2_hash, mac)),
+            ClaimProof::Token { .. } => None,
+        }
+    }
+
+    /// The check of the pairing code that the claim proves, if it does.
+    pub fn claim_check(&self, manager: &mut PairingManager, now_unix: u64) -> Option<ClaimCheck> {
+        let (handshake_hash, mac) = self.code_mac()?;
+        Some(manager.begin_claim(handshake_hash, mac, now_unix))
+    }
+
+    /// Consumes inbound transport bytes up to the claim, which it does not decide.
+    pub fn receive(&mut self, chunk: &[u8]) -> Result<Vec<PairAction>, CoreError> {
         if matches!(self.phase, ResponderPhase::Closed) {
             return Err(CoreError::SessionClosed {
                 code: 1000,
                 reason: "pairing session closed".to_string(),
             });
+        }
+        if self.has_claim() {
+            return Err(CoreError::NotReady("pairing claim not decided yet"));
         }
         if let Err(err) = self.reader.push(chunk) {
             self.phase = ResponderPhase::Closed;
@@ -4386,11 +4627,11 @@ impl PairingResponder {
                 }
             };
 
-            if let Err(err) = self.handle_frame(&body, now_unix, manager, roster, &mut actions) {
+            if let Err(err) = self.handle_frame(&body, &mut actions) {
                 self.phase = ResponderPhase::Closed;
                 return Err(err);
             }
-            if matches!(self.phase, ResponderPhase::Closed) {
+            if self.has_claim() {
                 return Ok(actions);
             }
         }
@@ -4399,9 +4640,6 @@ impl PairingResponder {
     fn handle_frame(
         &mut self,
         body: &[u8],
-        now_unix: u64,
-        manager: &mut PairingManager,
-        roster: &mut Roster,
         actions: &mut Vec<PairAction>,
     ) -> Result<(), CoreError> {
         let phase = std::mem::replace(&mut self.phase, ResponderPhase::Closed);
@@ -4438,232 +4676,208 @@ impl PairingResponder {
                         "invalid or low-order initiator static key",
                     ));
                 }
-                if let Some(peer_min) = roster
-                    .entries()
-                    .filter(|(_, e)| {
-                        e.static_pub == peer_static && e.min_wire_version > WIRE_VERSION
-                    })
-                    .map(|(_, e)| e.min_wire_version)
-                    .max()
-                {
-                    return Err(CoreError::VersionDowngrade {
-                        peer_min,
-                        negotiated: WIRE_VERSION,
-                    });
-                }
-
-                let mut transport = hs.into_transport_mode()?;
-
-                let claim: PairClaim = match serde_json::from_slice(&pt) {
-                    Ok(c) => c,
-                    Err(_) => {
-                        return write_pair_error(&mut transport, "protocol_error", actions);
-                    }
-                };
-                if claim.name.is_empty()
-                    || claim.kind.is_empty()
-                    || claim.name.len() > 256
-                    || claim.kind.len() > 64
-                    || has_control_chars(&claim.name)
-                    || has_control_chars(&claim.kind)
-                {
-                    return write_pair_error(&mut transport, "protocol_error", actions);
-                }
-
-                let route_seq = claim.route_seq;
-                match (
-                    claim.code_mac,
-                    claim.enrollment_token,
-                    claim.signing_pub,
-                    claim.enroll_proof,
-                ) {
-                    (Some(code_mac), None, signing_pub, enroll_proof)
-                        if signing_pub.is_some() == enroll_proof.is_some()
-                            && route_seq.is_none() =>
-                    {
-                        let mac_bytes: [u8; 32] = match b64url_decode_array(&code_mac) {
-                            Ok(m) => m,
-                            Err(_) => {
-                                return write_pair_error(&mut transport, "protocol_error", actions);
-                            }
-                        };
-
-                        // Verify and burn the pairing code BEFORE inspecting roster state so
-                        // revoked devices cannot probe live codes without consuming them.
-                        if let Err(err) =
-                            manager.verify_claim(&post_msg2_hash, &mac_bytes, self.path, now_unix)
-                        {
-                            return write_pair_error(
-                                &mut transport,
-                                err.pair_error_code(),
-                                actions,
-                            );
-                        }
-
-                        let claimed_key = match (signing_pub, enroll_proof) {
-                            (Some(key_b64), Some(proof_b64)) => match verify_human_key_claim(
-                                &key_b64,
-                                &proof_b64,
-                                &post_msg2_hash,
-                                &peer_static,
-                            ) {
-                                Ok(key) => Some(key),
-                                Err(code) => {
-                                    return write_pair_error(&mut transport, code, actions);
-                                }
-                            },
-                            _ => None,
-                        };
-
-                        let sas = pairing_sas(&post_msg2_hash);
-                        let peer_id = match roster.record_pending_pair(
-                            peer_static,
-                            claimed_key,
-                            claim.name.clone(),
-                            claim.kind.clone(),
-                            sas.clone(),
-                        ) {
-                            Ok(entry) => entry.device_id.clone(),
-                            Err(err) => {
-                                return write_pair_error(
-                                    &mut transport,
-                                    err.pair_error_code(),
-                                    actions,
-                                );
-                            }
-                        };
-
-                        write_pair_success(
-                            &mut transport,
-                            &peer_id,
-                            "pending",
-                            &self.host_signing_pub,
-                            None,
-                            PairOutcome::ResponderPending {
-                                device_id: peer_id.clone(),
-                                device_static_pub: peer_static,
-                                device_fingerprint: fingerprint_device(&peer_static),
-                                pairing_sas: sas,
-                                name: claim.name,
-                                kind: claim.kind,
-                            },
-                            actions,
-                        )?;
-                    }
-                    (None, Some(token), Some(sig_pub_b64), Some(proof_b64)) => {
-                        if !self.enrollment_policy.enabled {
-                            return write_pair_error(&mut transport, "unauthorized", actions);
-                        }
-                        let peer_signing_pub =
-                            match HybridSigningPublicKey::from_b64url(&sig_pub_b64) {
-                                Ok(k) => k,
-                                Err(_) => {
-                                    return write_pair_error(
-                                        &mut transport,
-                                        "protocol_error",
-                                        actions,
-                                    );
-                                }
-                            };
-                        let proof_bytes = match b64url_decode(&proof_b64) {
-                            Ok(p) => p,
-                            Err(_) => {
-                                return write_pair_error(&mut transport, "protocol_error", actions);
-                            }
-                        };
-                        if let Err(err) = verify_enroll_proof(
-                            &peer_signing_pub,
-                            &post_msg2_hash,
-                            &peer_static,
-                            &token.nonce,
-                            &proof_bytes,
-                        ) {
-                            return write_pair_error(
-                                &mut transport,
-                                err.pair_error_code(),
-                                actions,
-                            );
-                        }
-
-                        let peer_id = device_id(&peer_static);
-                        let (_, na) = match verify_enrollment_token(
-                            &token,
-                            &self.host_hello.host_id,
-                            &self.host_signing_pub,
-                            &peer_id,
-                            now_unix,
-                            &self.enrollment_policy,
-                            roster,
-                        ) {
-                            Ok(win) => win,
-                            Err(err) => {
-                                return write_pair_error(
-                                    &mut transport,
-                                    err.pair_error_code(),
-                                    actions,
-                                );
-                            }
-                        };
-
-                        // Burn single-use nonce BEFORE inspecting/recording peer roster state so a
-                        // revoked peer presenting a stolen wildcard token consumes the token.
-                        if let Err(err) = roster.burn_enrollment_nonce(&token.nonce, na, now_unix) {
-                            return write_pair_error(
-                                &mut transport,
-                                err.pair_error_code(),
-                                actions,
-                            );
-                        }
-
-                        let registered_id = match roster.record_enrolled_machine(
-                            peer_static,
-                            peer_signing_pub.clone(),
-                            claim.name.clone(),
-                            claim.kind.clone(),
-                        ) {
-                            Ok(entry) => entry.device_id.clone(),
-                            Err(err) => {
-                                return write_pair_error(
-                                    &mut transport,
-                                    err.pair_error_code(),
-                                    actions,
-                                );
-                            }
-                        };
-
-                        let route_set =
-                            route_seq.and_then(|seq| self.enrollment_route_set(roster, seq));
-                        write_pair_success(
-                            &mut transport,
-                            &registered_id,
-                            "active",
-                            &self.host_signing_pub,
-                            route_set,
-                            PairOutcome::ResponderEnrolled {
-                                device_id: registered_id.clone(),
-                                device_static_pub: peer_static,
-                                device_signing_pub: peer_signing_pub,
-                                token_nonce: token.nonce,
-                                name: claim.name,
-                                kind: claim.kind,
-                            },
-                            actions,
-                        )?;
-                    }
-                    _ => {
-                        return write_pair_error(&mut transport, "protocol_error", actions);
-                    }
-                }
-                self.phase = ResponderPhase::Closed;
+                self.phase = ResponderPhase::Claimed(Box::new(ReceivedClaim {
+                    transport: hs.into_transport_mode()?,
+                    post_msg2_hash,
+                    peer_static,
+                    claim: WellFormedClaim::parse(&pt),
+                }));
                 Ok(())
             }
             ResponderPhase::AwaitPreamble(_) => {
                 Err(CoreError::NotReady("pairing preamble not received"))
             }
+            ResponderPhase::Claimed(_) => Err(CoreError::NotReady("pairing claim not decided yet")),
             ResponderPhase::Closed => Err(CoreError::SessionClosed {
                 code: 1000,
                 reason: "pairing session closed".to_string(),
             }),
+        }
+    }
+
+    /// Decides the received claim by `manager` and `roster` as they are now, and answers it.
+    ///
+    /// `checked` is the [`Self::claim_check`] of this claim after it ran. A failure closes the
+    /// responder, as in [`Self::feed_bytes`].
+    pub fn finish_claim(
+        &mut self,
+        checked: Option<CheckedClaim>,
+        now_unix: u64,
+        manager: &mut PairingManager,
+        roster: &mut Roster,
+    ) -> Result<Vec<PairAction>, CoreError> {
+        if !self.has_claim() {
+            return Err(CoreError::NotReady("no pairing claim received"));
+        }
+        let mut actions = Vec::new();
+        if let ResponderPhase::Claimed(received) =
+            std::mem::replace(&mut self.phase, ResponderPhase::Closed)
+        {
+            self.decide(*received, checked, now_unix, manager, roster, &mut actions)?;
+        }
+        Ok(actions)
+    }
+
+    fn decide(
+        &self,
+        received: ReceivedClaim,
+        checked: Option<CheckedClaim>,
+        now_unix: u64,
+        manager: &mut PairingManager,
+        roster: &mut Roster,
+        actions: &mut Vec<PairAction>,
+    ) -> Result<(), CoreError> {
+        let ReceivedClaim {
+            mut transport,
+            post_msg2_hash,
+            peer_static,
+            claim,
+        } = received;
+        check_wire_floor(roster, &peer_static)?;
+
+        let Some(claim) = claim else {
+            return write_pair_error(&mut transport, "protocol_error", actions);
+        };
+        match claim.proof {
+            ClaimProof::Code { signing_key, .. } => {
+                let checked = checked
+                    .filter(|checked| checked.handshake_hash == post_msg2_hash)
+                    .ok_or(CoreError::NotReady("pairing claim not checked"))?;
+                // Verify and burn the pairing code BEFORE inspecting roster state so
+                // revoked devices cannot probe live codes without consuming them.
+                if let Err(err) = manager.finish_claim(checked, self.path, now_unix) {
+                    return write_pair_error(&mut transport, err.pair_error_code(), actions);
+                }
+
+                let claimed_key = match signing_key {
+                    Some((key_b64, proof_b64)) => match verify_human_key_claim(
+                        &key_b64,
+                        &proof_b64,
+                        &post_msg2_hash,
+                        &peer_static,
+                    ) {
+                        Ok(key) => Some(key),
+                        Err(code) => {
+                            return write_pair_error(&mut transport, code, actions);
+                        }
+                    },
+                    None => None,
+                };
+
+                let sas = pairing_sas(&post_msg2_hash);
+                let peer_id = match roster.record_pending_pair(
+                    peer_static,
+                    claimed_key,
+                    claim.name.clone(),
+                    claim.kind.clone(),
+                    sas.clone(),
+                ) {
+                    Ok(entry) => entry.device_id.clone(),
+                    Err(err) => {
+                        return write_pair_error(&mut transport, err.pair_error_code(), actions);
+                    }
+                };
+
+                write_pair_success(
+                    &mut transport,
+                    &peer_id,
+                    "pending",
+                    &self.host_signing_pub,
+                    None,
+                    PairOutcome::ResponderPending {
+                        device_id: peer_id.clone(),
+                        device_static_pub: peer_static,
+                        device_fingerprint: fingerprint_device(&peer_static),
+                        pairing_sas: sas,
+                        name: claim.name,
+                        kind: claim.kind,
+                    },
+                    actions,
+                )
+            }
+            ClaimProof::Token {
+                token,
+                signing_pub,
+                enroll_proof,
+                route_seq,
+            } => {
+                if !self.enrollment_policy.enabled {
+                    return write_pair_error(&mut transport, "unauthorized", actions);
+                }
+                let peer_signing_pub = match HybridSigningPublicKey::from_b64url(&signing_pub) {
+                    Ok(k) => k,
+                    Err(_) => {
+                        return write_pair_error(&mut transport, "protocol_error", actions);
+                    }
+                };
+                let proof_bytes = match b64url_decode(&enroll_proof) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        return write_pair_error(&mut transport, "protocol_error", actions);
+                    }
+                };
+                if let Err(err) = verify_enroll_proof(
+                    &peer_signing_pub,
+                    &post_msg2_hash,
+                    &peer_static,
+                    &token.nonce,
+                    &proof_bytes,
+                ) {
+                    return write_pair_error(&mut transport, err.pair_error_code(), actions);
+                }
+
+                let peer_id = device_id(&peer_static);
+                let (_, na) = match verify_enrollment_token(
+                    &token,
+                    &self.host_hello.host_id,
+                    &self.host_signing_pub,
+                    &peer_id,
+                    now_unix,
+                    &self.enrollment_policy,
+                    roster,
+                ) {
+                    Ok(win) => win,
+                    Err(err) => {
+                        return write_pair_error(&mut transport, err.pair_error_code(), actions);
+                    }
+                };
+
+                // Burn single-use nonce BEFORE inspecting/recording peer roster state so a
+                // revoked peer presenting a stolen wildcard token consumes the token.
+                if let Err(err) = roster.burn_enrollment_nonce(&token.nonce, na, now_unix) {
+                    return write_pair_error(&mut transport, err.pair_error_code(), actions);
+                }
+
+                let registered_id = match roster.record_enrolled_machine(
+                    peer_static,
+                    peer_signing_pub.clone(),
+                    claim.name.clone(),
+                    claim.kind.clone(),
+                ) {
+                    Ok(entry) => entry.device_id.clone(),
+                    Err(err) => {
+                        return write_pair_error(&mut transport, err.pair_error_code(), actions);
+                    }
+                };
+
+                let route_set = route_seq.and_then(|seq| self.enrollment_route_set(roster, seq));
+                write_pair_success(
+                    &mut transport,
+                    &registered_id,
+                    "active",
+                    &self.host_signing_pub,
+                    route_set,
+                    PairOutcome::ResponderEnrolled {
+                        device_id: registered_id.clone(),
+                        device_static_pub: peer_static,
+                        device_signing_pub: peer_signing_pub,
+                        token_nonce: token.nonce,
+                        name: claim.name,
+                        kind: claim.kind,
+                    },
+                    actions,
+                )
+            }
         }
     }
 }
@@ -4749,6 +4963,207 @@ mod tests {
         mgr.verify_claim(&h, &mac, PairingPathKind::Lan, 1000)
             .unwrap();
         assert!(!mgr.is_burned_out(1000), "the last code was used");
+    }
+
+    thread_local! {
+        /// The password hashes this thread ran to check claims.
+        pub(super) static HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    const REMOTE: PairingPathKind = PairingPathKind::Remote;
+
+    fn manager_with_codes(n: usize) -> (PairingManager, Vec<String>) {
+        let mut mgr = PairingManager::new(PairingConfig::default());
+        let codes = (0..n)
+            .map(|_| mgr.issue_code(PairingCodeKind::Remote3Group, 1000).unwrap())
+            .collect();
+        (mgr, codes)
+    }
+
+    fn attempts(mgr: &PairingManager) -> Vec<u32> {
+        mgr.codes.iter().map(|c| c.failed_attempts).collect()
+    }
+
+    #[test]
+    fn a_code_pairs_one_of_two_claims_checked_at_once() {
+        let (mut mgr, codes) = manager_with_codes(2);
+        let h = [7; 32];
+        let mac = compute_code_mac(&codes[0], &h).unwrap();
+        let checks = [(); 2].map(|()| mgr.begin_claim(&h, &mac, 1000));
+        let [first, second] = checks.map(ClaimCheck::run);
+        assert_eq!(mgr.finish_claim(first, REMOTE, 1000), Ok(()));
+        let second = mgr.finish_claim(second, REMOTE, 1000);
+        assert_eq!(second, Err(CoreError::PairingCodeInvalid));
+        // As if it had come later: it is wrong for the code that is left.
+        assert_eq!(attempts(&mgr), [0, 1]);
+        assert_eq!(mgr.live_code_count(1000), 1);
+    }
+
+    #[test]
+    fn wrong_claims_checked_at_once_count_like_claims_in_a_row() {
+        let (mut mgr, codes) = manager_with_codes(2);
+        let h = [7; 32];
+        let right = compute_code_mac(&codes[1], &h).unwrap();
+        let wrong: Vec<_> = (0..7)
+            .map(|_| mgr.begin_claim(&h, &[9; 32], 1000).run())
+            .collect();
+        let late = mgr.begin_claim(&h, &right, 1000).run();
+        mgr.issue_code(PairingCodeKind::Remote3Group, 1000).unwrap();
+
+        for (n, wrong) in (1..).zip(wrong) {
+            let refused = mgr.finish_claim(wrong, REMOTE, 1000);
+            assert_eq!(refused, Err(CoreError::PairingCodeInvalid));
+            let n: u32 = n;
+            let charged = n.min(DEFAULT_MAX_PAIRING_ATTEMPTS);
+            assert_eq!(attempts(&mgr), [charged, charged, 0], "the third is newer");
+            let live = if n < DEFAULT_MAX_PAIRING_ATTEMPTS {
+                3
+            } else {
+                1
+            };
+            assert_eq!(mgr.live_code_count(1000), live);
+        }
+        let late = mgr.finish_claim(late, REMOTE, 1000);
+        assert_eq!(late, Err(CoreError::PairingCodeInvalid), "its code burned");
+        assert_eq!(attempts(&mgr), [5, 5, 0]);
+        assert!(mgr.burn_unreported);
+    }
+
+    #[test]
+    fn a_code_that_ended_since_the_check_began_matches_nothing() {
+        let h = [7; 32];
+        let checked = |mgr: &mut PairingManager, code: &str| {
+            let mac = compute_code_mac(code, &h).unwrap();
+            mgr.begin_claim(&h, &mac, 1000).run()
+        };
+        let invalid = Err(CoreError::PairingCodeInvalid);
+
+        let (mut mgr, codes) = manager_with_codes(1);
+        let claim = checked(&mut mgr, &codes[0]);
+        let late = 1000 + DEFAULT_PAIRING_TTL_SECS;
+        assert_eq!(mgr.finish_claim(claim, REMOTE, late), invalid, "expired");
+
+        let (mut mgr, codes) = manager_with_codes(1);
+        let claim = checked(&mut mgr, &codes[0]);
+        mgr.discard_code(&codes[0]);
+        assert_eq!(mgr.finish_claim(claim, REMOTE, 1000), invalid, "discarded");
+
+        // The same text issued again is another code.
+        let entropy = [3; 64];
+        let issue = |mgr: &mut PairingManager| {
+            let kind = PairingCodeKind::Remote3Group;
+            mgr.issue_code_with_entropy(kind, 1000, &entropy).unwrap()
+        };
+        let mut mgr = PairingManager::new(PairingConfig::default());
+        let code = issue(&mut mgr);
+        let claim = checked(&mut mgr, &code);
+        let mut mgr = PairingManager::new(PairingConfig::default());
+        assert_eq!(issue(&mut mgr), code);
+        assert_eq!(mgr.finish_claim(claim, REMOTE, 1000), invalid, "replaced");
+        assert_eq!(attempts(&mgr), [0]);
+    }
+
+    #[test]
+    fn a_claim_costs_one_hash_per_live_code_and_one_without_any() {
+        for (codes, hashes) in [(0, 1), (1, 1), (4, 4)] {
+            let (mut mgr, _) = manager_with_codes(codes);
+            let before = HASHES.get();
+            let check = mgr.begin_claim(&[7; 32], &[9; 32], 1000);
+            assert_eq!(HASHES.get(), before, "taking the codes hashes nothing");
+            let checked = check.run();
+            let refused = mgr.finish_claim(checked, REMOTE, 1000);
+            assert_eq!(refused, Err(CoreError::PairingCodeInvalid));
+            assert_eq!(HASHES.get() - before, hashes, "{codes} codes");
+        }
+    }
+
+    #[test]
+    fn a_claim_check_never_prints_a_code() {
+        let (mut mgr, codes) = manager_with_codes(1);
+        let check = mgr.begin_claim(&[7; 32], &[9; 32], 1000);
+        let mut printed = format!("{check:?} {mgr:?}");
+        printed.push_str(&format!("{:?}", check.run()));
+        assert!(!printed.contains(&codes[0]), "{printed}");
+    }
+
+    /// A responder that holds the claim of a client with `code`, and the client's device id.
+    fn responder_with_claim(client: u8, code: &str) -> (PairingResponder, String) {
+        use crate::crypto::{SigningKeypair, StaticKeypair};
+        let identity = |tag| {
+            EndpointIdentity::from_keys(
+                StaticKeypair::from_scalar([tag; 32]),
+                SigningKeypair::from_seed([tag + 1; 32]),
+            )
+        };
+        let bytes = |actions: Vec<PairAction>| {
+            let mut out = Vec::new();
+            for action in actions {
+                if let PairAction::WriteBytes(b) = action {
+                    out.extend(b);
+                }
+            }
+            out
+        };
+        let device = identity(client);
+        let mut init = PairingInitiator::new(&device, "Dev", "cli", code, None, None).unwrap();
+        let mut resp = PairingResponder::new(&identity(0x91), REMOTE, None).unwrap();
+        let msg2 = resp.receive(&bytes(init.start().unwrap())).unwrap();
+        assert!(!resp.has_claim());
+        let msg3 = init.feed_bytes(&bytes(msg2)).unwrap();
+        assert!(resp.receive(&bytes(msg3)).unwrap().is_empty());
+        assert!(resp.has_claim() && resp.claims_code());
+        (resp, device.device_id())
+    }
+
+    #[test]
+    fn a_responder_takes_only_the_check_of_its_own_claim() {
+        let (mut mgr, codes) = manager_with_codes(1);
+        let mut roster = Roster::new();
+        let (right, _) = responder_with_claim(0xA1, &codes[0]);
+        for foreign in [false, true] {
+            let (mut other, _) = responder_with_claim(0xB1, &codes[0]);
+            let check = right.claim_check(&mut mgr, 1000).filter(|_| foreign);
+            let decided =
+                other.finish_claim(check.map(ClaimCheck::run), 1000, &mut mgr, &mut roster);
+            assert!(
+                matches!(decided, Err(CoreError::NotReady(_))),
+                "{decided:?}"
+            );
+            let again = other.finish_claim(None, 1000, &mut mgr, &mut roster);
+            assert!(matches!(again, Err(CoreError::NotReady(_))), "{again:?}");
+        }
+        assert_eq!(roster.entries().count(), 0);
+        assert_eq!(mgr.live_code_count(1000), 1);
+    }
+
+    #[test]
+    fn a_claim_is_decided_by_the_roster_after_its_check() {
+        let (mut mgr, codes) = manager_with_codes(1);
+        let (mut resp, device_id) = responder_with_claim(0xA1, &codes[0]);
+        let checked = resp.claim_check(&mut mgr, 1000).map(ClaimCheck::run);
+
+        // Meanwhile the same device paired by another code and was revoked.
+        let mut roster = Roster::new();
+        let (mut other_mgr, other) = manager_with_codes(1);
+        let (mut first, _) = responder_with_claim(0xA1, &other[0]);
+        let first_check = first.claim_check(&mut other_mgr, 1000).map(ClaimCheck::run);
+        first
+            .finish_claim(first_check, 1000, &mut other_mgr, &mut roster)
+            .unwrap();
+        roster.revoke_peer(&device_id).unwrap();
+
+        let decided = resp
+            .finish_claim(checked, 1000, &mut mgr, &mut roster)
+            .unwrap();
+        let refused = PairAction::Completed(PairOutcome::Rejected {
+            error: "revoked".to_owned(),
+        });
+        assert!(decided.contains(&refused), "{decided:?}");
+        assert_eq!(
+            mgr.live_code_count(1000),
+            0,
+            "the code is spent all the same"
+        );
     }
 
     #[test]

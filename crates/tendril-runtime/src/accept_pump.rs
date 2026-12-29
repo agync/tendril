@@ -66,17 +66,15 @@ tokio::task_local! {
     static IN_PUMP: ();
 }
 
-/// Runs `check`, which hashes. In a handshake of a pump on a multi-thread runtime the other tasks
-/// of this worker move to another thread meanwhile. When the blocking pool has none free, they wait
-/// until `check` ends. Anywhere else `check` simply runs.
-///
-/// Temporary, until the hash no longer runs under the locks of the roster and the codes.
-pub(crate) fn check_claim<R>(check: impl FnOnce() -> R) -> R {
+/// Runs `work`, which waits for the disk or for a file lock. In a handshake of a pump on a
+/// multi-thread runtime the other tasks of this worker move to another thread meanwhile. When the
+/// blocking pool has none free, they wait until `work` ends. Anywhere else `work` simply runs.
+pub(crate) fn disk_work<R>(work: impl FnOnce() -> R) -> R {
     let multi_thread = || Handle::current().runtime_flavor() == RuntimeFlavor::MultiThread;
     if IN_PUMP.try_with(|()| ()).is_ok() && multi_thread() {
-        block_in_place(check)
+        block_in_place(work)
     } else {
-        check()
+        work()
     }
 }
 
@@ -731,9 +729,9 @@ mod tests {
         }
     }
 
-    /// Runs one handshake on a runtime with one worker. It checks a claim, which ends once another
-    /// task has run or after `patience`; the result says whether that task ran meanwhile.
-    fn others_run_during_a_check(runtime: &tokio::runtime::Runtime, patience: Duration) -> bool {
+    /// Runs one handshake on a runtime with one worker. Its disk work ends once another task has
+    /// run or after `patience`; the result says whether that task ran meanwhile.
+    fn others_run_during_disk_work(runtime: &tokio::runtime::Runtime, patience: Duration) -> bool {
         runtime.block_on(async {
             let rig = Rig::pairings();
             let _gate = rig.arrive();
@@ -742,7 +740,7 @@ mod tests {
                 pump.next(WAIT, |_| async move {
                     let (ran, wait) = std::sync::mpsc::channel();
                     tokio::spawn(async move { ran.send(()) });
-                    let seen = check_claim(|| wait.recv_timeout(patience).is_ok());
+                    let seen = disk_work(|| wait.recv_timeout(patience).is_ok());
                     Some(Ok(u32::from(seen)))
                 })
                 .await
@@ -752,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn a_claim_check_leaves_a_multi_thread_runtime_free() {
+    fn disk_work_leaves_a_multi_thread_runtime_free() {
         use tokio::runtime::Builder;
         let build = |mut builder: Builder| builder.enable_all().build().unwrap();
         let one_worker = || {
@@ -760,9 +758,9 @@ mod tests {
             builder.worker_threads(1).max_blocking_threads(1);
             build(builder)
         };
-        assert!(others_run_during_a_check(&one_worker(), WAIT));
+        assert!(others_run_during_disk_work(&one_worker(), WAIT));
 
-        // Without a free thread for the other tasks the check runs all the same, and they wait.
+        // Without a free thread for the other tasks the work runs all the same, and they wait.
         let busy = one_worker();
         let (free, taken) = std::sync::mpsc::channel::<()>();
         let (started, start) = std::sync::mpsc::channel();
@@ -771,11 +769,11 @@ mod tests {
             let _ = taken.recv();
         });
         start.recv().unwrap();
-        assert!(!others_run_during_a_check(&busy, 50 * MS));
+        assert!(!others_run_during_disk_work(&busy, 50 * MS));
         drop(free);
 
         let current = build(Builder::new_current_thread());
-        assert!(!others_run_during_a_check(&current, 50 * MS));
+        assert!(!others_run_during_disk_work(&current, 50 * MS));
     }
 
     #[tokio::test(start_paused = true)]

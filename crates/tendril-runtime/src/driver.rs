@@ -20,8 +20,8 @@ use tendril_core::group_v2::{
 };
 use tendril_core::identity::{EndpointIdentity, RotationRecord};
 use tendril_core::pairing::{
-    EnrollmentPolicy, EnrollmentRouteReject, EnrollmentRoutes, PairAction, PairOutcome,
-    PairRouteBinding, PairRouteVerdict, PairingCodeKind, PairingConfig, PairingInitiator,
+    CheckedClaim, ClaimCheck, EnrollmentPolicy, EnrollmentRouteReject, EnrollmentRoutes,
+    PairAction, PairOutcome, PairRouteBinding, PairRouteVerdict, PairingCodeKind, PairingInitiator,
     PairingManager, PairingPathKind, PairingResponder, PairingUri, PersistOpts, PersistPlan,
     PinnedHost, RouteCheck, RoutePolicy, VerifiedHost, VerifiedRouteStatement, is_v2_relay_hint,
     persistable_routes,
@@ -41,11 +41,11 @@ use tendril_core::stream::{ByteStream, ByteStreamConfig, ResetCode, StreamError}
 use tendril_core::wire::{Intent, PathUpgradeMsg, Preamble};
 use tendril_core::{MAX_FRAME_LEN, PREAMBLE_LEN};
 use tendril_core::{RefusalMode, RefusalReason};
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, SemaphorePermit, mpsc};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant as TokioInstant, timeout, timeout_at};
 
-use crate::accept_pump::check_claim;
+use crate::accept_pump::disk_work;
 use crate::announce::{
     RosterAccess, RouteSetLimiter, RouteSetSink, admission_changes, ingest_route_sets,
     note_admission_change, unix_ms,
@@ -1336,9 +1336,43 @@ pub async fn drive_pair_responder(
     .await
 }
 
-/// The turn to check a Wire v1 claim. Each check hashes for a while on the thread that runs it, so
-/// this process checks one at a time and the other threads stay free.
+/// The turn of a Wire v1 claim with a code, from its first look at a stored roster to its
+/// decision. So this process runs one hash of 64 MiB at a time, and one such claim at a time waits
+/// for a roster file.
 static CLAIM_TURN: Semaphore = Semaphore::const_new(1);
+
+/// The least time a hashed claim gets to take the store lock, also when the handshake deadline
+/// passed during the hash.
+const DECIDE_GRACE: Duration = Duration::from_secs(1);
+
+/// Loads the roster of `store` on the blocking pool. It keeps `turn` until it ends, also when the
+/// caller goes away.
+async fn load_in_turn(
+    turn: SemaphorePermit<'static>,
+    store: &StateStore,
+) -> Result<(SemaphorePermit<'static>, Roster), RuntimeError> {
+    let store = store.clone();
+    tokio::task::spawn_blocking(move || store.load_roster().map(|roster| (turn, roster)))
+        .await
+        .map_err(|err| RuntimeError::Storage(format!("load roster failed: {err}")))?
+}
+
+/// Runs `check` on the blocking pool. It keeps `turn` until it ends, also when the caller goes
+/// away.
+async fn hash_claim(
+    turn: SemaphorePermit<'static>,
+    check: ClaimCheck,
+) -> Result<(SemaphorePermit<'static>, CheckedClaim), RuntimeError> {
+    #[cfg(test)]
+    let gate = tests::HASH_GATE.try_with(Arc::clone).ok();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        let _hashing = gate.as_ref().map(|gate| gate.enter());
+        (turn, check.run())
+    })
+    .await
+    .map_err(|err| RuntimeError::Protocol(format!("pairing claim check failed: {err}")))
+}
 
 /// Drives a pairing responder handshake with an optional caller-held [`HalfOpenGuard`]
 /// and an explicit overall pre-auth handshake deadline (M2M enrollment disabled).
@@ -1433,8 +1467,8 @@ pub async fn drive_pair_responder_with_policy_and_store(
 }
 
 /// Drives a pairing responder backed directly by [`StateStore`] (`tendril-cli` / concurrent host),
-/// executing `msg3` claim verification and nonce burn atomically under `store_lock` and `.roster.lock`
-/// before transmitting `PairResponse`.
+/// deciding the `msg3` claim and burning its code or nonce atomically under `store_lock` and
+/// `.roster.lock` before transmitting `PairResponse`. The code is hashed before either is taken.
 #[allow(clippy::too_many_arguments)]
 pub async fn drive_pair_responder_with_store(
     stream: &mut dyn PathStream,
@@ -1522,7 +1556,9 @@ async fn drive_pair_responder_inner(
     let mut buf = vec![0u8; MAX_OUTER_FRAME_LEN];
     let mut pre_claim_buf = Vec::new();
     let mut pending_claim_bytes = Vec::new();
-    let deadline = TokioInstant::now() + handshake_timeout;
+    let started = TokioInstant::now();
+    let deadline = started + handshake_timeout;
+    let claim_time = || now_unix.saturating_add(started.elapsed().as_secs());
 
     loop {
         if !machine.is_awaiting_claim() || !has_complete_outer_frame(&pending_claim_bytes)? {
@@ -1568,9 +1604,7 @@ async fn drive_pair_responder_inner(
             if preamble.intent != Intent::Pair {
                 return Err(CoreError::ProtocolViolation("expected pair preamble intent").into());
             }
-            // Feed only the preamble + msg1 frame before entering AwaitMsg3 so coalesced msg3
-            // bytes can never execute against an empty roster. Msg1 needs no code either: taking
-            // the lock of the codes would wait for the claim that is being checked.
+            // Msg1 needs neither the codes nor the roster, so its reply waits for no lock.
             let after_pre = &pre_claim_buf[PREAMBLE_LEN..];
             if !has_complete_outer_frame(after_pre)? {
                 continue;
@@ -1580,47 +1614,96 @@ async fn drive_pair_responder_inner(
             let trailing = pre_claim_buf.split_off(split_at);
             pending_claim_bytes.extend_from_slice(&trailing);
             let msg1_bytes = std::mem::take(&mut pre_claim_buf);
-
-            let mut no_codes = PairingManager::new(PairingConfig::default());
-            let mut empty_roster = Roster::new();
-            machine.feed_bytes(&msg1_bytes, now_unix, &mut no_codes, &mut empty_roster)?
+            machine.receive(&msg1_bytes)?
         } else {
             if !has_complete_outer_frame(&pending_claim_bytes)? {
                 continue;
             }
             let claim_bytes = std::mem::take(&mut pending_claim_bytes);
-            // Only a whole claim waits here, and the reply is written after both are released: no
-            // peer can hold up the claims of others.
-            let turn = timeout_at(deadline, async {
-                let turn = CLAIM_TURN.acquire().await;
-                let store = match &backend {
-                    ResponderRosterBackend::DiskStore { store_lock, .. } => {
-                        Some(store_lock.lock().await)
+            machine.receive(&claim_bytes)?;
+            // Only a whole claim waits for its turn, and no turn or lock is held while the peer
+            // is written to: no peer can hold up the claims of others.
+            let (turn, checked) = if machine.claims_code() {
+                let ready = async {
+                    let turn = CLAIM_TURN.acquire().await.expect("never closed");
+                    match &backend {
+                        ResponderRosterBackend::InMemory { roster, .. } => {
+                            let roster = roster.lock().expect("roster mutex poisoned");
+                            machine.check_claim_floor(&roster)?;
+                            Ok(turn)
+                        }
+                        ResponderRosterBackend::DiskStore { store, .. } => {
+                            let (turn, roster) = load_in_turn(turn, store).await?;
+                            machine.check_claim_floor(&roster)?;
+                            Ok::<_, RuntimeError>(turn)
+                        }
                     }
-                    ResponderRosterBackend::InMemory { .. } => None,
                 };
-                (turn, store)
-            });
-            let locks = tokio::select! {
-                biased;
-                locks = turn => locks.ok().filter(|_| TokioInstant::now() < deadline),
-                left = peer_left(stream, &mut buf) => return Err(left),
+                let turn = tokio::select! {
+                    biased;
+                    turn = timeout_at(deadline, ready) => turn
+                        .ok()
+                        .filter(|_| TokioInstant::now() < deadline),
+                    left = peer_left(stream, &mut buf) => return Err(left),
+                };
+                let Some(turn) = turn else {
+                    close_briefly(stream).await;
+                    return Err(RuntimeError::Timeout(
+                        "pre-auth pairing handshake timed out",
+                    ));
+                };
+                let turn = turn?;
+                let check = {
+                    let mut mgr = manager.lock().expect("pairing manager mutex poisoned");
+                    machine.claim_check(&mut mgr, claim_time())
+                };
+                // A peer that leaves now does not stop its claim from being decided and counted.
+                // A claim that is never decided, because this call is dropped or `store_lock`
+                // stays taken for `DECIDE_GRACE`, does not count: nothing is sent for it, so its
+                // peer learns nothing.
+                match check {
+                    Some(check) => {
+                        let (turn, checked) = hash_claim(turn, check).await?;
+                        (Some(turn), Some(checked))
+                    }
+                    None => (None, None),
+                }
+            } else {
+                (None, None)
             };
-            let Some(locks) = locks else {
-                close_briefly(stream).await;
-                return Err(RuntimeError::Timeout(
-                    "pre-auth pairing handshake timed out",
-                ));
+            let store_turn = match &backend {
+                ResponderRosterBackend::DiskStore { store_lock, .. } => {
+                    let until = match checked {
+                        Some(_) => deadline.max(TokioInstant::now() + DECIDE_GRACE),
+                        None => deadline,
+                    };
+                    let locked = tokio::select! {
+                        biased;
+                        locked = timeout_at(until, store_lock.lock()) => locked,
+                        left = peer_left(stream, &mut buf), if checked.is_none() => {
+                            return Err(left);
+                        }
+                    };
+                    let Ok(locked) = locked else {
+                        drop(turn);
+                        close_briefly(stream).await;
+                        return Err(RuntimeError::Timeout(
+                            "pre-auth pairing handshake timed out",
+                        ));
+                    };
+                    Some(locked)
+                }
+                ResponderRosterBackend::InMemory { .. } => None,
             };
+            let now = claim_time();
             let actions = match &backend {
                 ResponderRosterBackend::InMemory { roster, store } => {
                     // The roster file lock comes before the manager (`crate::announce`).
-                    let mut claim = |persist: Option<&StateStore>| {
+                    let decide = |persist: Option<&StateStore>| {
                         let mut mgr = manager.lock().expect("pairing manager mutex poisoned");
                         let mut rst = roster.lock().expect("roster mutex poisoned");
                         let before = persist.map(|_| rst.clone());
-                        let actions =
-                            machine.feed_bytes(&claim_bytes, now_unix, &mut mgr, &mut rst)?;
+                        let actions = machine.finish_claim(checked, now, &mut mgr, &mut rst)?;
                         if let Some(s) = persist
                             && actions
                                 .iter()
@@ -1635,21 +1718,20 @@ async fn drive_pair_responder_inner(
                         }
                         Ok::<_, RuntimeError>(actions)
                     };
-                    check_claim(|| match store {
-                        Some(s) => s.with_roster_lock(|s| claim(Some(s))),
-                        None => claim(None),
-                    })?
+                    match store {
+                        Some(s) => disk_work(|| s.with_roster_lock(|s| decide(Some(s)))),
+                        None => decide(None),
+                    }?
                 }
-                ResponderRosterBackend::DiskStore { store, .. } => check_claim(|| {
+                ResponderRosterBackend::DiskStore { store, .. } => disk_work(|| {
                     store.update_roster(|rst| {
                         let mut mgr = manager.lock().expect("pairing manager mutex poisoned");
-                        machine
-                            .feed_bytes(&claim_bytes, now_unix, &mut mgr, rst)
-                            .map_err(Into::into)
+                        Ok(machine.finish_claim(checked, now, &mut mgr, rst)?)
                     })
                 })?,
             };
-            drop(locks);
+            drop(store_turn);
+            drop(turn);
             actions
         };
 
@@ -5802,10 +5884,14 @@ impl SessionDriver {
 mod tests {
     use tendril_core::crypto::{SigningKeypair, StaticKeypair};
     use tendril_core::grants::{RevocationListUnsigned, sign_crl};
+    use tendril_core::pairing::PairingConfig;
     use tokio::time::sleep;
 
     use super::*;
+    use crate::accept_pump::PairPump;
     use crate::provider::{IoPathStream, split_path_stream_fallback};
+    use crate::rate_limit::PreAuthConfig;
+    use crate::router::InboundQueue;
     use tendril_core::roster::V2PeerSecrets;
 
     fn identity(tag: u8) -> EndpointIdentity {
@@ -5822,7 +5908,11 @@ mod tests {
     }
 
     /// One pairing whose claim cannot get its turn. The client hangs up after `client_wait`.
-    async fn claim_without_a_turn(limit: Duration, client_wait: Duration) -> RuntimeError {
+    /// Also returns when the turn was taken from it.
+    async fn claim_without_a_turn(
+        limit: Duration,
+        client_wait: Duration,
+    ) -> (RuntimeError, TokioInstant) {
         let (client, host) = (identity(1), identity(3).with_host_id("host"));
         let manager = Mutex::new(PairingManager::new(Default::default()));
         let code = manager
@@ -5836,6 +5926,7 @@ mod tests {
         let (mut near, mut far) = (stream(near), stream(far));
 
         let busy = CLAIM_TURN.acquire().await.unwrap();
+        let started = TokioInstant::now();
         let (paired, claimed) = tokio::join!(
             drive_pair_responder_with_options(
                 &mut near,
@@ -5866,21 +5957,20 @@ mod tests {
         assert!(claimed.is_err());
         assert_eq!(manager.lock().unwrap().live_code_count(NOW), 1);
         assert_eq!(roster.lock().unwrap().entries().count(), 0);
-        paired.expect_err("no turn")
+        (paired.expect_err("no turn"), started)
     }
 
     #[tokio::test]
     async fn a_claim_whose_time_is_up_is_not_checked() {
         let limit = Duration::from_millis(300);
-        let err = claim_without_a_turn(limit, limit * 2).await;
+        let (err, _) = claim_without_a_turn(limit, limit * 2).await;
         assert!(matches!(err, RuntimeError::Timeout(_)), "{err:?}");
     }
 
     #[tokio::test]
     async fn a_client_that_leaves_gives_up_its_turn() {
-        let started = TokioInstant::now();
         let client_wait = Duration::from_millis(500);
-        let err = claim_without_a_turn(Duration::from_secs(20), client_wait).await;
+        let (err, started) = claim_without_a_turn(Duration::from_secs(20), client_wait).await;
         assert!(matches!(err, RuntimeError::Closed), "{err:?}");
         assert!(started.elapsed() < Duration::from_secs(5));
     }
@@ -5942,8 +6032,8 @@ mod tests {
         host.abort();
     }
 
-    #[tokio::test]
-    async fn a_session_does_not_wait_for_the_turn_of_a_claim() {
+    /// An open session: each side with its roster.
+    async fn open_session() -> [(SessionDriver, Roster); 2] {
         let (client, host) = (identity(1), identity(3).with_host_id("host"));
         let pinned = |peer: &EndpointIdentity, id: String| {
             let mut roster = Roster::new();
@@ -5964,15 +6054,605 @@ mod tests {
         let (near, far) = tokio::io::duplex(64 * 1024);
         let limit = Duration::from_secs(5);
         let stream = |io| Box::new(IoPathStream::new(ProviderId::Direct, None, limit, io));
-
-        let busy = CLAIM_TURN.acquire().await.unwrap();
         let (connected, accepted) = tokio::join!(
             SessionDriver::connect(stream(far), &client, "host", None, &mut client_roster, NOW),
             SessionDriver::accept(stream(near), &host, &mut host_roster, NOW, None),
         );
+        [
+            (connected.expect("connects"), client_roster),
+            (accepted.expect("accepts"), host_roster),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_session_does_not_wait_for_the_turn_of_a_claim() {
+        let busy = CLAIM_TURN.acquire().await.unwrap();
+        open_session().await;
         drop(busy);
-        connected.expect("connects");
-        accepted.expect("accepts");
+    }
+
+    /// Holds back the hash of every claim whose responder runs in [`HASH_GATE`], until it opens.
+    #[derive(Default)]
+    pub(super) struct HashGate {
+        state: Mutex<GateState>,
+        opened: std::sync::Condvar,
+        changed: tokio::sync::Notify,
+    }
+
+    #[derive(Default)]
+    struct GateState {
+        open: bool,
+        started: usize,
+        running: usize,
+        peak: usize,
+    }
+
+    /// One hash that runs.
+    pub(super) struct Hashing<'a>(&'a HashGate);
+
+    tokio::task_local! {
+        pub(super) static HASH_GATE: Arc<HashGate>;
+    }
+
+    impl HashGate {
+        /// Called by the thread that hashes. Gives up waiting after 20 s, so that a hash on the
+        /// wrong thread fails the test and does not hang it.
+        pub(super) fn enter(&self) -> Hashing<'_> {
+            let mut state = self.state.lock().unwrap();
+            state.started += 1;
+            state.running += 1;
+            state.peak = state.peak.max(state.running);
+            self.changed.notify_waiters();
+            let patience = Duration::from_secs(20);
+            let held = self.opened.wait_timeout_while(state, patience, |s| !s.open);
+            drop(held.unwrap());
+            Hashing(self)
+        }
+
+        fn open(&self) {
+            self.state.lock().unwrap().open = true;
+            self.opened.notify_all();
+        }
+
+        fn started(&self) -> usize {
+            self.state.lock().unwrap().started
+        }
+
+        fn running(&self) -> usize {
+            self.state.lock().unwrap().running
+        }
+
+        /// Waits until `n` hashes have started.
+        async fn starts(&self, n: usize) {
+            loop {
+                let changed = self.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if self.started() >= n {
+                    return;
+                }
+                changed.await;
+            }
+        }
+    }
+
+    impl Drop for Hashing<'_> {
+        fn drop(&mut self) {
+            self.0.state.lock().unwrap().running -= 1;
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Kept {
+        Memory,
+        MemoryAndStore,
+        Store,
+    }
+
+    /// A host that pairs over in-memory streams, with a gate before each hash.
+    #[derive(Clone)]
+    struct PairHost {
+        kept: Kept,
+        manager: Arc<Mutex<PairingManager>>,
+        roster: Arc<Mutex<Roster>>,
+        store: StateStore,
+        store_lock: Arc<AsyncMutex<()>>,
+        gate: Arc<HashGate>,
+        limit: Duration,
+        _dir: Arc<tempfile::TempDir>,
+    }
+
+    type Driven = tokio::task::JoinHandle<Result<PairDriveResult, RuntimeError>>;
+
+    impl PairHost {
+        fn new(kept: Kept, config: PairingConfig) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            Self {
+                kept,
+                manager: Arc::new(Mutex::new(PairingManager::new(config))),
+                roster: Arc::default(),
+                store: StateStore::open_or_create(dir.path()).unwrap(),
+                store_lock: Arc::default(),
+                gate: Arc::default(),
+                limit: Duration::from_secs(30),
+                _dir: Arc::new(dir),
+            }
+        }
+
+        fn issue(&self) -> String {
+            let kind = tendril_core::pairing::PairingCodeKind::Remote3Group;
+            self.manager.lock().unwrap().issue_code(kind, NOW).unwrap()
+        }
+
+        fn live_codes(&self) -> usize {
+            self.manager.lock().unwrap().live_code_count(NOW)
+        }
+
+        fn peers(&self) -> usize {
+            match self.kept {
+                Kept::Store => self.store.load_roster().unwrap().entries().count(),
+                _ => self.roster.lock().unwrap().entries().count(),
+            }
+        }
+
+        /// Records `peer` as one that must use Wire v2.
+        fn require_v2(&self, peer: &EndpointIdentity) {
+            let record = |roster: &mut Roster| {
+                let (key, name) = (*peer.static_key().public_bytes(), "client".to_owned());
+                roster.record_pending_pair(key, None, name, "desktop".to_owned(), String::new())?;
+                roster.set_peer_min_wire_version(&peer.device_id(), tendril_core::WIRE_VERSION_V2)
+            };
+            match self.kept {
+                Kept::Store => self
+                    .store
+                    .update_roster(|roster| Ok(record(roster)?))
+                    .unwrap(),
+                _ => record(&mut self.roster.lock().unwrap()).unwrap(),
+            }
+        }
+
+        /// Both ends of a stream between a client and this host.
+        fn streams(&self) -> [IoPathStream<tokio::io::DuplexStream>; 2] {
+            let (near, far) = tokio::io::duplex(64 * 1024);
+            [near, far].map(|io| IoPathStream::new(ProviderId::Direct, None, self.limit, io))
+        }
+
+        async fn respond(
+            self,
+            stream: &mut dyn PathStream,
+        ) -> Result<PairDriveResult, RuntimeError> {
+            let id = identity(3).with_host_id("host");
+            let (path, m2m) = (PairingPathKind::Remote, EnrollmentPolicy::default());
+            let (manager, limit) = (&self.manager, self.limit);
+            let responder = async {
+                if self.kept == Kept::Store {
+                    let (store, lock) = (&self.store, &self.store_lock);
+                    drive_pair_responder_with_store(
+                        stream, &id, manager, store, lock, path, NOW, m2m, None, None, limit,
+                    )
+                    .await
+                } else {
+                    let store = (self.kept == Kept::MemoryAndStore).then_some(&self.store);
+                    let roster = &self.roster;
+                    drive_pair_responder_with_policy_and_store(
+                        stream, &id, manager, roster, store, path, NOW, m2m, None, None, limit,
+                    )
+                    .await
+                }
+            };
+            HASH_GATE.scope(Arc::clone(&self.gate), responder).await
+        }
+
+        /// The responder and the client of one claim with `code`.
+        fn claim(&self, tag: u8, code: &str) -> (Driven, Driven) {
+            let [mut near, far] = self.streams();
+            let this = self.clone();
+            let host = tokio::spawn(async move { this.respond(&mut near).await });
+            (host, tokio::spawn(claim_on(far, tag, code.to_owned())))
+        }
+
+        /// Holds the lock of the roster file, as another process may, until the result is dropped.
+        fn take_roster_file(&self) -> std::sync::mpsc::Sender<()> {
+            let (free, freed) = std::sync::mpsc::channel();
+            let (take, taken) = std::sync::mpsc::channel();
+            let store = self.store.clone();
+            std::thread::spawn(move || {
+                store.update_roster(|_| {
+                    take.send(()).unwrap();
+                    let _ = freed.recv();
+                    Err::<(), _>(RuntimeError::Closed)
+                })
+            });
+            taken.recv().unwrap();
+            free
+        }
+    }
+
+    async fn claim_on(
+        mut stream: IoPathStream<tokio::io::DuplexStream>,
+        tag: u8,
+        code: String,
+    ) -> Result<PairDriveResult, RuntimeError> {
+        let (id, wire) = (identity(tag), tendril_core::WIRE_VERSION);
+        let (name, kind) = ("client".to_owned(), "desktop".to_owned());
+        let limit = Duration::from_secs(30);
+        drive_pair_initiator_with_floor(&mut stream, &id, name, kind, code, None, wire, limit).await
+    }
+
+    /// A host that accepts pairings with a pump beside an open session, on a runtime with one
+    /// worker and two blocking threads.
+    struct SmallHost {
+        host: PairHost,
+        queue: InboundQueue,
+        limiter: PreAuthRateLimiter,
+        rounds: Arc<std::sync::atomic::AtomicUsize>,
+        runtime: tokio::runtime::Runtime,
+        clients: tokio::runtime::Runtime,
+    }
+
+    impl SmallHost {
+        fn new(kept: Kept, config: PairingConfig) -> Self {
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
+            builder.worker_threads(1).enable_all();
+            let clients = builder.build().unwrap();
+            let runtime = builder.max_blocking_threads(2).build().unwrap();
+
+            let host = PairHost::new(kept, config);
+            let queue = InboundQueue::new(16, Arc::default());
+            let pump = PairPump::pairings(queue.clone());
+            let this = host.clone();
+            runtime.spawn(async move {
+                let call = pump.call();
+                loop {
+                    let attempt =
+                        call.next_attempt(Duration::from_secs(60), |mut stream, guard| {
+                            let this = this.clone();
+                            async move {
+                                let _guard = guard;
+                                let driven = this.respond(&mut stream).await;
+                                stream.classify(driven)
+                            }
+                        });
+                    attempt.await;
+                }
+            });
+
+            let rounds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = Arc::clone(&rounds);
+            runtime.spawn(async move {
+                let [mut client, mut server] = open_session().await;
+                loop {
+                    client.0.send_data(b"ping").await.unwrap();
+                    server.0.next_event_now(&mut server.1).await.unwrap();
+                    server.0.send_data(b"pong").await.unwrap();
+                    client.0.next_event_now(&mut client.1).await.unwrap();
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    sleep(Duration::from_millis(1)).await;
+                }
+            });
+            Self {
+                host,
+                queue,
+                limiter: PreAuthRateLimiter::new(PreAuthConfig::default()),
+                rounds,
+                runtime,
+                clients,
+            }
+        }
+
+        /// The client of one claim that arrives at the pump.
+        fn claim(&self, tag: u8, code: &str) -> Driven {
+            let [near, far] = self.host.streams();
+            let guard = self
+                .limiter
+                .try_acquire_half_open_for_stream(ProviderId::Direct, None, None)
+                .expect("slot");
+            let expires = TokioInstant::now() + Duration::from_secs(60);
+            assert!(self.queue.try_push((Box::new(near), guard), expires));
+            self.clients.spawn(claim_on(far, tag, code.to_owned()))
+        }
+
+        /// Fails unless the session answers 20 more frames and a blocking thread is free.
+        fn assert_free(&self, when: &str) {
+            let rounds = || self.rounds.load(std::sync::atomic::Ordering::SeqCst);
+            let (end, enough) = (Instant::now() + Duration::from_secs(5), rounds() + 20);
+            while rounds() < enough {
+                assert!(Instant::now() < end, "the session stands still {when}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let (ran, wait) = std::sync::mpsc::channel();
+            self.runtime.spawn_blocking(move || ran.send(()));
+            let ran = wait.recv_timeout(Duration::from_secs(5));
+            assert!(ran.is_ok(), "no blocking thread is free {when}");
+        }
+    }
+
+    /// Long enough for claims to arrive and to go as far as they can.
+    const ARRIVE: Duration = Duration::from_millis(300);
+
+    #[test]
+    fn a_claim_that_is_saved_leaves_the_only_worker_free() {
+        let config = PairingConfig {
+            max_failed_attempts: 4,
+            ..PairingConfig::default()
+        };
+        for kept in [Kept::MemoryAndStore, Kept::Store] {
+            let small = SmallHost::new(kept, config);
+            let code = wrong(&small.host.issue());
+            let mut clients = vec![small.claim(1, &code)];
+            small.clients.block_on(small.host.gate.starts(1));
+            let file = small.host.take_roster_file();
+            small.host.gate.open();
+            while small.host.gate.running() > 0 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(ARRIVE);
+            small.assert_free(&format!("while a claim is saved, {kept:?}"));
+
+            clients.extend((2..5).map(|tag| small.claim(tag, &code)));
+            std::thread::sleep(ARRIVE);
+            small.assert_free(&format!("while more claims arrive, {kept:?}"));
+            assert_eq!(small.host.live_codes(), 1, "{kept:?}: none is decided");
+
+            drop(file);
+            for client in clients {
+                assert!(!paired(&small.clients.block_on(client).unwrap()));
+            }
+            assert_eq!(small.host.live_codes(), 0, "{kept:?}: all four counted");
+        }
+    }
+
+    #[test]
+    fn claims_that_find_the_roster_file_taken_leave_the_only_worker_free() {
+        let config = PairingConfig {
+            max_failed_attempts: 3,
+            ..PairingConfig::default()
+        };
+        let small = SmallHost::new(Kept::Store, config);
+        let code = wrong(&small.host.issue());
+        small.host.gate.open();
+        let file = small.host.take_roster_file();
+        let clients: Vec<_> = (1..4).map(|tag| small.claim(tag, &code)).collect();
+        std::thread::sleep(ARRIVE);
+        small.assert_free("while claims wait for the roster");
+        assert_eq!(small.host.gate.started(), 0, "the roster comes first");
+
+        drop(file);
+        for client in clients {
+            assert!(!paired(&small.clients.block_on(client).unwrap()));
+        }
+        assert_eq!(small.host.live_codes(), 0, "all three counted");
+    }
+
+    fn wrong(code: &str) -> String {
+        let last = if code.ends_with('A') { "B" } else { "A" };
+        format!("{}{last}", &code[..code.len() - 1])
+    }
+
+    fn paired(driven: &Result<PairDriveResult, RuntimeError>) -> bool {
+        let outcome = &driven.as_ref().expect("the driver ends in order").outcome;
+        !matches!(outcome, PairOutcome::Rejected { .. })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn no_lock_is_held_while_a_claim_is_hashed() {
+        for kept in [Kept::Memory, Kept::MemoryAndStore, Kept::Store] {
+            for codes in [1, 4] {
+                let what = format!("{kept:?}, {codes} codes");
+                let host = PairHost::new(kept, PairingConfig::default());
+                let issued: Vec<_> = (0..codes).map(|_| host.issue()).collect();
+                let code = &issued[codes - 1];
+                let (driven, client) = host.claim(1, code);
+                host.gate.starts(1).await;
+
+                assert!(host.manager.try_lock().is_ok(), "{what}: manager");
+                assert!(host.roster.try_lock().is_ok(), "{what}: roster");
+                assert!(host.store_lock.try_lock().is_ok(), "{what}: store lock");
+                let store = host.store.clone();
+                let file = tokio::task::spawn_blocking(move || store.update_roster(|_| Ok(())));
+                let file = tokio::time::timeout(Duration::from_secs(10), file).await;
+                file.expect(&what).unwrap().unwrap();
+                assert_eq!(host.gate.running(), 1, "{what}: still hashing");
+
+                host.gate.open();
+                assert!(paired(&driven.await.unwrap()), "{what}");
+                assert!(paired(&client.await.unwrap()), "{what}");
+                assert_eq!((host.live_codes(), host.peers()), (codes - 1, 1), "{what}");
+                if kept != Kept::Memory {
+                    let stored = host.store.load_roster().unwrap();
+                    assert_eq!(stored.entries().count(), 1, "{what}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hash_leaves_the_only_thread_of_a_runtime_free() {
+        let host = PairHost::new(Kept::Memory, PairingConfig::default());
+        let (driven, client) = host.claim(1, &host.issue());
+        host.gate.starts(1).await;
+        assert_eq!(host.gate.running(), 1, "this task runs beside the hash");
+        host.gate.open();
+        assert!(paired(&driven.await.unwrap()));
+        assert!(paired(&client.await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn a_code_that_ends_while_its_claim_is_hashed_pairs_nobody() {
+        type End = fn(&PairHost);
+        let config = PairingConfig {
+            ttl_secs: 5,
+            max_failed_attempts: 1,
+            ..PairingConfig::default()
+        };
+        let ends: [(&str, End); 3] = [
+            ("burned", |host| {
+                let mut codes = host.manager.lock().unwrap();
+                let path = PairingPathKind::Remote;
+                assert!(codes.verify_claim(&[1; 32], &[2; 32], path, NOW).is_err());
+                assert_eq!(codes.live_code_count(NOW), 0);
+            }),
+            ("cancelled", |host| {
+                *host.manager.lock().unwrap() = PairingManager::new(PairingConfig::default());
+            }),
+            ("expired", |_| {}),
+        ];
+        for (name, end) in ends {
+            let host = PairHost::new(Kept::Memory, config);
+            let (driven, client) = host.claim(1, &host.issue());
+            host.gate.starts(1).await;
+            end(&host);
+            if name == "expired" {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(6)).await;
+                tokio::time::resume();
+            }
+            host.gate.open();
+            for end in [driven.await.unwrap(), client.await.unwrap()] {
+                let outcome = end.expect(name).outcome;
+                let refused =
+                    matches!(&outcome, PairOutcome::Rejected { error } if error == "unauthorized");
+                assert!(refused, "{name}: {outcome:?}");
+            }
+            assert_eq!(host.peers(), 0, "{name}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claims_are_hashed_one_at_a_time_even_when_a_call_goes_away() {
+        // One wrong claim more than the three that are decided burns the code.
+        let config = PairingConfig {
+            max_failed_attempts: 4,
+            ..PairingConfig::default()
+        };
+        let host = PairHost::new(Kept::Memory, config);
+        let code = host.issue();
+        let (dropped, gone) = host.claim(1, &wrong(&code));
+        host.gate.starts(1).await;
+        dropped.abort();
+        assert!(dropped.await.unwrap_err().is_cancelled());
+        let gone = gone.await.unwrap();
+        assert!(matches!(gone, Err(RuntimeError::Closed)), "{gone:?}");
+
+        let others: Vec<_> = (2..5).map(|tag| host.claim(tag, &wrong(&code))).collect();
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            host.gate.started(),
+            1,
+            "the first hash still has the only place"
+        );
+        host.gate.open();
+        for (driven, client) in others {
+            assert!(!paired(&driven.await.unwrap()));
+            assert!(!paired(&client.await.unwrap()));
+        }
+        {
+            let state = host.gate.state.lock().unwrap();
+            assert_eq!((state.started, state.peak), (4, 1));
+        }
+        assert_eq!(host.live_codes(), 1, "the dropped claim did not count");
+        let (driven, client) = host.claim(5, &wrong(&code));
+        assert!(!paired(&driven.await.unwrap()) && !paired(&client.await.unwrap()));
+        assert_eq!(host.live_codes(), 0, "the others did");
+    }
+
+    #[tokio::test]
+    async fn a_wrong_claim_counts_when_its_client_leaves_during_the_hash() {
+        let config = PairingConfig {
+            max_failed_attempts: 1,
+            ..PairingConfig::default()
+        };
+        for kept in [Kept::Memory, Kept::Store] {
+            let host = PairHost::new(kept, config);
+            let (driven, client) = host.claim(1, &wrong(&host.issue()));
+            host.gate.starts(1).await;
+            client.abort();
+            assert!(client.await.unwrap_err().is_cancelled());
+            assert_eq!(host.live_codes(), 1, "{kept:?}");
+            // The store is busy for a moment after the hash.
+            let busy = host.store_lock.lock().await;
+            tokio::time::pause();
+            host.gate.open();
+            sleep(DECIDE_GRACE / 2).await;
+            drop(busy);
+            let driven = driven.await.unwrap();
+            tokio::time::resume();
+            assert!(driven.is_err(), "{kept:?}: the reply reaches nobody");
+            assert_eq!(host.live_codes(), 0, "{kept:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_claim_whose_hash_outlasts_the_deadline_still_gets_the_store_lock() {
+        let config = PairingConfig {
+            max_failed_attempts: 1,
+            ..PairingConfig::default()
+        };
+        for (right, busy_for, decided) in [
+            (true, DECIDE_GRACE / 2, true),
+            (false, DECIDE_GRACE / 2, true),
+            (true, DECIDE_GRACE * 2, false),
+            (false, DECIDE_GRACE * 2, false),
+        ] {
+            let what = format!("right: {right}, busy for {busy_for:?}");
+            let host = PairHost::new(Kept::Store, config);
+            let code = host.issue();
+            let (driven, client) = host.claim(1, &if right { code } else { wrong(&code) });
+            host.gate.starts(1).await;
+            let busy = host.store_lock.lock().await;
+            tokio::time::pause();
+            tokio::time::advance(host.limit + Duration::from_secs(1)).await;
+            host.gate.open();
+            sleep(busy_for).await;
+            drop(busy);
+            let driven = driven.await.unwrap();
+            tokio::time::resume();
+            assert!(client.await.unwrap().is_err(), "{what}: its time was up");
+            if right && decided {
+                assert!(paired(&driven), "{what}");
+            }
+            if !decided {
+                assert!(matches!(driven, Err(RuntimeError::Timeout(_))), "{what}");
+            }
+            assert_eq!(host.live_codes(), usize::from(!decided), "{what}");
+            assert_eq!(host.peers(), usize::from(right && decided), "{what}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_must_use_wire_v2_costs_no_hash_and_no_attempt() {
+        let config = PairingConfig {
+            max_failed_attempts: 1,
+            ..PairingConfig::default()
+        };
+        let refused = |driven: Result<PairDriveResult, RuntimeError>| {
+            matches!(
+                driven,
+                Err(RuntimeError::Core(CoreError::VersionDowngrade {
+                    peer_min: tendril_core::WIRE_VERSION_V2,
+                    negotiated: tendril_core::WIRE_VERSION,
+                }))
+            )
+        };
+        for kept in [Kept::Memory, Kept::MemoryAndStore, Kept::Store] {
+            let host = PairHost::new(kept, config);
+            let code = wrong(&host.issue());
+            host.require_v2(&identity(1));
+            let (driven, client) = host.claim(1, &code);
+            assert!(refused(driven.await.unwrap()), "{kept:?}");
+            assert!(client.await.unwrap().is_err(), "{kept:?}: no answer");
+            assert_eq!(host.gate.started(), 0, "{kept:?}");
+            assert_eq!(host.live_codes(), 1, "{kept:?}");
+
+            // The rule can also come while the claim is hashed.
+            let (driven, client) = host.claim(2, &code);
+            host.gate.starts(1).await;
+            host.require_v2(&identity(2));
+            host.gate.open();
+            assert!(refused(driven.await.unwrap()), "{kept:?}, during the hash");
+            assert!(client.await.unwrap().is_err(), "{kept:?}, during the hash");
+            assert_eq!(host.live_codes(), 1, "{kept:?}, during the hash");
+        }
     }
 
     #[test]
