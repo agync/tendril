@@ -137,6 +137,8 @@ ssh -o ProxyCommand='tendril --state-dir /path/to/cli-state pipe --target my-hos
 - To take it back, `tendril revoke-token <nonce>` withdraws **one grant** (the `nonce` is in its
   JSON) and `tendril revoke <device_id>` withdraws the **device**.
   A device can have more than one entry: [find and revoke them all](#find-every-entry-of-a-device).
+  `revoke-token` does not end a group v2 grant; a revocation list does (`group v2 sign-crl`,
+  `assemble-crl`, `ingest-crl`).
 
 **The service name** is `[a-z0-9][a-z0-9-]{0,31}`. **The address** is a loopback IP address and a
 port: a host name, `0.0.0.0`, `[::]`, port 0 and a name given twice are refused at startup. Without
@@ -332,7 +334,7 @@ Jobs that run at the same time share one device, which has 8 pipes at most.
 
 ```bash
 tendril --state-dir /path/to/host-state revoke <device_id>   # the device: its pipes exit 3
-tendril --state-dir /path/to/host-state revoke-token <nonce> # one grant, from grant.json: its pipes exit 3
+tendril --state-dir /path/to/host-state revoke-token <nonce> # one device grant (not a group grant), from grant.json: pipes exit 3
 ```
 
 Those are the exit codes of `pipe`. `ssh` and `rsync` report them as a failure of their own (255),
@@ -506,7 +508,7 @@ tendril --state-dir ./runner-state enroll \
 #  is upgraded. Upgrade note: after upgrading the host, re-run enroll with a fresh token and the default policy
 #  to learn its signed routes.)
 
-# Mint application grants after enrollment (still default deny), revoke unused nonces, or rotate keys
+# Mint application grants after enrollment (still default deny), revoke unused nonces (not group grants), or rotate keys
 tendril --state-dir ./host-state mint <runner_device_id> --cap fs.read
 tendril --state-dir ./host-state revoke-token "<token_nonce>"
 tendril --state-dir ./host-state anchor revoke ci-admin
@@ -569,7 +571,7 @@ If the other peer is revoked already, the device is refused too. It comes back o
 | `name`, `kind` | The name and kind the device gave when it paired. After a rotation and a new pairing the two entries share no key, so these are the only hint. An entry you made by pairing with a host has the kind `host` |
 | `rotation_seq` | The key rotation this entry has followed. A new entry of a device that paired with this host starts at `0`, also when the device rotated before. So a low number does not mean an old key |
 | `state` | `active` entries still work. To block the device, go on until every entry of it is `revoked` |
-| `grants` | The grants of the entry. `tendril revoke-token <nonce>` withdraws one by its `nonce` and keeps the device |
+| `grants` | The grants of the entry, not group grants. `tendril revoke-token <nonce>` withdraws one by its `nonce` and keeps the device |
 
 Only read the file. Use the commands to change it.
 
@@ -628,6 +630,10 @@ If this root has signed a change that is not stored yet, `renew` refuses because
 If the proposal file of an epoch change is lost, `group v2 pending-proposal <group_id>` prints it again on a root that signed it. See [Unfinished root changes](../design/groups.md#unfinished-root-changes).
 
 `push-admin` prints `"delivered":true` when it has sent the files, not when the receiver has accepted them. The receiver sends no answer, so a refused list, manifest, batch or grant looks the same to the sender, who also gets a line on stderr that says so. `group v2 show <group_id>` on the receiving device shows what it stored.
+
+`tendril revoke-token` is for grants between two devices and does not end a group v2 grant. To end one before its `not_after`, sign a revocation list with its `nonce` (`group v2 sign-crl`, `assemble-crl`, `ingest-crl`).
+
+`revoke-token` always says so on stderr. It exits 1 and changes nothing when its state directory shows that the nonce belongs to a group grant it cannot end: the grant held on this device, a nonce already in a group's list, or a group v1 admin grant of another root. A root keeps no record of the group v2 grants it signed, so on a root it lists such a nonce and exits 0, and the grant stays valid. A nonce that is also that of a grant this host minted for one device is listed, with a warning that the group grant stays.
 
 ## JSON stdio conformance peer (`tendril-conformance-peer`)
 

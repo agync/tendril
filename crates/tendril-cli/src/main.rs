@@ -20,7 +20,7 @@ use tendril_core::crypto::{
     StaticKeypair, b64url_decode, b64url_decode_array, b64url_encode, random_bytes,
 };
 use tendril_core::grants::{Grant, canonical_json};
-use tendril_core::group::{RevokedMemberAction, RevokedMembership};
+use tendril_core::group::{GroupBook, RevokedMemberAction, RevokedMembership};
 use tendril_core::identity::SigningKeyPin;
 use tendril_core::meeting::MeetingCode;
 use tendril_core::pairing::{
@@ -651,7 +651,13 @@ enum Command {
         #[command(subcommand)]
         cmd: GroupCli,
     },
-    /// Revoke an unused grant or enrollment token nonce on the signed local CRL.
+    /// Revoke a grant between two devices, or an unused enrollment token, by its nonce.
+    ///
+    /// The nonce goes on the signed local revocation list. This does not end a group v2 grant:
+    /// that takes a revocation list (`group v2 sign-crl`, `assemble-crl`, `ingest-crl`). The
+    /// command fails and changes nothing when the state directory shows that the nonce belongs to
+    /// a group grant that it cannot end. A root keeps no record of the group v2 grants it signed,
+    /// so there a success line does not mean that the nonce was not a group grant's.
     RevokeToken {
         #[arg(allow_hyphen_values = true)]
         nonce: String,
@@ -4762,7 +4768,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Command::RevokeToken { nonce } => {
+            eprintln!(
+                "tendril revoke-token is for grants between two devices and does not end group v2 \
+                 grants: end those with a revocation list (`tendril group v2 sign-crl`, \
+                 `assemble-crl`, `ingest-crl`)"
+            );
             let identity = store.load_identity()?;
+            check_group_nonce(&store, &identity.device_id(), &nonce)?;
             let now = now_unix();
             let crl = store.update_roster(|roster| {
                 roster
@@ -4799,6 +4811,69 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+/// Refuses a nonce that this state directory knows as a group grant which `revoke-token` cannot
+/// end. A nonce that also names a grant minted here for one device is let through with a warning,
+/// because listing it ends that grant.
+fn check_group_nonce(store: &StateStore, local_id: &str, nonce: &str) -> Result<(), String> {
+    let book = match store.load_group_book() {
+        Ok(book) => book,
+        // Never stand in the way of a revocation.
+        Err(err) => {
+            eprintln!("warning: cannot look for a group grant with this nonce: {err}");
+            return Ok(());
+        }
+    };
+    let Some(found) = group_grant_with_nonce(&book, local_id, nonce) else {
+        return Ok(());
+    };
+    let minted_here = store.load_roster().is_ok_and(|roster| {
+        roster
+            .entries()
+            .any(|(_, entry)| entry.grants.iter().any(|grant| grant.nonce == nonce))
+    });
+    if minted_here {
+        eprintln!("warning: the group grant with this nonce stays: {found}");
+        Ok(())
+    } else {
+        Err(format!("{found}. Nothing was changed."))
+    }
+}
+
+/// Says which group grant has `nonce` and what ends it, if `book` shows one.
+fn group_grant_with_nonce(book: &GroupBook, local_id: &str, nonce: &str) -> Option<String> {
+    for group_id in book.group_v2_ids() {
+        if book
+            .local_grant_v2(&group_id)
+            .is_some_and(|grant| grant.nonce == nonce)
+        {
+            return Some(format!(
+                "this is the nonce of the group v2 grant held for {group_id}; a root of the group \
+                 ends it with a revocation list (`tendril group v2 sign-crl`, `assemble-crl`, \
+                 `ingest-crl`)"
+            ));
+        }
+        if book
+            .active_crl_v2(&group_id)
+            .is_some_and(|list| list.revoked_nonces.iter().any(|n| n == nonce))
+        {
+            return Some(format!(
+                "this nonce is in the revocation list of {group_id}; that list ends the group \
+                 grant wherever it is held"
+            ));
+        }
+    }
+    book.group_ids().into_iter().find_map(|group_id| {
+        let grant = book.manifest(&group_id)?.admin_grant.as_ref()?;
+        (grant.nonce == nonce && grant.issuer != local_id).then(|| {
+            format!(
+                "this is the nonce of an admin grant of the group v1 {group_id}; only its root \
+                 ends it: run `tendril revoke-token` on device {}",
+                grant.issuer
+            )
+        })
+    })
 }
 
 #[cfg(test)]

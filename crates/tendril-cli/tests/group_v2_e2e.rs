@@ -10,7 +10,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tempfile::TempDir;
 use tendril_core::crypto::{b64url_decode_array, b64url_encode, random_bytes};
-use tendril_core::group::V2GroupSecrets;
+use tendril_core::group::{
+    GroupBuildParams, GroupMember, GroupSigner, V2GroupSecrets, add_member, create_group,
+    issue_admin_grant, root_crl,
+};
 use tendril_core::group_v2::{
     GROUP_V2_VERSION, GenesisAnchor, GenesisRoot, GroupManifestV2, GroupManifestV2Unsigned,
     GroupMemberMode, GroupMemberV2, GroupRecoveryV2Unsigned, GroupRootV2, QuorumGrantUnsigned,
@@ -3429,6 +3432,7 @@ struct SpokeWorld {
     stranger_addr: String,
     gid: String,
     genesis_hash: String,
+    grant_nonce: String,
     spoke_serve: Serve,
     onboarding: std::process::Output,
 }
@@ -3463,6 +3467,7 @@ impl SpokeWorld {
         let genesis_hash = init["genesis_hash"].as_str().unwrap().to_owned();
         let spoke_id = load_id(spoke.path());
         let now = now_unix();
+        let grant_nonce = b64url_encode(&random_bytes::<16>().expect("nonce"));
         let proposal = work.path().join("grant.json");
         write_json(
             &proposal,
@@ -3477,7 +3482,7 @@ impl SpokeWorld {
                 caps: default_group_caps(&gid),
                 not_before: rfc3339(now.saturating_sub(10)),
                 not_after: rfc3339(now + 3600),
-                nonce: b64url_encode(&random_bytes::<16>().expect("nonce")),
+                nonce: grant_nonce.clone(),
             },
         );
         let share = work.path().join("grant.share.json");
@@ -3549,6 +3554,7 @@ impl SpokeWorld {
             stranger_addr,
             gid,
             genesis_hash,
+            grant_nonce,
             spoke_serve,
             onboarding,
         }
@@ -3689,4 +3695,144 @@ fn group_v2_push_admin_says_sent_not_accepted() {
         &["--epoch-batch-file", batch],
     ));
     serve.wait_event("group_v2_epoch_batch_rejected");
+}
+
+fn roster_bytes(dir: &Path) -> Vec<u8> {
+    std::fs::read(dir.join("roster.json")).expect("roster")
+}
+
+/// Exit 0, the JSON line, and the scope of the command on stderr.
+fn assert_listed(dir: &Path, nonce: &str) -> String {
+    let out = run(dir, &["revoke-token", nonce]);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let line: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json line");
+    assert_eq!(line["revoked_nonce"], nonce);
+    assert!(
+        stderr.contains("does not end group v2") && stderr.contains("group v2 sign-crl"),
+        "{stderr}"
+    );
+    stderr
+}
+
+/// Exit 1, nothing on stdout, roster untouched.
+fn assert_refused(dir: &Path, nonce: &str, says: &[&str]) {
+    let before = roster_bytes(dir);
+    let out = run(dir, &["revoke-token", nonce]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(out.stdout.is_empty(), "{:?}", out.stdout);
+    for part in says {
+        assert!(stderr.contains(part), "{part}: {stderr}");
+    }
+    assert_eq!(roster_bytes(dir), before);
+}
+
+#[test]
+fn revoke_token_does_not_claim_to_end_a_group_v2_grant() {
+    let world = SpokeWorld::start();
+    let (root, spoke) = (world.root.path(), world.spoke.path());
+    let spoke_id = load_id(spoke).device_id();
+
+    // The device that holds the grant can tell.
+    assert_refused(
+        spoke,
+        &world.grant_nonce,
+        &[&world.gid, "group v2 sign-crl"],
+    );
+    // The root keeps no record of the grants it signed, so only the hint is possible.
+    assert_listed(root, &world.grant_nonce);
+
+    // A nonce that is in a group list is a group grant.
+    let listed = b64url_encode(&random_bytes::<16>().expect("nonce"));
+    let minted = run_ok(root, &["mint", &spoke_id, "--cap", "fs.read"]);
+    let device_nonce = minted["nonce"].as_str().expect("grant nonce").to_owned();
+    world.list(1, &[&listed, &device_nonce]);
+    assert_refused(root, &listed, &[&world.gid, "revocation list"]);
+
+    // A nonce of a grant for one device is ended here, also when a group list has it too.
+    let stderr = assert_listed(root, &device_nonce);
+    assert!(stderr.contains(&world.gid), "{stderr}");
+
+    // A nonce that no group knows is listed again as before.
+    let plain = b64url_encode(&random_bytes::<16>().expect("nonce"));
+    assert_listed(root, &plain);
+    assert_listed(root, &plain);
+}
+
+#[test]
+fn revoke_token_ends_a_group_v1_admin_grant_only_on_the_root() {
+    let root = TempDir::new().expect("root dir");
+    let co_admin = TempDir::new().expect("co-admin dir");
+    run_ok(root.path(), &["init"]);
+    run_ok(co_admin.path(), &["init"]);
+    let root_id = load_id(root.path());
+    let co_id = load_id(co_admin.path());
+    let other = EndpointIdentity::generate().expect("identity");
+    let member = |id: &EndpointIdentity| {
+        GroupMember::new(
+            id.static_key().public_bytes(),
+            "member",
+            id.signing_key().public_key(),
+            Vec::new(),
+            Vec::new(),
+        )
+    };
+    let params = GroupBuildParams::new(now_unix());
+    let (first, secrets) =
+        create_group(root_id.signing_key(), "admins", 1, member(&root_id), params)
+            .expect("create group");
+    let signer = GroupSigner::root(root_id.signing_key());
+    let (second, secrets) =
+        add_member(&first, &signer, member(&co_id), &secrets, params).expect("add co-admin");
+    let grant = issue_admin_grant(
+        root_id.signing_key(),
+        &root_id.device_id(),
+        &first.group_id,
+        &co_id.device_id(),
+        co_id.signing_key().public_key(),
+        0,
+        params,
+    )
+    .expect("admin grant");
+    let nonce = grant.nonce.clone();
+    let signer = GroupSigner::co_admin(co_id.signing_key(), co_id.device_id(), grant);
+    let (third, _) =
+        add_member(&second, &signer, member(&other), &secrets, params).expect("co-admin adds");
+    for dir in [root.path(), co_admin.path()] {
+        StateStore::open_or_create(dir)
+            .expect("store")
+            .update_group_book(|book| {
+                for manifest in [&first, &second, &third] {
+                    book.ingest_group_manifest(manifest, now_unix(), None)?;
+                }
+                Ok(())
+            })
+            .expect("ingest");
+    }
+
+    assert_refused(
+        co_admin.path(),
+        &nonce,
+        &[&first.group_id, &root_id.device_id()],
+    );
+    let co_admin_is_admin = || {
+        let store = StateStore::open_or_create(root.path()).expect("store");
+        let crl = root_crl(
+            &store.load_roster().expect("roster"),
+            &root_id.device_id(),
+            root_id.signing_key().public_key(),
+            Some(&root_id.device_id()),
+        )
+        .expect("root list");
+        store.load_group_book().expect("book").is_group_admin(
+            &first.group_id,
+            &co_id.device_id(),
+            now_unix(),
+            crl.as_ref(),
+        )
+    };
+    assert!(co_admin_is_admin());
+    assert_listed(root.path(), &nonce);
+    assert!(!co_admin_is_admin());
 }
