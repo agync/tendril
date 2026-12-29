@@ -282,6 +282,8 @@ fn is_local_root(book: &GroupBook, group_id: &str, identity: &EndpointIdentity) 
     book.root_signing_pub(group_id) == Some(identity.signing_key().public_key())
 }
 
+/// The stored manifest and the key to sign the next one with. A root can hold a manifest whose key
+/// it never got, because only an admin sends keys; it then goes on with a fresh one.
 fn root_admin_view(
     book: &GroupBook,
     group_id: &str,
@@ -296,9 +298,10 @@ fn root_admin_view(
             "only the group root can change {group_id}"
         )));
     }
-    let secrets = book.secrets(group_id).cloned().ok_or_else(|| {
-        CoreError::GroupUnauthorized(format!("no rendezvous secrets stored for {group_id}"))
-    })?;
+    let secrets = match book.secrets(group_id) {
+        Some(secrets) if secrets.seq() == manifest.seq => secrets.clone(),
+        _ => V2GroupSecrets::generate(manifest.seq)?,
+    };
     Ok((manifest, secrets))
 }
 
@@ -434,8 +437,9 @@ pub fn group_remove_member(
 }
 
 /// Re-signs a group `identity` roots at `seq + 1` with the same members and an expiry `ttl_secs`
-/// from now, and returns the new manifest. The rendezvous key is unchanged. Only the group root
-/// may renew; an already expired group can be renewed.
+/// from now, and returns the new manifest. The rendezvous key is unchanged, unless this root holds
+/// none for the stored manifest: then it makes a new one. Only the group root may renew; an already
+/// expired group can be renewed.
 pub fn group_renew(
     store: &StateStore,
     identity: &EndpointIdentity,

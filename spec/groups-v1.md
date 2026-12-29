@@ -169,7 +169,7 @@ Application capabilities such as `sync.push:<group_id>/wiki` or `kv.write:<group
 
 Both are valid on Wire v1 sessions and inside Wire v2 `0x09 PADDED` envelopes (`spec/wire-v1.md` Section 5, `spec/wire-v2.md` Section 5). A receiver closes the session on a `0x0A` payload above 32768 bytes or a `0x0B` payload of any other length than 60. On Wire v2 the legacy unpadded receive path accepts only `0x01..=0x07`; bare `0x0A` and `0x0B` are rejected as unknown frame types under every padding policy, including a disabled one, so they travel only inside `0x09 PADDED`; a Wire v2 session with padding disabled cannot send or receive group frames. A received `0x0A` is surfaced as a parsed but unverified manifest; a received `0x0B` as a decoded frame whose key is held in zeroizing storage and redacted in `Debug` output. Neither is authorized or stored until the runtime calls `GroupBook`.
 
-`GroupBook::ingest_group_rendezvous(sender_device_id, frame, now, root_crl)` applies R8, rejects a `seq` below or above the stored manifest `seq`, and rejects a different key for a `seq` that already holds one. A fresh key is generated on group creation and on every removal; adding a member keeps the key and re-binds it to the new `seq`.
+`GroupBook::ingest_group_rendezvous(sender_device_id, frame, now, root_crl)` applies R8, rejects a `seq` below or above the stored manifest `seq`, and rejects a different key for a `seq` that already holds one. A fresh key is generated on group creation and on every removal; adding a member and renewing keep the key and re-bind it to the new `seq`. A root that holds no key for the stored `seq`, because the manifest reached it without one, signs the next manifest all the same and generates a fresh key for it.
 
 ---
 

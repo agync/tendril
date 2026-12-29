@@ -597,3 +597,56 @@ fn group_renew_extends_expiry_without_changing_members() {
     let too_long = run(dir, &["group", "renew", &gid, "--ttl-secs", "7776001"]);
     assert!(!too_long.status.success());
 }
+
+/// The group state of a root was put back to an older copy. A member syncs to the serving root,
+/// which takes the later manifest and renews from there.
+#[test]
+fn a_member_brings_a_restored_root_up_to_date() {
+    let a_dir = TempDir::new().expect("a dir");
+    let b_dir = TempDir::new().expect("b dir");
+    let c_dir = TempDir::new().expect("c dir");
+    let (a_dir, b_dir, c_dir) = (a_dir.path(), b_dir.path(), c_dir.path());
+    let (a_addr, b_addr) = (free_addr(), free_addr());
+
+    let a_info = run_ok(a_dir, &["init"]);
+    let b_id = device_id(b_dir);
+    let c_id = device_id(c_dir);
+    let enroll_serve = Serve::start(a_dir, &a_addr, &["--allow-enroll"]);
+    enroll_with_root(a_dir, &a_info, &enroll_serve, b_dir);
+    enroll_with_root(a_dir, &a_info, &enroll_serve, c_dir);
+    enroll_serve.stop();
+    let created = run_ok(
+        a_dir,
+        &["group", "create", "--name", "pair", "--endpoint", &a_addr],
+    );
+    let gid = created["group_id"].as_str().expect("group id").to_owned();
+    run_ok(
+        a_dir,
+        &["group", "add", &gid, "--peer", &b_id, "--endpoint", &b_addr],
+    );
+    let copy = std::fs::read(a_dir.join("groups.json")).expect("copy groups");
+
+    let b_serve = Serve::start(b_dir, &b_addr, &[]);
+    run_ok(a_dir, &["group", "add", &gid, "--peer", &c_id]);
+    let synced = run_ok(a_dir, &["group", "sync", &gid]);
+    assert!(names(&synced, "delivered").contains(&b_id), "{synced}");
+    std::fs::write(a_dir.join("groups.json"), copy).expect("restore groups");
+    assert_eq!(
+        run_ok(a_dir, &["group", "show", &gid])["manifest"]["seq"],
+        2
+    );
+
+    let a_serve = Serve::start(a_dir, &a_addr, &[]);
+    run_ok(b_dir, &["group", "sync", &gid]);
+    a_serve.wait_matching("group_manifest_ingested", |e| e["seq"] == 3);
+    assert_eq!(run_ok(a_dir, &["group", "renew", &gid])["seq"], 4);
+    let resync = run_ok(a_dir, &["group", "sync", &gid]);
+    assert!(names(&resync, "delivered").contains(&b_id), "{resync}");
+    b_serve.wait_matching("group_rendezvous_ingested", |e| e["seq"] == 4);
+    let shown = run_ok(b_dir, &["group", "show", &gid]);
+    assert_eq!(shown["rendezvous_seq"], 4);
+    assert_eq!(
+        shown["manifest"]["members"].as_array().map(Vec::len),
+        Some(3)
+    );
+}
