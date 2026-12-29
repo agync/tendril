@@ -2493,6 +2493,42 @@ mod tests {
             .clone()
     }
 
+    fn book_with(
+        root: &EndpointIdentity,
+        unsigned: GroupManifestV2Unsigned,
+        gh: [u8; 32],
+        secrets: Option<&V2GroupSecrets>,
+        now: u64,
+    ) -> GroupBook {
+        let gid = unsigned.group_id.clone();
+        let share = sign_manifest_share(&unsigned, &root.device_id(), root.signing_key())
+            .expect("sign manifest");
+        let manifest = assemble_quorum_manifest(unsigned, vec![share]).expect("assemble manifest");
+        let mut book = GroupBook::new();
+        book.register_pinned_genesis_hash(gh, None).expect("pin");
+        book.ingest_group_manifest_v2(
+            &manifest,
+            &root.device_id(),
+            root.static_key().public_bytes(),
+            now,
+            None,
+            None,
+        )
+        .expect("ingest");
+        if let Some(s) = secrets {
+            book.install_secrets_v2(
+                &gid,
+                &root.device_id(),
+                &root.device_id(),
+                root.static_key().public_bytes(),
+                s.clone(),
+                now,
+            )
+            .expect("install secrets");
+        }
+        book
+    }
+
     fn init_group_with_members(
         root: &EndpointIdentity,
         min_wire_version: u8,
@@ -2564,31 +2600,8 @@ mod tests {
             members,
             revoked_members: Vec::new(),
         };
-        let share = sign_manifest_share(&unsigned, &root.device_id(), root.signing_key())
-            .expect("sign manifest");
-        let manifest = assemble_quorum_manifest(unsigned, vec![share]).expect("assemble manifest");
-        let mut book = GroupBook::new();
-        book.register_pinned_genesis_hash(gh, None).expect("pin");
-        book.ingest_group_manifest_v2(
-            &manifest,
-            &root.device_id(),
-            root.static_key().public_bytes(),
-            now,
-            None,
-            None,
-        )
-        .expect("ingest");
-        if install_secret && let Some(ref s) = secrets {
-            book.install_secrets_v2(
-                &gid,
-                &root.device_id(),
-                &root.device_id(),
-                root.static_key().public_bytes(),
-                s.clone(),
-                now,
-            )
-            .expect("install secrets");
-        }
+        let installed = secrets.as_ref().filter(|_| install_secret);
+        let book = book_with(root, unsigned, gh, installed, now);
         (book, gid, gh, secrets)
     }
 
@@ -2713,7 +2726,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
         );
-        let (book, gid, _, _) = init_group_with_members(&root, 2, vec![member], true, now);
+        let (book, gid, gh, _) = init_group_with_members(&root, 2, vec![member], true, now);
         let mut roster = Roster::new();
         for (label, id) in [("peer", &peer), ("old", &old)] {
             roster
@@ -2740,12 +2753,29 @@ mod tests {
         };
         let planned = plan(&book, &make_entry(&peer)).expect("plan");
         assert!(matches!(planned, AdminSecretPlan::Rendezvous { .. }));
-        let look = |roster: &Roster, book: &GroupBook| {
-            let target = peer.static_key().public_bytes();
+        let look_as = |roster: &Roster, book: &GroupBook, target: &EndpointIdentity| {
+            let target = target.static_key().public_bytes();
             recheck_admin_secret(roster, book, &peer.device_id(), target, &planned, plan)
                 .map_err(|err| err.to_string())
         };
+        let look = |roster: &Roster, book: &GroupBook| look_as(roster, book, &peer);
         assert_eq!(look(&roster, &book), Ok(()));
+
+        // The link was opened with a static key that the roster no longer has for the peer.
+        let why = look_as(&roster, &book, &old).expect_err("static key changed");
+        assert!(why.contains("key of the peer changed"), "{why}");
+
+        // The same group and key sequence, with another key.
+        let other = V2GroupSecrets::generate(1).expect("secrets");
+        let edge = derive_edge_bootstrap(other.group_rendezvous_key(), &gh, &gid).expect("edge");
+        let mut unsigned = book.manifest_v2(&gid).expect("manifest").unsigned();
+        unsigned.rendezvous_key_hash =
+            Some(rendezvous_key_hash_b64url(&gid, other.group_rendezvous_key()).expect("hash"));
+        unsigned.edge_bootstrap_hash =
+            Some(edge_bootstrap_hash_b64url(&gid, &edge).expect("edge hash"));
+        let replaced = book_with(&root, unsigned, gh, Some(&other), now);
+        let why = look(&roster, &replaced).expect_err("key replaced");
+        assert!(why.contains("group key changed"), "{why}");
 
         roster.revoke_peer(&old.device_id()).expect("revoke");
         let why = look(&roster, &book).expect_err("listed key revoked");
