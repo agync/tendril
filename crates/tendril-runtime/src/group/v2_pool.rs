@@ -9378,6 +9378,8 @@ mod round1_tests {
                         session.send_ping(7).await.unwrap();
                     }
                 }
+                // Let the full loopback batch reach the receiver socket before its single read.
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
             while !next_is_data().await {
                 let read_on = release;
