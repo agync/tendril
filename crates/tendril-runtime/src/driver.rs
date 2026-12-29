@@ -4003,6 +4003,24 @@ impl ConcurrentSession {
             .await
     }
 
+    pub(crate) async fn next_event_saving_data(
+        &self,
+        roster: &Mutex<Roster>,
+        in_work: &Mutex<Option<Vec<u8>>>,
+    ) -> Result<Option<SessionEvent>, RuntimeError> {
+        let ctx = PollContext {
+            activity: &self.activity,
+            ingest: &self.route_ingest,
+            store: None,
+            #[cfg(feature = "webrtc")]
+            webrtc: &self.webrtc_upgrade_handle,
+        };
+        let mut read = self.reader.lock().await;
+        self.shared
+            .next_event_saving_data(&mut read, &ctx, roster, current_unix_secs, in_work)
+            .await
+    }
+
     async fn run_write_op<F>(&self, op: F) -> Result<(), RuntimeError>
     where
         F: FnOnce(&mut SessionMachine, u64) -> Result<Vec<SessionAction>, CoreError>,

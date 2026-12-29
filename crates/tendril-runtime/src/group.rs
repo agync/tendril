@@ -45,7 +45,7 @@ use crate::driver::{
     dial_with_policy_verified,
 };
 use crate::error::RuntimeError;
-use crate::hand_out::{self, Changes, HandOut, Key, Next, Refusal};
+use crate::hand_out::{self, Changes, HandOut, Key, Leftovers, Next, Readers, Refusal, Turn};
 use crate::power::PowerProfile;
 use crate::provider::{
     DEFAULT_WRITE_TIMEOUT, PathDialer, PathListener, PathStream, PrefixedPathStream, peek_exact,
@@ -274,6 +274,21 @@ enum LinkIo {
 }
 
 impl LinkIo {
+    fn take_waiting_data(&self) -> Leftovers {
+        match self {
+            Self::V1(s) => s.shared.take_waiting_data(),
+            Self::V2(s) => s.shared.take_waiting_data(),
+        }
+    }
+
+    #[cfg(test)]
+    fn waiting_data(&self) -> usize {
+        match self {
+            Self::V1(s) => s.shared.waiting_data(),
+            Self::V2(s) => s.shared.waiting_data(),
+        }
+    }
+
     #[cfg(test)]
     fn write_limit(&self) -> Duration {
         match self {
@@ -314,9 +329,28 @@ struct Link {
     peer_groups: Option<Vec<GroupSeq>>,
     closed: AtomicBool,
     cancel: Notify,
+    /// A message that its reader took from the session after the link was over.
+    in_work: Mutex<Option<Vec<u8>>>,
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Link {
+    /// Takes the messages of a link that is over: those its session holds, after the one its reader
+    /// had in work.
+    fn take_leftovers(&self) -> Leftovers {
+        let waiting = self.io.take_waiting_data();
+        let in_work = lock_unpoisoned(&self.in_work).take();
+        Leftovers {
+            messages: in_work.into_iter().chain(waiting.messages).collect(),
+            dropped: waiting.dropped,
+        }
+    }
+
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
@@ -356,8 +390,8 @@ impl Link {
 
     async fn next_event(&self) -> Result<Option<SessionEvent>, RuntimeError> {
         match &self.io {
-            LinkIo::V1(s) => s.next_event_locked_now(&self.roster).await,
-            LinkIo::V2(s) => s.next_event_locked_now(&self.roster).await,
+            LinkIo::V1(s) => s.next_event_saving_data(&self.roster, &self.in_work).await,
+            LinkIo::V2(s) => s.next_event_saving_data(&self.roster, &self.in_work).await,
         }
     }
 
@@ -940,6 +974,7 @@ struct PoolState {
     roster: Arc<Roster>,
     roster_stamp: Option<RosterStamp>,
     slots: HashMap<String, Arc<Link>>,
+    readers: Readers<Link>,
 }
 
 #[cfg(test)]
@@ -955,6 +990,7 @@ struct TestHooks {
     committed_inbound: TestGate,
     inbound_done: TestGate,
     commit_timeout: Mutex<Option<Duration>>,
+    before_read: TestGate,
     before_mailbox_bind: TestGate,
     after_mailbox_spawn: TestHook,
     before_pop: TestHook,
@@ -1253,6 +1289,7 @@ impl GroupPool {
                     roster: Arc::new(roster),
                     roster_stamp,
                     slots: HashMap::new(),
+                    readers: Readers::new(),
                 }),
                 peer_locks: Mutex::new(HashMap::new()),
                 next_link_id: AtomicU64::new(1),
@@ -1743,7 +1780,7 @@ impl GroupPool {
             task.abort();
         }
         self.inner.store.close();
-        self.inner.close_events(&self.inner.lock_state());
+        self.inner.close_events();
         *done = true;
     }
 }
@@ -3882,11 +3919,24 @@ impl Inner {
         });
     }
 
-    /// Drops the messages that wait in a pool whose store gate is shut. One event gives the number,
-    /// with this device as its subject. The state lock keeps new ones out meanwhile.
-    fn close_events(&self, _st: &PoolState) {
-        self.events
-            .close(|count| self.audit_dropped(&self.local_id, count, hand_out::POOL_CLOSED));
+    /// Drops the messages that wait in a closed pool, also in its sessions. One event gives the
+    /// number, with this device as its subject. The state lock keeps new ones out meanwhile.
+    fn close_events(&self) {
+        let mut st = self.lock_state();
+        let in_sessions = st
+            .readers
+            .links()
+            .map(|link| link.take_leftovers().lost())
+            .sum();
+        st.readers.clear();
+        self.events.close(in_sessions, |lost| {
+            tracing::warn!(
+                group_id = self.group_id,
+                %lost,
+                "waiting messages dropped: the pool is closed"
+            );
+            self.audit_dropped(&self.local_id, lost, hand_out::POOL_CLOSED)
+        });
     }
 
     fn audit_dropped(&self, subject: &str, count: usize, reason: &str) -> GroupEvent {
@@ -3968,6 +4018,61 @@ impl Inner {
         self.admit_locked(st, &source.peer_id, &source.peer_static)?;
         st.book
             .check_accepted_data(&self.group_id, &source.peer_id, st.crl.as_ref())?;
+        Ok(())
+    }
+
+    /// `link` is over, and its reader takes nothing more from the session. What that still holds is
+    /// checked as if it had just come in and queued, if it is the `turn` of the link. One event
+    /// gives the number of what is dropped. Readers of later links of the peer go on after this.
+    fn finish_reader(&self, link: &Link, turn: bool) {
+        let mut st = self.lock_state();
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let data = link.take_leftovers();
+        let total = data.lost();
+        if total > 0 {
+            let store = self.changes.store();
+            let allowed = self
+                .refresh_locked(&mut st)
+                .and_then(|()| self.check_data_locked(&st, link))
+                .and_then(|()| self.may_hand_out(&st, &link.source));
+            let refused = match allowed {
+                Ok(()) if turn => {
+                    self.settle_locked(&st, self.changes.key_since(store));
+                    let events = data
+                        .messages
+                        .into_iter()
+                        .map(|payload| GroupEvent::AppData {
+                            sender_device_id: link.peer_id.clone(),
+                            payload,
+                        });
+                    let (full, reason) = self
+                        .events
+                        .push_all(events.collect(), &link.source)
+                        .unwrap_or((0, hand_out::NOT_CHECKED));
+                    let dropped = full + data.dropped;
+                    (dropped > 0).then(|| (dropped, reason.to_owned()))
+                }
+                Ok(()) => Some((total, hand_out::LINK_REFUSED.to_owned())),
+                Err(err) => Some((total, err.to_string())),
+            };
+            if let Some((count, reason)) = refused {
+                self.emit_control(self.audit_dropped(&link.peer_id, count, &reason));
+            }
+        }
+        st.readers.remove(link.id);
+    }
+
+    /// Whether the peer of `link` may send application data by what is stored now.
+    fn check_data_locked(&self, st: &PoolState, link: &Link) -> Result<(), RuntimeError> {
+        st.book.authorize_group(
+            &self.group_id,
+            &link.peer_id,
+            &Capability::parse(&format!("group.send:{}", self.group_id))?,
+            current_unix_secs(),
+            st.crl.as_ref(),
+        )?;
         Ok(())
     }
 
@@ -4658,12 +4763,14 @@ impl Inner {
             peer_groups,
             closed: AtomicBool::new(false),
             cancel: Notify::new(),
+            in_work: Mutex::default(),
         });
         if let Some(old) = st.slots.get(&link.peer_id).filter(|l| !l.is_closed()) {
             if old.initiator_id < link.initiator_id {
                 let old = Arc::clone(old);
                 drop(st);
                 link.close_transport();
+                self.finish_reader(&link, false);
                 return Ok(old);
             }
             old.close_transport();
@@ -4701,16 +4808,20 @@ impl Inner {
                 }
                 drop(st);
                 link.close_transport();
+                self.finish_reader(&link, false);
                 return Err(err);
             }
         }
         st.slots.insert(link.peer_id.clone(), Arc::clone(&link));
+        let reader = Reader {
+            pool: Arc::downgrade(self),
+            turn: st.readers.add(link.id, &link.peer_id, Arc::clone(&link)),
+            link: Arc::clone(&link),
+            is_its_turn: false,
+            is_finished: false,
+        };
         drop(st);
-        let weak = Arc::downgrade(self);
-        let reader = Arc::clone(&link);
-        let handle = tokio::spawn(async move {
-            run_link(weak, reader).await;
-        });
+        let handle = tokio::spawn(run_link(reader));
         self.track(handle.abort_handle());
         let inner = Arc::clone(self);
         let pushed = Arc::clone(&link);
@@ -5051,31 +5162,33 @@ impl Inner {
             }
         }
         match event {
-            SessionEvent::AppData(payload) => {
-                let cap_text = format!("group.send:{}", self.group_id);
+            SessionEvent::AppData(_) => {
                 let mut st = self.lock_state();
                 let store = self.changes.store();
-                let verdict = self.refresh_locked(&mut st).and_then(|()| {
-                    let cap = Capability::parse(&cap_text)?;
-                    st.book.authorize_group(
-                        &self.group_id,
-                        &link.peer_id,
-                        &cap,
-                        current_unix_secs(),
-                        st.crl.as_ref(),
-                    )?;
-                    Ok(())
-                });
-                let current = !link.is_closed()
+                let Some(payload) = lock_unpoisoned(&link.in_work).take() else {
+                    return false;
+                };
+                let current = !self.closed.load(Ordering::Acquire)
+                    && !link.is_closed()
                     && st.slots.get(&link.peer_id).is_some_and(|l| l.id == link.id);
+                if !current {
+                    *lock_unpoisoned(&link.in_work) = Some(payload);
+                    return false;
+                }
+                let verdict = self
+                    .refresh_locked(&mut st)
+                    .and_then(|()| self.check_data_locked(&st, link));
                 match verdict {
-                    Ok(()) if current => {
+                    Ok(()) => {
                         self.emit_data_locked(&st, store, Arc::clone(&link.source), payload);
                     }
-                    Ok(()) => {}
+                    Err(RuntimeError::Closed) => {
+                        *lock_unpoisoned(&link.in_work) = Some(payload);
+                        return false;
+                    }
                     Err(err) => {
-                        let ev = self.audit(&link.peer_id, &cap_text, err.to_string());
-                        self.emit_control(ev);
+                        let cap = format!("group.send:{}", self.group_id);
+                        self.emit_control(self.audit(&link.peer_id, &cap, err.to_string()));
                     }
                 }
                 drop(st);
@@ -5133,23 +5246,78 @@ impl Inner {
     }
 }
 
-async fn run_link(weak: Weak<Inner>, link: Arc<Link>) {
+/// The reader of one link. However its task ends, the pool gets what the session still holds.
+struct Reader {
+    pool: Weak<Inner>,
+    link: Arc<Link>,
+    turn: Turn,
+    is_its_turn: bool,
+    is_finished: bool,
+}
+
+impl Reader {
+    fn finish(&mut self) {
+        if !std::mem::replace(&mut self.is_finished, true)
+            && let Some(inner) = self.pool.upgrade()
+        {
+            inner.finish_reader(&self.link, self.is_its_turn);
+        }
+    }
+
+    /// Waits for the readers of earlier links of the peer. Returns `false` if the link is over
+    /// before.
+    async fn wait_for_turn(&mut self) -> bool {
+        self.turn.come().await;
+        self.is_its_turn = true;
+        !self.link.is_closed()
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.link.closed.store(true, Ordering::Release);
+        self.link.cancel.notify_waiters();
+        self.finish();
+        if let Some(inner) = self.pool.upgrade() {
+            inner.remove_slot(&self.link);
+        }
+    }
+}
+
+async fn run_link(mut reader: Reader) {
+    if !reader.wait_for_turn().await {
+        return;
+    }
+    let link = Arc::clone(&reader.link);
     loop {
+        #[cfg(test)]
+        if let Some(inner) = reader.pool.upgrade() {
+            fire_gate(&inner.hooks.before_read).await;
+        }
         let event = match link.next_event().await {
             Ok(Some(ev)) => ev,
             Ok(None) | Err(_) => break,
         };
-        let Some(inner) = weak.upgrade() else {
+        let Some(inner) = reader.pool.upgrade() else {
             break;
         };
-        if link.is_closed() || !inner.handle_event(&link, event).await {
+        if link.is_closed() && !matches!(event, SessionEvent::AppData(_)) {
             break;
         }
-    }
-    if let Some(inner) = weak.upgrade() {
-        inner.remove_slot(&link);
-    } else {
-        link.closed.store(true, Ordering::Release);
+        let handling = inner.handle_event(&link, event);
+        tokio::pin!(handling);
+        let goes_on = tokio::select! {
+            biased;
+            goes_on = &mut handling => goes_on,
+            // A control frame in work does not keep a later link of the peer waiting.
+            () = link.cancelled() => {
+                reader.finish();
+                handling.await
+            }
+        };
+        if !goes_on {
+            break;
+        }
     }
 }
 

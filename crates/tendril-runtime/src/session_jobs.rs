@@ -40,6 +40,7 @@ use crate::driver::{
     limit_ms, rejected_event, sleep_until_some, write_failed_event, write_protocol_chunks,
 };
 use crate::error::RuntimeError;
+use crate::hand_out::Leftovers;
 use crate::held_grant::HeldGrants;
 use crate::peer_check::{PeerCheck, Waiting, data_is_next};
 use crate::power::IdleActivity;
@@ -63,6 +64,19 @@ const STREAM_END_GRACE: Duration = Duration::from_millis(100);
 
 /// How a session ends for the poll: `None` is a plain end of the event stream.
 type End = Option<RuntimeError>;
+
+fn changes_right(event: &SessionEvent) -> bool {
+    matches!(
+        event,
+        SessionEvent::GrantUpdated(_)
+            | SessionEvent::GrantRejected { .. }
+            | SessionEvent::RevocationUpdated { .. }
+            | SessionEvent::GroupManifestReceived(_)
+            | SessionEvent::GroupRendezvousReceived(_)
+            | SessionEvent::GroupBundleReceived(_)
+            | SessionEvent::GroupEdgeBootstrapReceived(_)
+    )
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -142,6 +156,11 @@ pub(crate) trait SessionCore: Send + 'static {
         now_ms: u64,
         roster: &mut Roster,
     ) -> Fed;
+
+    /// Takes a message that was opened before the first feed.
+    fn take_staged_data(&mut self) -> Option<Vec<u8>> {
+        None
+    }
 
     fn is_closed(&self) -> bool;
     /// Closes without sealing a CLOSE.
@@ -498,6 +517,57 @@ impl<C: SessionCore> Shared<C> {
     fn is_past_drain(&self) -> bool {
         let until = self.drain_until.get();
         until.is_some_and(|until| TokioInstant::now() >= *until)
+    }
+
+    /// Takes the messages that wait for a poll, for the owner of a session that is over.
+    pub(crate) fn take_waiting_data(&self) -> Leftovers {
+        let events = {
+            let mut events = lock(&self.pending_events);
+            self.peer.withhold(&mut events);
+            std::mem::take(&mut *events)
+        };
+        let mut messages = Vec::new();
+        let mut dropped = 0usize;
+        let mut blocked = false;
+        let mut closed = false;
+        for event in events {
+            match event {
+                SessionEvent::AppData(payload) if !blocked => messages.push(payload),
+                SessionEvent::AppData(_) => dropped += 1,
+                SessionEvent::Closed { .. } => {
+                    closed = true;
+                    break;
+                }
+                event if changes_right(&event) => blocked = true,
+                _ => {}
+            }
+        }
+        if !closed && let Some(staged) = lock(&self.core).take_staged_data() {
+            if blocked {
+                dropped += 1;
+            } else {
+                messages.push(staged);
+            }
+        }
+        Leftovers { messages, dropped }
+    }
+
+    /// How many messages wait for a poll.
+    #[cfg(test)]
+    pub(crate) fn waiting_data(&self) -> usize {
+        let events = lock(&self.pending_events);
+        let is_data = |event: &&SessionEvent| matches!(event, SessionEvent::AppData(_));
+        events.iter().filter(is_data).count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_waiting_data(&self, data: impl Iterator<Item = Vec<u8>>) {
+        lock(&self.pending_events).extend(data.map(SessionEvent::AppData));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_waiting_event(&self, event: SessionEvent) {
+        lock(&self.pending_events).push_back(event);
     }
 
     fn push_events(&self, events: Vec<SessionEvent>) {
@@ -1280,7 +1350,32 @@ impl<C: SessionCore> Shared<C> {
         read: &mut ReadHalf<C>,
         ctx: &PollContext<'_>,
         roster: &Mutex<Roster>,
+        now_fn: impl FnMut() -> u64,
+    ) -> Result<Option<SessionEvent>, RuntimeError> {
+        self.next_event_inner(read, ctx, roster, now_fn, None).await
+    }
+
+    /// Moves `AppData` payloads into `in_work` under the `pending_events` lock before returning,
+    /// leaving the returned `AppData` vec empty.
+    pub(crate) async fn next_event_saving_data(
+        self: &Arc<Self>,
+        read: &mut ReadHalf<C>,
+        ctx: &PollContext<'_>,
+        roster: &Mutex<Roster>,
+        now_fn: impl FnMut() -> u64,
+        in_work: &Mutex<Option<Vec<u8>>>,
+    ) -> Result<Option<SessionEvent>, RuntimeError> {
+        self.next_event_inner(read, ctx, roster, now_fn, Some(in_work))
+            .await
+    }
+
+    async fn next_event_inner(
+        self: &Arc<Self>,
+        read: &mut ReadHalf<C>,
+        ctx: &PollContext<'_>,
+        roster: &Mutex<Roster>,
         mut now_fn: impl FnMut() -> u64,
+        in_work: Option<&Mutex<Option<Vec<u8>>>>,
     ) -> Result<Option<SessionEvent>, RuntimeError> {
         let mut stop = self.stop.subscribe();
         // Subscribed before the first check, so no change is missed.
@@ -1318,7 +1413,11 @@ impl<C: SessionCore> Shared<C> {
             let event = {
                 let mut events = lock(&self.pending_events);
                 self.peer.withhold(&mut events);
-                events.pop_front()
+                let mut popped = events.pop_front();
+                if let (Some(slot), Some(SessionEvent::AppData(payload))) = (in_work, &mut popped) {
+                    *lock(slot) = Some(std::mem::take(payload));
+                }
+                popped
             };
             if let Some(event) = event {
                 self.delivers(&event, ctx);

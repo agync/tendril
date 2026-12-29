@@ -7,12 +7,12 @@
 //! [`Key`] of the last one has moved. A pool that is closed or gone cannot check, so it hands out no
 //! data.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use crate::error::RuntimeError;
 
@@ -98,6 +98,80 @@ impl Changes {
 /// Why the data of a closed pool is dropped.
 pub(crate) const POOL_CLOSED: &str = "the pool is closed";
 
+/// Why data is dropped for want of room.
+const QUEUE_FULL: &str = "event queue full";
+
+/// Why data is dropped that followed a frame that can change a right when a link ended.
+pub(crate) const NOT_CHECKED: &str = "the link ended before they were checked";
+
+/// Why a message is dropped that the first frame of a link brought before the link was given up.
+pub(crate) const LINK_REFUSED: &str = "the link was not kept";
+
+/// What a session that is over still held.
+#[derive(Debug, Default)]
+pub(crate) struct Leftovers {
+    pub(crate) messages: Vec<Vec<u8>>,
+    pub(crate) dropped: usize,
+}
+
+impl Leftovers {
+    pub(crate) const fn lost(&self) -> usize {
+        self.messages.len() + self.dropped
+    }
+}
+
+/// The links whose reader has not given what its session holds yet, by link id.
+pub(crate) struct Readers<L>(BTreeMap<u64, Running<L>>);
+
+struct Running<L> {
+    peer_id: String,
+    link: Arc<L>,
+    /// Goes away with the entry, which every [`Turn`] behind it waits for.
+    over: watch::Sender<()>,
+}
+
+/// The earlier links of a peer that a reader waits for, so that no message overtakes one of them.
+pub(crate) struct Turn(Vec<watch::Receiver<()>>);
+
+impl Turn {
+    pub(crate) async fn come(&mut self) {
+        while let Some(earlier) = self.0.last_mut() {
+            while earlier.changed().await.is_ok() {}
+            self.0.pop();
+        }
+    }
+}
+
+impl<L> Readers<L> {
+    pub(crate) const fn new() -> Self {
+        Self(BTreeMap::new())
+    }
+
+    pub(crate) fn add(&mut self, id: u64, peer_id: &str, link: Arc<L>) -> Turn {
+        let earlier = self.0.values().filter(|running| running.peer_id == peer_id);
+        let turn = Turn(earlier.map(|running| running.over.subscribe()).collect());
+        let running = Running {
+            peer_id: peer_id.to_owned(),
+            link,
+            over: watch::Sender::new(()),
+        };
+        self.0.insert(id, running);
+        turn
+    }
+
+    pub(crate) fn remove(&mut self, id: u64) {
+        self.0.remove(&id);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub(crate) fn links(&self) -> impl Iterator<Item = &Arc<L>> {
+        self.0.values().map(|running| &running.link)
+    }
+}
+
 /// Why data is dropped. What one subject lost gives one notice.
 #[derive(Debug, Clone)]
 pub(crate) struct Refusal {
@@ -174,6 +248,22 @@ impl<E, S> HandOut<E, S> {
         true
     }
 
+    /// [`Self::push_data`] for messages of one source, in order. Returns how many found no room and
+    /// why.
+    pub(crate) fn push_all(
+        &self,
+        events: Vec<E>,
+        source: &Arc<S>,
+    ) -> Option<(usize, &'static str)> {
+        let mut lost = 0;
+        for event in events {
+            if !self.push_data(event, Arc::clone(source)) {
+                lost += 1;
+            }
+        }
+        (lost > 0).then_some((lost, QUEUE_FULL))
+    }
+
     pub(crate) fn has_room_for_data(&self) -> bool {
         self.lock().events.len() < CAPACITY - CONTROL_RESERVE
     }
@@ -214,9 +304,9 @@ impl<E, S> HandOut<E, S> {
         }
     }
 
-    /// Drops the data that waits, for good. The `notice` with the number takes the place of the first
-    /// message, and all else keeps its order.
-    pub(crate) fn close(&self, notice: impl FnOnce(usize) -> E) {
+    /// Drops the data that waits, for good. The `notice` with the number, which `elsewhere` adds to,
+    /// takes the place of the first message, and all else keeps its order.
+    pub(crate) fn close(&self, elsewhere: usize, notice: impl FnOnce(usize) -> E) {
         let mut queue = self.lock();
         if queue.closed {
             drop(queue);
@@ -225,10 +315,12 @@ impl<E, S> HandOut<E, S> {
         }
         queue.closed = true;
         let waiting = queue.events.len();
-        if let Some(first) = queue.events.iter().position(|(_, source)| source.is_some()) {
-            queue.events.retain(|(_, source)| source.is_none());
-            let lost = waiting - queue.events.len();
-            queue.events.insert(first, (notice(lost), None));
+        let first = queue.events.iter().position(|(_, source)| source.is_some());
+        queue.events.retain(|(_, source)| source.is_none());
+        let lost = waiting - queue.events.len() + elsewhere;
+        if lost > 0 {
+            let at = first.unwrap_or(queue.events.len());
+            queue.events.insert(at, (notice(lost), None));
         }
         drop(queue);
         self.arrived.notify_waiters();
@@ -363,7 +455,7 @@ mod tests {
         queue.push_data("a2".into(), Arc::clone(&a));
         settle(&queue, key(1), &[]);
         for _ in 0..2 {
-            queue.close(|count| format!("lost: {count}"));
+            queue.close(0, |count| format!("lost: {count}"));
             assert!(!queue.push_data("a3".into(), Arc::clone(&a)));
         }
         assert!(queue.push_control("end".into()));
@@ -414,19 +506,19 @@ mod tests {
         queue.push_data("a1".into(), Arc::new("a"));
         assert!(matches!(queue.next_control(), Next::Event(e) if e == "joined"));
         assert!(matches!(queue.next_control(), Next::Empty));
-        queue.close(|count| format!("lost: {count}"));
+        queue.close(0, |count| format!("lost: {count}"));
         assert!(matches!(queue.next_control(), Next::Event(e) if e == "lost: 1"));
         assert!(matches!(queue.next_control(), Next::Closed));
         assert!(matches!(queue.next(|| key(1)), Next::Closed));
     }
 
     #[test]
-    fn close_is_idempotent() {
+    fn close_is_idempotent_with_nonzero_elsewhere() {
         let queue = Q::new();
         queue.push_data("a1".into(), Arc::new("a"));
-        queue.close(|count| format!("lost: {count}"));
-        queue.close(|count| format!("second: {count}"));
-        assert_eq!(drain(&queue, key(1)), ["lost: 1"]);
+        queue.close(3, |count| format!("lost: {count}"));
+        queue.close(5, |count| format!("second: {count}"));
+        assert_eq!(drain(&queue, key(1)), ["lost: 4"]);
         assert!(matches!(queue.next(|| key(1)), Next::Closed));
     }
 }

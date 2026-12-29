@@ -197,6 +197,7 @@ For Rust callers:
 - **A group link that this device dialed stays up when the other side renews its key.** It used to end at the first renewal that arrived, after about 15 minutes in use, and was dialed again. Nothing to do.
 - A group stream that is cut off is now reported as an error; in 0.5 it could look like a normal end. A 0.5 device that closes the link can still look like a normal end to a 0.6 reader, so upgrade both sides.
 - **Read what you need before you close a group.** `close` on a group pool drops the messages you have not polled, and one `audit` event gives their number. A `TendrilStream` whose pool is closed or dropped fails with `ConnectionReset` if you have not read all of it, also if the peer had finished it.
+- When a member of a group connects again, messages that this device had already opened from the old connection still come out, before those of the new one, or an `audit` event says how many were dropped.
 
 ## Byte stream sessions
 

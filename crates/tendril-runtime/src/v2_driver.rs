@@ -2148,6 +2148,16 @@ impl SessionCore for V2TransportCore {
         Ok(framing.next_frame()?.map(V2Input::Sealed))
     }
 
+    fn take_staged_data(&mut self) -> Option<Vec<u8>> {
+        match self.staged.take()? {
+            V2InnerFrame::Frame {
+                kind: InnerFrameType::Data,
+                mut payload,
+            } => Some(std::mem::take(&mut *payload)),
+            _ => None,
+        }
+    }
+
     fn feed(
         &mut self,
         input: V2Input,
@@ -5539,6 +5549,24 @@ impl ConcurrentV2Session {
         let mut read = self.reader.lock().await;
         self.shared
             .next_event(&mut read, &ctx, roster, now_fn)
+            .await
+    }
+
+    pub(crate) async fn next_event_saving_data(
+        &self,
+        roster: &Mutex<Roster>,
+        in_work: &Mutex<Option<Vec<u8>>>,
+    ) -> Result<Option<SessionEvent>, RuntimeError> {
+        let ctx = PollContext {
+            activity: &self.activity,
+            ingest: &self.route_ingest,
+            store: self.store.as_ref(),
+            #[cfg(feature = "webrtc")]
+            webrtc: &self.webrtc_upgrade_handle,
+        };
+        let mut read = self.reader.lock().await;
+        self.shared
+            .next_event_saving_data(&mut read, &ctx, roster, current_unix_secs, in_work)
             .await
     }
 

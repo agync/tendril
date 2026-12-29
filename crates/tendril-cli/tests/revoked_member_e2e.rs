@@ -23,7 +23,7 @@ use tendril_core::group_v2::{
 use tendril_core::identity::EndpointIdentity;
 use tendril_runtime::{
     DirectDialer, GroupPool, GroupPoolConfig, GroupPoolV2, StateStore, default_group_caps,
-    group_v2_install_secrets,
+    group_ingest_manifest, group_v2_install_secrets,
 };
 
 const EVENT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -788,6 +788,52 @@ fn renew_names_a_v2_member_this_host_revoked_once() {
     assert_eq!(note(&out, "revoked_here"), None);
 }
 
+fn stored_seq(dir: &Path, gid: &str, v2: bool) -> u64 {
+    let store = StateStore::open_or_create(dir).unwrap();
+    let book = store.load_group_book().unwrap();
+    if v2 {
+        book.manifest_v2(gid).unwrap().seq
+    } else {
+        book.manifest(gid).unwrap().seq
+    }
+}
+
+/// Signs the next manifest with the key of `root` and stores it for `member` only.
+fn renew_for(member: &Path, root: &Path, gid: &str, v2: bool) {
+    let copy = TempDir::new().unwrap();
+    for file in std::fs::read_dir(root).unwrap().map(Result::unwrap) {
+        if file.file_type().unwrap().is_file() {
+            std::fs::copy(file.path(), copy.path().join(file.file_name())).unwrap();
+        }
+    }
+    let load = || {
+        let store = StateStore::open_or_create(copy.path()).unwrap();
+        store.load_group_book().unwrap()
+    };
+    let file = copy.path().join("renewed.json");
+    let path = file.to_str().unwrap();
+    if v2 {
+        let signer = load_id(root);
+        let mut body = load().manifest_v2(gid).unwrap().unsigned();
+        body.seq += 1;
+        body.genesis = None;
+        body.root_signing_pubs = None;
+        let share = sign_manifest_share(&body, &signer.device_id(), signer.signing_key());
+        write_json(
+            &file,
+            &assemble_quorum_manifest(body, vec![share.unwrap()]).unwrap(),
+        );
+        run_ok(member, &["group", "v2", "ingest-manifest", "--file", path]);
+    } else {
+        run_ok(copy.path(), &["group", "renew", gid]);
+        let json = serde_json::to_string(load().manifest(gid).unwrap()).unwrap();
+        let store = StateStore::open_or_create(member).unwrap();
+        let (to, from) = (load_id(member).device_id(), load_id(root).device_id());
+        group_ingest_manifest(&store, &to, &from, &json).unwrap();
+    }
+    assert!(stored_seq(member, gid, v2) > stored_seq(root, gid, v2));
+}
+
 /// `serve` cannot print, so group messages wait in it when another process revokes the sender.
 fn waiting_group_lines_fall_with_a_revoke(v2: bool) {
     const SENT: usize = 200;
@@ -868,6 +914,21 @@ fn waiting_group_lines_fall_with_a_revoke(v2: bool) {
     let stopped = serve.reading.lock().unwrap();
     for n in 0..SENT {
         assert!(send(format!("{n:04}{}", "x".repeat(1000))));
+    }
+    // The host stores the manifest that comes last once it has taken every message before it.
+    renew_for(phone, laptop, &gid, v2);
+    let synced = runtime.block_on(async {
+        match (&pool, &pool_v2) {
+            (Some(pool), _) => pool.sync().await,
+            (_, Some(pool)) => pool.sync().await,
+            _ => unreachable!(),
+        }
+    });
+    synced.unwrap();
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    while stored_seq(laptop, &gid, v2) != stored_seq(phone, &gid, v2) {
+        assert!(Instant::now() < deadline, "host never took the manifest");
+        std::thread::sleep(Duration::from_millis(50));
     }
     run_ok(laptop, &["revoke", &phone_id]);
     std::thread::sleep(tendril_runtime::HOST_BOOK_WATCH_FALLBACK + Duration::from_secs(1));

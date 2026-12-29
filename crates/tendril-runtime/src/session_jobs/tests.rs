@@ -850,3 +850,111 @@ async fn a_host_that_shares_a_revoked_signing_identity_is_cut_off() {
 }
 
 mod streams;
+
+#[tokio::test]
+async fn take_waiting_data_stops_at_a_frame_that_can_change_a_right() {
+    use tendril_core::crypto::SigningKeypair;
+    use tendril_core::group::{
+        GroupBuildParams, GroupMember, create_group, decode_group_rendezvous_frame,
+        group_id_from_root,
+    };
+    use tendril_core::group_v2::{GroupBundleArtifact, GroupEdgeBootstrapFrame, GroupSyncSummary};
+    use tendril_core::session::RekeyDirection;
+
+    let signing = SigningKeypair::from_seed([0x41; 32]);
+    let root_pub = signing.public_key();
+    let gid = group_id_from_root(root_pub);
+    let member = GroupMember::new(
+        &[0x42; 32],
+        "m",
+        root_pub,
+        vec!["direct:127.0.0.1:1".to_owned()],
+        vec![format!("group.recv:{gid}"), format!("group.send:{gid}")],
+    );
+    let (manifest, _) =
+        create_group(&signing, "test", 1, member, GroupBuildParams::new(now())).unwrap();
+    let mut rv_bytes = [0u8; 60];
+    rv_bytes[..20].copy_from_slice(manifest.group_id.as_bytes());
+    rv_bytes[20..28].copy_from_slice(&1u64.to_be_bytes());
+    rv_bytes[28..].copy_from_slice(&[0x55; 32]);
+    let rv_frame = decode_group_rendezvous_frame(&rv_bytes).unwrap();
+    let bundle = GroupBundleArtifact::GroupSyncSummary(GroupSyncSummary {
+        v: 2,
+        group_id: manifest.group_id.clone(),
+        root_epoch: 1,
+        seq: 1,
+        crl_epoch: None,
+        crl_seq: None,
+    });
+    let edge = GroupEdgeBootstrapFrame::new(&manifest.group_id, 1, [0x66; 32]).unwrap();
+
+    let blocking = [
+        ("grant", SessionEvent::GrantUpdated(grant())),
+        (
+            "grant_rejected",
+            SessionEvent::GrantRejected { reason: "expired" },
+        ),
+        (
+            "revocation",
+            SessionEvent::RevocationUpdated {
+                issuer: identities().0.host_id().to_owned(),
+                seq: 1,
+            },
+        ),
+        (
+            "manifest",
+            SessionEvent::GroupManifestReceived(Box::new(manifest)),
+        ),
+        (
+            "rendezvous",
+            SessionEvent::GroupRendezvousReceived(rv_frame),
+        ),
+        (
+            "bundle",
+            SessionEvent::GroupBundleReceived(Box::new(bundle)),
+        ),
+        (
+            "edge_bootstrap",
+            SessionEvent::GroupEdgeBootstrapReceived(edge),
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for (name, blocker) in blocking {
+        let (_host, client) = connect(Wire::V1, None, |listen| listen).await;
+        let rest = with_shared!(client, |shared| {
+            shared.add_waiting_data(std::iter::once(b"before".to_vec()));
+            shared.add_waiting_event(blocker);
+            shared.add_waiting_data([b"after1".to_vec(), b"after2".to_vec()].into_iter());
+            shared.take_waiting_data()
+        });
+        let got: Vec<&[u8]> = rest.messages.iter().map(Vec::as_slice).collect();
+        if got != [b"before".as_slice()] || rest.lost().to_string() != "3" {
+            failures.push(format!("{name}: messages={got:?} lost={}", rest.lost()));
+        }
+    }
+
+    let (_host, client) = connect(Wire::V1, None, |listen| listen).await;
+    let neutral = with_shared!(client, |shared| {
+        shared.add_waiting_data(std::iter::once(b"a".to_vec()));
+        shared.add_waiting_event(SessionEvent::Rekeyed {
+            direction: RekeyDirection::Incoming,
+        });
+        shared.add_waiting_event(SessionEvent::PongReceived(7));
+        shared.add_waiting_data(std::iter::once(b"b".to_vec()));
+        shared.add_waiting_event(SessionEvent::Closed {
+            code: 1000,
+            reason: "bye".to_owned(),
+        });
+        shared.add_waiting_data(std::iter::once(b"after_close".to_vec()));
+        shared.take_waiting_data()
+    });
+    let got: Vec<&[u8]> = neutral.messages.iter().map(Vec::as_slice).collect();
+    if got != [b"a".as_slice(), b"b".as_slice()] || neutral.lost().to_string() != "2" {
+        failures.push(format!(
+            "neutral_and_close: messages={got:?} lost={}",
+            neutral.lost()
+        ));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}

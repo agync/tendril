@@ -2475,3 +2475,550 @@ async fn a_waiting_or_new_poll_waits_for_close_audit_and_handles_repeat_or_drop(
     drop(open);
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+/// A member has sent messages, and the session of the host holds all but the first of them.
+struct Waiting {
+    host: Node,
+    member: Node,
+    pool: GroupPool,
+    _sender: GroupPool,
+    old: Arc<super::Link>,
+    read_on: oneshot::Sender<()>,
+}
+
+/// Few enough for one read.
+const SENT: usize = 8;
+
+async fn messages_wait_in_the_session(n: u8) -> Waiting {
+    let mut host = Node::new(n).await;
+    let member = Node::new(n + 1).await;
+    let (gid, _, _) = seed(&host, &[&member], 1);
+    let (pool, sender) = (open_pool(&host, &gid), open_pool(&member, &gid));
+    pool.serve(Box::new(host.listener.take().unwrap()));
+    let send = async |n: usize| {
+        let report = sender.broadcast(None, n.to_string().as_bytes()).await;
+        assert_eq!(report.unwrap().delivered.len(), 1);
+    };
+    let next_is_data = async || {
+        while !pool.inner.events.data_is_next() {
+            if pool.poll_event(Duration::ZERO).await.is_none() {
+                return false;
+            }
+        }
+        true
+    };
+    let (mut at_gate, mut release) = arm_gate(&pool.inner.hooks.before_read);
+    send(0).await;
+    reached(at_gate).await;
+    // The reader stands still behind the first message, and then one read takes all that has come.
+    for later in [false, true] {
+        if later {
+            assert!(pool.poll_event(Duration::ZERO).await.is_some());
+            for n in 1..=SENT {
+                send(n).await;
+            }
+        }
+        while !next_is_data().await {
+            let read_on = release;
+            (at_gate, release) = arm_gate(&pool.inner.hooks.before_read);
+            read_on.send(()).unwrap();
+            reached(at_gate).await;
+        }
+    }
+    let old = pool.inner.lock_state().slots.values().next().cloned();
+    let old = old.unwrap();
+    assert_eq!(old.io.waiting_data(), SENT - 1, "one read took them all");
+    Waiting {
+        host,
+        member,
+        pool,
+        _sender: sender,
+        old,
+        read_on: release,
+    }
+}
+
+/// The messages that come out, and how many the audit events count.
+async fn drain(pool: &GroupPool) -> (Vec<String>, usize) {
+    let (mut texts, mut lost) = (Vec::new(), 0);
+    while let Some(event) = pool.poll_event(Duration::from_millis(300)).await {
+        match event {
+            GroupEvent::AppData { payload, .. } => texts.push(String::from_utf8(payload).unwrap()),
+            GroupEvent::Audit(audit) => {
+                if let Some((n, _)) = audit.reason.split_once(" waiting messages dropped") {
+                    lost += n.parse::<usize>().unwrap();
+                }
+            }
+            _ => {}
+        }
+    }
+    (texts, lost)
+}
+
+fn all_sent() -> Vec<String> {
+    (1..=SENT).map(|n| n.to_string()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn messages_of_a_replaced_link_come_out_before_those_of_the_new_ones() {
+    let w = messages_wait_in_the_session(100).await;
+    let mut pools = Vec::new();
+    for n in 0..5 {
+        let again = open_pool(&w.member, w.pool.group_id());
+        let text = format!("again {n}");
+        let report = again.broadcast(None, text.as_bytes()).await.unwrap();
+        assert_eq!(report.delivered.len(), 1);
+        pools.push(again);
+    }
+    wait_until(|| w.old.is_closed()).await;
+    // The new link has a reader too, which may not overtake the old one.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    w.read_on.send(()).unwrap();
+    let (texts, lost) = drain(&w.pool).await;
+    assert_eq!(lost, 0, "texts={texts:?}");
+    assert_eq!(&texts[..SENT], &all_sent()[..]);
+    assert_eq!(texts.last().map(String::as_str), Some("again 4"));
+    let mut next_idx = 0usize;
+    for item in &texts[SENT..texts.len() - 1] {
+        let idx = item
+            .strip_prefix("again ")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap();
+        assert!(idx < 4 && idx >= next_idx, "texts={texts:?}");
+        next_idx = idx + 1;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn messages_that_a_session_holds_come_out_after_a_disconnect() {
+    let w = messages_wait_in_the_session(102).await;
+    w.pool.disconnect_all();
+    w.read_on.send(()).unwrap();
+    assert_eq!(drain(&w.pool).await, (all_sent(), 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn messages_that_a_session_holds_fall_with_the_removal_of_the_member() {
+    let w = messages_wait_in_the_session(104).await;
+    let member = w.member.identity.device_id();
+    super::group_remove_member(&w.host.store, &w.host.identity, w.pool.group_id(), &member)
+        .unwrap();
+    wait_until(|| w.old.is_closed()).await;
+    w.read_on.send(()).unwrap();
+    assert_eq!(drain(&w.pool).await, (Vec::new(), SENT));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_a_pool_counts_the_messages_that_its_sessions_hold() {
+    let w = messages_wait_in_the_session(106).await;
+    assert!(w.pool.inner.events.data_is_next(), "here must be > 0");
+    let warnings = crate::test_log::Warnings::default();
+    tracing::subscriber::with_default(warnings.clone(), || {
+        w.pool.close();
+        w.pool.close();
+    });
+    let lines = warnings.lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains(&format!("lost={SENT} ")), "{lines:?}");
+    assert_eq!(drain(&w.pool).await, (Vec::new(), SENT));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn messages_that_a_session_holds_are_counted_when_the_queue_is_full() {
+    let w = messages_wait_in_the_session(108).await;
+    let events = &w.pool.inner.events;
+    let mut filled = 0;
+    while events.push_data(
+        GroupEvent::AppData {
+            sender_device_id: String::new(),
+            payload: b"filler".to_vec(),
+        },
+        Arc::clone(&w.old.source),
+    ) {
+        filled += 1;
+    }
+    w.pool.disconnect_all();
+    w.read_on.send(()).unwrap();
+    // A poll makes room, so not before the session has given them.
+    wait_until(|| w.pool.inner.lock_state().readers.links().count() == 0).await;
+    let (texts, lost) = drain(&w.pool).await;
+    assert_eq!((texts.len(), lost), (filled + 1, SENT - 1));
+}
+
+#[derive(Default)]
+struct FlagWaker {
+    woke: Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+impl std::task::Wake for FlagWaker {
+    fn wake(self: Arc<Self>) {
+        *self.woke.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        *self.woke.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_poll_gets_the_close_audit_before_none() {
+    let w = messages_wait_in_the_session(118).await;
+    assert!(matches!(
+        w.pool.poll_event(Duration::ZERO).await,
+        Some(GroupEvent::AppData { payload, .. }) if payload == b"1"
+    ));
+    assert!(w.pool.poll_event(Duration::ZERO).await.is_none());
+
+    let mut poll_fut = Box::pin(w.pool.poll_event(Duration::from_secs(5)));
+    let flag = Arc::new(FlagWaker::default());
+    let waker = std::task::Waker::from(Arc::clone(&flag));
+    let mut cx = std::task::Context::from_waker(&waker);
+    loop {
+        *flag.woke.lock().unwrap() = false;
+        if matches!(poll_fut.as_mut().poll(&mut cx), std::task::Poll::Pending)
+            && !*flag.woke.lock().unwrap()
+        {
+            break;
+        }
+    }
+
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let pool_hold = w.pool.clone();
+    let holder = std::thread::spawn(move || {
+        let _ = pool_hold.inner.store.run(|_| {
+            let _ = held_tx.send(());
+            let _ = release_rx.recv();
+            Ok(())
+        });
+    });
+    held_rx.recv().unwrap();
+
+    let rt = tokio::runtime::Handle::current();
+    let pool_close = w.pool.clone();
+    let closer = std::thread::spawn(move || {
+        let _guard = rt.enter();
+        pool_close.close();
+    });
+    let woke = {
+        let guard = flag.woke.lock().unwrap();
+        let (guard, _) = flag
+            .cv
+            .wait_timeout_while(guard, Duration::from_millis(200), |woke| !*woke)
+            .unwrap();
+        *guard
+    };
+    let early = if woke {
+        poll_fut.as_mut().poll(&mut cx)
+    } else {
+        std::task::Poll::Pending
+    };
+
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    closer.join().unwrap();
+    let first = match early {
+        std::task::Poll::Ready(ev) => ev,
+        std::task::Poll::Pending => poll_fut.await,
+    };
+    let after = w.pool.poll_event(Duration::ZERO).await;
+    w._sender.close();
+    let want = format!(
+        "{} waiting messages dropped: {}",
+        SENT - 1,
+        crate::hand_out::POOL_CLOSED
+    );
+    assert!(
+        matches!(&first, Some(GroupEvent::Audit(a)) if a.reason.starts_with(&want))
+            && after.is_none(),
+        "first={first:?} after={after:?} want_prefix={want:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_link_that_ends_before_the_first_keeps_its_messages_in_order() {
+    let w = messages_wait_in_the_session(122).await;
+    let again = open_pool(&w.member, w.pool.group_id());
+    let report = again.broadcast(None, b"again").await.unwrap();
+    assert_eq!(report.delivered.len(), 1);
+    wait_until(|| w.old.is_closed()).await;
+    let link2 = w
+        .pool
+        .inner
+        .lock_state()
+        .slots
+        .values()
+        .find(|l| l.id != w.old.id)
+        .cloned()
+        .expect("second link installed");
+    if link2.io.waiting_data() == 0 {
+        match &link2.io {
+            LinkIo::V1(s) => s
+                .shared
+                .add_waiting_data(std::iter::once(b"again".to_vec())),
+            LinkIo::V2(s) => s
+                .shared
+                .add_waiting_data(std::iter::once(b"again".to_vec())),
+        }
+    }
+    assert!(link2.io.waiting_data() >= 1);
+    w.pool.disconnect_all();
+    let _ = tokio::time::timeout(
+        Duration::from_millis(200),
+        wait_until(|| w.pool.inner.lock_state().readers.links().count() == 1),
+    )
+    .await;
+    w.read_on.send(()).unwrap();
+
+    let mut texts = Vec::new();
+    let mut dropped_audits = Vec::new();
+    while let Some(event) = w.pool.poll_event(Duration::from_millis(300)).await {
+        match event {
+            GroupEvent::AppData { payload, .. } => {
+                texts.push(String::from_utf8(payload).unwrap());
+            }
+            GroupEvent::Audit(audit) if audit.reason.contains("waiting messages dropped") => {
+                dropped_audits.push(audit.reason);
+            }
+            _ => {}
+        }
+    }
+    again.close();
+    w._sender.close();
+    w.pool.close();
+    let mut expected = all_sent();
+    expected.push("again".to_owned());
+    assert!(
+        texts == expected && dropped_audits.is_empty(),
+        "texts={texts:?} dropped={dropped_audits:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wire_v1_leftover_message_after_manifest_in_same_read_is_not_handed_out() {
+    let mut host = Node::new(124).await;
+    let member = Node::new(125).await;
+    let (gid, m1, s1) = seed(&host, &[&member], 1);
+    let pool = host.serve(&gid);
+    let sender = open_pool(&member, &gid);
+    let (mut at_gate, mut release) = arm_gate(&pool.inner.hooks.before_read);
+    sender.broadcast(None, b"0").await.unwrap();
+    reached(at_gate).await;
+    while !pool.inner.events.data_is_next() {
+        let read_on = release;
+        (at_gate, release) = arm_gate(&pool.inner.hooks.before_read);
+        read_on.send(()).unwrap();
+        reached(at_gate).await;
+    }
+    assert!(matches!(
+        pool.poll_event(Duration::ZERO).await,
+        Some(GroupEvent::AppData { payload, .. }) if payload == b"0"
+    ));
+
+    let (m2, _s2) = renew_manifest(
+        &m1,
+        &GroupSigner::root(host.identity.signing_key()),
+        &s1,
+        GroupBuildParams::new(current_unix_secs()),
+    )
+    .unwrap();
+    let sender_link = sender
+        .inner
+        .lock_state()
+        .slots
+        .values()
+        .next()
+        .cloned()
+        .unwrap();
+    sender.broadcast(None, b"before").await.unwrap();
+    match &sender_link.io {
+        LinkIo::V1(s) => s
+            .send_group_manifest_authorized(&m2, || Ok(()))
+            .await
+            .unwrap(),
+        LinkIo::V2(_) => panic!("expected wire v1"),
+    }
+    sender.broadcast(None, b"after").await.unwrap();
+
+    let (mut at2, mut rel2) = arm_gate(&pool.inner.hooks.before_read);
+    release.send(()).unwrap();
+    reached(at2).await;
+    while !pool.inner.events.data_is_next() {
+        let read_on = rel2;
+        (at2, rel2) = arm_gate(&pool.inner.hooks.before_read);
+        read_on.send(()).unwrap();
+        reached(at2).await;
+    }
+    let old = pool
+        .inner
+        .lock_state()
+        .slots
+        .values()
+        .next()
+        .cloned()
+        .unwrap();
+    assert!(
+        old.io.waiting_data() >= 1,
+        "waiting={}",
+        old.io.waiting_data()
+    );
+    pool.disconnect_all();
+    rel2.send(()).unwrap();
+
+    let mut texts = Vec::new();
+    let mut dropped = Vec::new();
+    while let Some(event) = pool.poll_event(Duration::from_millis(300)).await {
+        match event {
+            GroupEvent::AppData { payload, .. } => {
+                texts.push(String::from_utf8(payload).unwrap());
+            }
+            GroupEvent::Audit(audit) if audit.reason.contains("waiting messages dropped") => {
+                dropped.push(audit.reason);
+            }
+            _ => {}
+        }
+    }
+    sender.close();
+    pool.close();
+    assert!(
+        texts == ["before"]
+            && dropped.len() == 1
+            && dropped[0].starts_with("1 waiting messages dropped"),
+        "texts={texts:?} dropped={dropped:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_already_in_work_comes_out_before_those_waiting_in_the_session() {
+    let w = messages_wait_in_the_session(136).await;
+    assert!(matches!(
+        w.pool.poll_event(Duration::ZERO).await,
+        Some(GroupEvent::AppData { payload, .. }) if payload == b"1"
+    ));
+    *super::lock_unpoisoned(&w.old.in_work) = Some(b"in_work".to_vec());
+    w.pool.disconnect_all();
+    w.read_on.send(()).unwrap();
+    let (texts, lost) = drain(&w.pool).await;
+    let mut expected = vec!["in_work".to_owned()];
+    expected.extend((2..=SENT).map(|n| n.to_string()));
+    assert_eq!((texts, lost), (expected, 0));
+    w._sender.close();
+    w.pool.close();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_second_link_does_not_hang_on_abort_close_or_dropped_runtime() {
+    let w = messages_wait_in_the_session(142).await;
+    w.pool.disconnect_all();
+    let _ = w.read_on.send(());
+    wait_until(|| w.pool.inner.lock_state().readers.links().count() == 0).await;
+    let link = Arc::clone(&w.old);
+    let pool = w.pool.clone();
+
+    let (r1, mut r2) = {
+        let mut st = pool.inner.lock_state();
+        let t1 = st.readers.add(link.id, &link.peer_id, Arc::clone(&link));
+        let t2 = st
+            .readers
+            .add(u64::MAX - 1, &link.peer_id, Arc::clone(&link));
+        (
+            super::Reader {
+                pool: Arc::downgrade(&pool.inner),
+                link: Arc::clone(&link),
+                turn: t1,
+                is_its_turn: false,
+                is_finished: false,
+            },
+            super::Reader {
+                pool: Arc::downgrade(&pool.inner),
+                link: Arc::clone(&link),
+                turn: t2,
+                is_its_turn: false,
+                is_finished: false,
+            },
+        )
+    };
+    let h1 = tokio::spawn(async move {
+        let _r = r1;
+        std::future::pending::<()>().await;
+    });
+    let waiter = tokio::spawn(async move { r2.wait_for_turn().await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!waiter.is_finished());
+    h1.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("abort did not release waiter")
+        .unwrap();
+    pool.inner.lock_state().readers.remove(u64::MAX - 1);
+
+    let rt1 = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (r1, mut r2) = {
+        let mut st = pool.inner.lock_state();
+        let t1 = st.readers.add(link.id, &link.peer_id, Arc::clone(&link));
+        let t2 = st
+            .readers
+            .add(u64::MAX - 2, &link.peer_id, Arc::clone(&link));
+        (
+            super::Reader {
+                pool: Arc::downgrade(&pool.inner),
+                link: Arc::clone(&link),
+                turn: t1,
+                is_its_turn: false,
+                is_finished: false,
+            },
+            super::Reader {
+                pool: Arc::downgrade(&pool.inner),
+                link: Arc::clone(&link),
+                turn: t2,
+                is_its_turn: false,
+                is_finished: false,
+            },
+        )
+    };
+    rt1.spawn(async move {
+        let _r = r1;
+        std::future::pending::<()>().await;
+    });
+    let waiter = tokio::spawn(async move { r2.wait_for_turn().await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!waiter.is_finished());
+    std::thread::spawn(move || drop(rt1)).join().unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("dropped runtime did not release waiter")
+        .unwrap();
+    pool.inner.lock_state().readers.remove(u64::MAX - 2);
+
+    let mut r2 = {
+        let mut st = pool.inner.lock_state();
+        let _t1 = st.readers.add(link.id, &link.peer_id, Arc::clone(&link));
+        let t2 = st
+            .readers
+            .add(u64::MAX - 3, &link.peer_id, Arc::clone(&link));
+        super::Reader {
+            pool: Arc::downgrade(&pool.inner),
+            link: Arc::clone(&link),
+            turn: t2,
+            is_its_turn: false,
+            is_finished: false,
+        }
+    };
+    let waiter = tokio::spawn(async move { r2.wait_for_turn().await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!waiter.is_finished());
+    pool.close();
+    let res = tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("close did not release waiter")
+        .unwrap();
+    assert!(!res);
+    w._sender.close();
+}
