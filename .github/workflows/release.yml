@@ -331,7 +331,7 @@ jobs:
           curl -fsSL --retry 3 -o "$zip" \
             "https://github.com/PyO3/maturin/releases/download/v${MATURIN_VERSION}/maturin-x86_64-pc-windows-msvc.zip"
           echo "${MATURIN_SHA256}  $zip" | sha256sum --check --status -
-          unzip -q "$zip" maturin.exe -d "$tmp"
+          python -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extract("maturin.exe", sys.argv[2])' "$(cygpath -w "$zip")" "$(cygpath -w "$tmp")"
           cd bindings/python
           "$tmp/maturin.exe" build --release --locked --target "$TARGET" --out "../../dist-py-$LABEL"
       # The wheel is built in the manylinux image, with the toolchain installed above.
