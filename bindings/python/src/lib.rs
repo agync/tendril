@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use meeting::{MeetingError, MeetingState, OpenArgs, PairArgs};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyDict};
 use serde::Deserialize;
 use tendril_core::crypto::{
     HYBRID_SIGNING_HASH_LEN, HYBRID_SIGNING_PUB_LEN, HybridSigningPublicKey, b64url_decode,
@@ -3260,8 +3260,16 @@ impl Endpoint {
     /// Marks `peer_id` revoked and clears its grants. `notify=None` follows the refusal policy
     /// (a notice unless `revoked_notice_ttl_secs` is `0`), `notify=False` revokes silently and
     /// clears an earlier notice, so the peer's next connect is no longer told why.
+    ///
+    /// Returns what else that revoked: a list of `{"id", "name", "kind", "reason"}` for every
+    /// other peer and trust anchor that was usable before and shares a key with `peer_id`.
     #[pyo3(signature = (peer_id, notify=None))]
-    fn revoke_peer(&self, py: Python<'_>, peer_id: &str, notify: Option<bool>) -> PyResult<()> {
+    fn revoke_peer<'py>(
+        &self,
+        py: Python<'py>,
+        peer_id: &str,
+        notify: Option<bool>,
+    ) -> PyResult<Vec<Bound<'py, PyDict>>> {
         let identity = Arc::clone(&self.identity);
         let roster_arc = Arc::clone(&self.roster);
         let store = self.store.clone();
@@ -3270,8 +3278,8 @@ impl Endpoint {
         let self_m2m = Arc::clone(&self.self_m2m_enabled);
         let m2m = Arc::clone(&self.m2m_enabled);
         let sync_ctx = self.v2_sync_ctx();
-        py.detach(move || {
-            update_roster_blocking(
+        let also = py.detach(move || {
+            let also = update_roster_blocking(
                 store.as_ref(),
                 &store_lock,
                 &roster_arc,
@@ -3279,14 +3287,24 @@ impl Endpoint {
                 &sync_ctx.sync,
                 |roster| {
                     roster
-                        .revoke_peer_at(&pid, notify.unwrap_or(true), now_unix())
+                        .revoke_peer_listing_at(&pid, notify.unwrap_or(true), now_unix())
                         .map_err(RuntimeError::from)
                 },
             )?;
             refresh_m2m_flags(&self_m2m, &m2m, &lock_roster(&roster_arc));
             sync_ctx.sync_listeners();
-            Ok(())
-        })
+            PyResult::Ok(also)
+        })?;
+        also.into_iter()
+            .map(|also| {
+                let row = PyDict::new(py);
+                row.set_item("id", also.id)?;
+                row.set_item("name", also.name)?;
+                row.set_item("kind", also.kind.as_str())?;
+                row.set_item("reason", also.reason.as_str())?;
+                Ok(row)
+            })
+            .collect()
     }
 
     /// Sets the host refusal policy and persists it with the roster. `pending` refuses

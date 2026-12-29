@@ -752,6 +752,22 @@ class TendrilEndpoint private constructor(handle: Long) : Closeable {
     }
 
   /**
+   * Revokes the peer like [revokePeerWithOptions] and returns what else that revoked: every other
+   * peer and trust anchor that was usable before and shares a key with [peerId]. A JSON array of
+   * `{"id", "name", "kind", "reason"}`, empty when there is none: `kind` is `peer` or
+   * `trust_anchor`, `reason` is `same_static_key` or `same_signing_key`. `name` is chosen by the
+   * peer: treat it as untrusted display text.
+   */
+  fun revokePeerListing(peerId: String, notify: Boolean? = null): String =
+    withHandle {
+      TendrilNative.endpointRevokePeerListing(
+        it,
+        peerId,
+        notify?.let { n -> """{"notify":$n}""" },
+      )
+    }
+
+  /**
    * Sets and persists how this host refuses known peers: [pending] refuses unconfirmed peers with
    * close code 4004, and [revokedNoticeTtlSecs] is how long a revoked peer keeps getting a notice
    * (0 records none). Notices already recorded keep their expiry.

@@ -1651,6 +1651,18 @@ impl P2pV2SyncCtx {
     }
 }
 
+/// A peer or trust anchor that `revokePeer` revoked beside the named peer.
+#[napi(object)]
+pub struct AlsoRevoked {
+    pub id: String,
+    /// Chosen by the peer: untrusted display text.
+    pub name: String,
+    /// `"peer"` or `"trust_anchor"`.
+    pub kind: String,
+    /// `"same_static_key"` or `"same_signing_key"`.
+    pub reason: String,
+}
+
 #[napi]
 pub struct Endpoint {
     store: Option<Arc<StateStore>>,
@@ -3083,17 +3095,28 @@ impl Endpoint {
     /// Marks `peerId` revoked and clears its grants. `notify` unset follows the refusal policy
     /// (a notice unless `revokedNoticeTtlSecs` is `0`); `false` revokes silently and clears an
     /// earlier notice, so the peer's next connect is no longer told why.
+    ///
+    /// Returns what else that revoked: every other peer and trust anchor that was usable before
+    /// and shares a key with `peerId`.
     #[napi]
-    pub fn revoke_peer(&self, peer_id: String, notify: Option<bool>) -> Result<()> {
+    pub fn revoke_peer(&self, peer_id: String, notify: Option<bool>) -> Result<Vec<AlsoRevoked>> {
         let notify = notify.unwrap_or(true);
-        self.update_roster_sync(|roster| {
+        let also = self.update_roster_sync(|roster| {
             roster
-                .revoke_peer_at(&peer_id, notify, now_unix())
+                .revoke_peer_listing_at(&peer_id, notify, now_unix())
                 .map_err(RuntimeError::from)
         })?;
         self.refresh_m2m_enabled(&lock_roster(&self.roster));
         self.v2_sync_ctx().sync_listeners_blocking();
-        Ok(())
+        Ok(also
+            .into_iter()
+            .map(|also| AlsoRevoked {
+                id: also.id,
+                name: also.name,
+                kind: also.kind.as_str().to_owned(),
+                reason: also.reason.as_str().to_owned(),
+            })
+            .collect())
     }
 
     /// Sets the host refusal policy and persists it with the roster. `pending` refuses

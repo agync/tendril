@@ -126,10 +126,27 @@ class PeersListTest(PeersTestCase):
         self.assertEqual(row["device_id"], device_id)
         self.assertNotIn(sas, host.peers())
 
-        host.revoke_peer(device_id)
+        self.assertEqual(host.revoke_peer(device_id), [])
         self.assertEqual(peer_states(host), {device_id: "revoked"})
         host.close()
         self.assertEqual(peer_states(self.endpoint(host_dir, None)), {device_id: "revoked"})
+
+
+class RevokeListingTest(PeersTestCase):
+    def test_revoke_returns_what_else_shares_a_key(self) -> None:
+        host = self.endpoint(self.state_dir(), "listing-host")
+        cli = self.endpoint(None, "listing-cli")
+        addr = host.serve_direct("127.0.0.1:0")
+        device_id, sas = self.pair(host, cli, addr)
+        host.confirm_peer(device_id, sas)
+        host.add_trust_anchor("ci", b64url_decode(info(cli)["signing_pub"]))
+
+        self.assertEqual(
+            host.revoke_peer(device_id),
+            [{"id": "ci", "name": "ci", "kind": "trust_anchor", "reason": "same_signing_key"}],
+        )
+        self.assertEqual(peer_states(host), {device_id: "revoked"})
+        self.assertEqual(host.revoke_peer(device_id), [])
 
 
 class SessionTest(PeersTestCase):

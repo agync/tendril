@@ -11,21 +11,23 @@ use std::time::{Duration, Instant};
 use common::while_blocked;
 use serde_json::Value;
 use tempfile::TempDir;
+use tendril_core::crypto::b64url_decode;
 use tendril_core::grants::{GrantUnsigned, sign_grant};
 use tendril_ffi::{
     TENDRIL_ERR_INVALID_ARG, TENDRIL_ERR_NOT_FOUND, TENDRIL_ERR_PROTOCOL, TENDRIL_OK,
-    TendrilEndpoint, TendrilSession, tendril_endpoint_close,
+    TendrilEndpoint, TendrilSession, tendril_endpoint_add_trust_anchor, tendril_endpoint_close,
     tendril_endpoint_configure_transports_json, tendril_endpoint_confirm_peer,
     tendril_endpoint_export_identity_json, tendril_endpoint_free, tendril_endpoint_info_json,
     tendril_endpoint_issue_pairing_uri, tendril_endpoint_mint_grant, tendril_endpoint_new,
     tendril_endpoint_pair_accept, tendril_endpoint_pair_uri, tendril_endpoint_pair_v2_accept,
     tendril_endpoint_pair_v2_uri, tendril_endpoint_peers, tendril_endpoint_revoke_peer,
-    tendril_endpoint_serve_direct, tendril_endpoint_serve_relay, tendril_last_error,
-    tendril_last_error_code, tendril_session_accept, tendril_session_accept_v2,
-    tendril_session_authorize_path, tendril_session_close, tendril_session_connect,
-    tendril_session_connect_v2, tendril_session_connect_with_options, tendril_session_free,
-    tendril_session_grant, tendril_session_path, tendril_session_poll_event,
-    tendril_session_send_data, tendril_session_shutdown, tendril_string_free,
+    tendril_endpoint_revoke_peer_listing, tendril_endpoint_serve_direct,
+    tendril_endpoint_serve_relay, tendril_last_error, tendril_last_error_code,
+    tendril_session_accept, tendril_session_accept_v2, tendril_session_authorize_path,
+    tendril_session_close, tendril_session_connect, tendril_session_connect_v2,
+    tendril_session_connect_with_options, tendril_session_free, tendril_session_grant,
+    tendril_session_path, tendril_session_poll_event, tendril_session_send_data,
+    tendril_session_shutdown, tendril_string_free,
 };
 use tendril_relay::{RelayConfig, RelayServer};
 use tendril_runtime::{StateStore, deserialize_identity_json};
@@ -224,6 +226,61 @@ impl Sess {
         assert_eq!(rc, TENDRIL_OK, "{}", last_error());
         allowed == 1
     }
+}
+
+#[test]
+fn revoke_peer_listing_returns_what_else_shares_a_key() {
+    let host = Ep::open("listing-host");
+    host.serve_direct();
+    let client = Ep::open("listing-client");
+    let sas = host.pair(&client, 1);
+    let id = client.device_id();
+    host.confirm(&id, &sas);
+    let mut out = ptr::null_mut();
+    let rc = unsafe { tendril_endpoint_info_json(client.ptr, &raw mut out) };
+    let signing = json(rc, out)["signing_pub"]
+        .as_str()
+        .expect("key")
+        .to_owned();
+    let signing = b64url_decode(&signing).expect("base64");
+    let anchor = cs("ci");
+    let rc = unsafe {
+        tendril_endpoint_add_trust_anchor(
+            host.ptr,
+            anchor.as_ptr(),
+            signing.as_ptr(),
+            signing.len(),
+        )
+    };
+    assert_eq!(rc, TENDRIL_OK, "{}", last_error());
+
+    let listing = |peer: &str, options: Option<&str>| {
+        let (peer, options) = (cs(peer), options.map(cs));
+        let options = options.as_ref().map_or(ptr::null(), |o| o.as_ptr());
+        // A failed call leaves no stale pointer behind.
+        let mut out = ptr::dangling_mut();
+        let rc = unsafe {
+            tendril_endpoint_revoke_peer_listing(host.ptr, peer.as_ptr(), options, &raw mut out)
+        };
+        if rc == TENDRIL_OK {
+            return Ok(json(rc, out));
+        }
+        assert!(out.is_null());
+        Err(rc)
+    };
+    assert_eq!(listing("nobody", None), Err(TENDRIL_ERR_NOT_FOUND));
+    assert_eq!(listing(&id, Some("{")), Err(TENDRIL_ERR_INVALID_ARG));
+    assert_eq!(host.peers()[0]["state"], "active");
+
+    let also = listing(&id, Some(r#"{"notify": false}"#)).expect("revoke");
+    assert_eq!(
+        also,
+        serde_json::json!([{
+            "id": "ci", "name": "ci", "kind": "trust_anchor", "reason": "same_signing_key",
+        }])
+    );
+    assert_eq!(host.peers()[0]["state"], "revoked");
+    assert_eq!(listing(&id, None), Ok(serde_json::json!([])));
 }
 
 #[test]

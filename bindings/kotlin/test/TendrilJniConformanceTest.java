@@ -975,6 +975,20 @@ public final class TendrilJniConformanceTest {
       verifyWriteLimitKey(host);
       verifyPathChecks(host, client, peerId, addr);
 
+      // A trust anchor with the client's signing key goes with the client.
+      byte[] clientSigning =
+          b64UrlDecode(
+              asStr(asObj(Json.parse(TendrilNative.endpointInfoJson(client))).get("signing_pub")));
+      TendrilNative.endpointAddTrustAnchor(host, "jni-ci", clientSigning);
+      List<Object> also =
+          asArr(Json.parse(TendrilNative.endpointRevokePeerListing(host, peerId, null)));
+      check(also.size() == 1, "one more revoked: " + also);
+      Map<String, Object> anchor = asObj(also.get(0));
+      check(
+          "jni-ci".equals(anchor.get("id"))
+              && "trust_anchor".equals(anchor.get("kind"))
+              && "same_signing_key".equals(anchor.get("reason")),
+          "also revoked: " + also);
       TendrilNative.endpointRevokePeer(host, peerId);
       Map<String, Object> revoked = onlyPeer(host);
       check("revoked".equals(revoked.get("state")), "revoked peer: " + revoked);

@@ -110,10 +110,26 @@ test("peers lists states after pairing, revoke and reopen", async (t) => {
   assert.equal(row.device_id, deviceId);
   assert.ok(!(await host.peers()).includes(sas));
 
-  host.revokePeer(deviceId);
+  assert.deepEqual(host.revokePeer(deviceId), []);
   assert.deepEqual(await peerStates(host), { [deviceId]: "revoked" });
   host.close();
   assert.deepEqual(await peerStates(s.endpoint(hostDir, null)), { [deviceId]: "revoked" });
+});
+
+test("revokePeer returns what else shares a key", async (t) => {
+  const s = scope(t);
+  const host = s.endpoint(s.stateDir(), "listing-host");
+  const cli = s.endpoint(null, "listing-cli");
+  const addr = await host.serveDirect("127.0.0.1:0");
+  const { deviceId, sas } = await pair(host, cli, addr);
+  host.confirmPeer(deviceId, sas);
+  host.addTrustAnchor("ci", Buffer.from(info(cli).signing_pub, "base64url"));
+
+  assert.deepEqual(host.revokePeer(deviceId), [
+    { id: "ci", name: "ci", kind: "trust_anchor", reason: "same_signing_key" },
+  ]);
+  assert.deepEqual(await peerStates(host), { [deviceId]: "revoked" });
+  assert.deepEqual(host.revokePeer(deviceId), []);
 });
 
 for (const wire of [1, 2]) {

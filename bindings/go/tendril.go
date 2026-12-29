@@ -141,6 +141,18 @@ type Peer struct {
 	HasRoutes      bool   `json:"has_routes"`
 }
 
+// AlsoRevoked is a peer or trust anchor that a revoke reached beside the named peer.
+type AlsoRevoked struct {
+	// ID is the roster key of a peer, or the id of a trust anchor.
+	ID string `json:"id"`
+	// Name is chosen by the peer: treat it as untrusted display text.
+	Name string `json:"name"`
+	// Kind is "peer" or "trust_anchor".
+	Kind string `json:"kind"`
+	// Reason is "same_static_key" (another entry of the same device) or "same_signing_key".
+	Reason string `json:"reason"`
+}
+
 // RevokeOptions tunes Endpoint.RevokePeerWithOptions.
 type RevokeOptions struct {
 	// Notify chooses whether to record a refusal notice. Nil follows the endpoint policy.
@@ -1303,6 +1315,32 @@ func (ep *Endpoint) RevokePeerWithOptions(peerID string, opts *RevokeOptions) er
 			return nil
 		})
 	})
+}
+
+// RevokePeerListing revokes peerID like RevokePeerWithOptions and returns what else that
+// revoked: every other peer and trust anchor that was usable before and shares a key with it.
+// The list is empty when there is none.
+func (ep *Endpoint) RevokePeerListing(peerID string, opts *RevokeOptions) ([]AlsoRevoked, error) {
+	var also []AlsoRevoked
+	err := ep.withHandle(func(h *C.TendrilEndpoint) error {
+		cp, err := toCStr(peerID, "peerID")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(cp))
+		var o any
+		if opts != nil {
+			o = opts
+		}
+		return withOptJSON(o, "opts", func(co *C.char) error {
+			var out *C.char
+			if rc := C.tendril_endpoint_revoke_peer_listing(h, cp, co, &out); rc != C.TENDRIL_OK {
+				return ffiErr(rc)
+			}
+			return decodeOut(out, &also)
+		})
+	})
+	return also, err
 }
 
 // SetRefusalPolicy sets and persists the host refusal policy.

@@ -10,6 +10,7 @@ import tendril
 STUB = Path(tendril.__file__).with_name("__init__.pyi")
 # TypedDicts that describe JSON results; the module exports no such class.
 RESULT_TYPES = {
+    "AlsoRevoked",
     "MeetingEvent",
     "OpenedMeeting",
     "P2pTransportConfig",

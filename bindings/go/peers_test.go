@@ -1,6 +1,7 @@
 package tendril_test
 
 import (
+	"encoding/base64"
 	"errors"
 	"io"
 	"net/url"
@@ -123,6 +124,45 @@ func TestPeersAfterPairingRevokeAndReopen(t *testing.T) {
 	reopened := newPeer(t, dir, "go-peers-host")
 	if again := onlyPeer(t, reopened); again != got {
 		t.Fatalf("reopened peer %+v, want %+v", again, got)
+	}
+}
+
+func TestRevokePeerListingNamesWhatSharesAKey(t *testing.T) {
+	host := newPeer(t, t.TempDir(), "go-listing-host")
+	client := newPeer(t, "", "go-listing-client")
+	_, acc, _ := pairByCode(t, host, client)
+	if err := host.ConfirmPeer(acc.DeviceID, acc.SAS); err != nil {
+		t.Fatalf("ConfirmPeer: %v", err)
+	}
+	info, err := client.Info()
+	if err != nil {
+		t.Fatalf("Info: %v", err)
+	}
+	signing, err := base64.RawURLEncoding.DecodeString(info.SigningPub)
+	if err != nil {
+		t.Fatalf("decode signing_pub: %v", err)
+	}
+	if err := host.AddTrustAnchor("ci", signing); err != nil {
+		t.Fatalf("AddTrustAnchor: %v", err)
+	}
+
+	if _, err := host.RevokePeerListing("nobody", nil); err == nil {
+		t.Fatal("an unknown peer must fail")
+	}
+	also, err := host.RevokePeerListing(acc.DeviceID, nil)
+	if err != nil {
+		t.Fatalf("RevokePeerListing: %v", err)
+	}
+	want := tendril.AlsoRevoked{ID: "ci", Name: "ci", Kind: "trust_anchor", Reason: "same_signing_key"}
+	if len(also) != 1 || also[0] != want {
+		t.Fatalf("also revoked %+v, want %+v", also, want)
+	}
+	if got := onlyPeer(t, host); got.State != "revoked" {
+		t.Fatalf("unexpected revoked peer: %+v", got)
+	}
+	again, err := host.RevokePeerListing(acc.DeviceID, nil)
+	if err != nil || len(again) != 0 {
+		t.Fatalf("nothing is left to list: %+v, %v", again, err)
 	}
 }
 

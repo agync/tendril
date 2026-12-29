@@ -1896,6 +1896,29 @@ public final class TendrilEndpoint: @unchecked Sendable {
     }
   }
 
+  /// Revokes `peerId` like `revokePeer` and returns what else that revoked: every other peer and
+  /// trust anchor that was usable before and shares a key with `peerId`. A JSON array of
+  /// `{"id", "name", "kind", "reason"}`, empty when there is none: `kind` is `peer` or
+  /// `trust_anchor`, `reason` is `same_static_key` or `same_signing_key`. `name` is chosen by the
+  /// peer: treat it as untrusted display text.
+  public func revokePeerListing(peerId: String, notify: Bool? = nil) throws -> String {
+    let options = notify.map { "{\"notify\":\($0)}" }
+    return try withExpiringStateActivityIfNeeded {
+      try self.withHandle { h in
+        var out: UnsafeMutablePointer<CChar>?
+        let rc = try withValidatedCString(peerId, name: "peerId") { cPeer in
+          try withOptionalValidatedCString(options, name: "options") { cOptions in
+            tendril_endpoint_revoke_peer_listing(h, cPeer, cOptions, &out)
+          }
+        }
+        guard rc == TENDRIL_OK.rawValue else {
+          throw ffiError(rc, fallback: "tendril_endpoint_revoke_peer_listing failed")
+        }
+        return takeOutCString(out)
+      }
+    }
+  }
+
   /// Sets and persists the host refusal policy. `pending` refuses unconfirmed peers with close
   /// code 4004. `revokedNoticeTtlSecs` is the lifetime of a notice recorded at revocation, and 0
   /// records none.

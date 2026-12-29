@@ -136,6 +136,9 @@ final class TendrilNative {
   public static native void endpointRevokePeerWithOptions(
       long ptr, String peerId, String optionsJson);
 
+  public static native String endpointRevokePeerListing(
+      long ptr, String peerId, String optionsJson);
+
   public static native void endpointSetRefusalPolicyJson(long ptr, String policyJson);
 
   public static native void endpointClearRefusalNotice(long ptr, String peerId);

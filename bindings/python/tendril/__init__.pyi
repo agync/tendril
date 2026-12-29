@@ -1,7 +1,7 @@
 """Types of the package. Methods that return `str` return JSON unless said otherwise."""
 
 import io
-from typing import Any, TypedDict, final
+from typing import Any, Literal, TypedDict, final
 
 class P2pTransportConfig(TypedDict, total=False):
     """The P2P socket keys of the JSON given to `Endpoint.configure_transports_json`.
@@ -70,6 +70,13 @@ class PairingError(RuntimeError):
     """
 
     code: str
+
+class AlsoRevoked(TypedDict):
+    id: str
+    name: str
+    kind: Literal["peer", "trust_anchor"]
+    reason: Literal["same_static_key", "same_signing_key"]
+
 
 class OpenedMeeting(TypedDict):
     meeting_id: str
@@ -453,7 +460,13 @@ class Endpoint:
         connected. The client passes it as `grant_json`. On an accepted session use
         `Session.grant`, which sends it and lets the client keep it.
         """
-    def revoke_peer(self, peer_id: str, notify: bool | None = None) -> None: ...
+    def revoke_peer(self, peer_id: str, notify: bool | None = None) -> list[AlsoRevoked]:
+        """Revokes the peer and returns what else that revoked.
+
+        One row for every other peer and trust anchor that was usable before the call and shares
+        a key with `peer_id`; empty when there is none. `name` is chosen by the peer: untrusted
+        display text.
+        """
     def set_refusal_policy(
         self, pending: bool | None = None, revoked_notice_ttl_secs: int | None = None
     ) -> None: ...

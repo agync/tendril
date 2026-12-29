@@ -195,6 +195,15 @@ export interface PairMeetingOptions {
   signal?: AbortSignal;
 }
 
+/** A peer or trust anchor that `revokePeer` revoked beside the named peer. */
+export interface AlsoRevoked {
+  id: string;
+  /** Chosen by the peer: untrusted display text. The anchor id for a trust anchor. */
+  name: string;
+  kind: "peer" | "trust_anchor";
+  reason: "same_static_key" | "same_signing_key";
+}
+
 /** A recorded meeting pairing. `state` is `active` for a host already confirmed under the same keys. */
 export interface PairMeetingResult {
   hostId: string;
@@ -265,8 +274,11 @@ export class Endpoint {
    * Revokes `peerId` and clears its grants. `notify` unset follows the refusal policy, which
    * records a notice unless `revokedNoticeTtlSecs` is `0`; `false` revokes silently and clears an
    * earlier notice. Throws for an unknown peer.
+   *
+   * Returns what else that revoked: every other peer and trust anchor that was usable before the
+   * call and shares a key with `peerId`; empty when there is none.
    */
-  revokePeer(peerId: string, notify?: boolean | null): void;
+  revokePeer(peerId: string, notify?: boolean | null): AlsoRevoked[];
   /**
    * Sets the host refusal policy and persists it with the roster. `pending` refuses unconfirmed
    * peers with close code 4004 (default `true`). `revokedNoticeTtlSecs` is the lifetime of a notice

@@ -41,7 +41,7 @@ use tendril_core::pairing::{
 use tendril_core::policy::{CandidateEndpoint, ProviderId};
 use tendril_core::relay_auth::{RelayAuthRole, RelayAuthSecret, RelayTicket, origin_allowed};
 use tendril_core::roster::{
-    AnchorState, PeerState, RefusalPolicy, Roster, RouteMeta, RouteSource, StoredRoute,
+    AlsoRevoked, AnchorState, PeerState, RefusalPolicy, Roster, RouteMeta, RouteSource, StoredRoute,
 };
 use tendril_core::v2::{V2PairOutcome, V2PinnedHost, canonical_relay_host};
 use tendril_runtime::announce::unix_ms;
@@ -4112,7 +4112,7 @@ pub unsafe extern "C" fn tendril_endpoint_revoke_peer(
         let Ok(peer_s) = (unsafe { cstr_to_str(peer_id, "peer_id") }) else {
             return TENDRIL_ERR_INVALID_ARG;
         };
-        revoke_peer_notified(unsafe { &*ep }, peer_s, true)
+        revoke_status(revoke_peer_notified(unsafe { &*ep }, peer_s, true))
     })
 }
 
@@ -4146,33 +4146,98 @@ pub unsafe extern "C" fn tendril_endpoint_revoke_peer_with_options(
         let Ok(peer_s) = (unsafe { cstr_to_str(peer_id, "peer_id") }) else {
             return TENDRIL_ERR_INVALID_ARG;
         };
-        let Ok(opts_raw) = (unsafe { opt_cstr_to_str(options_json, "options_json") }) else {
-            return TENDRIL_ERR_INVALID_ARG;
+        let notify = match unsafe { revoke_notify(options_json) } {
+            Ok(notify) => notify,
+            Err(rc) => return rc,
         };
-        let opts: RevokeOptions = match parse_options(opts_raw, "options_json") {
-            Ok(o) => o,
-            Err(e) => {
-                set_last_error(e);
-                return TENDRIL_ERR_INVALID_ARG;
-            }
-        };
-        revoke_peer_notified(unsafe { &*ep }, peer_s, opts.notify.unwrap_or(true))
+        revoke_status(revoke_peer_notified(unsafe { &*ep }, peer_s, notify))
     })
 }
 
-fn revoke_peer_notified(ep: &TendrilEndpoint, peer_id: &str, notify: bool) -> i32 {
-    let now = now_unix();
-    if let Err((rc, msg)) = ep.mutate_roster(|roster| {
-        roster
-            .revoke_peer_at(peer_id, notify, now)
-            .map_err(|e| (revoke_error_code(&e), e.to_string()))
-    }) {
-        set_last_error(msg);
-        return rc;
+/// Marks `peer_id` as `Revoked` like [`tendril_endpoint_revoke_peer_with_options`] and returns
+/// what else that revoked: every other peer and trust anchor that was usable before the call and
+/// shares a key with `peer_id`.
+///
+/// `out_json` receives an array of `{"id", "name", "kind", "reason"}`, empty when there is none.
+/// `kind` is `"peer"` or `"trust_anchor"`; `reason` is `"same_static_key"` or
+/// `"same_signing_key"`. A failed call leaves `*out_json` `NULL`. Free the string with
+/// [`tendril_string_free`].
+///
+/// # Safety
+/// `ep`, `peer_id` and `out_json` must be valid non-null pointers; `options_json` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tendril_endpoint_revoke_peer_listing(
+    ep: *mut TendrilEndpoint,
+    peer_id: *const c_char,
+    options_json: *const c_char,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    ffi_i32(|| {
+        if out_json.is_null() {
+            set_last_error("null out_json");
+            return TENDRIL_ERR_INVALID_ARG;
+        }
+        unsafe { *out_json = ptr::null_mut() };
+        if ep.is_null() {
+            set_last_error("null endpoint");
+            return TENDRIL_ERR_INVALID_ARG;
+        }
+        let Ok(peer_s) = (unsafe { cstr_to_str(peer_id, "peer_id") }) else {
+            return TENDRIL_ERR_INVALID_ARG;
+        };
+        let notify = match unsafe { revoke_notify(options_json) } {
+            Ok(notify) => notify,
+            Err(rc) => return rc,
+        };
+        match revoke_peer_notified(unsafe { &*ep }, peer_s, notify) {
+            Ok(also) => unsafe {
+                write_out_cstring(out_json, &serde_json::json!(also).to_string())
+            },
+            Err(rc) => rc,
+        }
+    })
+}
+
+/// The notify choice of `options_json`, or the error code with the last error set.
+///
+/// # Safety
+/// `options_json` must be null or a valid C string.
+unsafe fn revoke_notify(options_json: *const c_char) -> Result<bool, i32> {
+    let Ok(opts_raw) = (unsafe { opt_cstr_to_str(options_json, "options_json") }) else {
+        return Err(TENDRIL_ERR_INVALID_ARG);
+    };
+    match parse_options::<RevokeOptions>(opts_raw, "options_json") {
+        Ok(opts) => Ok(opts.notify.unwrap_or(true)),
+        Err(e) => {
+            set_last_error(e);
+            Err(TENDRIL_ERR_INVALID_ARG)
+        }
     }
+}
+
+fn revoke_status(revoked: Result<Vec<AlsoRevoked>, i32>) -> i32 {
+    revoked.map_or_else(|rc| rc, |_| TENDRIL_OK)
+}
+
+fn revoke_peer_notified(
+    ep: &TendrilEndpoint,
+    peer_id: &str,
+    notify: bool,
+) -> Result<Vec<AlsoRevoked>, i32> {
+    let now = now_unix();
+    let also = ep
+        .mutate_roster(|roster| {
+            roster
+                .revoke_peer_listing_at(peer_id, notify, now)
+                .map_err(|e| (revoke_error_code(&e), e.to_string()))
+        })
+        .map_err(|(rc, msg)| {
+            set_last_error(msg);
+            rc
+        })?;
     ep.refresh_m2m_enabled(&lock_roster(&ep.roster));
     ep.sync_p2p_v2_listeners();
-    TENDRIL_OK
+    Ok(also)
 }
 
 #[derive(Deserialize)]

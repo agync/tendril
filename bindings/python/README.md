@@ -231,7 +231,7 @@ except tendril.RefusedError as err:
 
 A Wire v1 connect returns before the refusal arrives. Its `poll_event` then reports a `closed` event with `"refusal": "revoked"`, and the next `send_data`, `rekey` or `close` raises the same error. A host sends at most one notice per peer in a short window, so a rapid retry can fail with a plain `RuntimeError`.
 
-On the host, `revoke_peer(peer_id)` records a notice per the refusal policy and `revoke_peer(peer_id, notify=False)` revokes silently. `set_refusal_policy(pending=True, revoked_notice_ttl_secs=2592000)` sets the policy (a TTL of `0` records no notice) and `clear_refusal_notice(peer_id)` drops a notice while the peer stays revoked.
+On the host, `revoke_peer(peer_id)` records a notice per the refusal policy and `revoke_peer(peer_id, notify=False)` revokes silently. A revoke also reaches every entry and trust anchor with the same signing key or static key, and `revoke_peer` returns them as a list of `{"id", "name", "kind", "reason"}`. `set_refusal_policy(pending=True, revoked_notice_ttl_secs=2592000)` sets the policy (a TTL of `0` records no notice) and `clear_refusal_notice(peer_id)` drops a notice while the peer stays revoked.
 
 ## Meetings
 

@@ -1451,6 +1451,33 @@ JNIEXPORT void JNICALL Java_dev_tendril_TendrilNative_endpointRevokePeerWithOpti
   }
 }
 
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_endpointRevokePeerListing(
+    JNIEnv *env, jclass cls, jlong ptr, jstring peer_id, jstring options_json) {
+  (void)cls;
+  if (ptr == 0 || peer_id == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid revoke arguments");
+    return NULL;
+  }
+  char *c_peer = NULL;
+  char *c_opts = NULL;
+  char *out = NULL;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, peer_id, &c_peer) && dup_opt_utf8(env, options_json, &c_opts)) {
+    rc = tendril_endpoint_revoke_peer_listing(
+        (TendrilEndpoint *)(uintptr_t)ptr, c_peer, c_opts, &out);
+  }
+  free(c_peer);
+  free(c_opts);
+  if ((*env)->ExceptionCheck(env)) {
+    return NULL;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_ffi_error(env, rc, "tendril_endpoint_revoke_peer_listing failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
 JNIEXPORT void JNICALL Java_dev_tendril_TendrilNative_endpointSetRefusalPolicyJson(
     JNIEnv *env, jclass cls, jlong ptr, jstring policy_json) {
   (void)cls;

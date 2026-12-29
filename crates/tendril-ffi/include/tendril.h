@@ -232,6 +232,17 @@ int32_t tendril_endpoint_revoke_peer_with_options(
     const char *peer_id,
     const char *options_json
 );
+/* As tendril_endpoint_revoke_peer_with_options, and tells what else that revoked. A revoke reaches
+ * every entry and trust anchor with the same signing or static key. out_json: array, empty if
+ * none, of {"id", "name", "kind", "reason"}; kind is "peer" or "trust_anchor", reason is
+ * "same_static_key" (another entry of the same device) or "same_signing_key". name is chosen by
+ * the peer: untrusted display text. NULL after a failure; free with tendril_string_free. */
+int32_t tendril_endpoint_revoke_peer_listing(
+    TendrilEndpoint *ep,
+    const char *peer_id,
+    const char *options_json,
+    char **out_json
+);
 /* policy_json: {"pending": bool, "revoked_notice_ttl_secs": u64}, absent fields default to
  * (true, 30 days); 0 records no notice. Persisted with the roster. */
 int32_t tendril_endpoint_set_refusal_policy_json(TendrilEndpoint *ep, const char *policy_json);
