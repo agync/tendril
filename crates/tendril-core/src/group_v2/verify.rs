@@ -211,7 +211,9 @@ fn validate_members(manifest: &GroupManifestV2) -> Result<BTreeMap<String, Membe
 
 pub(crate) fn validate_sorted_revoked_members(list: &[String]) -> Result<(), CoreError> {
     if list.len() > MAX_GROUP_V2_REVOKED {
-        return Err(invalid("too many revoked members"));
+        return Err(invalid(format!(
+            "too many revoked members: the limit is {MAX_GROUP_V2_REVOKED}, start a new group"
+        )));
     }
     let mut prev: Option<&str> = None;
     for id in list {

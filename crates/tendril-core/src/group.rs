@@ -546,7 +546,9 @@ fn parse_member<'a>(
 
 fn validate_revoked(revoked: &[String]) -> Result<BTreeSet<&str>, CoreError> {
     if revoked.len() > MAX_REVOKED_MEMBERS {
-        return Err(invalid("too many revoked members"));
+        return Err(invalid(format!(
+            "too many revoked members: the limit is {MAX_REVOKED_MEMBERS}, start a new v2 group"
+        )));
     }
     let mut set = BTreeSet::new();
     for id in revoked {

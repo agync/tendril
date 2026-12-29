@@ -11,7 +11,7 @@ use clap::{Args, Subcommand};
 use serde::Serialize;
 use tendril_core::error::CoreError;
 use tendril_core::group::{
-    DEFAULT_MANIFEST_VALIDITY_SECS, GroupBook, GroupManifest, V2GroupSecrets,
+    DEFAULT_MANIFEST_VALIDITY_SECS, GroupBook, GroupManifest, MAX_REVOKED_MEMBERS, V2GroupSecrets,
 };
 use tendril_core::identity::EndpointIdentity;
 use tendril_runtime::{
@@ -31,6 +31,9 @@ use crate::{
 };
 
 const DEFAULT_SYNC_TIMEOUT_SECS: u64 = 10;
+
+/// `group remove` and `group show` say how few places for removed devices are left from here on.
+const PLACES_WARNING: usize = 32;
 
 #[derive(Debug, Clone, Args)]
 pub struct GroupDialArgs {
@@ -269,6 +272,21 @@ pub async fn run(store: Arc<StateStore>, cmd: GroupCommand) -> Result<(), Box<dy
     }
 }
 
+/// Adds `revoked_places_left` to the output for a v1 group and, once few are left, says so on
+/// stderr.
+fn count_places_left(out: &mut serde_json::Value, group_id: &str, manifest: &GroupManifest) {
+    let left = MAX_REVOKED_MEMBERS.saturating_sub(manifest.revoked_members.len());
+    out["revoked_places_left"] = left.into();
+    if left <= PLACES_WARNING {
+        eprintln!(
+            "group {group_id}: {left} of {MAX_REVOKED_MEMBERS} places for removed devices left. \
+             A removed device keeps its place for good, and at 0 no device can be removed any \
+             more. Way out: a new v2 group (`tendril group v2 init-single`), which works with \
+             the same identity."
+        );
+    }
+}
+
 fn create(
     store: &StateStore,
     name: &str,
@@ -307,7 +325,9 @@ fn add(
 fn remove(store: &StateStore, group_id: &str, peer: &str) -> Result<(), Box<dyn Error>> {
     let identity = load_identity(store)?;
     let manifest = group_remove_member(store, &identity, group_id, peer)?;
-    print_json_line(&manifest_json(&manifest)?);
+    let mut out = manifest_json(&manifest)?;
+    count_places_left(&mut out, group_id, &manifest);
+    print_json_line(&out);
     Ok(())
 }
 
@@ -366,12 +386,14 @@ fn show(store: &StateStore, group_id: &str) -> Result<(), Box<dyn Error>> {
         }
         return Err(CoreError::GroupNotFound(group_id.to_owned()).into());
     };
-    print_json_line(&serde_json::json!({
+    let mut out = serde_json::json!({
         "group_id": manifest.group_id,
         "role": role_of(&book, manifest, &identity),
         "rendezvous_seq": book.secrets(group_id).map(V2GroupSecrets::seq),
         "manifest": manifest_json(manifest)?,
-    }));
+    });
+    count_places_left(&mut out, group_id, manifest);
+    print_json_line(&out);
     Ok(())
 }
 

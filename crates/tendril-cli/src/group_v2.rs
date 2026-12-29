@@ -19,15 +19,16 @@ use tendril_core::group_v2::{
     EpochBatch, EpochBatchOutcome, EvictedSquatV2, GROUP_V2_VERSION, GenesisAnchor,
     GrantReplacementAction, GroupBundleKind, GroupEdgeBootstrapFrame, GroupManifestV2,
     GroupManifestV2Unsigned, GroupMemberMode, GroupV2IngestOutcome, GroupV2IngestStatus,
-    MAX_EPOCH_BATCH_LEN, MAX_GROUP_V2_BUNDLE_LEN, MAX_GROUP_V2_MANIFEST_LEN, MAX_QUORUM_CRL_LEN,
-    MAX_QUORUM_GRANT_LEN, QuorumGrant, QuorumGrantUnsigned, QuorumGrantVerifierRole,
-    QuorumRevocationList, QuorumRevocationListUnsigned, QuorumSignature, RecoveryAnchor,
-    V2EdgeSecrets, assemble_quorum_crl, assemble_quorum_grant, assemble_quorum_manifest,
-    assemble_recovery_manifest, derive_edge_bootstrap, derive_genesis_hash,
-    derive_recovery_commitment, epoch_hash_from_signed_bytes, group_id_from_genesis_hash,
-    manifest_v2_signed_bytes, quorum_crl_signed_bytes, quorum_grant_signed_bytes,
-    recovery_signed_bytes_from_manifest, sign_quorum_crl, sign_quorum_grant, sign_recovery_share,
-    validate_genesis_anchor, validate_recovery_anchor, verify_quorum_grant,
+    MAX_EPOCH_BATCH_LEN, MAX_GROUP_V2_BUNDLE_LEN, MAX_GROUP_V2_MANIFEST_LEN, MAX_GROUP_V2_REVOKED,
+    MAX_QUORUM_CRL_LEN, MAX_QUORUM_GRANT_LEN, QuorumGrant, QuorumGrantUnsigned,
+    QuorumGrantVerifierRole, QuorumRevocationList, QuorumRevocationListUnsigned, QuorumSignature,
+    RecoveryAnchor, V2EdgeSecrets, assemble_quorum_crl, assemble_quorum_grant,
+    assemble_quorum_manifest, assemble_recovery_manifest, derive_edge_bootstrap,
+    derive_genesis_hash, derive_recovery_commitment, epoch_hash_from_signed_bytes,
+    group_id_from_genesis_hash, manifest_v2_signed_bytes, quorum_crl_signed_bytes,
+    quorum_grant_signed_bytes, recovery_signed_bytes_from_manifest, sign_quorum_crl,
+    sign_quorum_grant, sign_recovery_share, validate_genesis_anchor, validate_recovery_anchor,
+    verify_quorum_grant,
 };
 use tendril_core::identity::EndpointIdentity;
 use tendril_core::pairing::is_v2_p2p_hint;
@@ -50,6 +51,10 @@ use crate::{
     RelayOriginArgs, build_p2p_dialer_options, print_json_line, resolve_relay_auth,
     validate_explicit_p2p_args, validate_relay_auth_origins, write_private_file_bytes,
 };
+
+/// The commands that show or store a quorum group say how few places for removed devices are left
+/// from here on.
+const PLACES_WARNING: usize = 64;
 
 const DEFAULT_SYNC_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_SINGLE_TTL_SECS: u64 = 86_400 * 30;
@@ -470,6 +475,33 @@ fn manifest_outcome_json(outcome: &GroupV2IngestOutcome) -> serde_json::Value {
         "newly_revoked": outcome.newly_revoked,
         "removed": outcome.removed,
     })
+}
+
+/// Prints what an ingest stored, with the places left for removed devices in the stored group.
+fn print_ingest_outcome(store: &StateStore, outcome: &GroupV2IngestOutcome) {
+    let mut out = manifest_outcome_json(outcome);
+    // The manifest is stored by now, so a failed read must not report a failed ingest.
+    if let Ok(book) = store.load_group_book()
+        && let Some(manifest) = book.manifest_v2(&outcome.group_id)
+    {
+        count_places_left(&mut out, manifest);
+    }
+    print_json_line(&out);
+}
+
+/// Adds `revoked_places_left` to the output for a quorum group and, once few are left, says so on
+/// stderr.
+fn count_places_left(out: &mut serde_json::Value, manifest: &GroupManifestV2) {
+    let left = MAX_GROUP_V2_REVOKED.saturating_sub(manifest.revoked_members.len());
+    out["revoked_places_left"] = left.into();
+    if left <= PLACES_WARNING {
+        eprintln!(
+            "group {}: {left} of {MAX_GROUP_V2_REVOKED} places for removed devices left. A \
+             removed device keeps its place for good, and at 0 no manifest can remove another \
+             device. Way out: a new group, which works with the same identity.",
+            manifest.group_id
+        );
+    }
 }
 
 fn local_mode_label(book: &GroupBook, group_id: &str, local_device_id: &str) -> &'static str {
@@ -1079,7 +1111,7 @@ fn ingest_manifest(
         bound_group,
         paired_sender,
     )?;
-    print_json_line(&manifest_outcome_json(&outcome));
+    print_ingest_outcome(store, &outcome);
     Ok(())
 }
 
@@ -1184,9 +1216,7 @@ fn ingest_epoch_batch(
                 "deadline_unix": deadline_unix,
             }));
         }
-        EpochBatchOutcome::Committed(committed) => {
-            print_json_line(&manifest_outcome_json(&committed));
-        }
+        EpochBatchOutcome::Committed(committed) => print_ingest_outcome(store, &committed),
     }
     Ok(())
 }
@@ -2390,7 +2420,7 @@ pub(crate) fn show(store: &StateStore, group_id: &str) -> Result<(), Box<dyn Err
     let manifest = book
         .manifest_v2(group_id)
         .ok_or_else(|| CoreError::GroupNotFound(group_id.to_owned()))?;
-    print_json_line(&serde_json::json!({
+    let mut out = serde_json::json!({
         "group_id": manifest.group_id,
         "genesis_hash": manifest.genesis_hash,
         "local_mode": local_mode_label(&book, group_id, &local_id),
@@ -2399,7 +2429,9 @@ pub(crate) fn show(store: &StateStore, group_id: &str) -> Result<(), Box<dyn Err
         "manifest": manifest,
         "active_crl": book.active_crl_v2(group_id),
         "local_grant": book.local_grant_v2(group_id),
-    }));
+    });
+    count_places_left(&mut out, manifest);
+    print_json_line(&out);
     Ok(())
 }
 
