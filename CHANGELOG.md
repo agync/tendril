@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.7.0](https://github.com/agync/tendril/compare/v0.6.3...v0.7.0) (2026-12-29)
+
+
+### Features
+
+* **bindings:** return what a revoke reached ([1dd6cc1](https://github.com/agync/tendril/commit/1dd6cc115ce68072e27c671247c3490e28a39471))
+* **cli:** name what else a revoke revoked ([19ce576](https://github.com/agync/tendril/commit/19ce576a5cd7cdcf9d159fddb6a2d9dd460b571f))
+* **cli:** say how many removals a group has left ([54520ce](https://github.com/agync/tendril/commit/54520ce481982f546096f3f450e82d5eab25c9d4))
+* **core:** tell what else a revoke reached ([0c96a96](https://github.com/agync/tendril/commit/0c96a96e58444bfb8c404e75ea67cfa7a3faf79a))
+
+
+### Bug Fixes
+
+* **cli:** check again before sending a group key ([d9bff05](https://github.com/agync/tendril/commit/d9bff05a7929373cf3b9854c74b591a0a9ade8b6))
+* **cli:** keep revoke-token off group grants ([5e2a0bf](https://github.com/agync/tendril/commit/5e2a0bf822eb5c1e9937ba1ee991af3a53a538b0))
+* **cli:** say push-admin sent, not accepted ([35460d2](https://github.com/agync/tendril/commit/35460d2042ac3bdcaa6c01bd9e58fabbacb73138))
+* **core:** count every list the group root signed ([0a33469](https://github.com/agync/tendril/commit/0a334694d7c7be86fa226032326e9f36a3288fa5))
+* **groups:** check group data at the hand-out ([bfac07f](https://github.com/agync/tendril/commit/bfac07f32569a4a23456793d6220efbb0d145a03))
+* **groups:** close a pool without a runtime ([b3046c4](https://github.com/agync/tendril/commit/b3046c4d42ed581a03eca31fcd82424f2800fb5b))
+* **groups:** keep a newer grant over a pushed one ([542901d](https://github.com/agync/tendril/commit/542901d070188340e4ec09503f449bbdf5608bac))
+* **groups:** keep messages when their link ends ([312faeb](https://github.com/agync/tendril/commit/312faeba33e3c5bd749cb77298054431f600d29c))
+* **groups:** keep the rest of a read of a link ([9ba8cf3](https://github.com/agync/tendril/commit/9ba8cf39951ac2d65e075fcdd8639bba81f65e50))
+* **groups:** watch the store on a later runtime ([95a3a0a](https://github.com/agync/tendril/commit/95a3a0a61d5cb0accfd83b3235d938d9c7b686ad))
+* **runtime:** box session drivers in group enums ([949a061](https://github.com/agync/tendril/commit/949a061c78d1d8c733866b96bdabad2a82cd17b0))
+* **runtime:** check session data at the hand-out ([240cd0b](https://github.com/agync/tendril/commit/240cd0b2d5e23e542cee75e555eeae69b4efa44c))
+* **runtime:** let a root sign without the key ([38088d3](https://github.com/agync/tendril/commit/38088d3b0bc68079c1b53ac4e4d0544b2cbaae15))
+* **sessions:** recheck a stream on a new grant ([33e580e](https://github.com/agync/tendril/commit/33e580e0f61c3df3a815ec9ed9a9ec6e8d449424))
+* **store:** count a write once it is visible ([a230a20](https://github.com/agync/tendril/commit/a230a203e1288a408640ed953f34a8a8ccf8cd49))
+* **webtransport:** dial again after a stream close ([f59597d](https://github.com/agync/tendril/commit/f59597d7a5a5cbe4a10cc233a6c9de54b6a777ba))
+* **webtransport:** prove addresses when half full ([3260679](https://github.com/agync/tendril/commit/32606792d9f614eadfa7f9dba06dd799e340d011))
+
 ## [0.6.3](https://github.com/agync/tendril/compare/v0.6.2...v0.6.3) (2026-12-29)
 
 

@@ -10,13 +10,13 @@ Verify an archive before you unpack it:
 
 <!-- x-release-please-start-version -->
 ```bash
-gh attestation verify tendril-ffi-0.6.3-<platform>.tar.gz --repo agync/tendril \
-  --signer-workflow agync/tendril/.github/workflows/release.yml --source-ref refs/tags/v0.6.3
-# or, with tendril-ffi-0.6.3-<platform>.tar.gz.sigstore.json from the same release
-cosign verify-blob --bundle tendril-ffi-0.6.3-<platform>.tar.gz.sigstore.json \
-  --certificate-identity https://github.com/agync/tendril/.github/workflows/release.yml@refs/tags/v0.6.3 \
+gh attestation verify tendril-ffi-0.7.0-<platform>.tar.gz --repo agync/tendril \
+  --signer-workflow agync/tendril/.github/workflows/release.yml --source-ref refs/tags/v0.7.0
+# or, with tendril-ffi-0.7.0-<platform>.tar.gz.sigstore.json from the same release
+cosign verify-blob --bundle tendril-ffi-0.7.0-<platform>.tar.gz.sigstore.json \
+  --certificate-identity https://github.com/agync/tendril/.github/workflows/release.yml@refs/tags/v0.7.0 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  tendril-ffi-0.6.3-<platform>.tar.gz
+  tendril-ffi-0.7.0-<platform>.tar.gz
 ```
 <!-- x-release-please-end -->
 
