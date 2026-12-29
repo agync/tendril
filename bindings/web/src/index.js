@@ -1706,9 +1706,27 @@ export class TendrilWebClient {
     return JSON.parse(this.#groups.group_ids_json());
   }
 
+  #memberRevokedHere(groupId, deviceId) {
+    try {
+      this.#groups.check_peer_roster(this.#roster, groupId, deviceId);
+      return false;
+    } catch (err) {
+      if (err && err.code === "group_member_revoked") {
+        return true;
+      }
+      throw err;
+    }
+  }
+
   groupMembers(groupId) {
     this.#ensureOpen();
-    return JSON.parse(this.#groups.members(groupId));
+    const view = JSON.parse(this.#groups.members(groupId));
+    for (const member of view.members) {
+      if (this.#memberRevokedHere(groupId, member.device_id)) {
+        member.revoked_here = true;
+      }
+    }
+    return view;
   }
 
   groupSiblingEndpoints(groupId, memberDeviceId) {
@@ -1783,6 +1801,7 @@ export class TendrilWebClient {
         this.#ensureUnlocked();
         return book.authorize_inbound(roster, groupId, peerId, cap, nowUnixSecs());
       },
+      checkPeerRoster: (peerId) => book.check_peer_roster(roster, groupId, peerId),
       checkLocal: () => {
         this.#ensureUnlocked();
         return book.check_local_member(roster, groupId);
@@ -1827,19 +1846,29 @@ export class TendrilWebClient {
   /** Returns public metadata for stored groups-v2 `groupId` with zero secret bytes. */
   groupV2Info(groupId) {
     this.#ensureOpen();
-    return JSON.parse(this.#groups.group_v2_info_json(groupId, nowUnixSecs()));
+    const info = JSON.parse(this.#groups.group_v2_info_json(groupId, nowUnixSecs()));
+    for (const member of info.members) {
+      if (this.#memberRevokedHere(groupId, member.device_id)) {
+        member.revoked_here = true;
+      }
+    }
+    return info;
   }
 
   /** Returns active verified member pins for `groupId` after verifying local observer mode. */
   groupV2VerifiedMemberPins(groupId) {
     this.#ensureOpen();
-    return JSON.parse(this.#groups.verified_member_pins_v2_json(groupId, nowUnixSecs()));
+    const pins = JSON.parse(this.#groups.verified_member_pins_v2_json(groupId, nowUnixSecs()));
+    return pins.filter((pin) => !this.#memberRevokedHere(groupId, pin.device_id));
   }
 
   /** Returns true when local observer status is live and `peerId` holds `cap`; throws otherwise. */
   groupV2AuthorizePeer(groupId, peerId, cap) {
     this.#ensureOpen();
-    this.#groups.authorize_peer_v2(groupId, peerId, cap, nowUnixSecs());
+    const now = nowUnixSecs();
+    this.#groups.check_local_observer_v2(groupId, now);
+    this.#groups.check_peer_roster(this.#roster, groupId, peerId);
+    this.#groups.authorize_peer_v2(groupId, peerId, cap, now);
     return true;
   }
 
@@ -1989,8 +2018,12 @@ export class TendrilWebClient {
       authorize: (peerId, cap) => this.groupV2AuthorizePeer(groupId, peerId, cap),
       authorizeInbound: (peerId, cap) => {
         this.#ensureOpen();
-        return book.authorize_inbound_v2(groupId, peerId, cap, nowUnixSecs());
+        const now = nowUnixSecs();
+        book.check_local_observer_v2(groupId, now);
+        book.check_peer_roster(this.#roster, groupId, peerId);
+        return book.authorize_inbound_v2(groupId, peerId, cap, now);
       },
+      checkPeerRoster: (peerId) => book.check_peer_roster(this.#roster, groupId, peerId),
       checkLocalObserver: () => {
         this.#ensureOpen();
         return book.check_local_observer_v2(groupId, nowUnixSecs());

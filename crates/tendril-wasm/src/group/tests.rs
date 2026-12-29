@@ -1230,7 +1230,7 @@ fn group_v2_p2p_derivation_and_v1_sibling_suppression() {
 mod groups_v2_observer_tests {
     use std::collections::BTreeMap;
 
-    use tendril_core::crypto::b64url_encode;
+    use tendril_core::crypto::{SigningKeypair, StaticKeypair, b64url_encode};
     use tendril_core::group_v2::{
         EpochBatch, GROUP_V2_VERSION, GenesisAnchor, GenesisRoot, GroupBundleArtifact,
         GroupEdgeBootstrapFrame, GroupManifestV2, GroupManifestV2Unsigned, GroupMemberMode,
@@ -2144,5 +2144,306 @@ mod groups_v2_observer_tests {
         assert_eq!(res["bundle_outcomes"][0]["frame_seq"], 42);
         assert_eq!(res["bundle_outcomes"][0]["status"], "rejected");
         assert_eq!(res["edge_outcomes"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn v2_observer_refuses_member_revoked_under_a_custom_roster_label() {
+        let fx = v2_fixture();
+        let send_cap = format!("group.send:{}", fx.gid);
+        let members = vec![
+            member_v2(&fx.r1, GroupMemberMode::Root, vec![send_cap.clone()]),
+            member_v2(&fx.r2, GroupMemberMode::Root, vec![send_cap.clone()]),
+            member_v2(&fx.peer_mesh, GroupMemberMode::Mesh, vec![send_cap.clone()]),
+            member_v2(
+                &fx.local,
+                GroupMemberMode::Observer,
+                vec![format!("group.recv:{}", fx.gid)],
+            ),
+        ];
+        let (m1, _) = build_genesis(&fx, members, 3600);
+        let mut roster = roster_with(&[&fx.r1, &fx.r2]);
+        roster
+            .insert_pinned_host(
+                "h-custom".into(),
+                "h-custom".into(),
+                *fx.peer_mesh.id.static_key().public_bytes(),
+                Some(fx.peer_mesh.id.signing_key().public_key().clone()),
+                0,
+                Vec::new(),
+            )
+            .unwrap();
+        let crl = sign_crl(
+            RevocationListUnsigned {
+                v: 1,
+                issuer: fx.r1.device_id(),
+                seq: 1,
+                ts: CRL_TS.to_owned(),
+                revoked_devices: vec!["h-custom".into()],
+                revoked_nonces: Vec::new(),
+            },
+            fx.r1.id.signing_key(),
+        )
+        .unwrap();
+        roster
+            .ingest_crl(crl, &fx.r1.device_id(), fx.r1.id.signing_key().public_key())
+            .unwrap();
+        let mut book = obs_book(&fx.local);
+        book.register_pinned_genesis_v2_inner(&b64url_encode(&fx.gh), None, None)
+            .unwrap();
+        book.ingest_manifest_v2_inner(&roster, &m1, None, Some(&fx.r1.device_id()), NOW)
+            .unwrap();
+        let err = book
+            .check_peer_roster_inner(&roster, &fx.gid, &fx.peer_mesh.device_id())
+            .unwrap_err();
+        assert_eq!(err.code(), "group_member_revoked");
+        book.check_peer_roster_inner(&roster, &fx.gid, &fx.r2.device_id())
+            .unwrap();
+
+        let mut foreign = roster_with(&[&fx.r1, &fx.r2]);
+        foreign
+            .insert_pinned_host(
+                fx.r2.device_id(),
+                "impostor".into(),
+                *fx.r3.id.static_key().public_bytes(),
+                Some(fx.r3.id.signing_key().public_key().clone()),
+                0,
+                Vec::new(),
+            )
+            .unwrap();
+        book.check_peer_roster_inner(&foreign, &fx.gid, &fx.r2.device_id())
+            .unwrap();
+    }
+
+    #[test]
+    fn v2_observer_refuses_a_local_roster_revoked_member_before_joining() {
+        let fx = v2_fixture();
+        let send_cap = format!("group.send:{}", fx.gid);
+        let members = vec![
+            member_v2(&fx.r1, GroupMemberMode::Root, vec![send_cap.clone()]),
+            member_v2(&fx.r2, GroupMemberMode::Root, vec![send_cap.clone()]),
+            member_v2(&fx.peer_mesh, GroupMemberMode::Mesh, vec![send_cap.clone()]),
+            member_v2(
+                &fx.local,
+                GroupMemberMode::Observer,
+                vec![format!("group.recv:{}", fx.gid)],
+            ),
+        ];
+        let (m1, _) = build_genesis(&fx, members, 3600);
+        let mut roster = roster_with(&[&fx.r1, &fx.r2]);
+        roster
+            .add_trust_anchor(
+                "mesh-anchor".to_owned(),
+                fx.peer_mesh.id.signing_key().public_key().clone(),
+            )
+            .unwrap();
+        roster.revoke_trust_anchor("mesh-anchor").unwrap();
+        let mut book = obs_book(&fx.local);
+        book.register_pinned_genesis_v2_inner(&b64url_encode(&fx.gh), None, None)
+            .unwrap();
+        book.ingest_manifest_v2_inner(&roster, &m1, None, Some(&fx.r1.device_id()), NOW)
+            .unwrap();
+        let h = fx.peer_mesh.device_id();
+        let err = book
+            .check_peer_roster_inner(&roster, &fx.gid, &h)
+            .unwrap_err();
+        assert_eq!(err.code(), "group_member_revoked");
+        assert_eq!(err.to_string(), format!("group member is revoked: {h}"));
+        book.check_peer_roster_inner(&roster, &fx.gid, &fx.r1.device_id())
+            .unwrap();
+        book.authorize_peer_v2_inner(&fx.gid, &fx.r1.device_id(), &send_cap, NOW)
+            .unwrap();
+    }
+
+    #[test]
+    fn v2_observer_refuses_a_local_roster_revoked_member_during_the_session() {
+        let fx = v2_fixture();
+        let send_cap = format!("group.send:{}", fx.gid);
+        let members = vec![
+            member_v2(&fx.r1, GroupMemberMode::Root, vec![send_cap.clone()]),
+            member_v2(&fx.r2, GroupMemberMode::Root, vec![send_cap.clone()]),
+            member_v2(&fx.peer_mesh, GroupMemberMode::Mesh, vec![send_cap.clone()]),
+            member_v2(
+                &fx.local,
+                GroupMemberMode::Observer,
+                vec![format!("group.recv:{}", fx.gid)],
+            ),
+        ];
+        let (m1, _) = build_genesis(&fx, members, 3600);
+        let mut roster = roster_with(&[&fx.r1, &fx.r2]);
+        pin(&mut roster, &fx.peer_mesh);
+        let mut book = obs_book(&fx.local);
+        book.register_pinned_genesis_v2_inner(&b64url_encode(&fx.gh), None, None)
+            .unwrap();
+        book.ingest_manifest_v2_inner(&roster, &m1, None, Some(&fx.r1.device_id()), NOW)
+            .unwrap();
+        let h = fx.peer_mesh.device_id();
+        book.check_peer_roster_inner(&roster, &fx.gid, &h).unwrap();
+        book.authorize_inbound_v2_inner(&fx.gid, &h, &send_cap, NOW)
+            .unwrap();
+        roster.revoke_peer(fx.peer_mesh.id.host_id()).unwrap();
+        let err = book
+            .check_peer_roster_inner(&roster, &fx.gid, &h)
+            .unwrap_err();
+        assert_eq!(err.to_string(), format!("group member is revoked: {h}"));
+        book.check_peer_roster_inner(&roster, &fx.gid, &fx.r1.device_id())
+            .unwrap();
+        book.authorize_inbound_v2_inner(&fx.gid, &fx.r1.device_id(), &send_cap, NOW)
+            .unwrap();
+    }
+
+    #[test]
+    fn v2_observer_refuses_a_local_roster_revoked_member_after_state_reload_and_grant_peer() {
+        let fx = v2_fixture();
+        let send_cap = format!("group.send:{}", fx.gid);
+        let members = vec![
+            member_v2(&fx.r1, GroupMemberMode::Root, vec![send_cap.clone()]),
+            member_v2(&fx.r2, GroupMemberMode::Root, vec![send_cap.clone()]),
+            member_v2(&fx.peer_mesh, GroupMemberMode::Mesh, vec![send_cap.clone()]),
+            member_v2(
+                &fx.local,
+                GroupMemberMode::Observer,
+                vec![format!("group.recv:{}", fx.gid)],
+            ),
+        ];
+        let (m1, _) = build_genesis(&fx, members, 3600);
+        let mut roster = roster_with(&[&fx.r1, &fx.r2]);
+        pin(&mut roster, &fx.peer_mesh);
+        let mut book = obs_book(&fx.local);
+        book.register_pinned_genesis_v2_inner(&b64url_encode(&fx.gh), None, None)
+            .unwrap();
+        book.ingest_manifest_v2_inner(&roster, &m1, None, Some(&fx.r1.device_id()), NOW)
+            .unwrap();
+        roster.revoke_peer(fx.peer_mesh.id.host_id()).unwrap();
+
+        let roster_json = serde_json::to_string(&roster).unwrap();
+        let reloaded_roster: Roster = serde_json::from_str(&roster_json).unwrap();
+        let book_bytes = serde_json::to_vec(&book.inner).unwrap();
+        let reloaded_book = WasmGroupBook::from_parts_with_key(
+            fx.local.device_id(),
+            *fx.local.id.static_key().public_bytes(),
+            serde_json::from_slice(&book_bytes).unwrap(),
+        );
+        let h = fx.peer_mesh.device_id();
+        let err = reloaded_book
+            .check_peer_roster_inner(&reloaded_roster, &fx.gid, &h)
+            .unwrap_err();
+        assert_eq!(err.to_string(), format!("group member is revoked: {h}"));
+        reloaded_book
+            .check_peer_roster_inner(&reloaded_roster, &fx.gid, &fx.r1.device_id())
+            .unwrap();
+        reloaded_book
+            .authorize_peer_v2_inner(&fx.gid, &fx.r1.device_id(), &send_cap, NOW)
+            .unwrap();
+
+        let grant_peer = Actor::new("grant-only");
+        let mut grant_roster = roster.clone();
+        pin(&mut grant_roster, &grant_peer);
+        grant_roster.revoke_peer(grant_peer.id.host_id()).unwrap();
+        let err = reloaded_book
+            .check_peer_roster_inner(&grant_roster, &fx.gid, &grant_peer.device_id())
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("group member is revoked: {}", grant_peer.device_id())
+        );
+    }
+
+    #[test]
+    fn sender_ok_refuses_a_revoked_peer_label() {
+        let m = mesh();
+        let mut roster = roster_with_root(&m);
+        roster.revoke_peer(m.root.id.host_id()).unwrap();
+        let err = sender_ok(&roster, m.root.id.host_id()).unwrap_err();
+        assert_eq!(err.code(), "peer_revoked");
+    }
+
+    #[test]
+    fn revoked_member_stays_out_after_key_rotation() {
+        let m = mesh();
+        let old_id = m.sibling.device_id();
+        let mut roster = roster_with_root(&m);
+        roster
+            .insert_pinned_host(
+                old_id.clone(),
+                "sibling".into(),
+                *m.sibling.id.static_key().public_bytes(),
+                Some(m.sibling.id.signing_key().public_key().clone()),
+                0,
+                Vec::new(),
+            )
+            .unwrap();
+        let mut rotated = m.sibling.id.clone();
+        rotated
+            .rotate(
+                StaticKeypair::from_scalar([0x61; 32]),
+                SigningKeypair::from_seed([0x62; 32]),
+                NOW,
+            )
+            .unwrap();
+        roster
+            .apply_verified_rotation(
+                &old_id,
+                rotated.rotation_chain(),
+                rotated.static_key().public_bytes(),
+                rotated.signing_key().public_key(),
+            )
+            .unwrap();
+        roster.revoke_peer(&old_id).unwrap();
+        let old_member = m
+            .manifest
+            .members
+            .iter()
+            .find(|member| member.device_id == old_id)
+            .unwrap();
+        let new_member = GroupMember::new(
+            rotated.static_key().public_bytes(),
+            "sibling-new",
+            rotated.signing_key().public_key(),
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(member_revoked(
+            &roster,
+            &old_id,
+            Some((&old_member.static_pub, &old_member.relay_pub)),
+        ));
+        assert!(member_revoked(
+            &roster,
+            &new_member.device_id,
+            Some((&new_member.static_pub, &new_member.relay_pub)),
+        ));
+        assert!(sender_ok(&roster, &old_id).is_err());
+        assert!(sender_ok(&roster, &new_member.device_id).is_err());
+    }
+
+    #[test]
+    fn v2_unlisted_sender_is_refused_with_empty_roster() {
+        let fx = v2_fixture();
+        let send_cap = format!("group.send:{}", fx.gid);
+        let members = vec![
+            member_v2(&fx.r1, GroupMemberMode::Root, vec![send_cap.clone()]),
+            member_v2(&fx.r2, GroupMemberMode::Root, vec![send_cap.clone()]),
+            member_v2(
+                &fx.local,
+                GroupMemberMode::Observer,
+                vec![format!("group.recv:{}", fx.gid)],
+            ),
+        ];
+        let (m1, _) = build_genesis(&fx, members, 3600);
+        let roster = Roster::new();
+        let mut book = obs_book(&fx.local);
+        book.register_pinned_genesis_v2_inner(&b64url_encode(&fx.gh), None, None)
+            .unwrap();
+        book.ingest_manifest_v2_inner(&roster, &m1, None, Some(&fx.r1.device_id()), NOW)
+            .unwrap();
+        let sender = Actor::new("unlisted-sender").device_id();
+        assert!(
+            book.authorize_inbound_v2_inner(&fx.gid, &sender, &send_cap, NOW)
+                .is_err()
+        );
+        assert!(
+            book.authorize_peer_v2_inner(&fx.gid, &sender, &send_cap, NOW)
+                .is_err()
+        );
     }
 }

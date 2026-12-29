@@ -618,6 +618,8 @@ export interface GroupMemberView {
   name: string;
   caps: string[];
   endpoints: string[];
+  /** Present and true when this browser's roster revokes the member. */
+  revoked_here?: true;
 }
 
 export interface GroupView {
@@ -729,6 +731,8 @@ export interface GroupV2MemberView {
   relay_pub: string;
   endpoints: string[];
   caps: string[];
+  /** Present and true when this browser's roster revokes the member. */
+  revoked_here?: true;
 }
 
 export interface GroupV2CrlRef {
@@ -1069,8 +1073,11 @@ export class TendrilWebClient {
    */
   openGroup(groupId: string, options?: TendrilWebGroupOptions): TendrilWebGroup;
   groupV2Ids(): string[];
+  /** Member lists include `revoked_here: true` for devices this browser's roster revokes. */
   groupV2Info(groupId: string): GroupV2InfoView;
+  /** Verified member pins, omitting members this browser's roster revokes. */
   groupV2VerifiedMemberPins(groupId: string): GroupV2VerifiedMemberPin[];
+  /** Checks local observer status, this browser's current roster, then group authorization. */
   groupV2AuthorizePeer(groupId: string, peerId: string, cap: string): true;
   registerGroupV2PinnedGenesis(
     genesisHashB64: string,

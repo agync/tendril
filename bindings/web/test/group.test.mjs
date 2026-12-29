@@ -907,3 +907,856 @@ test("group: iroh://v2 helper methods gate on min_wire_version >= 2", async () =
     }
   });
 });
+
+const FX2 = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "group_v2.json"), "utf8"));
+const GID2 = FX2.group_id;
+const SEND2 = `group.send:${GID2}`;
+
+async function atV2Time(fn) {
+  const realNow = Date.now;
+  Date.now = () => FX2.now * 1000;
+  try {
+    return await fn();
+  } finally {
+    Date.now = realNow;
+  }
+}
+
+async function newV2Client(extra = {}) {
+  await ensureWasm();
+  return TendrilWebClient.create({
+    identityJson: FX2.local.identity_json,
+    rosterJson: FX2.roster_json,
+    ...extra,
+  });
+}
+
+async function v2ClientWithGroup(extra = {}) {
+  const client = await newV2Client(extra);
+  await client.registerGroupV2PinnedGenesis(FX2.genesis_hash);
+  await client.ingestGroupV2Manifest(FX2.manifest);
+  const observer = client.openGroupV2Observer(GID2);
+  return { client, observer };
+}
+
+function v2Data(observer, sender, text) {
+  return observer.handleSessionEvent(
+    { peerDeviceId: sender },
+    { event: "data", data_b64: b64urlEncode(new TextEncoder().encode(text)) }
+  );
+}
+
+test("group v2 observer: a member revoked in the roster before joining is refused while another member passes", async () => {
+  await atV2Time(async () => {
+    const client = await newV2Client();
+    try {
+      await client.addTrustAnchor("h-anchor", FX2.h.signing_pub);
+      await client.revokeTrustAnchor("h-anchor");
+      await client.registerGroupV2PinnedGenesis(FX2.genesis_hash);
+      await client.ingestGroupV2Manifest(FX2.manifest);
+      const observer = client.openGroupV2Observer(GID2);
+      const events = [];
+      observer.on("*", (ev) => events.push(ev));
+
+      await v2Data(observer, FX2.h.device_id, "from-h");
+      await v2Data(observer, FX2.m.device_id, "from-m");
+      assert.equal(events.filter((e) => e.event === "app_data").length, 1);
+      assert.equal(events.find((e) => e.event === "app_data").sender_device_id, FX2.m.device_id);
+      assert.ok(events.some((e) => e.event === "audit" && e.audit.subject === FX2.h.device_id));
+      assert.throws(
+        () => client.groupV2AuthorizePeer(GID2, FX2.h.device_id, SEND2),
+        /group member is revoked/
+      );
+      assert.equal(client.groupV2AuthorizePeer(GID2, FX2.m.device_id, SEND2), true);
+      const hInfo = client.groupV2Info(GID2).members.find((m) => m.device_id === FX2.h.device_id);
+      assert.ok(hInfo, "manifest member must stay listed");
+      assert.equal(hInfo.revoked_here, true);
+      assert.equal(
+        client.groupV2Info(GID2).members.find((m) => m.device_id === FX2.m.device_id).revoked_here,
+        undefined
+      );
+      assert.equal(
+        client.groupV2VerifiedMemberPins(GID2).some((p) => p.device_id === FX2.h.device_id),
+        false
+      );
+      assert.equal(
+        client.groupV2VerifiedMemberPins(GID2).some((p) => p.device_id === FX2.m.device_id),
+        true
+      );
+      observer.close();
+    } finally {
+      client.free();
+    }
+  });
+});
+
+test("group v2 observer: revoking a member during an open session drops its next data and denies authorization", async () => {
+  await atV2Time(async () => {
+    const { client, observer } = await v2ClientWithGroup();
+    try {
+      const events = [];
+      observer.on("*", (ev) => events.push(ev));
+      await v2Data(observer, FX2.h.device_id, "before");
+      assert.equal(events[0].event, "app_data");
+      assert.equal(events[0].sender_device_id, FX2.h.device_id);
+      assert.equal(client.groupV2AuthorizePeer(GID2, FX2.h.device_id, SEND2), true);
+      const before = client.groupV2Info(GID2).members.find((m) => m.device_id === FX2.h.device_id);
+      assert.equal(before.revoked_here, undefined);
+      assert.equal(
+        client.groupV2VerifiedMemberPins(GID2).some((p) => p.device_id === FX2.h.device_id),
+        true
+      );
+
+      await client.addTrustAnchor("h-anchor", FX2.h.signing_pub);
+      await client.revokeTrustAnchor("h-anchor");
+      events.length = 0;
+      await v2Data(observer, FX2.h.device_id, "after");
+      await v2Data(observer, FX2.m.device_id, "m-after");
+      assert.equal(events.some((e) => e.event === "app_data" && e.sender_device_id === FX2.h.device_id), false);
+      assert.ok(events.some((e) => e.event === "audit" && e.audit.subject === FX2.h.device_id));
+      assert.equal(events.find((e) => e.event === "app_data").sender_device_id, FX2.m.device_id);
+      assert.throws(
+        () => client.groupV2AuthorizePeer(GID2, FX2.h.device_id, SEND2),
+        /group member is revoked/
+      );
+      assert.equal(client.groupV2AuthorizePeer(GID2, FX2.m.device_id, SEND2), true);
+      assert.equal(
+        client.groupV2Info(GID2).members.find((m) => m.device_id === FX2.h.device_id).revoked_here,
+        true
+      );
+      assert.equal(
+        client.groupV2VerifiedMemberPins(GID2).some((p) => p.device_id === FX2.h.device_id),
+        false
+      );
+      observer.close();
+    } finally {
+      client.free();
+    }
+  });
+});
+
+test("group v2 observer: imported roster revocation and reloaded roster and group book stay fail closed", async () => {
+  await atV2Time(async () => {
+    const roster = JSON.parse(FX2.roster_json);
+    roster.crls = {
+      "imported-revocation": {
+        v: 1,
+        issuer: "imported-revocation",
+        seq: 1,
+        revoked_devices: [FX2.h.device_id],
+        revoked_nonces: [],
+        ts: "2026-11-25T00:00:00Z",
+        sig: "AA",
+      },
+    };
+    const imported = await newV2Client({ rosterJson: JSON.stringify(roster) });
+    try {
+      await imported.registerGroupV2PinnedGenesis(FX2.genesis_hash);
+      await imported.ingestGroupV2Manifest(FX2.manifest);
+      assert.throws(
+        () => imported.groupV2AuthorizePeer(GID2, FX2.h.device_id, SEND2),
+        /group member is revoked/
+      );
+      assert.equal(imported.groupV2AuthorizePeer(GID2, FX2.m.device_id, SEND2), true);
+    } finally {
+      imported.free();
+    }
+
+    const { client, observer } = await v2ClientWithGroup();
+    await client.addTrustAnchor("h-anchor", FX2.h.signing_pub);
+    await client.revokeTrustAnchor("h-anchor");
+    const savedRoster = client.exportRosterJson();
+    const savedBook = client.exportGroupBookJson();
+    observer.close();
+    client.free();
+
+    const restored = await newV2Client({ rosterJson: savedRoster, groupBookJson: savedBook });
+    try {
+      const obs = restored.openGroupV2Observer(GID2);
+      const events = [];
+      obs.on("*", (ev) => events.push(ev));
+      await v2Data(obs, FX2.h.device_id, "after-reload-h");
+      await v2Data(obs, FX2.m.device_id, "after-reload-m");
+      assert.equal(events.some((e) => e.event === "app_data" && e.sender_device_id === FX2.h.device_id), false);
+      assert.ok(events.some((e) => e.event === "audit" && e.audit.subject === FX2.h.device_id));
+      assert.equal(events.find((e) => e.event === "app_data").sender_device_id, FX2.m.device_id);
+      assert.throws(
+        () => restored.groupV2AuthorizePeer(GID2, FX2.h.device_id, SEND2),
+        /group member is revoked/
+      );
+      assert.equal(restored.groupV2AuthorizePeer(GID2, FX2.m.device_id, SEND2), true);
+      assert.equal(
+        restored.groupV2Info(GID2).members.find((m) => m.device_id === FX2.h.device_id).revoked_here,
+        true
+      );
+      assert.equal(
+        restored.groupV2VerifiedMemberPins(GID2).some((p) => p.device_id === FX2.h.device_id),
+        false
+      );
+      obs.close();
+    } finally {
+      restored.free();
+    }
+  });
+});
+
+test("group v2 observer: a roster revocation under a custom label refuses the member", async () => {
+  await atV2Time(async () => {
+    const roster = {
+      entries: {
+        "h-custom": {
+          device_id: "h-custom",
+          name: "h-custom",
+          kind: "host",
+          static_pub: Array.from(b64urlDecode(FX2.h.static_pub)),
+          signing_pub: FX2.h.signing_pub,
+          rotation_seq: 0,
+          state: "active",
+          min_wire_version: 2,
+        },
+      },
+      crls: {
+        "corp-crl": {
+          v: 1,
+          issuer: "corp-crl",
+          seq: 1,
+          revoked_devices: ["h-custom"],
+          revoked_nonces: [],
+          ts: "2026-11-25T00:00:00Z",
+          sig: "AA",
+        },
+      },
+    };
+    const client = await newV2Client({ rosterJson: JSON.stringify(roster) });
+    try {
+      assert.equal(client.peers()[0].state, "revoked");
+      await client.registerGroupV2PinnedGenesis(FX2.genesis_hash);
+      await client.ingestGroupV2Manifest(FX2.manifest);
+      const observer = client.openGroupV2Observer(GID2);
+      const events = [];
+      observer.on("*", (ev) => events.push(ev));
+      await v2Data(observer, FX2.h.device_id, "from-h");
+      await v2Data(observer, FX2.m.device_id, "from-m");
+      assert.equal(events.some((e) => e.event === "app_data" && e.sender_device_id === FX2.h.device_id), false);
+      assert.ok(events.some((e) => e.event === "audit" && e.audit.subject === FX2.h.device_id));
+      assert.equal(events.find((e) => e.event === "app_data").sender_device_id, FX2.m.device_id);
+      assert.throws(
+        () => client.groupV2AuthorizePeer(GID2, FX2.h.device_id, SEND2),
+        /group member is revoked/
+      );
+      assert.equal(client.groupV2AuthorizePeer(GID2, FX2.m.device_id, SEND2), true);
+      assert.equal(
+        client.groupV2Info(GID2).members.find((m) => m.device_id === FX2.h.device_id).revoked_here,
+        true
+      );
+      assert.equal(
+        client.groupV2Info(GID2).members.find((m) => m.device_id === FX2.m.device_id).revoked_here,
+        undefined
+      );
+      assert.equal(
+        client.groupV2VerifiedMemberPins(GID2).some((p) => p.device_id === FX2.h.device_id),
+        false
+      );
+      assert.equal(
+        client.groupV2VerifiedMemberPins(GID2).some((p) => p.device_id === FX2.m.device_id),
+        true
+      );
+      observer.close();
+    } finally {
+      client.free();
+    }
+  });
+});
+
+test("group v2 observer: a roster revocation under an alias key refuses the member", async () => {
+  await atV2Time(async () => {
+    const roster = {
+      entries: {
+        "h-alias": {
+          device_id: FX2.h.device_id,
+          name: "h-alias",
+          kind: "host",
+          static_pub: Array.from(b64urlDecode(FX2.h.static_pub)),
+          signing_pub: FX2.h.signing_pub,
+          rotation_seq: 0,
+          state: "active",
+          min_wire_version: 2,
+        },
+      },
+      crls: {
+        "corp-crl": {
+          v: 1,
+          issuer: "corp-crl",
+          seq: 1,
+          revoked_devices: ["h-alias"],
+          revoked_nonces: [],
+          ts: "2026-11-25T00:00:00Z",
+          sig: "AA",
+        },
+      },
+    };
+    const client = await newV2Client({ rosterJson: JSON.stringify(roster) });
+    try {
+      assert.equal(client.peers()[0].state, "revoked");
+      await client.registerGroupV2PinnedGenesis(FX2.genesis_hash);
+      await client.ingestGroupV2Manifest(FX2.manifest);
+      const observer = client.openGroupV2Observer(GID2);
+      const events = [];
+      observer.on("*", (ev) => events.push(ev));
+      await v2Data(observer, FX2.h.device_id, "from-h");
+      await v2Data(observer, FX2.m.device_id, "from-m");
+      assert.equal(
+        events.some((e) => e.event === "app_data" && e.sender_device_id === FX2.h.device_id),
+        false
+      );
+      assert.throws(
+        () => client.groupV2AuthorizePeer(GID2, FX2.h.device_id, SEND2),
+        /group member is revoked/
+      );
+      assert.equal(
+        client.groupV2Info(GID2).members.find((m) => m.device_id === FX2.h.device_id).revoked_here,
+        true
+      );
+      observer.close();
+    } finally {
+      client.free();
+    }
+  });
+});
+
+test("group v2 observer: queued app_data from a sender revoked before poll is dropped", async () => {
+  await atV2Time(async () => {
+    const { client, observer } = await v2ClientWithGroup();
+    try {
+      const seen = [];
+      observer.on("audit", (ev) => seen.push(ev));
+      await v2Data(observer, FX2.h.device_id, "h-1");
+      await v2Data(observer, FX2.m.device_id, "m-1");
+      await v2Data(observer, FX2.h.device_id, "h-2");
+      await client.addTrustAnchor("h-anchor", FX2.h.signing_pub);
+      await client.revokeTrustAnchor("h-anchor");
+      const events = [];
+      for (let ev = await observer.pollEvent(30); ev; ev = await observer.pollEvent(30)) {
+        events.push(ev);
+      }
+      const data = events.filter((e) => e.event === "app_data");
+      assert.deepEqual(data.map((e) => e.sender_device_id), [FX2.m.device_id]);
+      assert.equal(Buffer.from(b64urlDecode(data[0].payload_b64)).toString(), "m-1");
+      const audits = events.filter((e) => e.event === "audit");
+      assert.equal(audits.length, 1);
+      assert.equal(audits[0].audit.subject, FX2.h.device_id);
+      assert.equal(audits[0].audit.cap, SEND2);
+      assert.equal(audits[0].audit.allow, false);
+      assert.equal(seen.length, 1);
+      observer.close();
+    } finally {
+      client.free();
+    }
+  });
+});
+
+test("group: queued app_data from a sender revoked before poll is dropped", async () => {
+  let revoked = false;
+  const backend = {
+    members: () => ({}),
+    authorize: () => {},
+    authorizeInbound: (peerId, cap) => {
+      if (cap !== SEND || ![PEER_A, PEER_C].includes(peerId)) {
+        throw new Error(`group authorization denied: ${peerId}`);
+      }
+    },
+    checkPeerRoster: (peerId) => {
+      if (revoked && peerId === PEER_A) {
+        throw Object.assign(new Error(`group member is revoked: ${peerId}`), {
+          code: "group_member_revoked",
+        });
+      }
+    },
+    checkLocal: () => {},
+    localDeviceId: () => FX.local.device_id,
+    targets: () => [PEER_A, PEER_C],
+    canSend: () => {},
+    ingestManifest: async () => {},
+  };
+  const group = TendrilWebGroup._create(GID, backend, { pumpPollMs: 20 }, null);
+  try {
+    const a = new MockSession(PEER_A);
+    const c = new MockSession(PEER_C);
+    const enc = (text) => b64urlEncode(new TextEncoder().encode(text));
+    await group.handleSessionEvent(a, { event: "data", data_b64: enc("a-1") });
+    await group.handleSessionEvent(c, { event: "data", data_b64: enc("c-1") });
+    await group.handleSessionEvent(a, { event: "data", data_b64: enc("a-2") });
+    revoked = true;
+    const events = await drainAll(group);
+    const data = events.filter((e) => e.event === "app_data");
+    assert.deepEqual(data.map((e) => e.sender_device_id), [PEER_C]);
+    assert.equal(new TextDecoder().decode(b64urlDecode(data[0].payload_b64)), "c-1");
+    const audits = events.filter((e) => e.event === "audit");
+    assert.equal(audits.length, 1);
+    assert.equal(audits[0].audit.subject, PEER_A);
+    assert.equal(audits[0].audit.cap, SEND);
+  } finally {
+    group.close();
+  }
+});
+
+test("group: pollEvent waits after dropping revoked queued data", async () => {
+  let revoked = true;
+  const backend = {
+    members: () => ({}),
+    authorize: () => {},
+    authorizeInbound: (peerId, cap) => {
+      if (cap !== SEND || ![PEER_A, PEER_C].includes(peerId)) {
+        throw new Error(`group authorization denied: ${peerId}`);
+      }
+    },
+    checkPeerRoster: (peerId) => {
+      if (revoked && peerId === PEER_A) {
+        throw Object.assign(new Error(`group member is revoked: ${peerId}`), {
+          code: "group_member_revoked",
+        });
+      }
+    },
+    checkLocal: () => {},
+    localDeviceId: () => FX.local.device_id,
+    targets: () => [PEER_A, PEER_C],
+    canSend: () => {},
+    ingestManifest: async () => {},
+  };
+  const group = TendrilWebGroup._create(GID, backend, { pumpPollMs: 20 }, null);
+  try {
+    const a = new MockSession(PEER_A);
+    const c = new MockSession(PEER_C);
+    const enc = (text) => b64urlEncode(new TextEncoder().encode(text));
+    await group.handleSessionEvent(a, { event: "data", data_b64: enc("a-audit") });
+    const audit = await group.pollEvent(50);
+    assert.equal(audit.event, "audit");
+    assert.equal(audit.audit.subject, PEER_A);
+
+    group.on("member_joined", (ev) => {
+      ev.event = "app_data";
+      ev.sender_device_id = PEER_A;
+      ev.payload_b64 = enc("queued-a");
+    });
+    group._onManifestOutcome({
+      group_id: GID,
+      status: "updated",
+      seq: 2,
+      newly_joined: ["dev_new"],
+      newly_revoked: [],
+    });
+    const first = await group.pollEvent(50);
+    assert.equal(first.event, "manifest_updated");
+
+    const pollP = group.pollEvent(200);
+    const delivered = new Promise((resolve, reject) => {
+      setTimeout(() => {
+        group.handleSessionEvent(c, { event: "data", data_b64: enc("c-next") }).then(
+          resolve,
+          reject
+        );
+      }, 50);
+    });
+    const ev = await pollP;
+    await delivered;
+    assert.equal(ev.event, "app_data");
+    assert.equal(ev.sender_device_id, PEER_C);
+    assert.equal(new TextDecoder().decode(b64urlDecode(ev.payload_b64)), "c-next");
+  } finally {
+    group.close();
+  }
+});
+
+test("group v2 observer: a foreign host label equal to an honest member id does not revoke it", async () => {
+  await atV2Time(async () => {
+    const roster = {
+      entries: {
+        [FX2.m.device_id]: {
+          device_id: FX2.m.device_id,
+          name: "impostor",
+          kind: "host",
+          static_pub: Array.from({ length: 32 }, (_, i) => i + 1),
+          rotation_seq: 0,
+          state: "active",
+          min_wire_version: 2,
+        },
+      },
+      crls: {},
+    };
+    const client = await newV2Client({ rosterJson: JSON.stringify(roster) });
+    try {
+      await client.registerGroupV2PinnedGenesis(FX2.genesis_hash);
+      await client.ingestGroupV2Manifest(FX2.manifest);
+      const observer = client.openGroupV2Observer(GID2);
+      const events = [];
+      observer.on("*", (ev) => events.push(ev));
+      await v2Data(observer, FX2.m.device_id, "from-m");
+      assert.equal(events[0].event, "app_data");
+      assert.equal(events[0].sender_device_id, FX2.m.device_id);
+      assert.equal(client.groupV2AuthorizePeer(GID2, FX2.m.device_id, SEND2), true);
+      assert.equal(
+        client.groupV2Info(GID2).members.find((m) => m.device_id === FX2.m.device_id).revoked_here,
+        undefined
+      );
+      assert.equal(
+        client.groupV2VerifiedMemberPins(GID2).some((p) => p.device_id === FX2.m.device_id),
+        true
+      );
+      observer.close();
+    } finally {
+      client.free();
+    }
+  });
+});
+
+test("group: groupMembers marks a member revoked under a custom roster label", async () => {
+  await atFixtureTime(async () => {
+    const memberA = FX.manifest.members.find((m) => m.device_id === PEER_A);
+    const roster = JSON.parse(FX.roster_json);
+    roster.entries["a-custom"] = {
+      device_id: "a-custom",
+      name: "a-custom",
+      kind: "host",
+      static_pub: Array.from(b64urlDecode(memberA.static_pub)),
+      rotation_seq: 0,
+      state: "active",
+      min_wire_version: 1,
+    };
+    roster.crls = {
+      "corp-crl": {
+        v: 1,
+        issuer: "corp-crl",
+        seq: 1,
+        revoked_devices: ["a-custom"],
+        revoked_nonces: [],
+        ts: "2026-11-25T00:00:00Z",
+        sig: "AA",
+      },
+    };
+    const client = await newClient({ rosterJson: JSON.stringify(roster) });
+    try {
+      await client.ingestGroupManifest(FX.manifest, new MockSession(FX.root_device_id));
+      const view = client.groupMembers(GID);
+      assert.equal(view.members.find((m) => m.device_id === PEER_A).revoked_here, true);
+      assert.equal(view.members.find((m) => m.device_id === PEER_B).revoked_here, undefined);
+      assert.throws(() => client.groupAuthorizePeer(GID, PEER_A, SEND), /revoked/);
+      const sessionA = new MockSession(PEER_A);
+      const group = client.openGroup(GID, {
+        sessionFor: async (peerId) => (peerId === PEER_A ? sessionA : null),
+      });
+      try {
+        const report = await group.broadcast("secret");
+        assert.equal(sessionA.sent.length, 0);
+        assert.equal(report.delivered.includes(PEER_A), false);
+      } finally {
+        group.close();
+      }
+    } finally {
+      client.free();
+    }
+  });
+});
+
+test("group: groupMembers marks members this roster revokes with revoked_here", async () => {
+  await atFixtureTime(async () => {
+    const roster = JSON.parse(FX.roster_json);
+    roster.crls = {
+      "test-revocation": {
+        v: 1,
+        issuer: "test-revocation",
+        seq: 1,
+        revoked_devices: [PEER_A],
+        revoked_nonces: [],
+        ts: "2026-11-25T00:00:00Z",
+        sig: "AA",
+      },
+    };
+    const client = await newClient({ rosterJson: JSON.stringify(roster) });
+    try {
+      await client.ingestGroupManifest(FX.manifest, new MockSession(FX.root_device_id));
+      const view = client.groupMembers(GID);
+      assert.equal(view.members.find((m) => m.device_id === PEER_A).revoked_here, true);
+      assert.equal(view.members.find((m) => m.device_id === PEER_B).revoked_here, undefined);
+    } finally {
+      client.free();
+    }
+  });
+});
+
+const R1_X = Array.from({ length: 32 }, (_, i) => i + 1);
+
+function r1V1Roster(kind) {
+  const memberA = FX.manifest.members.find((m) => m.device_id === PEER_A);
+  const staticA = Array.from(b64urlDecode(memberA.static_pub));
+  const roster = JSON.parse(FX.roster_json);
+  const foreign = (rotation) => ({
+    device_id: PEER_A,
+    name: "impostor",
+    kind: "host",
+    static_pub: R1_X,
+    rotation_seq: rotation,
+    state: "revoked",
+    min_wire_version: 1,
+  });
+  if (kind === "A") {
+    roster.entries["a-alias"] = {
+      device_id: PEER_A,
+      name: "a-alias",
+      kind: "host",
+      static_pub: staticA,
+      rotation_seq: 0,
+      state: "active",
+      min_wire_version: 1,
+    };
+    roster.entries[PEER_A] = foreign(0);
+  } else if (kind === "B") {
+    roster.entries["a-own"] = {
+      device_id: "a-own",
+      name: "a-own",
+      kind: "host",
+      static_pub: staticA,
+      rotation_seq: 0,
+      state: "active",
+      min_wire_version: 1,
+    };
+    roster.entries[PEER_A] = foreign(1);
+  } else {
+    roster.entries[PEER_A] = foreign(1);
+    roster.crls = {
+      [PEER_A]: {
+        v: 1,
+        issuer: PEER_A,
+        seq: 1,
+        revoked_devices: [PEER_A],
+        revoked_nonces: [],
+        ts: "2026-11-25T00:00:00Z",
+        sig: "AA",
+      },
+    };
+    roster.crl_scopes = { [PEER_A]: [] };
+  }
+  return roster;
+}
+
+function r1V2Roster(kind) {
+  const staticM = Array.from(b64urlDecode(FX2.m.static_pub));
+  const id = FX2.m.device_id;
+  const foreign = (rotation) => ({
+    device_id: id,
+    name: "impostor",
+    kind: "host",
+    static_pub: R1_X,
+    rotation_seq: rotation,
+    state: "revoked",
+    min_wire_version: 2,
+  });
+  const roster = { entries: {}, crls: {} };
+  if (kind === "A") {
+    roster.entries["m-alias"] = {
+      device_id: id,
+      name: "m-alias",
+      kind: "host",
+      static_pub: staticM,
+      signing_pub: FX2.m.signing_pub,
+      rotation_seq: 0,
+      state: "active",
+      min_wire_version: 2,
+    };
+    roster.entries[id] = foreign(0);
+  } else if (kind === "B") {
+    roster.entries["m-own"] = {
+      device_id: "m-own",
+      name: "m-own",
+      kind: "host",
+      static_pub: staticM,
+      signing_pub: FX2.m.signing_pub,
+      rotation_seq: 0,
+      state: "active",
+      min_wire_version: 2,
+    };
+    roster.entries[id] = foreign(1);
+  } else {
+    roster.entries[id] = foreign(1);
+    roster.crls = {
+      [id]: {
+        v: 1,
+        issuer: id,
+        seq: 1,
+        revoked_devices: [id],
+        revoked_nonces: [],
+        ts: "2026-11-25T00:00:00Z",
+        sig: "AA",
+      },
+    };
+    roster.crl_scopes = { [id]: [] };
+  }
+  return roster;
+}
+
+for (const kind of ["A", "B", "C"]) {
+  test(`group: R1-${kind} honest v1 member is served beside a foreign revoked label`, async () => {
+    await atFixtureTime(async () => {
+      const client = await newClient({ rosterJson: JSON.stringify(r1V1Roster(kind)) });
+      try {
+        await client.ingestGroupManifest(FX.manifest, new MockSession(FX.root_device_id));
+        assert.equal(client.groupAuthorizePeer(GID, PEER_A, SEND), true);
+        const view = client.groupMembers(GID);
+        assert.equal(view.members.find((m) => m.device_id === PEER_A).revoked_here, undefined);
+        const sessionA = new MockSession(PEER_A);
+        const group = client.openGroup(GID, {
+          sessionFor: async (peerId) => (peerId === PEER_A ? sessionA : null),
+        });
+        try {
+          const seen = [];
+          group.on("*", (ev) => seen.push(ev));
+          const payload = b64urlEncode(new TextEncoder().encode("honest"));
+          await group.handleSessionEvent(sessionA, { event: "data", data_b64: payload });
+          const polled = await group.pollEvent(500);
+          assert.deepEqual(polled, {
+            event: "app_data",
+            sender_device_id: PEER_A,
+            payload_b64: payload,
+          });
+          assert.ok(
+            seen.some(
+              (ev) =>
+                ev.event === "app_data" &&
+                ev.sender_device_id === PEER_A &&
+                ev.payload_b64 === payload
+            )
+          );
+          const report = await group.broadcast("to-a");
+          assert.ok(report.delivered.includes(PEER_A));
+          assert.deepEqual(sessionA.sent, ["to-a"]);
+        } finally {
+          group.close();
+        }
+      } finally {
+        client.free();
+      }
+    });
+  });
+
+  test(`group v2 observer: R1-${kind} honest member is served beside a foreign revoked label`, async () => {
+    await atV2Time(async () => {
+      const client = await newV2Client({ rosterJson: JSON.stringify(r1V2Roster(kind)) });
+      try {
+        await client.registerGroupV2PinnedGenesis(FX2.genesis_hash);
+        await client.ingestGroupV2Manifest(FX2.manifest);
+        const observer = client.openGroupV2Observer(GID2);
+        try {
+          const listener = [];
+          observer.on("*", (ev) => listener.push(ev));
+          const listenPayload = b64urlEncode(new TextEncoder().encode("listen"));
+          await observer.handleSessionEvent(
+            { peerDeviceId: FX2.m.device_id },
+            { event: "data", data_b64: listenPayload }
+          );
+          assert.ok(
+            listener.some(
+              (ev) =>
+                ev.event === "app_data" &&
+                ev.sender_device_id === FX2.m.device_id &&
+                ev.payload_b64 === listenPayload
+            )
+          );
+          const firstPoll = await observer.pollEvent(200);
+          assert.equal(firstPoll.event, "app_data");
+          assert.equal(firstPoll.sender_device_id, FX2.m.device_id);
+          assert.equal(firstPoll.payload_b64, listenPayload);
+          const pollPayload = b64urlEncode(new TextEncoder().encode("poll"));
+          await v2Data(observer, FX2.m.device_id, "poll");
+          const secondPoll = await observer.pollEvent(200);
+          assert.equal(secondPoll.event, "app_data");
+          assert.equal(secondPoll.sender_device_id, FX2.m.device_id);
+          assert.equal(secondPoll.payload_b64, pollPayload);
+          assert.equal(client.groupV2AuthorizePeer(GID2, FX2.m.device_id, SEND2), true);
+          assert.ok(
+            client.groupV2VerifiedMemberPins(GID2).some((p) => p.device_id === FX2.m.device_id)
+          );
+          assert.equal(
+            client.groupV2Info(GID2).members.find((m) => m.device_id === FX2.m.device_id)
+              .revoked_here,
+            undefined
+          );
+        } finally {
+          observer.close();
+        }
+      } finally {
+        client.free();
+      }
+    });
+  });
+}
+
+const revokedKeyForms = [
+  { name: "own id", key: FX2.h.device_id, deviceId: FX2.h.device_id, listed: FX2.h.device_id },
+  { name: "custom name", key: "h-custom", deviceId: "h-custom", listed: "h-custom" },
+  { name: "alias key", key: "h-alias", deviceId: FX2.h.device_id, listed: "h-alias" },
+  { name: "custom key listing id", key: "h-custom-id", deviceId: "h-custom-id", listed: FX2.h.device_id },
+  { name: "alias listing id", key: "h-alias-id", deviceId: FX2.h.device_id, listed: FX2.h.device_id },
+];
+
+for (const form of revokedKeyForms) {
+  test(`group v2 observer: revoked device stays out (${form.name})`, async () => {
+    await atV2Time(async () => {
+      const roster = {
+        entries: {
+          [form.key]: {
+            device_id: form.deviceId,
+            name: form.key,
+            kind: "host",
+            static_pub: Array.from(b64urlDecode(FX2.h.static_pub)),
+            signing_pub: FX2.h.signing_pub,
+            rotation_seq: 0,
+            state: "active",
+            min_wire_version: 2,
+          },
+        },
+        crls: {
+          "corp-crl": {
+            v: 1,
+            issuer: "corp-crl",
+            seq: 1,
+            revoked_devices: [form.listed],
+            revoked_nonces: [],
+            ts: "2026-11-25T00:00:00Z",
+            sig: "AA",
+          },
+        },
+      };
+      const client = await newV2Client({ rosterJson: JSON.stringify(roster) });
+      try {
+        await client.registerGroupV2PinnedGenesis(FX2.genesis_hash);
+        await client.ingestGroupV2Manifest(FX2.manifest);
+        const observer = client.openGroupV2Observer(GID2);
+        try {
+          const events = [];
+          observer.on("*", (ev) => events.push(ev));
+          await v2Data(observer, FX2.h.device_id, "revoked");
+          assert.equal(
+            events.some((ev) => ev.event === "app_data" && ev.sender_device_id === FX2.h.device_id),
+            false
+          );
+          assert.throws(
+            () => client.groupV2AuthorizePeer(GID2, FX2.h.device_id, SEND2),
+            /group member is revoked/
+          );
+          assert.equal(
+            client.groupV2VerifiedMemberPins(GID2).some((p) => p.device_id === FX2.h.device_id),
+            false
+          );
+          assert.equal(
+            client.groupV2Info(GID2).members.find((m) => m.device_id === FX2.h.device_id)
+              .revoked_here,
+            true
+          );
+        } finally {
+          observer.close();
+        }
+      } finally {
+        client.free();
+      }
+    });
+  });
+}

@@ -9,14 +9,15 @@
 //! Root-side `create`, `add_member`, and `remove_member` are not available in the browser.
 
 use serde_json::{Value, json};
-use tendril_core::crypto::HybridSigningPublicKey;
+use tendril_core::crypto::{HybridSigningPublicKey, device_id as derive_device_id};
 use tendril_core::error::CoreError;
 use tendril_core::grants::{Capability, RevocationList};
 use tendril_core::group::{
     GroupBook, GroupIngestOutcome, GroupIngestStatus, GroupManifest, GroupRendezvousFrame,
     check_first_contact, check_group_capacity, check_rendezvous_local_membership,
     derive_group_mailbox_secret, drop_secrets_if_left, is_active_member,
-    root_crl as resolve_root_crl, root_device_in, roster_revokes_member,
+    root_crl as resolve_root_crl, root_device_in,
+    roster_revokes_member as core_roster_revokes_member,
 };
 pub use tendril_core::group::{MAX_GROUPS_PER_SIGNER, MAX_LOCAL_GROUPS, MAX_STORED_GROUPS};
 use tendril_core::pairing::{classify_endpoint_hint, is_v2_p2p_hint};
@@ -26,7 +27,9 @@ use tendril_core::v2::derive_epoch_p2p_window;
 use wasm_bindgen::prelude::*;
 use zeroize::{Zeroize as _, Zeroizing};
 
-use crate::{WasmIdentity, WasmRoster, copy_zeroizing_bytes_to_js, f64_to_u64, to_js_err};
+use crate::{
+    WasmError, WasmIdentity, WasmRoster, copy_zeroizing_bytes_to_js, f64_to_u64, to_js_err,
+};
 
 /// Maximum undelivered `0x0B` frames a session buffers before the oldest is dropped.
 pub const MAX_PENDING_RENDEZVOUS: usize = 16;
@@ -55,12 +58,34 @@ fn crl_revokes(crl: Option<&RevocationList>, device_id: &str) -> bool {
     crl.is_some_and(|c| c.revoked_devices.iter().any(|d| d == device_id))
 }
 
+/// Whether `roster` revokes the group member `device_id`: its manifest key rule, or an entry
+/// whose static key derives `device_id` and that is revoked.
+fn member_revoked(roster: &Roster, device_id: &str, keys: Option<(&str, &str)>) -> bool {
+    if let Some((static_pub, relay_pub)) = keys
+        && core_roster_revokes_member(roster, device_id, static_pub, relay_pub)
+    {
+        return true;
+    }
+    roster.entries().any(|(key, entry)| {
+        derive_device_id(&entry.static_pub) == device_id
+            && (roster.crl_revokes_identity(key, &entry.static_pub)
+                || roster.revokes_device(
+                    &entry.device_id,
+                    &entry.static_pub,
+                    entry
+                        .signing_pub
+                        .as_ref()
+                        .map(HybridSigningPublicKey::ed25519_bytes),
+                ))
+    })
+}
+
 /// Fails when the roster of this endpoint revokes the member of `manifest` named `device_id`,
 /// whatever the manifest still lists.
 fn roster_ok(roster: &Roster, manifest: &GroupManifest, device_id: &str) -> Result<(), String> {
     let revoked = manifest.members.iter().any(|m| {
         m.device_id == device_id
-            && roster_revokes_member(roster, device_id, &m.static_pub, &m.relay_pub)
+            && member_revoked(roster, device_id, Some((&m.static_pub, &m.relay_pub)))
     });
     if revoked {
         return Err(CoreError::GroupMemberRevoked(device_id.to_owned()).to_string());
@@ -70,7 +95,7 @@ fn roster_ok(roster: &Roster, manifest: &GroupManifest, device_id: &str) -> Resu
 
 /// Fails when the roster of this endpoint revokes the session peer `sender`.
 fn sender_ok(roster: &Roster, sender: &str) -> Result<(), CoreError> {
-    if roster.revokes_peer(sender) {
+    if roster.revokes_peer(sender) || member_revoked(roster, sender, None) {
         return Err(CoreError::PeerRevoked(sender.to_owned()));
     }
     Ok(())
@@ -227,6 +252,53 @@ impl WasmGroupBook {
         self.inner
             .authorize_group(group_id, peer_device_id, cap, now_unix, crl.as_ref())
             .map_err(|e| e.to_string())
+    }
+
+    /// Fails when the local roster revokes `device_id` in stored group `group_id`: v1 and v2
+    /// members by their manifest keys or entry key, and a device no manifest lists by
+    /// `revokes_device_id`.
+    pub(crate) fn check_peer_roster_inner(
+        &self,
+        roster: &Roster,
+        group_id: &str,
+        device_id: &str,
+    ) -> Result<(), CoreError> {
+        if let Some(manifest) = self.inner.manifest_v2(group_id) {
+            if let Some(member) = manifest
+                .members
+                .iter()
+                .find(|member| member.device_id == device_id)
+            {
+                if member_revoked(
+                    roster,
+                    device_id,
+                    Some((&member.static_pub, &member.relay_pub)),
+                ) {
+                    return Err(CoreError::GroupMemberRevoked(device_id.to_owned()));
+                }
+                return Ok(());
+            }
+            if roster.revokes_device_id(device_id) {
+                return Err(CoreError::GroupMemberRevoked(device_id.to_owned()));
+            }
+            return Ok(());
+        }
+        let manifest = self
+            .inner
+            .manifest(group_id)
+            .ok_or_else(|| CoreError::GroupNotFound(group_id.to_owned()))?;
+        let revoked = manifest.members.iter().any(|member| {
+            member.device_id == device_id
+                && member_revoked(
+                    roster,
+                    device_id,
+                    Some((&member.static_pub, &member.relay_pub)),
+                )
+        });
+        if revoked {
+            return Err(CoreError::GroupMemberRevoked(device_id.to_owned()));
+        }
+        Ok(())
     }
 
     /// Fails unless the local device is an active member of `group_id` that the founding root's
@@ -593,6 +665,21 @@ impl WasmGroupBook {
     #[wasm_bindgen]
     pub fn check_local_member(&self, roster: &WasmRoster, group_id: &str) -> Result<(), JsValue> {
         self.check_local_member_inner(&roster.inner, group_id)
+            .map_err(to_js_err)
+    }
+
+    /// Fails with the roster revocation error when `device_id` is revoked in stored group
+    /// `group_id`: v1 and v2 members by manifest keys or entry key, and a device no manifest
+    /// lists by `revokes_device_id`.
+    #[wasm_bindgen]
+    pub fn check_peer_roster(
+        &self,
+        roster: &WasmRoster,
+        group_id: &str,
+        device_id: &str,
+    ) -> Result<(), JsValue> {
+        self.check_peer_roster_inner(&roster.inner, group_id, device_id)
+            .map_err(WasmError::from)
             .map_err(to_js_err)
     }
 

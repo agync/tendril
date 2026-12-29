@@ -14,6 +14,7 @@ function makeBackend(overrides = {}) {
     observerOk: true,
     observerErr: "local observer revoked",
     allowedSenders: new Set([ROOT]),
+    revoked: new Set(),
     info: {
       group_id: GID,
       genesis_hash: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
@@ -59,6 +60,13 @@ function makeBackend(overrides = {}) {
     checkLocalObserver: () => {
       if (!state.observerOk) {
         throw new Error(state.observerErr);
+      }
+    },
+    checkPeerRoster: (peerId) => {
+      if (state.revoked.has(peerId)) {
+        throw Object.assign(new Error(`group member is revoked: ${peerId}`), {
+          code: "group_member_revoked",
+        });
       }
     },
     localDeviceId: () => LOCAL,
@@ -127,6 +135,88 @@ test("inbound data enforces authorization and emits audit on denial", async () =
   assert.equal(polled0.event, "app_data");
   assert.equal(polled1.event, "audit");
   assert.equal(polled1.count, 1);
+  obs.close();
+});
+
+test("queued and parked app_data from a peer later revoked are dropped with one audit", async () => {
+  const backend = makeBackend();
+  backend.state.allowedSenders.add(PEER);
+  const obs = TendrilWebGroupV2Observer._create(GID, backend);
+  const seen = [];
+  obs.on("audit", (ev) => seen.push(ev));
+  await obs.handleSessionEvent(makeSession(PEER), { event: "data", data_b64: "YQ" });
+  await obs.handleSessionEvent(makeSession(ROOT), { event: "data", data_b64: "Yg" });
+  await obs.handleSessionEvent(makeSession(PEER), { event: "data", data_b64: "Yw" });
+  backend.state.revoked.add(PEER);
+  const events = [];
+  for (let ev = await obs.pollEvent(10); ev; ev = await obs.pollEvent(10)) {
+    events.push(ev);
+  }
+  assert.deepEqual(
+    events.filter((e) => e.event === "app_data").map((e) => e.sender_device_id),
+    [ROOT]
+  );
+  const audits = events.filter((e) => e.event === "audit");
+  assert.equal(audits.length, 1);
+  assert.equal(audits[0].audit.subject, PEER);
+  assert.equal(audits[0].audit.cap, SEND_CAP);
+  assert.equal(seen.length, 1);
+  obs.close();
+
+  const parked = TendrilWebGroupV2Observer._create(GID, backend);
+  const waiting = parked.pollEvent(500);
+  await parked.handleSessionEvent(makeSession(PEER), { event: "data", data_b64: "YQ" });
+  const ev = await waiting;
+  assert.equal(ev.event, "audit");
+  assert.equal(ev.audit.subject, PEER);
+  assert.equal(ev.audit.cap, SEND_CAP);
+  parked.close();
+});
+
+test("pollEvent waits after dropping revoked queued data", async () => {
+  const backend = makeBackend();
+  backend.state.allowedSenders.add(PEER);
+  backend.state.revoked.add(PEER);
+  const obs = TendrilWebGroupV2Observer._create(GID, backend);
+  await obs.handleSessionEvent(makeSession(PEER), { event: "data", data_b64: "YQ" });
+  const audit = await obs.pollEvent(50);
+  assert.equal(audit.event, "audit");
+  assert.equal(audit.audit.subject, PEER);
+
+  obs.on("member_joined", (ev) => {
+    ev.event = "app_data";
+    ev.sender_device_id = PEER;
+    ev.payload_b64 = "YQ";
+  });
+  obs._onV2Update({
+    kind: "manifest_v2",
+    group_id: GID,
+    outcome: {
+      status: "updated",
+      root_epoch: 1,
+      seq: 5,
+      rv_seq: 1,
+      newly_joined: ["dev_new"],
+      newly_revoked: [],
+    },
+  });
+  const first = await obs.pollEvent(50);
+  assert.equal(first.event, "manifest_updated");
+
+  const pollP = obs.pollEvent(200);
+  const delivered = new Promise((resolve, reject) => {
+    setTimeout(() => {
+      obs.handleSessionEvent(makeSession(ROOT), { event: "data", data_b64: "Yg" }).then(
+        resolve,
+        reject
+      );
+    }, 50);
+  });
+  const ev = await pollP;
+  await delivered;
+  assert.equal(ev.event, "app_data");
+  assert.equal(ev.sender_device_id, ROOT);
+  assert.equal(ev.payload_b64, "Yg");
   obs.close();
 });
 

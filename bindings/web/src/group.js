@@ -74,6 +74,7 @@ export class TendrilWebGroup {
   #auditQueued = new Map();
   #auditKeys = new WeakMap();
   #auditPerSender = new Map();
+  #revokedAudited = new Set();
   #listeners = new Map();
   #closed = false;
   #localRevoked = false;
@@ -420,6 +421,27 @@ export class TendrilWebGroup {
     }
   }
 
+  #revokedRefusal(sender) {
+    const check = this.#backend.checkPeerRoster;
+    if (typeof check !== "function") {
+      return null;
+    }
+    try {
+      check(sender);
+      return null;
+    } catch (err) {
+      return err && err.code === "group_member_revoked" ? errText(err) : null;
+    }
+  }
+
+  #dropRevoked(sender, reason) {
+    if (this.#revokedAudited.has(sender)) {
+      return;
+    }
+    this.#revokedAudited.add(sender);
+    this.#emitAudit(sender, this.#audit(sender, `group.send:${this.#groupId}`, reason));
+  }
+
   /**
    * Delivers a non-audit event. Listeners run first; admission is decided afterwards against the
    * live queue length: control events may fill the whole queue, `app_data` stops at `limit`.
@@ -427,6 +449,14 @@ export class TendrilWebGroup {
   #emit(event, limit = EVENT_QUEUE_CAP) {
     if (this.#closed) {
       return;
+    }
+    if (event.event === "app_data") {
+      const refusal = this.#revokedRefusal(event.sender_device_id);
+      if (refusal !== null) {
+        this.#dropRevoked(event.sender_device_id, refusal);
+        return;
+      }
+      this.#revokedAudited.delete(event.sender_device_id);
     }
     this.#notify(event.event, () => event);
     if (this.#closed) {
@@ -439,6 +469,33 @@ export class TendrilWebGroup {
     if (this.#queue.length < limit) {
       this.#queue.push(event);
     }
+  }
+
+  #takeNextQueued() {
+    while (this.#queue.length > 0) {
+      const event = this.#queue.shift();
+      const key = this.#auditKeys.get(event);
+      if (key !== undefined && this.#auditQueued.get(key) === event) {
+        this.#auditQueued.delete(key);
+        const sender = JSON.parse(key)[0];
+        const left = (this.#auditPerSender.get(sender) ?? 1) - 1;
+        if (left > 0) {
+          this.#auditPerSender.set(sender, left);
+        } else {
+          this.#auditPerSender.delete(sender);
+        }
+      }
+      if (event.event === "app_data") {
+        const refusal = this.#revokedRefusal(event.sender_device_id);
+        if (refusal !== null) {
+          this.#dropRevoked(event.sender_device_id, refusal);
+          continue;
+        }
+        this.#revokedAudited.delete(event.sender_device_id);
+      }
+      return event;
+    }
+    return null;
   }
 
   /**
@@ -510,19 +567,10 @@ export class TendrilWebGroup {
    */
   pollEvent(timeoutMs = 5000) {
     if (this.#queue.length > 0) {
-      const event = this.#queue.shift();
-      const key = this.#auditKeys.get(event);
-      if (key !== undefined && this.#auditQueued.get(key) === event) {
-        this.#auditQueued.delete(key);
-        const sender = JSON.parse(key)[0];
-        const left = (this.#auditPerSender.get(sender) ?? 1) - 1;
-        if (left > 0) {
-          this.#auditPerSender.set(sender, left);
-        } else {
-          this.#auditPerSender.delete(sender);
-        }
+      const event = this.#takeNextQueued();
+      if (event !== null) {
+        return Promise.resolve(event);
       }
-      return Promise.resolve(event);
     }
     if (this.#closed) {
       return Promise.resolve(null);
@@ -554,6 +602,7 @@ export class TendrilWebGroup {
     this.#queue.length = 0;
     this.#auditQueued.clear();
     this.#auditPerSender.clear();
+    this.#revokedAudited.clear();
     for (const waiter of this.#waiters.splice(0)) {
       waiter(null);
     }
@@ -583,6 +632,7 @@ export class TendrilWebGroupV2Observer {
   #auditQueued = new Map();
   #auditKeys = new WeakMap();
   #auditPerSender = new Map();
+  #revokedAudited = new Set();
   #listeners = new Map();
   #closed = false;
   #localRevoked = false;
@@ -893,9 +943,38 @@ export class TendrilWebGroupV2Observer {
     }
   }
 
+  #revokedRefusal(sender) {
+    const check = this.#backend.checkPeerRoster;
+    if (typeof check !== "function") {
+      return null;
+    }
+    try {
+      check(sender);
+      return null;
+    } catch (err) {
+      return err && err.code === "group_member_revoked" ? errText(err) : null;
+    }
+  }
+
+  #dropRevoked(sender, reason) {
+    if (this.#revokedAudited.has(sender)) {
+      return;
+    }
+    this.#revokedAudited.add(sender);
+    this.#emitAudit(sender, this.#audit(sender, `group.send:${this.#groupId}`, reason));
+  }
+
   #emit(event, limit = EVENT_QUEUE_CAP) {
     if (this.#closed) {
       return;
+    }
+    if (event.event === "app_data") {
+      const refusal = this.#revokedRefusal(event.sender_device_id);
+      if (refusal !== null) {
+        this.#dropRevoked(event.sender_device_id, refusal);
+        return;
+      }
+      this.#revokedAudited.delete(event.sender_device_id);
     }
     this.#notify(event.event, () => event);
     if (this.#closed) {
@@ -908,6 +987,33 @@ export class TendrilWebGroupV2Observer {
     if (this.#queue.length < limit) {
       this.#queue.push(event);
     }
+  }
+
+  #takeNextQueued() {
+    while (this.#queue.length > 0) {
+      const event = this.#queue.shift();
+      const key = this.#auditKeys.get(event);
+      if (key !== undefined && this.#auditQueued.get(key) === event) {
+        this.#auditQueued.delete(key);
+        const sender = JSON.parse(key)[0];
+        const left = (this.#auditPerSender.get(sender) ?? 1) - 1;
+        if (left > 0) {
+          this.#auditPerSender.set(sender, left);
+        } else {
+          this.#auditPerSender.delete(sender);
+        }
+      }
+      if (event.event === "app_data") {
+        const refusal = this.#revokedRefusal(event.sender_device_id);
+        if (refusal !== null) {
+          this.#dropRevoked(event.sender_device_id, refusal);
+          continue;
+        }
+        this.#revokedAudited.delete(event.sender_device_id);
+      }
+      return event;
+    }
+    return null;
   }
 
   #emitAudit(sender, audit) {
@@ -968,19 +1074,10 @@ export class TendrilWebGroupV2Observer {
   /** Waits up to `timeoutMs` for the next event, or resolves `null` on timeout or close. */
   pollEvent(timeoutMs = 5000) {
     if (this.#queue.length > 0) {
-      const event = this.#queue.shift();
-      const key = this.#auditKeys.get(event);
-      if (key !== undefined && this.#auditQueued.get(key) === event) {
-        this.#auditQueued.delete(key);
-        const sender = JSON.parse(key)[0];
-        const left = (this.#auditPerSender.get(sender) ?? 1) - 1;
-        if (left > 0) {
-          this.#auditPerSender.set(sender, left);
-        } else {
-          this.#auditPerSender.delete(sender);
-        }
+      const event = this.#takeNextQueued();
+      if (event !== null) {
+        return Promise.resolve(event);
       }
-      return Promise.resolve(event);
     }
     if (this.#closed) {
       return Promise.resolve(null);
@@ -1012,6 +1109,7 @@ export class TendrilWebGroupV2Observer {
     this.#queue.length = 0;
     this.#auditQueued.clear();
     this.#auditPerSender.clear();
+    this.#revokedAudited.clear();
     for (const waiter of this.#waiters.splice(0)) {
       waiter(null);
     }
