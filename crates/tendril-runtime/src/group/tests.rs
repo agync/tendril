@@ -1548,6 +1548,37 @@ async fn close_during_mailbox_bind_registers_nothing() {
     assert!(pool.inner.tasks.lock().unwrap().is_empty());
 }
 
+/// The watcher of the stored state ends with its runtime. The next call starts one on its own.
+#[test]
+fn one_book_watcher_runs_at_a_time_and_none_after_close() {
+    let first = tokio::runtime::Runtime::new().unwrap();
+    let node = first.block_on(Node::new(44));
+    let (gid, _, _) = seed(&node, &[], 2);
+    let pool = first.block_on(async { open_pool(&node, &gid) });
+    let running = || {
+        let tasks = pool.inner.tasks.lock().unwrap();
+        tasks.iter().filter(|task| !task.is_finished()).count()
+    };
+    assert_eq!(running(), 1);
+    drop(first);
+    assert_eq!(running(), 0);
+
+    let second = tokio::runtime::Runtime::new().unwrap();
+    std::thread::scope(|threads| {
+        for _ in 0..8 {
+            threads.spawn(|| {
+                let _guard = second.enter();
+                pool.ensure_book_watcher();
+            });
+        }
+    });
+    assert_eq!(running(), 1);
+    pool.close();
+    let _guard = second.enter();
+    pool.ensure_book_watcher();
+    assert_eq!(running(), 0);
+}
+
 /// A task tracked after close is aborted at once.
 #[tokio::test]
 async fn track_after_close_aborts_the_task() {

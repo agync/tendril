@@ -3340,3 +3340,53 @@ async fn waiting_messages_of_a_low_power_pool_fall_with_a_removal_by_another_pro
     pool_a.close();
     pool_c.close();
 }
+
+/// The runtime on which the pool was opened ends, and the pool is used on another one. A revoke by
+/// another process counts there as before, also one that was stored `between` the two.
+fn a_pool_that_outlives_its_runtime(between: bool) {
+    let first = tokio::runtime::Runtime::new().unwrap();
+    let (a, pool_a, revoked) = first.block_on(async {
+        let mut a = Node::new(0).await;
+        let mut c = Node::new(2).await;
+        let (gid, _, _) = seed_group(&[&a, &c], 1, true);
+        pair(&a, &c, None);
+        let pool_a = serve_pool(&mut a, &gid, GroupPoolConfig::new(direct_dialers()));
+        let pool_c = serve_pool(&mut c, &gid, GroupPoolConfig::new(direct_dialers()));
+        for text in ["1", "2", "3"] {
+            pool_c.broadcast(None, text.as_bytes()).await.unwrap();
+        }
+        // The pool has taken in every write of this process when the first message comes out.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        first_message(&pool_a, "1").await;
+        let revoked = roster_of_another_process(&a, |r| {
+            r.revoke_peer(&c.id()).unwrap();
+        });
+        (a, pool_a, revoked)
+    });
+    drop(first);
+    if between {
+        std::fs::write(a.store.roster_path(), &revoked).unwrap();
+    }
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        if !between {
+            first_message(&pool_a, "2").await;
+            replace_roster(&a, &revoked).await;
+        }
+        let (texts, dropped) = take_all(&pool_a).await;
+        assert!(texts.is_empty(), "{texts:?}");
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        let number = if between { "2 waiting" } else { "1 waiting" };
+        assert!(dropped[0].1.starts_with(number), "{dropped:?}");
+        pool_a.close();
+    });
+}
+
+#[test]
+fn a_pool_on_a_second_runtime_sees_a_revoke_by_another_process() {
+    a_pool_that_outlives_its_runtime(false);
+}
+
+#[test]
+fn a_pool_on_a_second_runtime_sees_a_revoke_that_was_stored_before() {
+    a_pool_that_outlives_its_runtime(true);
+}

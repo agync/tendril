@@ -3439,3 +3439,95 @@ async fn a_pool_closed_with_an_unreadable_roster_hands_out_no_message() {
 async fn a_closed_pool_hands_out_no_message_after_a_revoke_by_another_process() {
     close_while_messages_wait(Meanwhile::RevokeAfter).await;
 }
+
+/// The runtime on which the pool was opened ends, and the pool is used on another one. A revoke by
+/// another process counts there as before, also one that was stored `between` the two.
+fn a_pool_that_outlives_its_runtime(between: bool) {
+    let first = tokio::runtime::Runtime::new().unwrap();
+    let (trio, revoked) = first.block_on(async {
+        let mut trio = Trio::new(2).await;
+        trio.serve();
+        trio.send_to_a(&["c1", "c2", "c3"]).await;
+        wait_app_data(&trio.pools[0], Duration::from_secs(5)).await;
+        let revoked = roster_revoking(&trio.nodes[0], &trio.nodes[2]);
+        (trio, revoked)
+    });
+    drop(first);
+    let (a, pool_a) = (&trio.nodes[0], &trio.pools[0]);
+    if between {
+        std::fs::write(a.store.roster_path(), &revoked).unwrap();
+    }
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        if !between {
+            wait_app_data(pool_a, Duration::from_secs(5)).await;
+            replace_roster(a, &revoked).await;
+        }
+        let (texts, dropped) = messages(pool_a).await;
+        assert!(texts.is_empty(), "{texts:?}");
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        let number = if between { "2 waiting" } else { "1 waiting" };
+        assert!(dropped[0].starts_with(number), "{dropped:?}");
+        trio.close();
+    });
+}
+
+#[test]
+fn a_pool_on_a_second_runtime_sees_a_revoke_by_another_process() {
+    a_pool_that_outlives_its_runtime(false);
+}
+
+#[test]
+fn a_pool_on_a_second_runtime_sees_a_revoke_that_was_stored_before() {
+    a_pool_that_outlives_its_runtime(true);
+}
+
+/// A finished stream is read on a second runtime, where nothing else is done with the pool.
+/// With `between`, another process revokes the sender between the two runtimes; otherwise the
+/// read on the second runtime must start the watcher again so a later revoke ends it.
+fn a_group_stream_that_outlives_its_runtime(between: bool) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let first = tokio::runtime::Runtime::new().unwrap();
+    let (trio, mut server, revoked) = first.block_on(async {
+        let mut trio = Trio::new(2).await;
+        let mut inbound = trio.pools[0]
+            .inbound_streams(TendrilStreamConfig::new())
+            .unwrap();
+        trio.serve();
+        let a = trio.nodes[0].id();
+        let mut client = trio.pools[2].open_stream(&a, None).await.unwrap();
+        let mut server = inbound.recv().await.unwrap();
+        client.write_all(&[7; 1000]).await.unwrap();
+        client.shutdown().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        server.read_exact(&mut [0; 1]).await.unwrap();
+        let revoked = roster_revoking(&trio.nodes[0], &trio.nodes[2]);
+        (trio, server, revoked)
+    });
+    drop(first);
+    let [a, _, _] = &trio.nodes;
+    if between {
+        std::fs::write(a.store.roster_path(), &revoked).unwrap();
+    }
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        if !between {
+            server.read_exact(&mut [0; 1]).await.unwrap();
+            replace_roster(a, &revoked).await;
+        }
+        let mut got = Vec::new();
+        let end = server.read_to_end(&mut got).await;
+        assert!(got.is_empty(), "{} bytes came out", got.len());
+        assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+        trio.close();
+    });
+}
+
+#[test]
+fn a_group_stream_on_a_second_runtime_ends_with_a_revoke_by_another_process() {
+    a_group_stream_that_outlives_its_runtime(true);
+}
+
+#[test]
+fn a_group_stream_on_a_second_runtime_starts_the_watcher_again() {
+    a_group_stream_that_outlives_its_runtime(false);
+}

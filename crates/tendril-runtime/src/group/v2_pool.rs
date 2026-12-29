@@ -849,7 +849,8 @@ pub(super) struct InnerV2 {
     closed: AtomicBool,
     closing: Mutex<bool>,
     close_notify: Arc<Notify>,
-    watcher_started: AtomicBool,
+    /// The task of [`Self::ensure_book_watcher`].
+    watcher: Mutex<Option<AbortHandle>>,
     catch_up_started: AtomicBool,
     /// The hubs with a catch-up dial or link in flight, at most one each.
     catch_up_asked: watch::Sender<BTreeSet<String>>,
@@ -1063,7 +1064,7 @@ impl GroupPoolV2 {
                 closed: AtomicBool::new(false),
                 closing: Mutex::new(false),
                 close_notify: Arc::new(Notify::new()),
-                watcher_started: AtomicBool::new(false),
+                watcher: Mutex::new(None),
                 catch_up_started: AtomicBool::new(false),
                 catch_up_asked: watch::channel(BTreeSet::new()).0,
                 catch_up_mesh: Semaphore::new((dials / 2).max(1)),
@@ -1913,21 +1914,35 @@ impl GroupPoolV2 {
     }
 
     fn ensure_book_watcher(&self) {
-        if self.inner.watcher_started.load(Ordering::Acquire) || self.is_closed() {
+        self.inner.ensure_book_watcher();
+    }
+}
+
+impl InnerV2 {
+    /// Applies what another process stores, and what expires, while the pool is open. One watcher
+    /// runs at a time. It ends with its runtime, and the next call on another runtime starts one
+    /// there.
+    pub(super) fn ensure_book_watcher(self: &Arc<Self>) {
+        if self.is_closed() {
+            return;
+        }
+        let mut watcher = self
+            .watcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if watcher.as_ref().is_some_and(|task| !task.is_finished()) {
             return;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        if self.inner.watcher_started.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let weak = Arc::downgrade(&self.inner);
+        // Nothing has watched the files until now, so the next hand-out looks at them.
+        self.changes.note_view();
+        let weak = Arc::downgrade(self);
         let fallback = self
-            .inner
             .cfg
             .power_profile
-            .group_watch_fallback_interval(self.inner.cfg.relay_listen);
+            .group_watch_fallback_interval(self.cfg.relay_listen);
         let task = runtime.spawn(async move {
             let store_notify = store_change_notifier();
             let mut last_seq = store_change_seq();
@@ -2045,7 +2060,8 @@ impl GroupPoolV2 {
                 inner.start_catch_up();
             }
         });
-        self.inner.track(task.abort_handle());
+        *watcher = Some(task.abort_handle());
+        self.track(task.abort_handle());
     }
 }
 
@@ -9099,6 +9115,35 @@ mod round1_tests {
         .await;
         drop(stream_a);
         drop(b_in);
+    }
+
+    /// The watcher of the stored state ends with its runtime. The next call starts one on its own.
+    #[test]
+    fn one_book_watcher_runs_at_a_time_and_none_after_close() {
+        let first = tokio::runtime::Runtime::new().unwrap();
+        let at = first.block_on(EdgeLink::new((110, 111, 112), 1));
+        let running = || {
+            let tasks = at.pool.inner.tasks.lock().unwrap();
+            tasks.iter().filter(|task| !task.is_finished()).count()
+        };
+        assert!(running() > 0);
+        drop(first);
+        assert_eq!(running(), 0);
+
+        let second = tokio::runtime::Runtime::new().unwrap();
+        std::thread::scope(|threads| {
+            for _ in 0..8 {
+                threads.spawn(|| {
+                    let _guard = second.enter();
+                    at.pool.ensure_book_watcher();
+                });
+            }
+        });
+        assert_eq!(running(), 1);
+        at.pool.close();
+        let _guard = second.enter();
+        at.pool.ensure_book_watcher();
+        assert_eq!(running(), 0);
     }
 
     #[test]

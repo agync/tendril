@@ -1051,7 +1051,8 @@ struct Inner {
     closed: AtomicBool,
     closing: Mutex<bool>,
     close_notify: Arc<Notify>,
-    watcher_started: AtomicBool,
+    /// The task of [`GroupPool::ensure_book_watcher`].
+    watcher: Mutex<Option<AbortHandle>>,
     tasks: Mutex<Vec<AbortHandle>>,
     relay_mailboxes: Mutex<HashMap<String, MailboxListener>>,
     #[cfg(feature = "p2p-iroh")]
@@ -1299,7 +1300,7 @@ impl GroupPool {
                 closed: AtomicBool::new(false),
                 closing: Mutex::new(false),
                 close_notify: Arc::new(Notify::new()),
-                watcher_started: AtomicBool::new(false),
+                watcher: Mutex::new(None),
                 tasks: Mutex::new(Vec::new()),
                 relay_mailboxes: Mutex::new(HashMap::new()),
                 #[cfg(feature = "p2p-iroh")]
@@ -1318,17 +1319,25 @@ impl GroupPool {
     ///
     /// A pool opened outside a Tokio runtime starts the watcher on its first runtime-bound call
     /// (`serve`, `accept`, `broadcast`, `sync`, `ingest_manifest`, `poll_event`, or an inbound
-    /// session routed by a hub). The watcher starts at most once.
+    /// session routed by a hub). One watcher runs at a time. It ends with its runtime, and the next
+    /// such call then starts another on the runtime of that call.
     fn ensure_book_watcher(&self) {
-        if self.inner.watcher_started.load(Ordering::Acquire) || self.is_closed() {
+        if self.is_closed() {
+            return;
+        }
+        let mut watcher = self
+            .inner
+            .watcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if watcher.as_ref().is_some_and(|task| !task.is_finished()) {
             return;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        if self.inner.watcher_started.swap(true, Ordering::AcqRel) {
-            return;
-        }
+        // Nothing has watched the files until now, so the next hand-out looks at them.
+        self.inner.changes.note_view();
         let weak = Arc::downgrade(&self.inner);
         let fallback = self
             .inner
@@ -1403,6 +1412,7 @@ impl GroupPool {
                 inner.reconcile_p2p_mailboxes(p2p_plan);
             }
         });
+        *watcher = Some(task.abort_handle());
         self.inner.track(task.abort_handle());
     }
 

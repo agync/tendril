@@ -368,6 +368,7 @@ impl TendrilStream {
             self.drop_waiting();
             return ReadVerdict::End;
         };
+        inner.ensure_book_watcher();
         inner.look_for_other_writers();
         let key = inner.changes.key();
         let looked = self
