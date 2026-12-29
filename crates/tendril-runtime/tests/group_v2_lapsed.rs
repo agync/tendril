@@ -1579,3 +1579,148 @@ async fn waiting_messages_of_a_low_power_pool_fall_with_a_group_change_by_anothe
     pool.close();
     sender.close();
 }
+
+/// A root and a mesh member that both admit devices with a grant, each with an open pool.
+struct Hubs {
+    root: Node,
+    mesh: Node,
+    m1: GroupManifestV2,
+    at_root: GroupPoolV2,
+    at_mesh: GroupPoolV2,
+}
+
+impl Hubs {
+    async fn new(seeds: (u8, u8)) -> Self {
+        let now = current_unix_secs();
+        let (mut root, mut mesh) = (Node::new(seeds.0).await, Node::new(seeds.1).await);
+        let list = [
+            (&root, GroupMemberMode::Root),
+            (&mesh, GroupMemberMode::Mesh),
+        ];
+        let m1 = genesis(&root, &list, 2, now, now + DAY);
+        for node in [&root, &mesh] {
+            node.ingest(&m1, now);
+            node.install_rv(&m1, RV1, now);
+        }
+        pair(&root, &mesh, None);
+        let at_root = root.serve(&m1.group_id);
+        let at_mesh = GroupPoolV2::open(
+            mesh.store.clone(),
+            Arc::clone(&mesh.identity),
+            &m1.group_id,
+            mesh.cfg().with_mesh_routes_edges(true),
+            None,
+        )
+        .unwrap();
+        at_mesh
+            .serve(Box::new(mesh.listener.take().unwrap()))
+            .unwrap();
+        Self {
+            root,
+            mesh,
+            m1,
+            at_root,
+            at_mesh,
+        }
+    }
+
+    /// The device with this seed and its first grant, whose nonce is `[9; 16]`.
+    async fn device(&self, seed: u8) -> Node {
+        let (edge, now) = (Node::new(seed).await, current_unix_secs());
+        give_grant(&self.root, &edge, &self.m1, now, now + DAY);
+        edge
+    }
+
+    /// The device opens a link to each hub and sends `text`. Returns what comes out at the root
+    /// and at the mesh member.
+    async fn send(&self, sender: &GroupPoolV2, text: &str) -> (Vec<String>, Vec<String>) {
+        for hub in [&self.root, &self.mesh] {
+            // A refusal can show here or only in what comes out.
+            let _ = sender.send_to(&hub.id(), None, text.as_bytes()).await;
+        }
+        (all_data(&self.at_root).await, all_data(&self.at_mesh).await)
+    }
+
+    fn close(&self) {
+        self.at_root.close();
+        self.at_mesh.close();
+    }
+}
+
+/// A revocation list that names the earlier grant of a device keeps that grant out wherever the
+/// list is stored, and only there. The newer grant goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_ends_the_earlier_grant_on_every_member_that_has_it() {
+    let hubs = Hubs::new((0xD7, 0xD8)).await;
+    let (root, mesh, m1) = (&hubs.root, &hubs.mesh, &hubs.m1);
+    let (earlier, newer) = (hubs.device(0xD9).await, hubs.device(0xD9).await);
+    revoke_grant_in_a_list(root, root, m1, [9; 16]);
+
+    let sender = earlier.open(&m1.group_id);
+    let out = hubs.send(&sender, "earlier").await;
+    assert_eq!(out, (vec![], vec!["earlier".to_owned()]));
+    assert!(hubs.at_root.connected_peers().is_empty());
+
+    let report = hubs.at_root.sync().await.unwrap();
+    assert_eq!(report.delivered, [mesh.id()], "{report:?}");
+    eventually("the link with the earlier grant ends", || {
+        !hubs.at_mesh.connected_peers().contains(&earlier.id())
+    })
+    .await;
+    assert_eq!(hubs.send(&sender, "again").await, (vec![], vec![]));
+    sender.close();
+
+    let sender = newer.open(&m1.group_id);
+    let next = grant_as((m1, root, &newer), current_unix_secs() + 1, 10, true);
+    take_grant(&sender, root, &next).await;
+    let newer = || vec!["newer".to_owned()];
+    assert_eq!(hubs.send(&sender, "newer").await, (newer(), newer()));
+    sender.close();
+    hubs.close();
+}
+
+/// A list that names the device itself ends every grant of it where the list is stored, also one
+/// that is signed later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_with_the_device_ends_all_its_grants_on_every_member_that_has_it() {
+    let hubs = Hubs::new((0xDC, 0xDD)).await;
+    let (root, m1) = (&hubs.root, &hubs.m1);
+    let edge = hubs.device(0xDE).await;
+    store_a_list(root, root, m1, (vec![edge.id()], Vec::new()));
+
+    let sender = edge.open(&m1.group_id);
+    let out = hubs.send(&sender, "first").await;
+    assert_eq!(out, (vec![], vec!["first".to_owned()]));
+    let next = grant_as((m1, root, &edge), current_unix_secs() + 1, 10, true);
+    take_grant(&sender, root, &next).await;
+    let out = hubs.send(&sender, "second").await;
+    assert_eq!(out, (vec![], vec!["second".to_owned()]));
+
+    hubs.at_root.sync().await.unwrap();
+    eventually("the link to the mesh member ends", || {
+        !hubs.at_mesh.connected_peers().contains(&edge.id())
+    })
+    .await;
+    assert_eq!(hubs.send(&sender, "third").await, (vec![], vec![]));
+    sender.close();
+    hubs.close();
+}
+
+/// A revoke in the roster of one member does not bind the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_one_member_revoked_is_still_accepted_by_another() {
+    let hubs = Hubs::new((0xDF, 0xE0)).await;
+    let edge = hubs.device(0xE1).await;
+    pair(&hubs.root, &edge, None);
+    let sender = edge.open(&hubs.m1.group_id);
+    let both = || vec!["before".to_owned()];
+    assert_eq!(hubs.send(&sender, "before").await, (both(), both()));
+    hubs.root
+        .store
+        .update_roster(|r| r.revoke_peer(&edge.id()).map_err(Into::into))
+        .unwrap();
+    let out = hubs.send(&sender, "after").await;
+    assert_eq!(out, (vec![], vec!["after".to_owned()]));
+    sender.close();
+    hubs.close();
+}

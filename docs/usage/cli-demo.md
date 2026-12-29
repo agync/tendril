@@ -641,6 +641,8 @@ jq -r '.entries[] | [.device_id, .state, .name] | @tsv' <state_dir>/roster.json
 
 **Both commands below are for good.** The device can come back only with a new identity. If you do not know a device, find out whose it is first.
 
+**An id in the second output that is not on your list can still be a device you want.** A device that changed its keys keeps its earlier id there, and a host with a name of its own stands there under that name. `revoke` would block its present keys too. Compare the keys first: [Find every entry of a device](#find-every-entry-of-a-device).
+
 - A member that is not on your list: `tendril group remove <group_id> --peer <device_id>`
 - An `active` paired device that must not reach the root any more: `tendril revoke <device_id>`
 
@@ -681,6 +683,8 @@ Every device must print the same as the root, and the ids must be your list. Do 
 **What these steps cannot do:**
 
 - They do not know whom you want. Only your list does. A removal that no device had received is recorded nowhere.
+- They do not make a new group key. A root that was put back from an older copy has the key of that time, and a device you removed since then can still have it. It is no member and cannot read messages, but see [what the key alone allows](#revoked-devices-in-groups). The next `group remove` makes a new key.
+- They do not bring back the root's list of removed devices. After `forget` and `sync`, the devices follow the root's list. Do not add a device again that you removed after the copy was made.
 - A device you could not reach keeps its old members, and goes on exchanging data with them. Do steps 7 and 8 for it as soon as it is back.
 
 ### The list of removed devices
@@ -731,9 +735,43 @@ If the proposal file of an epoch change is lost, `group v2 pending-proposal <gro
 
 `push-admin` prints `"delivered":true` when it has sent the files, not when the receiver has accepted them. The receiver sends no answer, so a refused list, manifest, batch or grant looks the same to the sender, who also gets a line on stderr that says so. `group v2 show <group_id>` on the receiving device shows what it stored. With `--send-secrets` it looks at the roster and the group again on the open link, right before the key: if the device has been revoked or removed, or the key replaced, it sends no key, says why and exits with an error that names what it had sent.
 
-`tendril revoke-token` is for grants between two devices and does not end a group v2 grant. To end one before its `not_after`, sign a revocation list with its `nonce` (`group v2 sign-crl`, `assemble-crl`, `ingest-crl`).
+`tendril revoke-token` is for grants between two devices and does not end a group v2 grant: see [End an earlier group grant](#end-an-earlier-group-grant).
 
-`revoke-token` always says so on stderr. It exits 1 and changes nothing when its state directory shows that the nonce belongs to a group grant it cannot end: the grant held on this device, a nonce already in a group's list, or a group v1 admin grant of another root. A root keeps no record of the group v2 grants it signed, so on a root it lists such a nonce and exits 0, and the grant stays valid. A nonce that is also that of a grant this host minted for one device is listed, with a warning that the group grant stays.
+### End an earlier group grant
+
+A newer grant does not end the earlier one: a device can come back with it until its `not_after`. To end it sooner, the roots sign a revocation list that names its `nonce`.
+
+`tendril revoke-token` is for grants between two devices and does not end a group v2 grant. It always says so on stderr. It exits 1 and changes nothing when its state directory shows that the nonce belongs to a group grant it cannot end: the grant held on this device, a nonce already in a group's list, or a group v1 admin grant of another root. A root keeps no record of the group v2 grants it signed, so on a root it lists such a nonce and exits 0, and the grant stays valid. A nonce that is also that of a grant this host minted for one device is listed, with a warning that the group grant stays.
+
+To shut the device out completely, put its device id in `revoked_devices` of the same list: this ends all its grants. `tendril revoke <peer_id>` blocks it in the groups on this host only, the other members still accept it.
+
+1. Find the `nonce` in the signed grant file. Keep that file or note the nonce when you sign: a root stores no copy, and `group v2 show` on the device shows only its latest grant.
+2. Run `group v2 show <group_id>` on a root and write `list.json`:
+
+   ```json
+   {"v":2,"group_id":"<group_id>","genesis_hash":"<genesis_hash>","root_epoch":<manifest.root_epoch>,"seq":1,"revoked_devices":[],"revoked_nonces":["<nonce>"],"ts":"<now>"}
+   ```
+
+   `ts` is the present time in UTC, such as `2026-12-29T12:00:00Z`. A device refuses the list if `ts` is more than 30 seconds ahead of its own clock; an earlier time does no harm.
+
+   The same output shows the list in force as `active_crl`, with its `seq`, `revoked_devices` and `revoked_nonces`. If it is not null, the new list takes its place: use a higher `seq` and repeat all its entries, else they stop counting. List each entry once, sorted in byte order (`LC_ALL=C sort`). `sign-crl` and `assemble-crl` do not check this, `ingest-crl` does.
+
+   **Look at `active_crl` on every root first, not on one only.** A root can lack a list that another one has, above all after a root change. Take over the entries of all of them, and use a `seq` above the highest one. No command warns about an entry you leave out: a device that only the earlier list shut out is let in again.
+3. Sign the list and store it on one root:
+
+   ```bash
+   tendril --state-dir ./a-state group v2 sign-crl --proposal-file list.json --out share-a.json
+   tendril --state-dir ./a-state group v2 assemble-crl --proposal-file list.json --share-file share-a.json --out signed.json
+   tendril --state-dir ./a-state group v2 ingest-crl --file signed.json
+   ```
+
+   If the group needs several roots, copy `list.json` to each. Each one runs `sign-crl` with its own state directory and output file, and `assemble-crl` gets one `--share-file` per share.
+4. On the root that stored it run `tendril --state-dir ./a-state group v2 sync <group_id>`. It brings the list to the roots and mesh members that run `serve`. Run it again for those it names as `offline` once they are back: until a member has the list, it accepts the earlier grant.
+
+   To send it to one paired device that runs `serve`: `group v2 push-admin --peer <device_id> --crl-file signed.json --endpoint <endpoint>`. Leave out `--endpoint` only if a route to that device is stored.
+5. Check `active_crl` with `group v2 show <group_id>` on each root and mesh member. `delivered` in the output says that the list was sent, not that it was stored.
+
+After a root change, sign a new list with the same entries. The earlier one still counts on a device that has it, but it is not passed on any more, so a new root or a device that was offline does not get it.
 
 ## JSON stdio conformance peer (`tendril-conformance-peer`)
 

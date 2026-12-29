@@ -163,6 +163,8 @@ Command-line use is covered in [CLI demo](../usage/cli-demo.md) and host-languag
 
 For weighted multi-root quorum governance (`v: 2`), epoch-chained root rotation, break-glass recovery, topological member modes (`root`, `mesh`, `spoke`, `observer`, `operator`), quorum-signed edge credentials (`QuorumGrant` and `QuorumRevocationList`), and chunked `0x0E`/`0x0F` framing, see [ADR 0007](../adr/0007-groups-v2-quorum.md) and `spec/groups-v2.md`. Groups v1 (`v: 1`) remains frozen and compatible.
 
+A newer grant replaces the earlier one only on its link. To end the earlier one before its `not_after`, the roots sign a revocation list that names its `nonce`, and every root and every mesh member that routes edges must store it: one without the list still accepts the earlier grant. `tendril revoke-token` does not end a group grant. Steps: [End an earlier group grant](../usage/cli-demo.md#end-an-earlier-group-grant).
+
 ### Streams and a changed right to send
 
 A group stream (`TendrilStream` in `tendril-runtime`) delivers a prefix of what was written or all of it, never data with a gap. The receiver checks every chunk against the manifest it has stored itself. After a change of `group.send`, that manifest can be older than the one of the sender.
