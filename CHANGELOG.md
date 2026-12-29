@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.1](https://github.com/agync/tendril/compare/v0.7.0...v0.7.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **ci:** extract maturin zip with python on windows ([cd212b6](https://github.com/agync/tendril/commit/cd212b6cb20237547667c25b7864cd9abba7f78b))
+
 ## [0.7.0](https://github.com/agync/tendril/compare/v0.6.3...v0.7.0) (2026-12-29)
 
 
