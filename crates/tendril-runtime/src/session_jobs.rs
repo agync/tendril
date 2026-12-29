@@ -65,6 +65,13 @@ const STREAM_END_GRACE: Duration = Duration::from_millis(100);
 /// How a session ends for the poll: `None` is a plain end of the event stream.
 type End = Option<RuntimeError>;
 
+fn is_grant(event: &SessionEvent) -> bool {
+    matches!(
+        event,
+        SessionEvent::GrantUpdated(_) | SessionEvent::GrantRejected { .. }
+    )
+}
+
 fn changes_right(event: &SessionEvent) -> bool {
     matches!(
         event,
@@ -401,6 +408,9 @@ pub(crate) struct Shared<C: SessionCore> {
     close: Mutex<CloseState>,
     /// Set while the frame of a delivered grant is written.
     undo: Mutex<Option<C::Undo>>,
+    /// Moves after the session's active grant changes, so a stream read re-checks it.
+    grant_changes: AtomicU64,
+    pub(crate) grant_notify: Notify,
     /// The grant a client keeps from its host.
     pub(crate) held: HeldGrants,
     /// The failed peer check of a tick.
@@ -448,6 +458,8 @@ impl<C: SessionCore> Shared<C> {
             pong_busy: Mutex::new(false),
             close: Mutex::new(CloseState::Open),
             undo: Mutex::new(None),
+            grant_changes: AtomicU64::new(0),
+            grant_notify: Notify::new(),
             held: from.held,
             unauthorized: OnceLock::new(),
             peer: from.peer,
@@ -466,6 +478,22 @@ impl<C: SessionCore> Shared<C> {
     pub(crate) fn set_write_limit(&self, limit: Duration) {
         self.write_limit_ms
             .store(limit_ms(limit), Ordering::Release);
+    }
+
+    pub(crate) fn grant_changes(&self) -> u64 {
+        self.grant_changes.load(Ordering::Acquire)
+    }
+
+    fn note_grant_change(&self) {
+        self.grant_changes.fetch_add(1, Ordering::Release);
+        self.grant_notify.notify_one();
+    }
+
+    fn take_rejected_grant(&self, core: &mut C) {
+        if let Some(reason) = core.take_rejected_grant() {
+            self.note_grant_change();
+            self.push_events(rejected_event(Some(reason)));
+        }
     }
 
     pub(crate) fn elapsed_ms(&self) -> u64 {
@@ -817,7 +845,7 @@ impl<C: SessionCore> Shared<C> {
             // A grant that no longer verifies is dropped and reported, as a tick does it. A tick
             // also checks the peer, and that can end the session without a CLOSE.
             core.drop_failed_grant(now_unix, &roster);
-            self.push_events(rejected_event(core.take_rejected_grant()));
+            self.take_rejected_grant(&mut core);
             core.is_closed()
         };
         if !closed {
@@ -947,10 +975,15 @@ impl<C: SessionCore> Shared<C> {
                     let (batch, undo) =
                         core.seal_delivery(grant, current_unix_secs(), now_ms, &lock(roster))?;
                     *lock(&self.undo) = Some(undo);
+                    // After the new grant is in force on `core`.
+                    self.grant_changes.fetch_add(1, Ordering::Release);
                     Ok(batch)
                 },
             )
             .await;
+        if sent.is_ok() {
+            self.grant_notify.notify_one();
+        }
         match sent {
             // This is a host session, so it is closed or a close is pending.
             Err(RuntimeError::Core(CoreError::NotReady(_))) => Err(RuntimeError::Closed),
@@ -1255,7 +1288,7 @@ impl<C: SessionCore> Shared<C> {
                     })
                     .transpose()
             });
-            self.push_events(rejected_event(core.take_rejected_grant()));
+            self.take_rejected_grant(&mut core);
             if checked.is_err() {
                 // This call reports it, so the poll sees a plain end.
                 self.peer.take_refused();
@@ -1609,6 +1642,9 @@ impl<C: SessionCore> Shared<C> {
                     let fed = core.feed(input, &read.recv_buf, now_unix, now_ms, &mut roster);
                     // A received list can revoke the peers of other sessions.
                     changed_peers = roster.revision() != before;
+                    if fed.events.iter().any(is_grant) {
+                        self.note_grant_change();
+                    }
                     fed
                 }
                 Err(_) => Fed::default(),
@@ -2097,6 +2133,7 @@ impl<C: SessionCore> Drop for LostWrite<C> {
         let undo = lock(&self.shared.undo).take();
         if let Some(undo) = undo {
             lock(&self.shared.core).undo_delivery(undo);
+            self.shared.note_grant_change();
         }
         let _ = self
             .shared

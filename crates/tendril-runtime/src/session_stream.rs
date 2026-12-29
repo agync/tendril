@@ -272,7 +272,7 @@ pub(crate) struct StreamCell {
     access: RosterAccess,
     required_cap: Mutex<Option<String>>,
     /// [`StreamCell::roster_seen`] at the last look before a read.
-    read_at: Mutex<Option<(u64, u64)>>,
+    read_at: Mutex<Option<(u64, u64, u64)>>,
     activity: IdleActivity,
     /// The application can end the stream outside the runtime.
     runtime: Handle,
@@ -504,8 +504,9 @@ impl StreamCell {
 
     /// [`roster_count`], and the revision of the roster of this stream: that one moves when
     /// another roster takes its place, however long ago it was changed.
-    fn roster_seen(&self) -> (u64, u64) {
-        (roster_count(), lock(self.access.roster()).revision())
+    fn roster_seen(&self, grants: u64) -> (u64, u64, u64) {
+        let rev = lock(self.access.roster()).revision();
+        (roster_count(), rev, grants)
     }
 
     /// The error of a stream that failed, for calls that move no bytes.
@@ -921,7 +922,7 @@ impl<C: SessionCore> Control for Pump<C> {
 
     fn look_before_read(&self) {
         // Read before the look, so a change after it is met by the next read.
-        let seen = self.cell.roster_seen();
+        let seen = self.cell.roster_seen(self.shared.grant_changes());
         if *lock(&self.cell.read_at) == Some(seen) {
             return;
         }
@@ -1032,6 +1033,7 @@ impl<C: SessionCore> Pump<C> {
                 }
                 // The reader looks the peer up then too, but it can be busy with a store.
                 Ok(()) = rosters.changed() => None,
+                () = self.shared.grant_notify.notified() => None,
                 due = tick.tick() => Some(due),
             };
             self.look_again(over);

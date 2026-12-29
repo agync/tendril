@@ -4,10 +4,10 @@
 
 mod common;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::links::{Driver, Session, StateHost, Wire, identities, now};
+use common::links::{Driver, Gate, Session, StateHost, Wire, Writes, identities, now};
 use tendril_core::error::CoreError;
 use tendril_core::roster::Roster;
 use tendril_runtime::{
@@ -399,4 +399,418 @@ async fn a_stream_of_a_peer_that_stays_admitted_is_read_to_the_end() {
         let end = timeout(LIMIT, stream.read(&mut rest)).await.unwrap();
         assert_eq!((got.len(), end.unwrap()), (1000, 0), "{wire:?}");
     }
+}
+
+async fn open_stream_on(
+    session: &Session,
+    access: &RosterAccess,
+    config: SessionStreamConfig,
+) -> SessionStream {
+    match session {
+        Session::V1(s) => s.open_stream(access.clone(), config).await,
+        Session::V2(s) => s.open_stream(access.clone(), config).await,
+    }
+    .unwrap()
+}
+
+fn mint_client_grant(
+    host: &StateHost,
+    caps: &[&str],
+    nonce: [u8; 16],
+) -> tendril_core::grants::Grant {
+    let (host_id, client_id) = identities();
+    host.access
+        .roster()
+        .lock()
+        .unwrap()
+        .mint_grant(
+            &host_id,
+            &client_id.device_id(),
+            caps.iter().map(|c| (*c).to_owned()).collect(),
+            now(),
+            now() + 600,
+            nonce,
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_stream_gives_no_byte_after_deliver_grant_narrows_it() {
+    let (host_id, _) = identities();
+    let mut failures = Vec::new();
+    for wire in WIRES {
+        let (host, client_access) = StateHost::new(wire);
+        let (accepted, dialed) = host.meet(wire, &client_access, &["stream/v1"]).await;
+        let host_session = accepted.unwrap().into_session();
+        let client_session = dialed.unwrap().into_session();
+        host_session
+            .grant(
+                &host.access,
+                &host_id,
+                &["files.read:/x", "files.write:/x"],
+                600,
+            )
+            .await
+            .unwrap();
+        let (mut at_host, mut at_client) = tokio::join!(
+            open_stream_on(
+                &host_session,
+                &host.access,
+                SessionStreamConfig::new().required_cap("files.write:/x")
+            ),
+            open_stream_on(&client_session, &client_access, SessionStreamConfig::new())
+        );
+        at_client.write_all(&[7; 1000]).await.unwrap();
+        let narrower = mint_client_grant(&host, &["files.read:/x"], [0x22; 16]);
+        let mut first = [0u8; 1];
+        timeout(LIMIT, at_host.read_exact(&mut first))
+            .await
+            .unwrap()
+            .unwrap();
+        host_session
+            .deliver_grant(&narrower, host.access.roster())
+            .await
+            .unwrap();
+        let mut rest = [0u8; 2000];
+        let read = timeout(LIMIT, at_host.read(&mut rest)).await.unwrap();
+        if read.is_ok() {
+            failures.push(format!(
+                "{wire:?}: read after deliver_grant returned {read:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[tokio::test]
+async fn a_stream_gives_no_byte_after_session_grant_narrows_it() {
+    let (host_id, client_id) = identities();
+    let mut failures = Vec::new();
+    for wire in WIRES {
+        let (mut host, client_access) = StateHost::new(wire);
+        let gate = Gate::default();
+        host.gate = Some(gate.clone());
+        let (accepted, dialed) = host.meet(wire, &client_access, &["stream/v1"]).await;
+        let host_session = Arc::new(accepted.unwrap().into_session());
+        let client_session = dialed.unwrap().into_session();
+        host_session
+            .grant(
+                &host.access,
+                &host_id,
+                &["files.read:/x", "files.write:/x"],
+                600,
+            )
+            .await
+            .unwrap();
+        let (mut at_host, mut at_client) = tokio::join!(
+            open_stream_on(
+                &host_session,
+                &host.access,
+                SessionStreamConfig::new().required_cap("files.write:/x")
+            ),
+            open_stream_on(&client_session, &client_access, SessionStreamConfig::new())
+        );
+        at_client.write_all(&[7; 1000]).await.unwrap();
+        let mut first = [0u8; 1];
+        timeout(LIMIT, at_host.read_exact(&mut first))
+            .await
+            .unwrap()
+            .unwrap();
+
+        gate.set(Writes::Hold);
+        let held = tokio::spawn({
+            let s = Arc::clone(&host_session);
+            async move { s.ping(7).await }
+        });
+        gate.held().await;
+
+        let grants_before = host
+            .access
+            .roster()
+            .lock()
+            .unwrap()
+            .get(&client_id.device_id())
+            .map_or(0, |e| e.grants.len());
+        let granted = tokio::spawn({
+            let s = Arc::clone(&host_session);
+            let a = host.access.clone();
+            let id = host_id.clone();
+            async move { s.grant(&a, &id, &["files.read:/x"], 600).await }
+        });
+        timeout(LIMIT, async {
+            while host
+                .access
+                .roster()
+                .lock()
+                .unwrap()
+                .get(&client_id.device_id())
+                .is_none_or(|e| e.grants.len() <= grants_before)
+            {
+                sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        timeout(LIMIT, at_host.read_exact(&mut first))
+            .await
+            .unwrap()
+            .unwrap();
+
+        gate.set(Writes::Pass);
+        timeout(LIMIT, held).await.unwrap().unwrap().unwrap();
+        timeout(LIMIT, granted).await.unwrap().unwrap().unwrap();
+
+        let mut rest = [0u8; 2000];
+        let read = timeout(LIMIT, at_host.read(&mut rest)).await.unwrap();
+        if read.is_ok() {
+            failures.push(format!(
+                "{wire:?}: read after session.grant returned {read:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[tokio::test]
+async fn a_stream_loses_no_byte_on_an_equal_or_wider_new_grant() {
+    let (host_id, _) = identities();
+    let mut failures = Vec::new();
+    for wire in WIRES {
+        let (host, client_access) = StateHost::new(wire);
+        let (accepted, dialed) = host.meet(wire, &client_access, &["stream/v1"]).await;
+        let host_session = accepted.unwrap().into_session();
+        let client_session = dialed.unwrap().into_session();
+        host_session
+            .grant(
+                &host.access,
+                &host_id,
+                &["files.read:/x", "files.write:/x"],
+                600,
+            )
+            .await
+            .unwrap();
+        let (mut at_host, mut at_client) = tokio::join!(
+            open_stream_on(
+                &host_session,
+                &host.access,
+                SessionStreamConfig::new().required_cap("files.write:/x")
+            ),
+            open_stream_on(&client_session, &client_access, SessionStreamConfig::new())
+        );
+        at_client.write_all(&[7; 1000]).await.unwrap();
+        at_client.shutdown().await.unwrap();
+        let equal = mint_client_grant(&host, &["files.read:/x", "files.write:/x"], [0x31; 16]);
+        let wider = mint_client_grant(
+            &host,
+            &["files.read:/x", "files.write:/x", "files.admin:/x"],
+            [0x32; 16],
+        );
+        let mut got = Vec::new();
+        let mut first = [0u8; 1];
+        timeout(LIMIT, at_host.read_exact(&mut first))
+            .await
+            .unwrap()
+            .unwrap();
+        got.extend_from_slice(&first);
+        host_session
+            .deliver_grant(&equal, host.access.roster())
+            .await
+            .unwrap();
+        let mut mid = [0u8; 300];
+        timeout(LIMIT, at_host.read_exact(&mut mid))
+            .await
+            .unwrap()
+            .unwrap();
+        got.extend_from_slice(&mid);
+        host_session
+            .deliver_grant(&wider, host.access.roster())
+            .await
+            .unwrap();
+        let mut tail = Vec::new();
+        let read = timeout(LIMIT, at_host.read_to_end(&mut tail))
+            .await
+            .unwrap();
+        match read {
+            Ok(_) => {
+                got.extend_from_slice(&tail);
+                if got.len() != 1000 || !got.iter().all(|&b| b == 7) {
+                    failures.push(format!("{wire:?}: got len={}", got.len()));
+                }
+            }
+            Err(err) => failures.push(format!("{wire:?}: read_to_end failed: {err}")),
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[tokio::test]
+async fn a_stream_without_a_required_cap_loses_no_byte_when_grant_narrows() {
+    let (host_id, _) = identities();
+    let mut failures = Vec::new();
+    for wire in WIRES {
+        let (host, client_access) = StateHost::new(wire);
+        let (accepted, dialed) = host.meet(wire, &client_access, &["stream/v1"]).await;
+        let host_session = accepted.unwrap().into_session();
+        let client_session = dialed.unwrap().into_session();
+        host_session
+            .grant(
+                &host.access,
+                &host_id,
+                &["files.read:/x", "files.write:/x"],
+                600,
+            )
+            .await
+            .unwrap();
+        let (mut at_host, mut at_client) = tokio::join!(
+            open_stream_on(&host_session, &host.access, SessionStreamConfig::new()),
+            open_stream_on(&client_session, &client_access, SessionStreamConfig::new())
+        );
+        at_client.write_all(&[9; 1000]).await.unwrap();
+        at_client.shutdown().await.unwrap();
+        let narrower = mint_client_grant(&host, &["files.read:/x"], [0x41; 16]);
+        let mut got = Vec::new();
+        let mut first = [0u8; 1];
+        timeout(LIMIT, at_host.read_exact(&mut first))
+            .await
+            .unwrap()
+            .unwrap();
+        got.extend_from_slice(&first);
+        host_session
+            .deliver_grant(&narrower, host.access.roster())
+            .await
+            .unwrap();
+        let mut tail = Vec::new();
+        let read = timeout(LIMIT, at_host.read_to_end(&mut tail))
+            .await
+            .unwrap();
+        match read {
+            Ok(_) => {
+                got.extend_from_slice(&tail);
+                if got.len() != 1000 || !got.iter().all(|&b| b == 9) {
+                    failures.push(format!("{wire:?}: got len={}", got.len()));
+                }
+            }
+            Err(err) => failures.push(format!("{wire:?}: read_to_end failed: {err}")),
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[tokio::test]
+async fn a_waiting_stream_read_fails_when_the_grant_becomes_narrower() {
+    let (host_id, _) = identities();
+    let mut failures = Vec::new();
+    for wire in WIRES {
+        let (host, client_access) = StateHost::new(wire);
+        let (accepted, dialed) = host.meet(wire, &client_access, &["stream/v1"]).await;
+        let host_session = accepted.unwrap().into_session();
+        let client_session = dialed.unwrap().into_session();
+        host_session
+            .grant(
+                &host.access,
+                &host_id,
+                &["files.read:/x", "files.write:/x"],
+                600,
+            )
+            .await
+            .unwrap();
+        let (mut at_host, mut at_client) = tokio::join!(
+            open_stream_on(
+                &host_session,
+                &host.access,
+                SessionStreamConfig::new().required_cap("files.write:/x")
+            ),
+            open_stream_on(&client_session, &client_access, SessionStreamConfig::new())
+        );
+        at_client.write_all(&[5]).await.unwrap();
+        let mut first = [0u8; 1];
+        timeout(LIMIT, at_host.read_exact(&mut first))
+            .await
+            .unwrap()
+            .unwrap();
+        let reading = tokio::spawn(async move {
+            let mut buf = [0u8; 16];
+            at_host.read(&mut buf).await
+        });
+        sleep(Duration::from_millis(50)).await;
+        assert!(!reading.is_finished(), "{wire:?}: read finished early");
+        let narrower = mint_client_grant(&host, &["files.read:/x"], [0x51; 16]);
+        host_session
+            .deliver_grant(&narrower, host.access.roster())
+            .await
+            .unwrap();
+        let result = timeout(Duration::from_millis(500), reading).await;
+        match result {
+            Ok(Ok(Err(_))) => {}
+            other => failures.push(format!(
+                "{wire:?}: waiting read did not fail promptly: {other:?}"
+            )),
+        }
+        drop(at_client);
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[tokio::test]
+async fn a_stream_gives_no_byte_after_an_in_band_grant_narrows_it() {
+    let (host_id, _) = identities();
+    let mut failures = Vec::new();
+    for wire in WIRES {
+        let (host, client_access) = StateHost::new(wire);
+        let (accepted, dialed) = host.meet(wire, &client_access, &["stream/v1"]).await;
+        let host_session = accepted.unwrap().into_session();
+        let client_session = dialed.unwrap().into_session();
+        host_session
+            .grant(
+                &host.access,
+                &host_id,
+                &["files.read:/x", "files.write:/x"],
+                600,
+            )
+            .await
+            .unwrap();
+        timeout(LIMIT, async {
+            loop {
+                if matches!(
+                    client_session.next(client_access.roster()).await.unwrap(),
+                    Some(SessionEvent::GrantUpdated(_))
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let (mut at_host, mut at_client) = tokio::join!(
+            open_stream_on(&host_session, &host.access, SessionStreamConfig::new()),
+            open_stream_on(
+                &client_session,
+                &client_access,
+                SessionStreamConfig::new().required_cap("files.write:/x")
+            )
+        );
+        at_host.write_all(&[7; 1000]).await.unwrap();
+        let narrower = mint_client_grant(&host, &["files.read:/x"], [0x61; 16]);
+        let mut first = [0u8; 1];
+        timeout(LIMIT, at_client.read_exact(&mut first))
+            .await
+            .unwrap()
+            .unwrap();
+        host_session
+            .deliver_grant(&narrower, host.access.roster())
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(100)).await;
+        let mut rest = [0u8; 2000];
+        let read = timeout(LIMIT, at_client.read(&mut rest)).await.unwrap();
+        if read.is_ok() {
+            failures.push(format!(
+                "{wire:?}: read after in-band grant returned {read:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
