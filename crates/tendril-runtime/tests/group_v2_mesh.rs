@@ -2009,10 +2009,17 @@ async fn per_peer_uncommitted_bootstrap_commit_cap() {
         .unwrap();
         held.push(drv);
     }
-    let third = tokio::time::timeout(Duration::from_secs(2), rx.recv())
-        .await
-        .expect("3rd uncommitted bootstrap session must be rejected immediately")
-        .unwrap();
+    let third = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await.unwrap() {
+                // A stray connection on the loopback listener sends no preamble and is skipped.
+                Err(RuntimeError::Core(CoreError::BadPreambleMagic)) => {}
+                accepted => break accepted,
+            }
+        }
+    })
+    .await
+    .expect("3rd uncommitted bootstrap session must be rejected immediately");
     assert!(matches!(third, Err(RuntimeError::RateLimited(_))));
     drop(held);
 }
