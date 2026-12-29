@@ -1787,16 +1787,14 @@ pub fn resolve_group_peer<'a>(
 /// `root_device_id` with the pinned founding key `root_pub`.
 ///
 /// Every stored list with `v == 1` whose signature verifies under `root_pub` applies, whatever
-/// label it is stored under; labels never grant or remove authority. Candidates are the lists
-/// stored under every label a list can be persisted under: each roster entry key, stored
-/// `device_id`, and static-derived `device_id`, `root_device_id`, and `local_host_id`, the
-/// `host_id` under which the local endpoint mints its own lists (a local root without a roster
-/// entry of its own). One authoritative list is returned unchanged. Several are merged into a
-/// local view (`issuer = root_device_id`, maximum `seq` and `ts`, empty `sig`) holding the union
-/// of their revoked devices and nonces, since `seq` is per label. The view covers the lists
-/// stored now: a later root-signed list replaces the earlier one under its label, so an entry
-/// the root drops from that label's list stops applying unless another stored list keeps it.
-/// The merged view is never sent or re-verified.
+/// label it is stored under: a roster entry, a trust anchor, or the `host_id` under which a local
+/// root mints its own list. Labels never grant or remove authority. `local_host_id` only tells
+/// whether this endpoint is the root. One authoritative list is returned unchanged. Several are
+/// merged into a local view (`issuer = root_device_id`, maximum `seq` and `ts`, empty `sig`)
+/// holding the union of their revoked devices and nonces, since `seq` is per label. The view
+/// covers the lists stored now: a later root-signed list replaces the earlier one under its label,
+/// so an entry the root drops from that label's list stops applying unless another stored list
+/// keeps it. The merged view is never sent or re-verified.
 ///
 /// # Errors
 ///
@@ -1811,9 +1809,9 @@ pub fn resolve_group_peer<'a>(
 /// an unconfirmed host pin whose `host_id` the remote chose, counts as no entry in both rules.
 ///
 /// When this endpoint is the root (`local_host_id` equals `root_device_id`), an entry under that
-/// label is a peer that chose the name, so it counts as no entry in any state. The local root
-/// holds its authoritative list under its own label and fails closed whenever that list does not
-/// verify. A caller that takes part in groups passes its own `device_id` as `local_host_id`, never
+/// label is a peer that chose the name, so it counts as no entry in any state. A list
+/// stored under that label is the local root's own, and the local root fails closed whenever it
+/// does not verify. A caller that takes part in groups passes its own `device_id` as `local_host_id`, never
 /// a custom `host_id`: another root could have that name.
 pub fn root_crl(
     roster: &Roster,
@@ -1837,16 +1835,7 @@ pub fn root_crl(
             "root revocation list does not verify under the group root key".to_owned(),
         ));
     }
-    let labels: BTreeSet<String> = roster
-        .entries()
-        .flat_map(|(key, e)| [key.clone(), e.device_id.clone(), device_id(&e.static_pub)])
-        .chain([root_device_id.to_owned()])
-        .chain(local_host_id.map(str::to_owned))
-        .collect();
-    let mut lists = labels
-        .iter()
-        .filter_map(|label| roster.crl(label))
-        .filter(|list| authoritative(list));
+    let mut lists = roster.crls().filter(|list| authoritative(list));
     let Some(first) = lists.next() else {
         return Ok(None);
     };

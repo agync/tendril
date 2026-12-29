@@ -1166,6 +1166,11 @@ impl Roster {
         self.crls.get(issuer)
     }
 
+    /// Iterates over every stored list, ordered by the label it is stored under.
+    pub(crate) fn crls(&self) -> impl Iterator<Item = &RevocationList> {
+        self.crls.values()
+    }
+
     /// Returns `true` if any ingested CRL revokes `id`, matching either the supplied roster key or
     /// device identifier and the canonical `device_id` derived from `static_pub`. A list received
     /// from its issuer ([`Self::ingest_received_crl`]) matches only that issuer.

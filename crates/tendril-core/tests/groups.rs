@@ -3438,8 +3438,8 @@ fn root_crl_fails_closed_on_a_known_rotation_without_a_new_list() {
 }
 
 /// A core-API root whose `host_id` differs from its `device_id` mints its own list under its
-/// `host_id` and has no roster entry of its own; its resolver finds that list through the local
-/// label.
+/// `host_id` and has no roster entry of its own. The list counts also for a caller that passes the
+/// `device_id`, as the runtime does.
 #[test]
 fn root_crl_reads_a_local_host_labeled_root_list() {
     let root = runtime_identity(0x35).with_host_id("root-host");
@@ -3465,15 +3465,59 @@ fn root_crl_reads_a_local_host_labeled_root_list() {
         root.signing_key(),
     );
     assert!(roster.get("root-host").is_none());
-    assert_eq!(root_crl(&roster, &root_dev, &root_pub, None).unwrap(), None);
     let crl = root_crl(&roster, &root_dev, &root_pub, Some(root.host_id()))
         .unwrap()
         .unwrap();
     assert_eq!(crl.revoked_devices, vec![c.id()]);
+    for local in [None, Some(root_dev.as_str())] {
+        let same = root_crl(&roster, &root_dev, &root_pub, local).unwrap();
+        assert_eq!(same.as_ref(), Some(&crl), "{local:?}");
+    }
     assert!(matches!(
         book.authorize_group(&gid, &c.id(), &send, NOW, Some(&crl)),
         Err(CoreError::GroupMemberRevoked(_))
     ));
+}
+
+/// The list of the root counts under the name of a trust anchor, and lists in several places count
+/// together. A list that another key signed counts nowhere, whatever its label.
+#[test]
+fn root_crl_reads_every_list_the_root_signed() {
+    let root = Dev::new(60);
+    let foreign = Dev::new(61);
+    let root_pub = root.sk.public_key();
+    let nonces = |list: &str| vec![list.to_owned()];
+    let signed = |label: &str, by: &Dev| root_list(label, 1, vec![], nonces(label), &by.sk);
+    for local in [None, Some("dev_0000000000000000"), Some("a")] {
+        let resolve = |roster: &Roster| {
+            root_crl(roster, &root.id(), root_pub, local)
+                .unwrap()
+                .map(|list| list.revoked_nonces)
+        };
+        let mut roster = Roster::new();
+        roster
+            .add_trust_anchor("a".to_owned(), root_pub.clone())
+            .unwrap();
+        store_list(&mut roster, signed("a", &root), &root.sk);
+        assert_eq!(resolve(&roster), Some(nonces("a")));
+
+        pin_as(&mut roster, "b", foreign.st.public_bytes(), &foreign.sk);
+        store_list(&mut roster, signed("b", &foreign), &foreign.sk);
+        store_list(&mut roster, signed("c", &foreign), &foreign.sk);
+        assert_eq!(resolve(&roster), Some(nonces("a")));
+
+        store_list(&mut roster, signed("d", &root), &root.sk);
+        let both = ["a", "d"].map(str::to_owned).to_vec();
+        assert_eq!(resolve(&roster), Some(both.clone()));
+        let json = serde_json::to_string(&roster).unwrap();
+        let stored: Roster = serde_json::from_str(&json).unwrap();
+        assert_eq!(resolve(&stored), Some(both));
+    }
+
+    let mut only_foreign = Roster::new();
+    store_list(&mut only_foreign, signed("a", &foreign), &foreign.sk);
+    let got = root_crl(&only_foreign, &root.id(), root_pub, Some("a")).unwrap();
+    assert_eq!(got, None);
 }
 
 /// Pins `intruder` under `label` the way an unconfirmed manual pairing does: `Pending`, keyed by
