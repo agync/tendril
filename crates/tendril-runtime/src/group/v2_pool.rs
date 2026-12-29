@@ -8033,6 +8033,11 @@ mod round1_tests {
         reopened[0].close();
     }
 
+    /// Accepts until a session is up. Not every connection to a loopback port is one.
+    async fn accept_session(pool: GroupPoolV2, mut listener: DirectListener) {
+        while pool.accept(listener.accept().await.unwrap()).await.is_err() {}
+    }
+
     #[tokio::test]
     async fn dropping_group_pool_v2_tears_down_inner_with_live_stream_and_buffered_inbound() {
         use tokio::io::AsyncWriteExt;
@@ -8040,9 +8045,13 @@ mod round1_tests {
         let now = now_secs();
         let (_da, store_a, id_a) = make_node(71);
         let (_db, store_b, id_b) = make_node(72);
-        let mut listener = DirectListener::bind("127.0.0.1:0".parse().unwrap(), None)
+        let listener = DirectListener::bind("127.0.0.1:0".parse().unwrap(), None)
             .await
             .unwrap();
+        let mut foreign = tokio::net::TcpStream::connect(listener.local_addr())
+            .await
+            .unwrap();
+        foreign.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
         let addr_b = format!("direct:{}", listener.local_addr());
         let rv = [0x73; 32];
         let (gh, gid, m1) = build_m1(
@@ -8094,13 +8103,7 @@ mod round1_tests {
         )
         .unwrap();
         let b_in = pool_b.inbound_streams(TendrilStreamConfig::new()).unwrap();
-        let acc = tokio::spawn({
-            let pool_b = pool_b.clone();
-            async move {
-                let s = listener.accept().await.unwrap();
-                pool_b.accept(s).await.unwrap();
-            }
-        });
+        let acc = tokio::spawn(accept_session(pool_b.clone(), listener));
         let mut stream_a = pool_a.open_stream(&id_b.device_id(), None).await.unwrap();
         acc.await.unwrap();
         assert!(!b_in.is_empty(), "inbound stream must be buffered in rx");
@@ -8198,7 +8201,7 @@ mod round1_tests {
         let now = now_secs();
         let (dir_a, store_a, id_a) = make_node(75);
         let (dir_b, store_b, id_b) = make_node(76);
-        let mut listener = DirectListener::bind("127.0.0.1:0".parse().unwrap(), None)
+        let listener = DirectListener::bind("127.0.0.1:0".parse().unwrap(), None)
             .await
             .unwrap();
         let addr_b = format!("direct:{}", listener.local_addr());
@@ -8251,13 +8254,7 @@ mod round1_tests {
             None,
         )
         .unwrap();
-        let acc = tokio::spawn({
-            let pool_b = pool_b.clone();
-            async move {
-                let s = listener.accept().await.unwrap();
-                pool_b.accept(s).await.unwrap();
-            }
-        });
+        let acc = tokio::spawn(accept_session(pool_b.clone(), listener));
         let cfg =
             TendrilStreamConfig::new().with_max_read_queue_bytes(tendril_core::MAX_APP_DATA_LEN);
         let stream = pool_a
