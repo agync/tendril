@@ -9,7 +9,7 @@ use tendril_core::crypto::{SigningKeypair, StaticKeypair};
 use tendril_core::group::{
     GroupBook, GroupBuildParams, GroupManifest, GroupMember, GroupSigner, V2GroupSecrets,
     add_member, decode_group_rendezvous_frame, encode_group_rendezvous_frame, group_id_from_root,
-    issue_admin_grant, renew_manifest,
+    is_active_member, issue_admin_grant, renew_manifest,
 };
 use tendril_core::identity::EndpointIdentity;
 use tendril_runtime::{
@@ -306,6 +306,48 @@ fn a_root_goes_on_from_its_own_later_manifest() {
         node.follow(&w.root, &w.gid).unwrap();
     }
     assert!(meet(&w.member, &w.other, &w.gid));
+}
+
+/// The state of a root was put back to an older copy, and the root goes on without a member that
+/// returns the later manifest. The members follow once the root has repeated what it lost.
+#[test]
+fn a_restored_root_repeats_its_lost_changes() {
+    for ahead in [0, 2] {
+        let w = World::new();
+        let old = w.root.book();
+        w.remove(&w.co_admin).unwrap();
+        w.add(&w.outside).unwrap();
+        for _ in 0..ahead {
+            w.renew().unwrap();
+        }
+        for node in [&w.member, &w.other] {
+            node.follow(&w.root, &w.gid).unwrap();
+        }
+        let lost = w.root.state(&w.gid).0;
+        w.root
+            .store
+            .update_group_book(|book| {
+                *book = old;
+                Ok(())
+            })
+            .unwrap();
+        let restored = w.root.state(&w.gid).0;
+        assert!(is_active_member(&restored, &w.co_admin.id()), "back again");
+
+        w.remove(&w.co_admin).unwrap();
+        w.add(&w.outside).unwrap();
+        if ahead > 0 {
+            w.root.take(&w.member, &lost).unwrap();
+        }
+        w.renew().unwrap();
+        for node in [&w.member, &w.other] {
+            node.follow(&w.root, &w.gid).unwrap();
+        }
+        assert!(meet(&w.member, &w.other, &w.gid));
+        let after = w.member.state(&w.gid).0;
+        assert!(!is_active_member(&after, &w.co_admin.id()));
+        assert!(is_active_member(&after, &w.outside.id()));
+    }
 }
 
 /// A member holds a manifest and a key of a co-admin, and the root signed another manifest with

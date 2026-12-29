@@ -42,7 +42,7 @@ tendril --state-dir ./issuer-state relay-ticket \
 
 ## Endpoint lifecycle with `tendril`
 
-Each CLI endpoint isolates its plain `0o700` state directory containing `0o600` `identity.json`, `roster.json`, and `groups.json` files protected by OS user filesystem custody (and host full-disk encryption where configured). Mobile and embedded SDK bindings that use `StateStore::open_sealed` (`tendril_endpoint_new_sealed`) keep the identity in the OS Keychain or Keystore and seal runtime state on disk instead:
+Each CLI endpoint isolates its plain `0o700` state directory containing `0o600` `identity.json`, `roster.json`, and `groups.json` files protected by OS user filesystem custody (and host full-disk encryption where configured). Do not put the state directory of a group root back from an older copy, see [One root, one state directory](#one-root-one-state-directory). Mobile and embedded SDK bindings that use `StateStore::open_sealed` (`tendril_endpoint_new_sealed`) keep the identity in the OS Keychain or Keystore and seal runtime state on disk instead:
 
 ```bash
 # 1. Initialize host and client identities
@@ -593,12 +593,109 @@ tendril --state-dir ./b-state group forget <group_id>
 
 - `add` defaults member caps to `group.send:<group_id>` and `group.recv:<group_id>`; repeat `--cap` to override.
 - `remove` revokes the member and rotates the rendezvous key. Run `sync` afterwards so reachable members ingest the new manifest and drop the revoked peer.
-- A removed device keeps one of the 256 places for removed devices for good ([Bounds](../design/groups.md#bounds)). `remove` and `show` print `revoked_places_left` and say so on stderr from 32 down (a quorum group has 1024, and `group v2 show`, `ingest-manifest` and `ingest-epoch-batch` say so from 64); at 0, start a new v2 group.
+- A removed device keeps one of the 256 places for removed devices for good ([The list of removed devices](#the-list-of-removed-devices)). `remove` and `show` print `revoked_places_left` and say so on stderr from 32 down (a quorum group has 1024, and `group v2 show`, `ingest-manifest` and `ingest-epoch-batch` say so from 64); at 0, start a new v2 group.
 - `forget` deletes the local state of a group and prints `{"group_id": ..., "forgotten": true}`. The root cannot forget its group. For a quorum group use `group v2 forget`.
 - A group expires 30 days after its last change; `list` and `show` print `expires_at`. Before then, run `renew` on the root and then `sync`. It keeps the members and the key and sets a new expiry (`--ttl-secs`, at most 90 days). An already expired group can be renewed the same way; a member whose copy has expired takes the renewal from that `sync` only while it runs `tendril serve`. `renew` also names on stderr any member this host revoked that is still listed, see [Revoked devices in groups](#revoked-devices-in-groups).
 - `sync` pushes the manifest (and the rendezvous key from the root) and prints `{group_id, seq, delivered, offline, failed}`; `broadcast` prints the `BroadcastReport`. `list` and `show` never print the rendezvous key.
 - `sync` and `broadcast` dial siblings over direct, local, relay (`--relay-auth-secret-file` or `--relay-ticket-file`), overlay, and broker endpoints, and over p2p (`iroh://`) when `--p2p`, `--p2p-local`, `--p2p-relay`, `--p2p-pkarr`, `--p2p-relay-token-file` or `--p2p-api-secret-file` is given (`--p2p-bind` and `--p2p-no-port-mapping` only tune p2p and never enable it, but an invalid `--p2p-bind` is an error on every group dial command); `serve` adds p2p to its group dialers under the same rule as it enables its own p2p listener. A `/v2/relay` sibling endpoint is dialed on the sibling's group mailbox while the current group key is held, and other relay endpoints with the sibling's manifest `relay_pub`. `serve` registers the local member's own relay mailboxes on the relay endpoints of its manifest entry, except the `/v1/relay` URL it already serves with `--relay`; `sync` and `broadcast` never register, so they cannot displace `serve`.
 - `tendril serve` ingests pushed `0x0A` and `0x0B` frames from confirmed peers. An unknown group is pinned only when the sender is the manifest signer, an `Active` paired peer whose pinned signing key signed the manifest, and the manifest lists the local device; one peer can pin at most 4 stored groups this way, including groups the local device was later removed from. Once stored groups include the local device, every inbound session passes the pre-auth limiter and is routed after the handshake: a session advertising one local group goes to that group's pool, any other session must come from an `Active` paired peer. Group siblings never enter the roster, so they cannot open ordinary sessions or receive grants without pairing. It prints `group_session_established`, `group_data`, `group_manifest_updated`, `group_member_joined`, `group_member_revoked`, and `group_audit` JSON events.
+
+### One root, one state directory
+
+Do not put the state directory of a group root back from an older copy, and do not run a copy of it on a second machine.
+
+- **A restored root has forgotten what it changed after the copy was made.** A device you removed since then is a member again on the root. Revokes, pairings and ended tokens since then are forgotten too. Members that know of a removal keep the device out, but they refuse the changes the restored root makes. The others follow the root and let the device in.
+- **Two copies of a root sign different manifests with the same `seq`.** A member keeps the one it saw first and refuses the other.
+
+If it happened in a group v1:
+
+1. Stop `tendril serve` on the root. If there is a second copy of the root, stop it too and never start it again.
+2. Follow [Put a group in order](#put-a-group-in-order).
+3. On the root, run `tendril revoke-token <nonce>` again for each token you ended since the copy. Nothing on the root names them any more. A device that holds a later revocation list of this root keeps it and refuses the new one until that names everything the old one did and has a higher `seq`. Each `revoke-token` raises it by one.
+
+### Put a group in order
+
+For a group v1 whose devices do not agree on the members. At the end, every device you checked has the members you want and no others. Run each command with the `--state-dir` of the device it runs on.
+
+**1. Stop `tendril serve` on the root.** Start it again only where a step says so.
+
+**2. Write down the devices you want in the group.** Go to each one, the root too, and run:
+
+```bash
+tendril init | jq -r .device_id
+tendril group show <group_id> | jq .manifest.seq
+```
+
+- The first line is the id. Write it down. This is **your list**.
+- The second line is the `seq`. Write down the highest one of all devices.
+- `GroupNotFound`: check that you used the right state directory, because `init` makes a new identity in an empty one. The error is fine for a device that is not in the group now.
+- A device you want but cannot reach now belongs on the list too, or step 3 takes it out for good. Find its id by its `name` in `group show` on another device.
+- Take no other id from `group show`. A device you removed can still be there.
+
+**3. Take the other devices out on the root.** Look at the members, then at the paired devices:
+
+```bash
+tendril group show <group_id> | jq -r '.manifest.members[] | [.device_id, .name] | @tsv'
+jq -r '.entries[] | [.device_id, .state, .name] | @tsv' <state_dir>/roster.json
+```
+
+**Both commands below are for good.** The device can come back only with a new identity. If you do not know a device, find out whose it is first.
+
+- A member that is not on your list: `tendril group remove <group_id> --peer <device_id>`
+- An `active` paired device that must not reach the root any more: `tendril revoke <device_id>`
+
+**4. Pair what is missing.** Is each device on your list `active` in the second output? If not, pair it with the root again: run `tendril serve` with `--issue-code` on the root, `tendril pair` on the device, and `tendril confirm` on both, as in [Endpoint lifecycle](#endpoint-lifecycle-with-tendril). Then stop `tendril serve` on the root.
+
+**5. Make the members on the root equal to your list.** Run the first command of step 3 again.
+
+- A device is missing: `tendril group add <group_id> --peer <device_id> --endpoint <endpoint>`. `group show` on a device that still lists it prints its `endpoints` and `caps`.
+- `add` fails with `GroupMemberRevoked`: this identity cannot come back. Run `tendril init` on that device with a new, empty state directory, put the new id on your list, and go back to step 4.
+- A device is there that is not on your list: remove it as in step 3.
+
+Go on only when the members are exactly your list.
+
+**6. Put the root ahead of every device.** Set `target` to the highest `seq` from step 2 plus 20, or plus more if the root can lack more than 20 changes. On the root, run:
+
+```bash
+target=<number>
+while [ "$(tendril group show <group_id> | jq .manifest.seq)" -lt "$target" ]; do
+  tendril group renew <group_id> > /dev/null || break
+done
+```
+
+**7. Send it.** Run `tendril serve` on the devices, not on the root. On the root, run `tendril group sync <group_id>`.
+
+**8. Check every device on your list.** Run this on the root and on each device:
+
+```bash
+tendril group show <group_id> | jq -r '.manifest.seq, .rendezvous_seq, .manifest.members[].device_id'
+```
+
+Every device must print the same as the root, and the ids must be your list. Do not go by `delivered` in the output of `sync`: a device that refused can be listed there.
+
+- A device prints something else: run `tendril group forget <group_id>` on it, then `tendril group sync <group_id>` on the root, and check it again.
+- Still not the same: pair it with the root again as in step 4, then `forget`, `sync` and check once more.
+
+**9. Start `tendril serve` on the root.**
+
+**What these steps cannot do:**
+
+- They do not know whom you want. Only your list does. A removal that no device had received is recorded nowhere.
+- A device you could not reach keeps its old members, and goes on exchanging data with them. Do steps 7 and 8 for it as soon as it is back.
+
+### The list of removed devices
+
+A group keeps the id of every device that was ever removed, for good. A device that comes back with new keys and is removed again takes a second place. The list holds at most **256** ids in a group v1 and **1024** in a quorum group (`spec/groups-v2.md`), and a new root epoch does not empty it.
+
+When the list is full, no device can be removed any more. In a group v1 `renew` and `add` still work then, but a device added at that point stays. `group show` prints the places left as `revoked_places_left`, for both kinds of group, and warns on stderr when few remain:
+
+```bash
+tendril --state-dir ./a-state group show <group_id> | jq .revoked_places_left
+```
+
+Make a new group well before the limit and add the devices there. The root of a v1 group cannot make a second v1 group, because the group id comes from its key, but the same identity can make a quorum group with `tendril group v2 init-single`.
+
+**A quorum group has limits of its own.** In one made with wire v2 (`--wire-v2`), a device is shut out with the group's revocation list: list it in `revoked_devices` and run `tendril group v2 sign-crl`, `assemble-crl`, `ingest-crl`, then `group v2 sync`. A removal with a new key has no command yet. Adding a device has no command either: the roots sign a manifest that lists it (`prepare-sign`, `assemble-manifest`, `ingest-manifest`).
 
 ### Revoked devices in groups
 

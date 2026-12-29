@@ -87,6 +87,8 @@ The AAR `dev.agync:tendril-android` carries `libtendril_ffi.so` and `libtendril_
 
 A `stateDir` holds the device identity, roster and group state, sealed under an Android Keystore key. That key does not leave the device and is removed with the app, so state restored from a backup cannot be opened: on a new or reset phone, and also after uninstall and reinstall on the same one. `TendrilEndpoint.create` then throws on every launch until the directory is deleted and the device pairs again. Keep the directory out of cloud backup and device-to-device transfer.
 
+This goes for every platform if the device is the root of a group: a root whose state is put back to an older copy has forgotten the devices it removed since then, see [One root, one state directory](../usage/cli-demo.md#one-root-one-state-directory).
+
 The simplest way for a new app is a directory Android never backs up, with no manifest change:
 
 ```kotlin
