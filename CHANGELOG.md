@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.1](https://github.com/agync/tendril/compare/v0.6.0...v0.6.1) (2026-12-29)
+
+
+### Miscellaneous Chores
+
+* release 0.6.1 ([bba4975](https://github.com/agync/tendril/commit/bba4975ba095f1e0df58d86b31d33369b9363a86))
+
 ## [0.6.0](https://github.com/agync/tendril/compare/v0.5.0...v0.6.0) (2026-12-28)
 
 
