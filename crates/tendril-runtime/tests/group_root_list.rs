@@ -1,6 +1,8 @@
 //! The root of a group may have a host id of its own and stores its revocation list under it. An
 //! admin grant it ended stays ended whatever that name is, at the root and at the other members.
 
+#![allow(deprecated, reason = "covers group v1 co-admins")]
+
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};

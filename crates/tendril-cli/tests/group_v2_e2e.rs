@@ -11,8 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 use tendril_core::crypto::{b64url_decode_array, b64url_encode, random_bytes};
 use tendril_core::group::{
-    GroupBuildParams, GroupMember, GroupSigner, V2GroupSecrets, add_member, create_group,
-    issue_admin_grant, root_crl,
+    GroupBuildParams, GroupMember, GroupSigner, V2GroupSecrets, add_member, create_group, root_crl,
 };
 use tendril_core::group_v2::{
     GROUP_V2_VERSION, GenesisAnchor, GenesisRoot, GroupManifestV2, GroupManifestV2Unsigned,
@@ -3771,6 +3770,7 @@ fn revoke_token_does_not_claim_to_end_a_group_v2_grant() {
     assert_listed(root, &plain);
 }
 
+#[allow(deprecated, reason = "covers group v1 co-admins")]
 #[test]
 fn revoke_token_ends_a_group_v1_admin_grant_only_on_the_root() {
     let root = TempDir::new().expect("root dir");
@@ -3796,7 +3796,7 @@ fn revoke_token_ends_a_group_v1_admin_grant_only_on_the_root() {
     let signer = GroupSigner::root(root_id.signing_key());
     let (second, secrets) =
         add_member(&first, &signer, member(&co_id), &secrets, params).expect("add co-admin");
-    let grant = issue_admin_grant(
+    let grant = tendril_core::group::issue_admin_grant(
         root_id.signing_key(),
         &root_id.device_id(),
         &first.group_id,

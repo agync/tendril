@@ -2336,6 +2336,9 @@ impl<'a> GroupSigner<'a> {
     }
 
     /// Signs as a co-admin holding a root-issued `admin_grant`.
+    #[deprecated(
+        note = "a group v1 co-admin is trusted like the root, and its right cannot be taken back at every member at once; use a group v2 for several admins"
+    )]
     #[must_use]
     pub fn co_admin(
         signing_key: &'a SigningKeypair,
@@ -2641,6 +2644,9 @@ pub fn renew_manifest(
 ///
 /// `live_co_admins` is the number of unexpired, unrevoked admin grants the root has already
 /// issued for this group; the root tracks it because verification does not count co-admins.
+#[deprecated(
+    note = "a group v1 co-admin is trusted like the root, and its right cannot be taken back at every member at once; use a group v2 for several admins"
+)]
 pub fn issue_admin_grant(
     root_signing: &SigningKeypair,
     root_device_id: &str,
@@ -2665,6 +2671,9 @@ pub fn issue_admin_grant(
 }
 
 /// Deterministic variant of [`issue_admin_grant`] with a caller-supplied nonce, for vectors.
+#[deprecated(
+    note = "a group v1 co-admin is trusted like the root, and its right cannot be taken back at every member at once; use a group v2 for several admins"
+)]
 #[allow(clippy::too_many_arguments)]
 pub fn issue_admin_grant_deterministic(
     root_signing: &SigningKeypair,

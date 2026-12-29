@@ -1,5 +1,7 @@
 //! Generates `spec/vectors/groups.json` from deterministic keys using real hybrid signatures.
 
+#![allow(deprecated, reason = "covers group v1 co-admins")]
+
 use std::fs;
 use std::path::PathBuf;
 

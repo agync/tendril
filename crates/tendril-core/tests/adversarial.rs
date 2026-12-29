@@ -3689,6 +3689,7 @@ fn pq_hybrid_kem_and_half_tampered_signature_adversarial_suite() {
     );
 }
 
+#[allow(deprecated, reason = "covers group v1 co-admins")]
 mod group_mesh {
     use tendril_core::crypto::{SigningKeypair, StaticKeypair, device_id};
     use tendril_core::error::CoreError;

@@ -1,5 +1,7 @@
 //! Group mesh core tests: manifest verification, ingestion rulings R1 to R8, rendezvous keys, frames.
 
+#![allow(deprecated, reason = "covers group v1 co-admins")]
+
 use std::collections::BTreeSet;
 
 use tendril_core::crypto::{

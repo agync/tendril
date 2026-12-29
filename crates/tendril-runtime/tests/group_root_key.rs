@@ -1,6 +1,8 @@
 //! The root signs the next manifest also when it has no key for the manifest it stores, and the
 //! members get the key it makes then.
 
+#![allow(deprecated, reason = "covers group v1 co-admins")]
+
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 

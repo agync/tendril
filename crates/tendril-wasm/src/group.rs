@@ -804,4 +804,5 @@ impl WasmGroupBook {
 pub(crate) mod v2;
 
 #[cfg(test)]
+#[allow(deprecated, reason = "covers group v1 co-admins")]
 mod tests;

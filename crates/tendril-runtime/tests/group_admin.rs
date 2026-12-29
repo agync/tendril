@@ -1,5 +1,7 @@
 //! Group admin facade: create, add, remove, ingest, and forget policy.
 
+#![allow(deprecated, reason = "covers group v1 co-admins")]
+
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
