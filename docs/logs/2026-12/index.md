@@ -40,3 +40,4 @@ Entries from December 2026.
 - [A half full WebTransport listener asks for a proven address, and a dial tries again after misread settings](29-a-webtransport-listener-asks-a-client.md)
 - [Completed the upgrade notes for 0.6: relay caps, burned pairing codes, web host pins and lapsed group members.](28-completed-the-upgrade-notes-for-0.md)
 - [A group stream that is cut off now reads as an error](28-a-group-stream-that-is-cut.md)
+- [Check the wheel build tool and the site check image version](29-check-the-wheel-build-tool-and.md)
