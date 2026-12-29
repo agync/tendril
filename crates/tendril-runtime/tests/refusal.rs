@@ -277,8 +277,8 @@ impl PathStream for Wrapped {
 }
 
 enum Client {
-    V1(SessionDriver),
-    V2(V2SessionDriver),
+    V1(Box<SessionDriver>),
+    V2(Box<V2SessionDriver>),
 }
 
 impl Client {
@@ -293,12 +293,12 @@ impl Client {
             Wire::V1 => {
                 SessionDriver::connect(stream, me, host.host_id(), None, &mut roster, now())
                     .await
-                    .map(Self::V1)
+                    .map(|d| Self::V1(Box::new(d)))
             }
             Wire::V2 => {
                 V2SessionDriver::connect(stream, me, host.host_id(), None, &mut roster, now())
                     .await
-                    .map(Self::V2)
+                    .map(|d| Self::V2(Box::new(d)))
             }
         }
     }

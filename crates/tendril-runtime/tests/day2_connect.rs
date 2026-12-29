@@ -339,8 +339,8 @@ fn opts() -> ConnectOpts {
 }
 
 enum Client {
-    V1(SessionDriver),
-    V2(V2SessionDriver),
+    V1(Box<SessionDriver>),
+    V2(Box<V2SessionDriver>),
 }
 
 impl Client {
@@ -371,7 +371,7 @@ async fn connect(
                 .await
                 .map(|r| ConnectResult {
                     route: r.route,
-                    session: Client::V1(r.session),
+                    session: Client::V1(Box::new(r.session)),
                     skipped: r.skipped,
                     failures: r.failures,
                     recovery_routes: r.recovery_routes,
@@ -382,7 +382,7 @@ async fn connect(
                 .await
                 .map(|r| ConnectResult {
                     route: r.route,
-                    session: Client::V2(r.session),
+                    session: Client::V2(Box::new(r.session)),
                     skipped: r.skipped,
                     failures: r.failures,
                     recovery_routes: r.recovery_routes,

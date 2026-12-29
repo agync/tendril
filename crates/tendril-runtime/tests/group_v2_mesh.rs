@@ -2755,14 +2755,14 @@ async fn a_dialed_link_survives_a_rekey(seeds: (u8, u8), wire: u8) {
                 let accepted =
                     SessionDriver::accept_locked(stream, me, &roster, now, None, None, wait);
                 if let Ok(session) = accepted.await {
-                    return HandDriven::V1(session);
+                    return HandDriven::V1(Box::new(session));
                 }
             } else {
                 let accepted = V2SessionDriver::accept_locked(
                     stream, me, &roster, now, &state, None, None, wait,
                 );
                 if let Ok(session) = accepted.await {
-                    return HandDriven::V2(session);
+                    return HandDriven::V2(Box::new(session));
                 }
             }
         }
@@ -2785,8 +2785,8 @@ async fn a_dialed_link_survives_a_rekey(seeds: (u8, u8), wire: u8) {
 }
 
 enum HandDriven {
-    V1(SessionDriver),
-    V2(V2SessionDriver),
+    V1(Box<SessionDriver>),
+    V2(Box<V2SessionDriver>),
 }
 
 impl HandDriven {
