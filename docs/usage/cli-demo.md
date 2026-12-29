@@ -603,6 +603,8 @@ tendril --state-dir ./b-state group forget <group_id>
 
 `tendril revoke <peer_id>` blocks the device in every group on this host, also in a running `serve`. Open links to it close at once, or within one poll (at most 5 seconds) when another process holds them. A low-power pool that does not listen has no poll: there an idle link ends at its next event or call, and no data passes before that. Group messages that had already arrived from the device can still come out. The other members keep talking to it until a root removes it. A revoke on this host covers the keys the device has now and does not bind the roots of a group: a root that lists the device again under new keys lets it back into the group. To keep it out, a root removes it from the group. Each entry in `groups` names who can and how:
 
+A revoke does not change the group key, so a device that holds it keeps it. The key alone does not let the device read messages or pass for another member. Over `/v2/relay` or `iroh://v2`, though, it can see whether members can be reached, and it can take a member's place there so that others do not reach that member. A new key ends this. `group remove` makes one. In a quorum group it takes a new manifest with a higher `rv_seq`; `tendril group v2` has no command that makes the new key.
+
 | `action` | Meaning | `next_step` |
 |---|---|---|
 | `remove` | This host can remove the device. | `group remove` and `group sync`, or a new signed manifest for a quorum group |
@@ -629,7 +631,7 @@ If this root has signed a change that is not stored yet, `renew` refuses because
 
 If the proposal file of an epoch change is lost, `group v2 pending-proposal <group_id>` prints it again on a root that signed it. See [Unfinished root changes](../design/groups.md#unfinished-root-changes).
 
-`push-admin` prints `"delivered":true` when it has sent the files, not when the receiver has accepted them. The receiver sends no answer, so a refused list, manifest, batch or grant looks the same to the sender, who also gets a line on stderr that says so. `group v2 show <group_id>` on the receiving device shows what it stored.
+`push-admin` prints `"delivered":true` when it has sent the files, not when the receiver has accepted them. The receiver sends no answer, so a refused list, manifest, batch or grant looks the same to the sender, who also gets a line on stderr that says so. `group v2 show <group_id>` on the receiving device shows what it stored. With `--send-secrets` it looks at the roster and the group again on the open link, right before the key: if the device has been revoked or removed, or the key replaced, it sends no key, says why and exits with an error that names what it had sent.
 
 `tendril revoke-token` is for grants between two devices and does not end a group v2 grant. To end one before its `not_after`, sign a revocation list with its `nonce` (`group v2 sign-crl`, `assemble-crl`, `ingest-crl`).
 

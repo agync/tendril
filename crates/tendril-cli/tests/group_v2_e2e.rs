@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tempfile::TempDir;
@@ -196,6 +196,17 @@ impl Serve {
 
     fn wait_event(&self, name: &str) -> serde_json::Value {
         self.wait_matching(name, |_| true)
+    }
+
+    /// Every event up to and including the next `name`.
+    fn events_through(&self, name: &str) -> Vec<serde_json::Value> {
+        let mut events: Vec<serde_json::Value> = Vec::new();
+        while events.last().is_none_or(|e| e["event"] != name) {
+            events.push(self.events.recv_timeout(EVENT_TIMEOUT).unwrap_or_else(|_| {
+                panic!("timed out waiting for event {name}; seen events: {events:?}")
+            }));
+        }
+        events
     }
 
     fn wait_matching(
@@ -3835,4 +3846,219 @@ fn revoke_token_ends_a_group_v1_admin_grant_only_on_the_root() {
     assert!(co_admin_is_admin());
     assert_listed(root.path(), &nonce);
     assert!(!co_admin_is_admin());
+}
+
+/// Stands in front of `to` and passes nothing on until released, so what a test changes after
+/// the dial lands before anything `push-admin` sends on the link.
+struct HeldLink {
+    addr: String,
+    dialed: Receiver<()>,
+    release: Sender<()>,
+}
+
+impl HeldLink {
+    fn new(to: String) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind held link");
+        let addr = listener.local_addr().expect("held addr").to_string();
+        let (dialed_tx, dialed) = channel();
+        let (release, released) = channel();
+        std::thread::spawn(move || {
+            for near in listener.incoming().map_while(Result::ok) {
+                let mut first = [0u8; 4];
+                // A foreign connection asks for a page or says nothing.
+                near.set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("read timeout");
+                match near.peek(&mut first) {
+                    Ok(n) if n > 0 && !b"GET ".starts_with(&first[..n]) => {}
+                    _ => continue,
+                }
+                near.set_read_timeout(None).expect("read timeout");
+                let _ = dialed_tx.send(());
+                if released.recv().is_err() {
+                    return;
+                }
+                let far = TcpStream::connect(&to).expect("connect device");
+                let pipe = |mut from: TcpStream, mut into: TcpStream| {
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut from, &mut into);
+                        let _ = into.shutdown(Shutdown::Write);
+                    });
+                };
+                pipe(
+                    near.try_clone().expect("clone near"),
+                    far.try_clone().expect("clone far"),
+                );
+                pipe(far, near);
+                return;
+            }
+        });
+        Self {
+            addr,
+            dialed,
+            release,
+        }
+    }
+}
+
+impl SpokeWorld {
+    /// Pushes the grant and the spoke's key over a held link and runs `change` on the root
+    /// after the dial. Returns the push and what the spoke then saw of it.
+    fn push_key_while(&self, change: impl FnOnce()) -> (std::process::Output, Vec<String>) {
+        self.spoke_serve.wait_event("closed");
+        let spoke_id = load_id(self.spoke.path()).device_id();
+        let link = HeldLink::new(self.spoke_addr.clone());
+        let file = |name: &str| self.work.path().join(name).to_str().unwrap().to_owned();
+        let (batch, grant) = (file("batch.json"), file("grant.signed.json"));
+        let (root, addr) = (self.root.path(), link.addr.clone());
+        let out = std::thread::scope(|scope| {
+            let push = scope.spawn(|| {
+                push_admin_output(
+                    root,
+                    &spoke_id,
+                    &addr,
+                    &[
+                        "--epoch-batch-file",
+                        &batch,
+                        "--grant-file",
+                        &grant,
+                        "--send-secrets",
+                    ],
+                )
+            });
+            link.dialed.recv_timeout(EVENT_TIMEOUT).expect("dialed");
+            change();
+            link.release.send(()).expect("release");
+            push.join().expect("push thread")
+        });
+        let seen = self
+            .spoke_serve
+            .events_through("closed")
+            .iter()
+            .map(|e| e["event"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        (out, seen)
+    }
+
+    /// Signs and stores manifest 2 on the root, with a new group key and `edit` applied.
+    fn next_manifest(&self, edit: impl FnOnce(&mut GroupManifestV2Unsigned)) {
+        let root = self.root.path();
+        let store = StateStore::open_or_create(root).expect("root store");
+        let book = store.load_group_book().expect("book");
+        let mut body = book.manifest_v2(&self.gid).expect("manifest").unsigned();
+        let gh: [u8; 32] = b64url_decode_array(&self.genesis_hash).expect("genesis hash");
+        let secrets = V2GroupSecrets::generate(2).expect("secrets");
+        let edge =
+            derive_edge_bootstrap(secrets.group_rendezvous_key(), &gh, &self.gid).expect("edge");
+        body.seq = 2;
+        body.genesis = None;
+        body.prev_epoch_hash = None;
+        body.root_signing_pubs = None;
+        body.recovery = None;
+        body.rv_seq = 2;
+        body.rendezvous_key_hash = Some(
+            rendezvous_key_hash_b64url(&self.gid, secrets.group_rendezvous_key()).expect("rv hash"),
+        );
+        body.edge_bootstrap_hash =
+            Some(edge_bootstrap_hash_b64url(&self.gid, &edge).expect("edge hash"));
+        edit(&mut body);
+        let file = |name: &str| self.work.path().join(name).to_str().unwrap().to_owned();
+        let (proposal, share, signed) = (file("m2.json"), file("m2.sig"), file("m2.signed"));
+        write_json(Path::new(&proposal), &body);
+        run_ok(
+            root,
+            &[
+                "group",
+                "v2",
+                "prepare-sign",
+                "--proposal-file",
+                &proposal,
+                "--out",
+                &share,
+            ],
+        );
+        run_ok(
+            root,
+            &[
+                "group",
+                "v2",
+                "assemble-manifest",
+                "--proposal-file",
+                &proposal,
+                "--share-file",
+                &share,
+                "--out",
+                &signed,
+            ],
+        );
+        run_ok(root, &["group", "v2", "ingest-manifest", "--file", &signed]);
+        let id = load_id(root);
+        group_v2_install_secrets(
+            &store,
+            &self.gid,
+            &id.device_id(),
+            &id.device_id(),
+            id.static_key().public_bytes(),
+            secrets,
+            now_unix(),
+        )
+        .expect("install seq=2 secret");
+    }
+}
+
+fn assert_no_key_sent(out: &std::process::Output, spoke_saw: &[String], why: &str) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(out.stdout.is_empty(), "{:?}", out.stdout);
+    assert!(
+        stderr.contains("no group key sent (sent before: epoch_batch, quorum_grant): ")
+            && stderr.contains(why),
+        "{stderr}"
+    );
+    assert!(
+        !spoke_saw.iter().any(|e| e.contains("edge_bootstrap")),
+        "{spoke_saw:?}"
+    );
+}
+
+#[test]
+fn group_v2_push_admin_sends_the_key_after_a_slow_dial() {
+    let world = SpokeWorld::start();
+    let other = load_id(world.stranger.path()).device_id();
+    let (out, spoke_saw) = world.push_key_while(|| {
+        run_ok(world.root.path(), &["revoke", &other]);
+    });
+    assert_sent_not_accepted(&out);
+    let line: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json line");
+    assert_eq!(line["sent_secret"], true, "{line}");
+    assert!(
+        spoke_saw.iter().any(|e| e.contains("edge_bootstrap")),
+        "{spoke_saw:?}"
+    );
+}
+
+#[test]
+fn group_v2_push_admin_sends_no_key_to_a_device_revoked_while_dialing() {
+    let world = SpokeWorld::start();
+    let spoke_id = load_id(world.spoke.path()).device_id();
+    let (out, spoke_saw) = world.push_key_while(|| {
+        run_ok(world.root.path(), &["revoke", &spoke_id]);
+    });
+    assert_no_key_sent(&out, &spoke_saw, "revoked");
+}
+
+#[test]
+fn group_v2_push_admin_sends_no_key_to_a_device_removed_while_dialing() {
+    let world = SpokeWorld::start();
+    let spoke_id = load_id(world.spoke.path()).device_id();
+    let (out, spoke_saw) = world.push_key_while(|| {
+        world.next_manifest(|m| m.revoked_members = vec![spoke_id.clone()]);
+    });
+    assert_no_key_sent(&out, &spoke_saw, "target peer is revoked");
+}
+
+#[test]
+fn group_v2_push_admin_sends_no_key_the_group_replaced_while_dialing() {
+    let world = SpokeWorld::start();
+    let (out, spoke_saw) = world.push_key_while(|| world.next_manifest(|_| {}));
+    assert_no_key_sent(&out, &spoke_saw, "the group key changed");
 }

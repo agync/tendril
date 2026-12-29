@@ -14,7 +14,7 @@ use clap::{Args, Subcommand};
 use serde::Serialize;
 use tendril_core::crypto::{b64url_decode_array, b64url_encode, device_id, random_bytes};
 use tendril_core::error::CoreError;
-use tendril_core::group::{GroupBook, V2GroupSecrets, resolve_group_peer};
+use tendril_core::group::{GroupBook, V2GroupSecrets, resolve_group_peer, roster_revokes_member};
 use tendril_core::group_v2::{
     EpochBatch, EpochBatchOutcome, EvictedSquatV2, GROUP_V2_VERSION, GenesisAnchor,
     GrantReplacementAction, GroupBundleKind, GroupEdgeBootstrapFrame, GroupManifestV2,
@@ -1958,6 +1958,78 @@ fn plan_admin_secret(
     Ok((plan, Some(expires_at_unix)))
 }
 
+fn resolve_push_target<'a>(
+    roster: &'a Roster,
+    peer: &str,
+) -> Result<(&'a String, &'a RosterEntry), CoreError> {
+    resolve_group_peer(
+        roster,
+        |e| e.device_id == peer || device_id(&e.static_pub) == peer,
+        None,
+    )
+    .map_err(|err| match err {
+        CoreError::PeerNotFound(_) => CoreError::PeerNotFound(peer.to_owned()),
+        CoreError::PeerPending(_) => CoreError::PeerPending(peer.to_owned()),
+        CoreError::PeerRevoked(_) => CoreError::PeerRevoked(peer.to_owned()),
+        CoreError::IncompletePin(_) => CoreError::IncompletePin(peer.to_owned()),
+        other => other,
+    })
+}
+
+/// Whether two plans send the same key, for the same versions of the group.
+fn same_secret(a: &AdminSecretPlan, b: &AdminSecretPlan) -> bool {
+    match (a, b) {
+        (
+            AdminSecretPlan::Rendezvous { secrets: a, .. },
+            AdminSecretPlan::Rendezvous { secrets: b, .. },
+        ) => a.seq() == b.seq() && ct_eq_32(a.group_rendezvous_key(), b.group_rendezvous_key()),
+        (
+            AdminSecretPlan::EdgeBootstrap { frame: a, .. },
+            AdminSecretPlan::EdgeBootstrap { frame: b, .. },
+        ) => a.rv_seq == b.rv_seq && ct_eq_32(a.edge_bootstrap(), b.edge_bootstrap()),
+        _ => false,
+    }
+}
+
+/// Looks again at the target of a planned key, with the roster and group book as they are
+/// now: opening the link takes time, and the target may have been revoked or removed or the
+/// key replaced since.
+fn recheck_admin_secret(
+    roster: &Roster,
+    book: &GroupBook,
+    peer: &str,
+    peer_static_pub: &[u8; 32],
+    planned: &AdminSecretPlan,
+    plan: impl FnOnce(&GroupBook, &RosterEntry) -> Result<AdminSecretPlan, Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
+    let (_, entry) = resolve_push_target(roster, peer)?;
+    if entry.static_pub != *peer_static_pub {
+        return Err("the key of the peer changed".into());
+    }
+    let group_id = match planned {
+        AdminSecretPlan::Rendezvous { group_id, .. } => group_id,
+        AdminSecretPlan::EdgeBootstrap { frame, .. } => &frame.group_id,
+        AdminSecretPlan::None | AdminSecretPlan::Withheld(_) => return Ok(()),
+    };
+    let peer_device_id = device_id(peer_static_pub);
+    let listed_revoked = book.manifest_v2(group_id).is_some_and(|manifest| {
+        manifest.members.iter().any(|m| {
+            m.device_id == peer_device_id
+                && roster_revokes_member(roster, &m.device_id, &m.static_pub, &m.relay_pub)
+        })
+    });
+    if listed_revoked {
+        return Err(CoreError::PeerRevoked(peer.to_owned()).into());
+    }
+    match plan(book, entry)? {
+        AdminSecretPlan::Withheld(reason) => {
+            Err(format!("the key is now withheld: {reason}").into())
+        }
+        again if same_secret(planned, &again) => Ok(()),
+        _ => Err("the group key changed while the link was open, run the command again".into()),
+    }
+}
+
 fn push_admin_group_ids<'a>(
     manifest: Option<&'a GroupManifestV2>,
     batch: Option<&'a EpochBatch>,
@@ -2000,18 +2072,7 @@ async fn push_admin(store: &StateStore, args: PushAdminArgs) -> Result<(), Box<d
     let local_id = identity.device_id();
     let local_static_pub = *identity.static_key().public_bytes();
     let roster = store.load_roster()?;
-    let (roster_key, entry) = resolve_group_peer(
-        &roster,
-        |e| e.device_id == args.peer || device_id(&e.static_pub) == args.peer,
-        None,
-    )
-    .map_err(|err| match err {
-        CoreError::PeerNotFound(_) => CoreError::PeerNotFound(args.peer.clone()),
-        CoreError::PeerPending(_) => CoreError::PeerPending(args.peer.clone()),
-        CoreError::PeerRevoked(_) => CoreError::PeerRevoked(args.peer.clone()),
-        CoreError::IncompletePin(_) => CoreError::IncompletePin(args.peer.clone()),
-        other => other,
-    })?;
+    let (roster_key, entry) = resolve_push_target(&roster, &args.peer)?;
     let roster_key = roster_key.clone();
     let peer_device_id = device_id(&entry.static_pub);
     let peer_entry: RosterEntry = entry.clone();
@@ -2075,32 +2136,30 @@ async fn push_admin(store: &StateStore, args: PushAdminArgs) -> Result<(), Box<d
     };
 
     let now = now_unix();
-    let (secret_plan, expires_at_unix) = if args.send_secrets {
-        let group_ids = push_admin_group_ids(
-            manifest.as_ref(),
-            batch.as_ref(),
-            crl.as_ref(),
-            grant.as_ref(),
-        );
+    let pushed = PushedBundles {
+        manifest: manifest.as_ref(),
+        batch: batch.as_ref(),
+        crl: crl.as_ref(),
+        grant: grant.as_ref(),
+    };
+    let plan_secret = |book: &GroupBook, entry: &RosterEntry, now: u64| {
+        let group_ids =
+            push_admin_group_ids(pushed.manifest, pushed.batch, pushed.crl, pushed.grant);
         if group_ids.len() != 1 {
             return Err("--send-secrets requires all pushed bundles to target one group_id".into());
         }
-        let book = store.load_group_book()?;
-        let pushed = PushedBundles {
-            manifest: manifest.as_ref(),
-            batch: batch.as_ref(),
-            crl: crl.as_ref(),
-            grant: grant.as_ref(),
-        };
         plan_admin_secret(
-            &book,
+            book,
             group_ids[0],
             &local_id,
             &local_static_pub,
-            &peer_entry,
+            entry,
             &pushed,
             now,
-        )?
+        )
+    };
+    let (secret_plan, expires_at_unix) = if args.send_secrets {
+        plan_secret(&store.load_group_book()?, &peer_entry, now)?
     } else {
         (AdminSecretPlan::None, None)
     };
@@ -2200,6 +2259,31 @@ async fn push_admin(store: &StateStore, args: PushAdminArgs) -> Result<(), Box<d
         sent_kinds.push(bundle.label);
     }
 
+    // Nothing that waits on the network may come between this look and the key.
+    let mut refused = None;
+    let secret_plan = match secret_plan {
+        planned @ (AdminSecretPlan::Rendezvous { .. } | AdminSecretPlan::EdgeBootstrap { .. }) => {
+            let looked = (|| {
+                recheck_admin_secret(
+                    &store.load_roster()?,
+                    &store.load_group_book()?,
+                    &args.peer,
+                    &peer_entry.static_pub,
+                    &planned,
+                    |book, entry| Ok(plan_secret(book, entry, now_unix())?.0),
+                )
+            })();
+            match looked {
+                Ok(()) => planned,
+                Err(err) => {
+                    refused = Some(err.to_string());
+                    AdminSecretPlan::None
+                }
+            }
+        }
+        other => other,
+    };
+
     let (sent_secret, secret_kind, secret_withheld) = match secret_plan {
         AdminSecretPlan::None => (false, None, None),
         AdminSecretPlan::Withheld(reason) => (false, None, Some(reason)),
@@ -2232,14 +2316,18 @@ async fn push_admin(store: &StateStore, args: PushAdminArgs) -> Result<(), Box<d
     let mut ping_roster = roster_mutex
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Err(err) = session.ping_pong(&mut ping_roster, cookie, budget).await {
-        session.close().await;
+    let ping = session.ping_pong(&mut ping_roster, cookie, budget).await;
+    session.close().await;
+    if let Some(why) = refused {
+        let before = sent_kinds.join(", ");
+        return Err(format!("push-admin: no group key sent (sent before: {before}): {why}").into());
+    }
+    if let Err(err) = ping {
         return Err(format!(
             "peer confirmation ping failed after sending {sent_kinds:?} (sent_secret={sent_secret}): {err}"
         )
         .into());
     }
-    session.close().await;
     eprintln!(
         "push-admin: sent, not confirmed as accepted: the receiving device does not answer. Run \
          `tendril group v2 show <group_id>` there to see what it stored"
@@ -2578,5 +2666,57 @@ mod tests {
             plan,
             AdminSecretPlan::Withheld("r11_paired_operator")
         ));
+    }
+
+    #[test]
+    fn recheck_admin_secret_wants_the_target_still_allowed() {
+        let now = 1_700_000_000;
+        let [root, peer, old] = [(); 3].map(|()| EndpointIdentity::generate().expect("identity"));
+        // The group lists the peer with a signing key that the roster does not pin for it.
+        let member = GroupMemberV2::new(
+            peer.static_key().public_bytes(),
+            "mesh",
+            GroupMemberMode::Mesh,
+            old.signing_key().public_key(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let (book, gid, _, _) = init_group_with_members(&root, 2, vec![member], true, now);
+        let mut roster = Roster::new();
+        for (label, id) in [("peer", &peer), ("old", &old)] {
+            roster
+                .insert_pinned_host(
+                    id.device_id(),
+                    label.to_owned(),
+                    *id.static_key().public_bytes(),
+                    Some(id.signing_key().public_key().clone()),
+                    0,
+                    Vec::new(),
+                )
+                .expect("insert");
+        }
+        let empty = PushedBundles {
+            manifest: None,
+            batch: None,
+            crl: None,
+            grant: None,
+        };
+        let plan = |book: &GroupBook, entry: &RosterEntry| {
+            let local = root.static_key().public_bytes();
+            plan_admin_secret(book, &gid, &root.device_id(), local, entry, &empty, now)
+                .map(|(plan, _)| plan)
+        };
+        let planned = plan(&book, &make_entry(&peer)).expect("plan");
+        assert!(matches!(planned, AdminSecretPlan::Rendezvous { .. }));
+        let look = |roster: &Roster, book: &GroupBook| {
+            let target = peer.static_key().public_bytes();
+            recheck_admin_secret(roster, book, &peer.device_id(), target, &planned, plan)
+                .map_err(|err| err.to_string())
+        };
+        assert_eq!(look(&roster, &book), Ok(()));
+
+        roster.revoke_peer(&old.device_id()).expect("revoke");
+        let why = look(&roster, &book).expect_err("listed key revoked");
+        assert!(why.contains("revoked"), "{why}");
     }
 }
