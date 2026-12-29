@@ -597,7 +597,7 @@ tendril --state-dir ./b-state group forget <group_id>
 
 ### Revoked devices in groups
 
-`tendril revoke <peer_id>` blocks the device in every group on this host, also in a running `serve`. Open links to it close at once, or within one poll (at most 5 seconds) when another process holds them. A low-power pool that does not listen has no poll: there an idle link ends at its next event or call, and no data passes before that. The other members keep talking to it until a root removes it. A revoke on this host covers the keys the device has now and does not bind the roots of a group: a root that lists the device again under new keys lets it back into the group. To keep it out, a root removes it from the group. Each entry in `groups` names who can and how:
+`tendril revoke <peer_id>` blocks the device in every group on this host, also in a running `serve`. Open links to it close at once, or within one poll (at most 5 seconds) when another process holds them. A low-power pool that does not listen has no poll: there an idle link ends at its next event or call, and no data passes before that. Group messages that had already arrived from the device can still come out. The other members keep talking to it until a root removes it. A revoke on this host covers the keys the device has now and does not bind the roots of a group: a root that lists the device again under new keys lets it back into the group. To keep it out, a root removes it from the group. Each entry in `groups` names who can and how:
 
 | `action` | Meaning | `next_step` |
 |---|---|---|
