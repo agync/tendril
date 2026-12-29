@@ -18,7 +18,7 @@ repositories {
   }
 }
 dependencies {
-  implementation("dev.agync:tendril-android:0.6.1")
+  implementation("dev.agync:tendril-android:0.6.2")
 }
 ```
 <!-- x-release-please-end -->

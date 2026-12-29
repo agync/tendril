@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.6.2](https://github.com/agync/tendril/compare/v0.6.1...v0.6.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* **groups:** end a stream at the first lost chunk ([50e664b](https://github.com/agync/tendril/commit/50e664b070dac62601451af356981ecc37697621))
+* **pairing:** hash a claim outside the locks ([69840be](https://github.com/agync/tendril/commit/69840bebc1633d15599a99e274712e5f6ab78c4b))
+* **pairing:** hash a client claim off the workers ([6c68abf](https://github.com/agync/tendril/commit/6c68abf7427c6ba61eaca14224717c23338284c3))
+
 ## [0.6.1](https://github.com/agync/tendril/compare/v0.6.0...v0.6.1) (2026-12-29)
 
 
