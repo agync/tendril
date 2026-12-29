@@ -1345,27 +1345,34 @@ async fn the_newest_of_many_grants_is_kept() {
     for wire in WIRES {
         let (host, client) = world(wire);
         let (accepted, dialed) = link(wire, &host, &client).await;
-        let mut last = None;
-        for n in 0..50 {
-            let cap = format!("cap.n{n}");
-            let grant = accepted
-                .grant(&host.access, &host.identity, &[&cap], 3600)
-                .await
-                .unwrap();
-            last = Some(grant);
-        }
-        let mut seen = 0;
-        while seen < 50 {
-            tokio::select! {
-                biased;
-                event = dialed.next(client.session_roster()) => {
-                    assert!(matches!(event, Ok(Some(SessionEvent::GrantUpdated(_)))));
-                    seen += 1;
-                }
-                // Every poll that is not ready at once is dropped.
-                () = tokio::task::yield_now() => {}
+        let send = async {
+            let mut last = None;
+            for n in 0..50 {
+                let cap = format!("cap.n{n}");
+                let grant = accepted
+                    .grant(&host.access, &host.identity, &[&cap], 3600)
+                    .await
+                    .unwrap();
+                last = Some(grant);
             }
-        }
+            last
+        };
+        // The client reads while the host sends: a socket holds only so much unread data.
+        let receive = async {
+            let mut seen = 0;
+            while seen < 50 {
+                tokio::select! {
+                    biased;
+                    event = dialed.next(client.session_roster()) => {
+                        assert!(matches!(event, Ok(Some(SessionEvent::GrantUpdated(_)))));
+                        seen += 1;
+                    }
+                    // Every poll that is not ready at once is dropped.
+                    () = tokio::task::yield_now() => {}
+                }
+            }
+        };
+        let (last, ()) = tokio::join!(send, receive);
         dialed.send_close(1000, "done").await.unwrap();
         assert_eq!(client.held_from(&host), last, "{wire:?}");
     }
