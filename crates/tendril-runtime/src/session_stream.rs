@@ -3,7 +3,7 @@
 //! [`open`] connects a [`ByteStream`] to a session and starts three tasks. The reader polls the
 //! session and hands its events to a queue, the writer sends one stream frame at a time, and the
 //! guard checks the peer and the capability once a second, also for input that is still unread
-//! when the stream is over. Every end goes through the close job of `session_jobs`; nothing here
+//! when the stream is over. A read looks first when a roster changed since the last look. Every end goes through the close job of `session_jobs`; nothing here
 //! seals or writes a frame by itself.
 //!
 //! The lock of [`StreamCell`] comes after `core` and `roster` and is a leaf: nothing else is
@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use tendril_core::roster::Roster;
 use tendril_core::session::SessionPeer;
 use tendril_core::stream::{
     ByteStream, ByteStreamConfig, DEFAULT_STREAM_WINDOW, MAX_STREAM_WINDOW, ReadOutcome, ResetCode,
@@ -30,7 +31,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval_at, timeout, timeout_at};
 
-use crate::announce::{RosterAccess, roster_changes};
+use crate::announce::{RosterAccess, admission_count, roster_changes};
 use crate::driver::{IngestSlot, SessionEvent, current_unix_secs, sleep_until_some};
 use crate::error::RuntimeError;
 use crate::power::IdleActivity;
@@ -270,6 +271,8 @@ pub(crate) struct StreamCell {
     written: watch::Sender<bool>,
     access: RosterAccess,
     required_cap: Mutex<Option<String>>,
+    /// [`StreamCell::roster_seen`] at the last look before a read.
+    read_at: Mutex<Option<(u64, u64)>>,
     activity: IdleActivity,
     /// The application can end the stream outside the runtime.
     runtime: Handle,
@@ -299,6 +302,7 @@ impl StreamCell {
             written: watch::Sender::new(false),
             access,
             required_cap: Mutex::new(required_cap),
+            read_at: Mutex::new(None),
             activity,
             runtime: Handle::current(),
             born: Instant::now(),
@@ -498,10 +502,22 @@ impl StreamCell {
         Poll::Ready(written.map_err(io_error))
     }
 
+    /// [`roster_count`], and the revision of the roster of this stream: that one moves when
+    /// another roster takes its place, however long ago it was changed.
+    fn roster_seen(&self) -> (u64, u64) {
+        (roster_count(), lock(self.access.roster()).revision())
+    }
+
     /// The error of a stream that failed, for calls that move no bytes.
     fn check(&self) -> io::Result<()> {
         self.error().map_or(Ok(()), |err| Err(io_error(err)))
     }
+}
+
+/// Moves with each change of a roster of this process, also one that raises no signal. Both parts
+/// only rise, so two equal sums mean that nothing changed in between.
+fn roster_count() -> u64 {
+    admission_count().wrapping_add(Roster::last_revision())
 }
 
 fn io_error(err: StreamError) -> io::Error {
@@ -860,6 +876,8 @@ trait Control: Send + Sync {
     /// Makes `cap` the capability of the gate. `Ok` only when the grant allows it now and the
     /// stream is live; else the stream ends and gives no more input.
     fn require(&self, cap: String) -> Result<(), StreamError>;
+    /// Checks the peer before bytes of it are handed out. Call it with nothing locked.
+    fn look_before_read(&self);
     /// Drops `session` when the stream has finished, after `linger` at the latest, and its CLOSE
     /// is sent.
     fn finish_later(self: Arc<Self>, linger: Duration, session: Arc<dyn Send + Sync>);
@@ -899,6 +917,22 @@ impl<C: SessionCore> Control for Pump<C> {
         self.cell.drop_input(refused);
         self.end(refused);
         Err(refused)
+    }
+
+    fn look_before_read(&self) {
+        // Read before the look, so a change after it is met by the next read.
+        let seen = self.cell.roster_seen();
+        if *lock(&self.cell.read_at) == Some(seen) {
+            return;
+        }
+        let _entered = self.cell.runtime.enter();
+        let over = self.cell.is_over();
+        self.look_again(over);
+        // A stream that ended meanwhile was not looked at for what it left.
+        if !over && self.cell.is_over() {
+            self.look_again(true);
+        }
+        *lock(&self.cell.read_at) = Some(seen);
     }
 
     fn finish_later(self: Arc<Self>, linger: Duration, session: Arc<dyn Send + Sync>) {
@@ -1154,6 +1188,8 @@ impl<C: SessionCore> Drop for WriterTask<C> {
 ///   stream. Reading goes on. It does not wait either.
 /// - A read returns 0 only when the peer ended its side. A connection that is cut is an error,
 ///   never an end.
+/// - Bytes are checked when they are read: once the roster no longer admits the peer, a read fails
+///   and the rest is dropped. Do not hold the lock of the roster while you read: a read can take it.
 /// - An `Ok` of [`Self::close`] means that the peer has read or discarded everything. Only an
 ///   answer from the peer's application proves that the bytes were used.
 ///
@@ -1265,6 +1301,7 @@ impl AsyncRead for &SessionStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        self.pump.look_before_read();
         self.cell.poll_read(cx, buf)
     }
 }

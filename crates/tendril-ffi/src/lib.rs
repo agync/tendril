@@ -5095,6 +5095,7 @@ pub unsafe extern "C" fn tendril_session_accept(
 }
 
 /// Signals parked [`tendril_session_poll_event`] calls on `sess` to exit immediately with `TENDRIL_EOF`.
+/// Messages that the app has not read when it closes the session are dropped without a notice.
 /// The stream of a stream session is ended as [`tendril_stream_abort`] does, also after its
 /// [`tendril_stream_free`] and while its open runs. A stream that was never opened is not: the peer
 /// hears nothing before [`tendril_session_free`], so use [`tendril_session_close`] there.
@@ -5515,6 +5516,9 @@ pub unsafe extern "C" fn tendril_session_rekey(sess: *mut TendrilSession) -> i32
 }
 
 /// Sends an encrypted `0x07 CLOSE` frame and closes the underlying transport stream.
+///
+/// Messages that have already arrived remain for later polls; messages still in the transport
+/// are dropped without a notice.
 ///
 /// # Safety
 /// `sess` must be a valid session pointer; `reason` may be null or UTF-8.

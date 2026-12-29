@@ -238,6 +238,9 @@ public final class TendrilWakeProcessor: @unchecked Sendable {
     }
   }
 
+  /// Collects at most `maxMessages` data messages (16 by default) and passes each to `onMessage`
+  /// as it arrives. Up to `maxMessages` messages that the binding has already taken can still
+  /// reach the app after a revoke.
   public func process(
     userInfo: [AnyHashable: Any],
     nowUnixSecs: UInt64 = UInt64(max(0, Int64(Date().timeIntervalSince1970))),

@@ -63,7 +63,7 @@ use crate::driver::{
 };
 use crate::error::RuntimeError;
 use crate::held_grant::{HeldGrants, Offer, warn_ignored};
-use crate::peer_check::PeerCheck;
+use crate::peer_check::{PeerCheck, Waiting, data_is_next};
 use crate::power::IdleActivity;
 use crate::provider::{
     DEFAULT_SESSION_WRITE_TIMEOUT, DEFAULT_WRITE_TIMEOUT, MAX_OUTER_FRAME_LEN, PathDialer,
@@ -4228,6 +4228,9 @@ impl V2SessionDriver {
     }
 
     /// Sends encrypted `0x07 CLOSE` and closes the underlying transport stream.
+    ///
+    /// Messages that have already arrived remain for later polls; messages still in the
+    /// transport are dropped without a notice.
     pub async fn send_close(&mut self, code: u16, reason: &str) -> Result<(), RuntimeError> {
         if self.core.write_failed {
             return Err(RuntimeError::Closed);
@@ -4692,6 +4695,15 @@ impl V2SessionDriver {
                 self.session_ended();
             }
             self.held.settle(self.core.closed).await;
+            if data_is_next(&self.pending_events) && !self.is_stream() {
+                // Right before the hand-out, as the waits above can have taken a while.
+                let look =
+                    roster.read(|r| self.peer.look_at_waiting(&mut self.core, &mut now_fn, r));
+                if look == Waiting::Ends {
+                    self.peer.withhold(&mut self.pending_events);
+                    continue;
+                }
+            }
             self.peer.withhold(&mut self.pending_events);
             if let Some(ev) = self.pending_events.pop_front() {
                 if is_application_event(&ev) {
@@ -5037,6 +5049,8 @@ impl ConcurrentV2Session {
 
     /// Signals any parked `next_event_*` callers to exit immediately with `Ok(None)` and aborts
     /// a blocked write, which closes the session.
+    ///
+    /// Messages that the app has not read when it closes the session are dropped without a notice.
     ///
     /// An open byte stream ends as [`SessionStream::abort`] ends it, so the peer is told. An
     /// `open_stream` that still runs fails with [`StreamError::Closed`] and tells the peer too.
@@ -5465,6 +5479,9 @@ impl ConcurrentV2Session {
     }
 
     /// Sends encrypted `0x07 CLOSE` and shuts down the transport writer.
+    ///
+    /// Messages that have already arrived remain for later polls; messages still in the
+    /// transport are dropped without a notice.
     ///
     /// Returns within about 4 s. A send that is still blocked after 1 s is aborted; when nobody
     /// polls or drops its future, this returns after about 2 s and the transport stays open until

@@ -41,7 +41,7 @@ use crate::driver::{
 };
 use crate::error::RuntimeError;
 use crate::held_grant::HeldGrants;
-use crate::peer_check::PeerCheck;
+use crate::peer_check::{PeerCheck, Waiting, data_is_next};
 use crate::power::IdleActivity;
 use crate::provider::{DEFAULT_WRITE_TIMEOUT, PathReader, PathWriter};
 #[cfg(feature = "webrtc")]
@@ -285,11 +285,6 @@ pub(crate) fn seal_stream_reset(
         .chain(sealed)
         .flat_map(|batch| batch.records);
     (records.collect(), close)
-}
-
-/// Drops what a peer sent before it was no longer admitted.
-pub(crate) fn drop_queued_data(events: &mut VecDeque<SessionEvent>) {
-    events.retain(|event| !matches!(event, SessionEvent::AppData(_)));
 }
 
 /// Resolves when an in-memory roster has changed; never without a receiver.
@@ -1316,6 +1311,10 @@ impl<C: SessionCore> Shared<C> {
                     continue;
                 }
             }
+            if !self.is_stream && self.ends_before_data(now_fn(), roster) {
+                read.after = After::next(self.start_pending_close(), Some(None));
+                continue;
+            }
             let event = {
                 let mut events = lock(&self.pending_events);
                 self.peer.withhold(&mut events);
@@ -1434,6 +1433,21 @@ impl<C: SessionCore> Shared<C> {
                 }
             }
         }
+    }
+
+    /// Looks the peer up when data is the next event. What waits is dropped when the roster no
+    /// longer admits the peer. Returns whether this recorded the CLOSE of an open session.
+    fn ends_before_data(&self, now_unix: u64, roster: &Mutex<Roster>) -> bool {
+        if !data_is_next(&lock(&self.pending_events)) {
+            return false;
+        }
+        let look = {
+            let mut core = lock(&self.core);
+            self.peer
+                .look_at_waiting(&mut *core, || now_unix, &lock(roster))
+        };
+        self.peer.withhold(&mut lock(&self.pending_events));
+        look == Waiting::Ends
     }
 
     /// The end of the event stream: why the peer is no longer admitted, once, else a plain end.

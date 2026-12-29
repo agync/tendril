@@ -59,6 +59,11 @@ impl<T: Serialize> Serialize for Tracked<T> {
     }
 }
 
+/// The last number that any value of this process took.
+pub(crate) fn last() -> u64 {
+    LAST.load(Ordering::Relaxed)
+}
+
 fn next() -> u64 {
     LAST.fetch_add(1, Ordering::Relaxed) + 1
 }

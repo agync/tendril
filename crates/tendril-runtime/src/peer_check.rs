@@ -4,6 +4,9 @@
 //! admitted its peer and looks again only when it meets another one. What it reads is compared at
 //! each frame. A send has no roster at hand: it compares one counter of the process, and only for
 //! a session that was told which roster to follow.
+//!
+//! Data that waits is checked when it is handed out ([`PeerCheck::look_at_waiting`]), also in a
+//! session that is closed: a peer can send, close and be revoked before the application polls.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,10 +17,29 @@ use tendril_core::roster::Roster;
 
 use crate::announce::admission_count;
 use crate::driver::{SessionEvent, current_unix_secs};
-use crate::session_jobs::{SessionCore, drop_queued_data};
+use crate::session_jobs::SessionCore;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn is_data(event: &SessionEvent) -> bool {
+    matches!(event, SessionEvent::AppData(_))
+}
+
+/// What [`PeerCheck::look_at_waiting`] says about data that waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Waiting {
+    Allowed,
+    /// The next [`PeerCheck::withhold`] drops it.
+    Refused,
+    /// As `Refused`, and this look recorded the CLOSE of an open session.
+    Ends,
+}
+
+/// Whether the next event is data, which [`PeerCheck::look_at_waiting`] has to allow.
+pub(crate) fn data_is_next(events: &VecDeque<SessionEvent>) -> bool {
+    events.front().is_some_and(is_data)
 }
 
 /// What a session remembers of its last peer check.
@@ -77,11 +99,7 @@ impl PeerCheck {
             // The session ends anyway, and nobody was looked up.
             return Ok(());
         }
-        let revoked = |core: &C| {
-            let active = core.peer().and_then(|peer| peer.check_active(roster));
-            matches!(active, Err(CoreError::PeerRevoked(_)))
-        };
-        if self.by_group && !core.is_stream() && !revoked(core) {
+        if self.by_group && !core.is_stream() && self.refusal(core, roster).is_none() {
             self.admitted_by.store(revision, Ordering::Relaxed);
             return Ok(());
         }
@@ -94,6 +112,45 @@ impl PeerCheck {
         }
         self.admitted_by.store(revision, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Why `roster` no longer admits the peer of a message session. It changes nothing.
+    fn refusal<C: SessionCore>(&self, core: &C, roster: &Roster) -> Option<CoreError> {
+        let active = core.peer().and_then(|peer| peer.check_active(roster));
+        active
+            .err()
+            .filter(|err| !self.by_group || matches!(err, CoreError::PeerRevoked(_)))
+    }
+
+    /// Looks the peer up before data of it that waits in a message session is handed out. An open
+    /// session is checked as by [`Self::check`]. One that is closed or closing keeps its end, and
+    /// the refusal is the reason that a poll returns after it.
+    pub(crate) fn look_at_waiting<C: SessionCore>(
+        &self,
+        core: &mut C,
+        now_unix: impl FnOnce() -> u64,
+        roster: &Roster,
+    ) -> Waiting {
+        if self.cut.load(Ordering::Acquire) {
+            return Waiting::Refused;
+        }
+        let revision = roster.revision();
+        if revision != 0 && self.admitted_by.load(Ordering::Relaxed) == revision {
+            return Waiting::Allowed;
+        }
+        if !core.is_closed() && !core.close_is_pending() {
+            return match self.check(core, now_unix, roster) {
+                Ok(()) => Waiting::Allowed,
+                Err(_) => Waiting::Ends,
+            };
+        }
+        if let Some(err) = self.refusal(core, roster) {
+            *lock(&self.refused) = Some(err);
+            self.cut.store(true, Ordering::Release);
+            return Waiting::Refused;
+        }
+        self.admitted_by.store(revision, Ordering::Relaxed);
+        Waiting::Allowed
     }
 
     /// [`Self::check`] of a message session right before it seals a frame. It locks the roster
@@ -116,8 +173,17 @@ impl PeerCheck {
     /// Drops the data that still waits for a poll once the peer was refused. Every poll calls it
     /// before it takes an event, as a send or a tick can have found the refusal.
     pub(crate) fn withhold(&self, events: &mut VecDeque<SessionEvent>) {
-        if self.cut.load(Ordering::Acquire) {
-            drop_queued_data(events);
+        if !self.cut.load(Ordering::Acquire) {
+            return;
+        }
+        let waiting = events.len();
+        events.retain(|event| !is_data(event));
+        let dropped = waiting - events.len();
+        if dropped > 0 {
+            tracing::warn!(
+                dropped,
+                "waiting messages dropped: the peer is not admitted"
+            );
         }
     }
 

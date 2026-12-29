@@ -961,6 +961,14 @@ impl Roster {
             .max(self.trust_anchors.revision())
     }
 
+    /// Moves whenever the [`Self::revision`] of a roster of this process can have moved, for a
+    /// reader that has none at hand. The number rises before the change is made.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn last_revision() -> u64 {
+        crate::tracked::last()
+    }
+
     /// Takes the revision of `previous`, the roster this one replaces, when both admit the same
     /// peers. Returns whether they do. A new grant, route, name or secret, and a roster that was
     /// only read again, then costs an open session no new look at its peer.
