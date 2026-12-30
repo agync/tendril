@@ -2850,6 +2850,9 @@ async fn a_second_link_that_ends_before_the_first_keeps_its_messages_in_order() 
             .find(|l| l.id != w.old.id)
             .cloned()
             .expect("second link installed");
+        // Open any buffered frames (such as Wire v2 data coalesced with the handshake) before
+        // deciding whether to seed a synthetic waiting message.
+        link2.io.open_rest();
         if link2.io.waiting_data() == 0 {
             match &link2.io {
                 LinkIo::V1(s) => s

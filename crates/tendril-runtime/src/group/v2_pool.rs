@@ -176,6 +176,14 @@ impl LinkV2Io {
     }
 
     #[cfg(test)]
+    fn waiting_data(&self) -> usize {
+        match self {
+            Self::V1(s) => s.shared.waiting_data(),
+            Self::V2(s) => s.shared.waiting_data(),
+        }
+    }
+
+    #[cfg(test)]
     fn add_waiting_data(&self, data: impl Iterator<Item = Vec<u8>>) {
         match self {
             Self::V1(s) => s.shared.add_waiting_data(data),
@@ -10660,9 +10668,13 @@ mod round1_tests {
             .find(|l| l.id != w.old.id)
             .cloned()
             .expect("second link installed");
-        link2
-            .io
-            .add_waiting_data(std::iter::once(b"again".to_vec()));
+        // Open any buffered frames before seeding so a coalesced Wire v2 "again" is not duplicated.
+        link2.io.open_rest();
+        if link2.io.waiting_data() == 0 {
+            link2
+                .io
+                .add_waiting_data(std::iter::once(b"again".to_vec()));
+        }
         w.host.disconnect_all();
         let deadline = Instant::now() + Duration::from_millis(200);
         while Instant::now() < deadline && w.host.inner.lock_state().readers.links().count() != 1 {
