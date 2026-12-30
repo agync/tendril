@@ -874,7 +874,6 @@ fn renew(
             print_json_line(&proposal);
         }
     }
-    crate::note_revoked_members(store, group_id);
     let book = store.load_group_book()?;
     let listed = book.listed_members_v2(group_id);
     if !listed.is_empty() {
