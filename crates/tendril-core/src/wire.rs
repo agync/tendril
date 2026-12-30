@@ -431,6 +431,7 @@ pub struct HostHello {
     pub host_id: String,
     pub proto_version: u8,
     pub signing_pub: String,
+    pub key_proof: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rotation: Vec<RotationRecord>,
     #[serde(

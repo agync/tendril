@@ -831,18 +831,26 @@ fn ffi_persists_host_rotation_and_fork_revocation_across_restart() {
                 .unwrap();
             let mut pt = vec![0u8; MAX_FRAME_LEN];
             hs.read_message(&msg1, &mut pt).unwrap();
-            let hello = serde_json::to_vec(&HostHello {
-                host_id: "rot-host".to_owned(),
-                proto_version: 1,
-                signing_pub: key_a_sig.public_key().to_b64url(),
-                rotation: vec![rec_2a, rec_2b],
-                upgrade: Vec::new(),
-            })
-            .unwrap();
-            let mut ct = vec![0u8; MAX_FRAME_LEN];
-            let n2 = hs.write_message(&hello, &mut ct).unwrap();
+            let msg2 = hs
+                .write_msg2_with_hash(|h_pre| {
+                    let proof = tendril_core::identity::sign_host_key_proof(
+                        &key_a_sig,
+                        h_pre,
+                        key_a_stat.public_bytes(),
+                    )?;
+                    serde_json::to_vec(&HostHello {
+                        host_id: "rot-host".to_owned(),
+                        proto_version: 1,
+                        signing_pub: key_a_sig.public_key().to_b64url(),
+                        key_proof: tendril_core::crypto::b64url_encode(&proof),
+                        rotation: vec![rec_2a.clone(), rec_2b.clone()],
+                        upgrade: Vec::new(),
+                    })
+                    .map_err(|err| tendril_core::error::CoreError::Json(err.to_string()))
+                })
+                .unwrap();
             wrapped
-                .send_chunk(&encode_frame(&ct[..n2]).unwrap())
+                .send_chunk(&encode_frame(&msg2).unwrap())
                 .await
                 .unwrap();
             let _ = wrapped.close().await;

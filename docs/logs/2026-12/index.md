@@ -85,3 +85,4 @@ Entries from December 2026.
 - [Fix close-with-handshake drops, defer Wire v1 PONGs, confirm one-shot broadcasts, and harden group revocation](30-fix-close-with-handshake-drops-defer.md)
 - [Add tendril peers command and split-roster hint across core, FFI, WASM, and bindings](30-add-tendril-peers-and-split-roster-hint.md)
 - [Add group v2 member removal across runtime, CLI, FFI, and native bindings](30-add-group-v2-remove.md)
+- [Require HostHello.key_proof and RotationRecord.new_sig on Wire v1 and v2 (0.8 breaking)](30-require-hosthello-key-proof-and-rotationrecord.md)

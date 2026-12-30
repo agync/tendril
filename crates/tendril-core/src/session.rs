@@ -7,7 +7,8 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 use crate::crypto::{
-    HybridSigningPublicKey, device_id, has_control_chars, is_valid_x25519_public_key,
+    HybridSigningPublicKey, SigningKeypair, b64url_decode, b64url_encode, device_id,
+    has_control_chars, is_valid_x25519_public_key,
 };
 use crate::error::{CoreError, RefusalReason};
 use crate::grants::{
@@ -22,7 +23,11 @@ use crate::group_v2::{
     GroupBundleArtifact, GroupBundleKind, GroupEdgeBootstrapFrame, GroupMemberMode, GroupSeqV2,
     GroupV2SessionState, QuorumGrant, encode_group_edge_bootstrap_frame,
 };
-use crate::identity::{EndpointIdentity, RotationRecord};
+#[cfg(any(test, feature = "test-utils"))]
+use crate::identity::sign_host_key_proof_deterministic;
+use crate::identity::{
+    EndpointIdentity, RotationRecord, sign_host_key_proof, verify_host_key_proof,
+};
 use crate::noise::{NoiseHfsHandshake, NoiseHfsHandshakeBuilder, NoiseTransport};
 use crate::pairing::{PairingUri, RouteCheck, VerifiedRouteStatement};
 use crate::refusal::{RefusalLimiter, RefusalMode};
@@ -697,6 +702,13 @@ impl IgnoredGrant {
     }
 }
 
+struct HostKeyProofSigner {
+    static_pub: [u8; 32],
+    signing_key: SigningKeypair,
+    #[cfg(any(test, feature = "test-utils"))]
+    deterministic: bool,
+}
+
 /// Pure Sans-I/O `intent = session` protocol driver (`Noise_XXhfs_25519+MLKEM768_ChaChaPoly_SHA256`).
 pub struct SessionMachine {
     role: SessionRole,
@@ -705,6 +717,8 @@ pub struct SessionMachine {
     local_host_id: String,
     local_device_id: String,
     local_signing_pub: HybridSigningPublicKey,
+    /// Boxed to keep the machine small inside driver enums; taken and zeroized when `msg2` is sent.
+    host_key_proof: Option<Box<HostKeyProofSigner>>,
     local_rotation_chain: Vec<RotationRecord>,
     applied_rotation: Vec<RotationRecord>,
     target_host_id: Option<String>,
@@ -773,6 +787,7 @@ impl SessionMachine {
             local_host_id: local_identity.host_id().to_string(),
             local_device_id: local_identity.device_id(),
             local_signing_pub: local_identity.signing_key().public_key().clone(),
+            host_key_proof: None,
             local_rotation_chain: local_identity.rotation_chain().to_vec(),
             applied_rotation: Vec::new(),
             target_host_id: Some(target_host_id.into()),
@@ -860,6 +875,12 @@ impl SessionMachine {
             local_host_id: local_identity.host_id().to_string(),
             local_device_id: local_identity.device_id(),
             local_signing_pub: local_identity.signing_key().public_key().clone(),
+            host_key_proof: Some(Box::new(HostKeyProofSigner {
+                static_pub: *local_identity.static_key().public_bytes(),
+                signing_key: local_identity.signing_key().clone(),
+                #[cfg(any(test, feature = "test-utils"))]
+                deterministic: false,
+            })),
             local_rotation_chain: local_identity.rotation_chain().to_vec(),
             applied_rotation: Vec::new(),
             target_host_id: None,
@@ -895,6 +916,16 @@ impl SessionMachine {
             deferred_pongs: None,
             pending_close: None,
         })
+    }
+
+    /// Signs `HostHello.key_proof` deterministically (zero ML-DSA hedging seed) for test vectors.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[must_use]
+    pub fn with_deterministic_host_key_proof_for_testing_only(mut self) -> Self {
+        if let Some(signer) = self.host_key_proof.as_deref_mut() {
+            signer.deterministic = true;
+        }
+        self
     }
 
     /// Configures advertised upgrade capabilities before handshake start (`HostHello` / `SessionHello`).
@@ -1937,7 +1968,7 @@ impl SessionMachine {
         let phase = std::mem::replace(&mut self.phase, SessionPhase::Closed);
         match phase {
             SessionPhase::AwaitMsg2(mut hs) => {
-                let pt = hs.read_message_vec(body)?;
+                let (pt, h_pre) = hs.read_msg2_with_pre_payload_hash(body)?;
                 let host_hello: HostHello =
                     serde_json::from_slice(&pt).map_err(|err| CoreError::Json(err.to_string()))?;
                 if host_hello.proto_version != 1 {
@@ -1946,7 +1977,6 @@ impl SessionMachine {
                 if host_hello.host_id.is_empty() || has_control_chars(&host_hello.host_id) {
                     return Err(CoreError::ProtocolViolation("invalid host_id in HostHello"));
                 }
-                self.presented_rotation.clone_from(&host_hello.rotation);
                 let host_signing_pub = HybridSigningPublicKey::from_b64url(&host_hello.signing_pub)
                     .map_err(|_| {
                         CoreError::ProtocolViolation("invalid signing_pub in HostHello")
@@ -1965,6 +1995,11 @@ impl SessionMachine {
                 if !is_valid_x25519_public_key(&peer_static) {
                     return Err(CoreError::HostKeyUnverified);
                 }
+
+                let key_proof = b64url_decode(&host_hello.key_proof)
+                    .map_err(|_| CoreError::ProtocolViolation("invalid key_proof in HostHello"))?;
+                verify_host_key_proof(&host_signing_pub, &h_pre, &peer_static, &key_proof)?;
+                self.presented_rotation.clone_from(&host_hello.rotation);
 
                 let verified = verify_session_host(
                     roster,
@@ -2036,17 +2071,34 @@ impl SessionMachine {
                         "msg1 must carry empty payload",
                     ));
                 }
-                let hello = HostHello {
-                    host_id: self.local_host_id.clone(),
-                    proto_version: 1,
-                    signing_pub: self.local_signing_pub.to_b64url(),
-                    rotation: self.local_rotation_chain.clone(),
-                    upgrade: self.local_upgrade_caps.clone(),
-                };
-                let hello_json = Zeroizing::new(
-                    serde_json::to_vec(&hello).map_err(|err| CoreError::Json(err.to_string()))?,
-                );
-                let msg2 = hs.write_message_vec(&hello_json)?;
+                let signer = self
+                    .host_key_proof
+                    .take()
+                    .ok_or(CoreError::NotReady("host key proof signer unavailable"))?;
+                let msg2 = hs.write_msg2_with_hash(|h_pre| {
+                    #[cfg(any(test, feature = "test-utils"))]
+                    let proof = if signer.deterministic {
+                        sign_host_key_proof_deterministic(
+                            &signer.signing_key,
+                            h_pre,
+                            &signer.static_pub,
+                        )?
+                    } else {
+                        sign_host_key_proof(&signer.signing_key, h_pre, &signer.static_pub)?
+                    };
+                    #[cfg(not(any(test, feature = "test-utils")))]
+                    let proof =
+                        sign_host_key_proof(&signer.signing_key, h_pre, &signer.static_pub)?;
+                    let hello = HostHello {
+                        host_id: self.local_host_id.clone(),
+                        proto_version: 1,
+                        signing_pub: self.local_signing_pub.to_b64url(),
+                        key_proof: b64url_encode(&proof),
+                        rotation: self.local_rotation_chain.clone(),
+                        upgrade: self.local_upgrade_caps.clone(),
+                    };
+                    serde_json::to_vec(&hello).map_err(|err| CoreError::Json(err.to_string()))
+                })?;
                 actions.push(SessionAction::WriteBytes(encode_frame(&msg2)?));
                 self.phase = SessionPhase::AwaitMsg3(hs);
                 Ok(())

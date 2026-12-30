@@ -65,7 +65,8 @@ HostHello = {
   "host_id": string,                // stable host identifier
   "proto_version": 1,               // must equal 1
   "signing_pub": string,            // b64url 1984-byte hybrid Ed25519 || ML-DSA-65 public key
-  "rotation"?: [RotationRecord],    // present only when extending a pinned key
+  "key_proof": string,              // b64url 3373-byte hybrid proof-of-possession signature by signing_pub over "tendril-host-key-proof-v1\0" || h_pre || responder_static_pub
+  "rotation"?: [RotationRecord],    // present only when extending a pinned key (at most 3 records fit in one msg2 frame)
   "upgrade"?: [string]              // responder's enabled upgrade capabilities (1..=4 items, each 1..=32 bytes matching [a-z0-9._/-]); omitted when empty and during pairing
 }
 
@@ -93,6 +94,24 @@ PairClaim = {
 }
 ```
 
+### 3.1.1 Host Key Proof (`HostHello.key_proof`)
+
+Every `HostHello` (on Wire v1 and Wire v2, for both `intent = pair` and `intent = session`) MUST include `key_proof`, proving that the responder holds the secret half of `HostHello.signing_pub` and binding that key to the live handshake transcript and the responder's Noise static key `responder_static_pub`:
+
+```text
+host_key_proof_bytes (90 B) = "tendril-host-key-proof-v1\0" (26 B)
+                           || h_pre (32 B)
+                           || responder_static_pub (32 B)
+
+key_proof (3373 B) = Ed25519(host_ed25519_priv, host_key_proof_bytes)
+                  || ML-DSA-65(host_mldsa65_priv, host_key_proof_bytes, ctx = "tendril-hybrid-v1")
+```
+
+- `h_pre` is the exact 32-byte Noise handshake hash `h` immediately after processing `e, ee, ekem1, s, es` and immediately prior to encrypting (responder) or decrypting (initiator) the `msg2` payload.
+- `responder_static_pub` is the responder's raw 32-byte X25519 static public key authenticated by Noise `s, es`.
+- The 26-byte NUL-terminated domain prefix `"tendril-host-key-proof-v1\0"` is distinct from `"tendril-pair-key-v1\0"` and `"tendril-enroll-v1\0"`, preventing cross-role signature reflection between initiator and responder proofs.
+- Responders sign `key_proof` right before encrypting `msg2` payload; initiators MUST verify both halves strictly right after decrypting `msg2` payload and BEFORE accepting `HostHello`, verifying or advancing pins, emitting `SasReady`, or recording any pending host claim. Any missing, malformed, wrong-domain, wrong-transcript, wrong-static, or wrong-key `key_proof` MUST fail closed (`Json`, `ProtocolViolation`, or `InvalidSignature`) without writing `msg3`.
+
 ### 3.2 Pair Intent Response
 
 When `intent == 0x02` (`pair`), after decrypting and processing `msg3`, the responder enters transport mode, writes **exactly one** encrypted outer frame carrying a compact UTF-8 JSON `PairResponse`, and closes the connection:
@@ -118,7 +137,7 @@ For human pairing, confirming the peer (`pair.confirm`) and minting capabilities
 
 **Initiator at `msg2` (before writing `msg3`):**
 
-1. Decrypt `msg2` and decode `HostHello`; verify `proto_version == 1` and decode `HostHello.signing_pub` as a valid `1984`-byte hybrid signing key (`current_signing`). If `intent == 0x02` (`pair`), `HostHello.upgrade` MUST be empty or omitted. For `intent = session`, validate `HostHello.upgrade` and compute `local ∩ HostHello.upgrade` to send in `SessionHello.upgrade` (omitting `upgrade` when empty). When that set contains `stream/v1`, send `stream/v1` alone (Section 5.5.1).
+1. Decrypt `msg2` (capturing `h_pre` immediately before payload decryption) and decode `HostHello`; verify `proto_version == 1`, validate `host_id`, decode `HostHello.signing_pub` as a valid `1984`-byte hybrid signing key (`current_signing`), extract and validate non-low-order responder static `s` (`current_static`), and verify `HostHello.key_proof` strictly under `current_signing` over `"tendril-host-key-proof-v1\0" || h_pre || current_static` (Section 3.1.1). If `intent == 0x02` (`pair`), `HostHello.upgrade` MUST be empty or omitted. For `intent = session`, validate `HostHello.upgrade` and compute `local ∩ HostHello.upgrade` to send in `SessionHello.upgrade` (omitting `upgrade` when empty). When that set contains `stream/v1`, send `stream/v1` alone (Section 5.5.1).
 2. For `intent = session`: verify responder static `s` (`current_static`) and `current_signing` against the stored pin `(pinned_signing, pinned_static, pinned_seq)` (where `pinned_signing` may be a full `1984`-byte key or a `32`-byte `SHA-256` hash pin): either `current_static == pinned_static` AND `pinned_signing` matches `current_signing`, OR `HostHello.rotation` is a valid, contiguous `RotationRecord` chain linking `(pinned_signing, pinned_static)` at `pinned_seq` to `(current_signing, current_static)` (where `current_static == rotation.last().new_static_pub` and `current_signing == rotation.last().new_signing_pub`). If neither holds, MUST abort immediately (`HostKeyUnverified`) before sending `msg3` so the initiator's static key is never disclosed to an unverified peer.
 3. For `intent = pair`: if a pinned host key was supplied out of band (for example via QR URI `sh=` hash pin or mandatory M2M enrollment configuration), apply the same check as step 2 before sending `msg3` (and persist the newly resolved full `1984`-byte `current_signing` key when verified from a hash pin). M2M enrollment MUST NOT use unpinned TOFU. On manual human pairing with no pin, proceed using the post-`msg2` handshake hash `h` to bind `code_mac` and verify the transcript SAS.
 4. When the pin comes from a pairing URI that carries `rp`, `rq` or `rs`, or the connect supplies an operator relay key (`URL#key`), run the relay key check (`spec/pairing-v1.md` Section 6.4) against the authenticated `HostHello.signing_pub` and then the route statement check (Section 6.5), in that order and after step 3, before sending `msg3`. For `intent = session` with a recovery URI or an operator relay key, run the session variant of those checks (`spec/pairing-v1.md` Section 6.5): the relay key check applies to the operator `URL#key` even when no URI is supplied, and runs after the rotation chain verifies and before applying the rotation or sending `msg3`. A failure aborts without writing `msg3`.
@@ -197,7 +216,7 @@ Because `sig` and `new_sig` use distinct NUL-terminated domain prefixes (`"tendr
 - Fork rule: if a verifier observes two distinct valid `RotationRecord`s sharing `(seq, prev_signing_pub)` where `prev_signing_pub` is `pinned_signing` or reachable from it through valid links with `seq > pinned_seq`, it MUST transition the peer entry immediately to `revoked`, reject the session, and raise a security alert. Unanchored records signed by unrelated keys fail chain verification without revoking the peer.
 - One device, one step: a verifier that accepts a chain for one roster entry MUST give the new static key, signing key and `seq` to every other `active` entry of the same device, in the same roster write. That is an entry that pins a `prev_signing_pub` of the chain together with the static key of that time (the `new_static_pub` of the record before, or `pinned_static` for `pinned_signing`), under a `rotation_seq` below the `seq` of the record. An equal signing key alone without matching static key MUST NOT move an entry, and when the chain does not show the static key of its first `prev_signing_pub`, no entry with that signing key moves. This also holds when the chain brings the dialed entry nothing new. Labels, grants and wire floors stay as they are. `pending` and `revoked` entries, entries a stored CRL revokes, and group sibling pins never change.
 - A chain is refused as revoked, and changes nothing, when any entry, stored CRL or trust anchor revokes the pinned keys or the keys of any record after `pinned_seq`, also one in the middle. Revoked keys from before `pinned_seq` do not count: the device was paired again since.
-- Single-frame wire bound: each serialized `RotationRecord` is ~14,453 bytes of JSON (`prev_signing_pub`, `new_signing_pub`, `sig`, and `new_sig` plus metadata).
+- Single-frame wire bound: each serialized `RotationRecord` is ~14,453 bytes of JSON (`prev_signing_pub`, `new_signing_pub`, `sig`, and `new_sig` plus metadata). Alongside `HostHello` (~7,228..=7,615 bytes with `key_proof`), at most **3** `RotationRecord` entries fit inside one `msg2` outer frame on both Wire v1 (`MAX_FRAME_LEN = 65519`, max payload `64319` bytes; 3 links <= ~51,046 bytes) and Wire v2 (`V2_HANDSHAKE_BUCKETS` max `63488` bytes; 4 links >= ~65,037 bytes overflow both wire versions with `FrameTooLarge`).
 
 ---
 

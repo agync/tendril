@@ -20,6 +20,12 @@ pub const ROTATION_DOMAIN: &[u8] = b"tendril-rot-v1\0";
 /// 24-byte domain separator prefix for binary `RotationRecord.new_sig` proof-of-possession signatures.
 pub const ROTATION_NEW_DOMAIN: &[u8] = b"tendril-rotation-new-v1\0";
 
+/// 26-byte domain separator prefix for `HostHello.key_proof` proof-of-possession signatures.
+pub const HOST_KEY_PROOF_DOMAIN: &[u8] = b"tendril-host-key-proof-v1\0";
+
+/// Total byte length of the binary payload signed inside `HostHello.key_proof` (`90` bytes).
+pub const HOST_KEY_PROOF_SIGNED_LEN: usize = HOST_KEY_PROOF_DOMAIN.len() + 32 + 32;
+
 /// Total byte length of the binary payload signed by `prev_signing_pub` inside [`RotationRecord`] (`4031` bytes).
 pub const ROTATION_SIGNED_LEN: usize =
     15 + 8 + HYBRID_SIGNING_PUB_LEN + HYBRID_SIGNING_PUB_LEN + 32 + 8;
@@ -292,6 +298,48 @@ struct ForkOutcome {
     new_signing_pub: HybridSigningPublicKey,
     new_static_pub: [u8; 32],
     ts_unix: u64,
+}
+
+/// Builds the canonical 90-byte signature input for `HostHello.key_proof`:
+/// `"tendril-host-key-proof-v1\0" (26 B) || h_pre (32 B) || host_static_pub (32 B)`.
+#[must_use]
+pub fn host_key_proof_bytes(handshake_hash: &[u8; 32], host_static_pub: &[u8; 32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HOST_KEY_PROOF_SIGNED_LEN);
+    out.extend_from_slice(HOST_KEY_PROOF_DOMAIN);
+    out.extend_from_slice(handshake_hash);
+    out.extend_from_slice(host_static_pub);
+    out
+}
+
+/// Signs the host key proof binding `handshake_hash` (`h_pre`) and `host_static_pub` to `signing_key`.
+pub fn sign_host_key_proof(
+    signing_key: &SigningKeypair,
+    handshake_hash: &[u8; 32],
+    host_static_pub: &[u8; 32],
+) -> Result<Vec<u8>, CoreError> {
+    signing_key.sign(&host_key_proof_bytes(handshake_hash, host_static_pub))
+}
+
+/// Deterministically signs `HostHello.key_proof` for reproducible test vectors.
+pub fn sign_host_key_proof_deterministic(
+    signing_key: &SigningKeypair,
+    handshake_hash: &[u8; 32],
+    host_static_pub: &[u8; 32],
+) -> Result<Vec<u8>, CoreError> {
+    signing_key.sign_deterministic(&host_key_proof_bytes(handshake_hash, host_static_pub))
+}
+
+/// Strictly verifies both halves of a channel-bound `HostHello.key_proof` signature.
+pub fn verify_host_key_proof(
+    signing_pub: &HybridSigningPublicKey,
+    handshake_hash: &[u8; 32],
+    host_static_pub: &[u8; 32],
+    sig_bytes: &[u8],
+) -> Result<(), CoreError> {
+    signing_pub.verify(
+        &host_key_proof_bytes(handshake_hash, host_static_pub),
+        sig_bytes,
+    )
 }
 
 /// Builds the exact 4031-byte binary payload signed by the outgoing hybrid signing key.
@@ -872,6 +920,64 @@ mod tests {
         rec.seq = 2;
         assert_eq!(
             verify_rotation_record(&rec),
+            Err(CoreError::InvalidSignature)
+        );
+    }
+
+    #[test]
+    fn host_key_proof_binds_transcript_static_and_domain() {
+        let (sk, pk, stat) = mk_keys(0x05);
+        let (other_sk, _, other_stat) = mk_keys(0x06);
+        let h_pre = [0xA5u8; 32];
+
+        let input = host_key_proof_bytes(&h_pre, &stat);
+        assert_eq!(input.len(), HOST_KEY_PROOF_SIGNED_LEN);
+        assert_eq!(input.len(), 90);
+        assert_eq!(&input[..HOST_KEY_PROOF_DOMAIN.len()], HOST_KEY_PROOF_DOMAIN);
+        assert_eq!(
+            &input[HOST_KEY_PROOF_DOMAIN.len()..HOST_KEY_PROOF_DOMAIN.len() + 32],
+            &h_pre
+        );
+        assert_eq!(&input[HOST_KEY_PROOF_DOMAIN.len() + 32..], &stat);
+
+        let sig = sign_host_key_proof(&sk, &h_pre, &stat).unwrap();
+        verify_host_key_proof(&pk, &h_pre, &stat, &sig).unwrap();
+
+        let det = sign_host_key_proof_deterministic(&sk, &h_pre, &stat).unwrap();
+        verify_host_key_proof(&pk, &h_pre, &stat, &det).unwrap();
+        assert_eq!(
+            det,
+            sign_host_key_proof_deterministic(&sk, &h_pre, &stat).unwrap()
+        );
+
+        let mut other_h = h_pre;
+        other_h[0] ^= 0x01;
+        assert_eq!(
+            verify_host_key_proof(&pk, &other_h, &stat, &sig),
+            Err(CoreError::InvalidSignature)
+        );
+        assert_eq!(
+            verify_host_key_proof(&pk, &h_pre, &other_stat, &sig),
+            Err(CoreError::InvalidSignature)
+        );
+        assert_eq!(
+            verify_host_key_proof(other_sk.public_key(), &h_pre, &stat, &sig),
+            Err(CoreError::InvalidSignature)
+        );
+
+        for flip_idx in [0usize, crate::crypto::ED25519_SIG_LEN + 11] {
+            let mut bad = sig.clone();
+            bad[flip_idx] ^= 0x01;
+            assert_eq!(
+                verify_host_key_proof(&pk, &h_pre, &stat, &bad),
+                Err(CoreError::InvalidSignature)
+            );
+        }
+
+        // Cross-domain reflection: a client pair_key_proof over the same (h_pre, stat) must fail.
+        let client_proof = crate::pairing::sign_pair_key_proof(&sk, &h_pre, &stat).unwrap();
+        assert_eq!(
+            verify_host_key_proof(&pk, &h_pre, &stat, &client_proof),
             Err(CoreError::InvalidSignature)
         );
     }

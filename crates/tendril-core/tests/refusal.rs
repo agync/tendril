@@ -760,7 +760,11 @@ fn ref06_v2_genuine_decoy_and_refusal_msg2_have_equal_length() {
             kinds.push(refused_actions(&actions).len());
             let raw = raw_msg2(&mut hs, &v2_writes(&actions));
             lens.push(raw.len);
-            assert!([4096, 16_384].contains(&raw.envelope.len()));
+            assert_eq!(
+                raw.envelope.len(),
+                if rotated { 32_768 } else { 8192 },
+                "rotated={rotated}"
+            );
         }
         assert_eq!(kinds, vec![0, 0, 1], "genuine, decoy, refusal");
         assert!(

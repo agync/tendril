@@ -3435,16 +3435,9 @@ async fn sec03_v2_dial_persists_revoked_state_on_key_mismatch() {
         .unwrap();
     let rec_a = fork_a.rotation_chain()[0].clone();
     let rec_b = fork_b.rotation_chain()[0].clone();
-
-    let hello = HostHello {
-        host_id: "sec03-v2-host".to_owned(),
-        proto_version: WIRE_VERSION_V2,
-        signing_pub: host_identity.signing_key().public_key().to_b64url(),
-        rotation: vec![rec_a, rec_b],
-        upgrade: Vec::new(),
-    };
-    let hello_json = serde_json::to_vec(&hello).expect("serialize HostHello");
     let host_static_priv = *host_identity.static_key().secret_bytes();
+    let host_static_pub = *host_identity.static_key().public_bytes();
+    let host_signing_key = host_identity.signing_key().clone();
 
     // Spawn a local Wire v2 responder that delivers the forked RotationRecord chain in msg2.
     let mut listener = DirectListener::bind("127.0.0.1:0".parse().unwrap(), None)
@@ -3478,6 +3471,21 @@ async fn sec03_v2_dial_persists_revoked_state_on_key_mismatch() {
         r_nonce.copy_from_slice(&payload[..16]);
         let msg2 = hs
             .write_msg2_with_hash(|h_pre| {
+                let proof = tendril_core::identity::sign_host_key_proof(
+                    &host_signing_key,
+                    h_pre,
+                    &host_static_pub,
+                )?;
+                let hello = HostHello {
+                    host_id: "sec03-v2-host".to_owned(),
+                    proto_version: WIRE_VERSION_V2,
+                    signing_pub: host_signing_key.public_key().to_b64url(),
+                    key_proof: tendril_core::crypto::b64url_encode(&proof),
+                    rotation: vec![rec_a.clone(), rec_b.clone()],
+                    upgrade: Vec::new(),
+                };
+                let hello_json = serde_json::to_vec(&hello)
+                    .map_err(|err| tendril_core::error::CoreError::Json(err.to_string()))?;
                 seal_v2_hello_envelope(&reconnect_secret, &r_nonce, h_pre, &hello_json)
             })
             .expect("seal msg2");

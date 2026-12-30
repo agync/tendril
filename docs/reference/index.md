@@ -9,3 +9,4 @@ Specifications, conformance vector schemas, and language-binding reference surfa
 - [Upgrading to 0.2](upgrading-0.2.md) - Breaking changes between 0.1 and 0.2 and what callers need to change.
 - [Upgrading to 0.3](upgrading-0.3.md) - Breaking changes between 0.2 and 0.3 and what callers need to change.
 - [Upgrading to 0.6](upgrading-0.6.md) - Breaking changes between 0.5 and 0.6 and what callers need to change.
+- [Upgrading to 0.8](upgrading-0.8.md) - Breaking wire proof-of-possession changes (`HostHello.key_proof`, `RotationRecord.new_sig`, `8192`-byte v2 `msg2` envelope) between 0.7 and 0.8.

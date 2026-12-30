@@ -23,7 +23,7 @@ use tendril_core::grants::{
 };
 use tendril_core::identity::{
     EndpointIdentity, RotationRecord, rotation_new_signed_bytes, rotation_signed_bytes,
-    sign_rotation_deterministic,
+    sign_host_key_proof_deterministic, sign_rotation_deterministic, verify_host_key_proof,
 };
 use tendril_core::noise::{NoiseHfsHandshakeBuilder, NoiseHfsSeeds};
 use tendril_core::pairing::{
@@ -45,15 +45,15 @@ use tendril_core::stream::{
 };
 use tendril_core::v2::{
     P2P_V2_ED25519_INFO, PAKE_ARGON2_MEMORY_KIB, PAKE_ARGON2_PARALLELISM, PAKE_ARGON2_TIME,
-    PaddingPolicy, PakeArgon2Params, V2_PAKE_SALT_LEN, canonical_relay_host, compute_pake_init_mac,
-    compute_pake_msg1_mac, compute_pake_resp_mac, compute_rendezvous_mac, decode_v2_inner_frame,
-    derive_epoch_mailbox, derive_epoch_p2p_identity, derive_epoch_p2p_window, derive_pake_keys,
-    derive_pake_master, derive_refusal_seal_key, encode_dummy_cover_frame, epoch_for_unix,
-    open_v2_refusal_envelope, pad_inner_frame, pad_msg3_payload, pad_pake_msg3_payload,
-    pad_v2_pair_response, pake_msg2_bucket_for_hello_len, pake_noise_prologue,
-    seal_pake_host_hello, seal_v2_hello_envelope, seal_v2_refusal_envelope, sign_v2_relay_accept,
-    sign_v2_relay_dial, sign_v2_relay_register, unpad_inner_frame, unpad_msg3_payload,
-    unpad_pake_msg3_payload, unpad_v2_pair_response, unseal_pake_host_hello,
+    PaddingPolicy, PakeArgon2Params, V2_MSG2_ENVELOPE_LEN, V2_PAKE_SALT_LEN, canonical_relay_host,
+    compute_pake_init_mac, compute_pake_msg1_mac, compute_pake_resp_mac, compute_rendezvous_mac,
+    decode_v2_inner_frame, derive_epoch_mailbox, derive_epoch_p2p_identity,
+    derive_epoch_p2p_window, derive_pake_keys, derive_pake_master, derive_refusal_seal_key,
+    encode_dummy_cover_frame, epoch_for_unix, open_v2_refusal_envelope, pad_inner_frame,
+    pad_msg3_payload, pad_pake_msg3_payload, pad_v2_pair_response, pake_msg2_bucket_for_hello_len,
+    pake_noise_prologue, seal_pake_host_hello, seal_v2_hello_envelope, seal_v2_refusal_envelope,
+    sign_v2_relay_accept, sign_v2_relay_dial, sign_v2_relay_register, unpad_inner_frame,
+    unpad_msg3_payload, unpad_pake_msg3_payload, unpad_v2_pair_response, unseal_pake_host_hello,
     unseal_v2_hello_envelope, v2_relay_accept_signed_bytes, v2_relay_dial_signed_bytes,
     v2_relay_register_signed_bytes, verify_v2_relay_accept, verify_v2_relay_dial,
     verify_v2_relay_register,
@@ -909,19 +909,34 @@ fn build_pair_transcript(
 
     let host_signing = SigningKeypair::from_seeds(seq_bytes(0x71), seq_bytes(0x75));
     let host_signing_pub_b64 = host_signing.public_key().to_b64url();
-    let host_hello = HostHello {
-        host_id: device_id(resp_static_pub),
-        proto_version: 1,
-        signing_pub: host_signing_pub_b64.clone(),
-        rotation: vec![],
-        upgrade: vec![],
-    };
-    let host_hello_json = serde_json::to_string(&host_hello)?;
-    let n2 = responder.write_message(host_hello_json.as_bytes(), &mut buf)?;
-    let msg2_frame = encode_frame(&buf[..n2])?;
+    let mut host_hello_json = String::new();
+    let mut host_key_proof = Vec::new();
+    let msg2_body = responder.write_msg2_with_hash(|h_pre| {
+        let proof = sign_host_key_proof_deterministic(&host_signing, h_pre, resp_static_pub)?;
+        let host_hello = HostHello {
+            host_id: device_id(resp_static_pub),
+            proto_version: 1,
+            signing_pub: host_signing_pub_b64.clone(),
+            key_proof: b64url_encode(&proof),
+            rotation: vec![],
+            upgrade: vec![],
+        };
+        let json =
+            serde_json::to_string(&host_hello).map_err(|err| CoreError::Json(err.to_string()))?;
+        host_key_proof = proof;
+        host_hello_json = json;
+        Ok(host_hello_json.as_bytes().to_vec())
+    })?;
+    let msg2_frame = encode_frame(&msg2_body)?;
     let (body2, _) = decode_frame(&msg2_frame)?;
-    let n_pt2 = initiator.read_message(body2, &mut pt)?;
-    assert_eq!(&pt[..n_pt2], host_hello_json.as_bytes());
+    let (pt2, init_h_pre) = initiator.read_msg2_with_pre_payload_hash(body2)?;
+    assert_eq!(&*pt2, host_hello_json.as_bytes());
+    verify_host_key_proof(
+        host_signing.public_key(),
+        &init_h_pre,
+        resp_static_pub,
+        &host_key_proof,
+    )?;
 
     let post_msg2_hash: [u8; 32] = *initiator.get_handshake_hash();
     let resp_hash: [u8; 32] = *responder.get_handshake_hash();
@@ -1036,18 +1051,34 @@ fn build_session_transcript(
     let _ = responder.read_message(body1, &mut pt)?;
 
     let host_signing = SigningKeypair::from_seeds(seq_bytes(0x71), seq_bytes(0x75));
-    let host_hello = HostHello {
-        host_id: device_id(resp_static_pub),
-        proto_version: 1,
-        signing_pub: host_signing.public_key().to_b64url(),
-        rotation: vec![],
-        upgrade: vec![],
-    };
-    let host_hello_json = serde_json::to_string(&host_hello)?;
-    let n2 = responder.write_message(host_hello_json.as_bytes(), &mut buf)?;
-    let msg2_frame = encode_frame(&buf[..n2])?;
+    let mut host_hello_json = String::new();
+    let mut host_key_proof = Vec::new();
+    let msg2_body = responder.write_msg2_with_hash(|h_pre| {
+        let proof = sign_host_key_proof_deterministic(&host_signing, h_pre, resp_static_pub)?;
+        let host_hello = HostHello {
+            host_id: device_id(resp_static_pub),
+            proto_version: 1,
+            signing_pub: host_signing.public_key().to_b64url(),
+            key_proof: b64url_encode(&proof),
+            rotation: vec![],
+            upgrade: vec![],
+        };
+        let json =
+            serde_json::to_string(&host_hello).map_err(|err| CoreError::Json(err.to_string()))?;
+        host_key_proof = proof;
+        host_hello_json = json;
+        Ok(host_hello_json.as_bytes().to_vec())
+    })?;
+    let msg2_frame = encode_frame(&msg2_body)?;
     let (body2, _) = decode_frame(&msg2_frame)?;
-    let _ = initiator.read_message(body2, &mut pt)?;
+    let (pt2, init_h_pre) = initiator.read_msg2_with_pre_payload_hash(body2)?;
+    assert_eq!(&*pt2, host_hello_json.as_bytes());
+    verify_host_key_proof(
+        host_signing.public_key(),
+        &init_h_pre,
+        resp_static_pub,
+        &host_key_proof,
+    )?;
 
     let post_msg2_hash: [u8; 32] = *initiator.get_handshake_hash();
 
@@ -1204,19 +1235,35 @@ fn build_m2m_enrollment_vector() -> Result<M2mEnrollmentVector, Box<dyn std::err
     let (body1, _) = decode_frame(&msg1_frame)?;
     let _ = responder.read_message(body1, &mut pt)?;
 
-    let host_hello = HostHello {
-        host_id: responder_host_id.clone(),
-        proto_version: 1,
-        signing_pub: resp_signing_pub.to_b64url(),
-        rotation: vec![],
-        upgrade: vec![],
-    };
-    let host_hello_json = serde_json::to_string(&host_hello)?;
-    let n2 = responder.write_message(host_hello_json.as_bytes(), &mut buf)?;
-    let msg2_frame = encode_frame(&buf[..n2])?;
+    let mut host_hello_json = String::new();
+    let mut host_key_proof = Vec::new();
+    let msg2_body = responder.write_msg2_with_hash(|h_pre| {
+        let proof =
+            sign_host_key_proof_deterministic(resp_id.signing_key(), h_pre, &resp_static_pub)?;
+        let host_hello = HostHello {
+            host_id: responder_host_id.clone(),
+            proto_version: 1,
+            signing_pub: resp_signing_pub.to_b64url(),
+            key_proof: b64url_encode(&proof),
+            rotation: vec![],
+            upgrade: vec![],
+        };
+        let json =
+            serde_json::to_string(&host_hello).map_err(|err| CoreError::Json(err.to_string()))?;
+        host_key_proof = proof;
+        host_hello_json = json;
+        Ok(host_hello_json.as_bytes().to_vec())
+    })?;
+    let msg2_frame = encode_frame(&msg2_body)?;
     let (body2, _) = decode_frame(&msg2_frame)?;
-    let n_pt2 = initiator.read_message(body2, &mut pt)?;
-    assert_eq!(&pt[..n_pt2], host_hello_json.as_bytes());
+    let (pt2, init_h_pre) = initiator.read_msg2_with_pre_payload_hash(body2)?;
+    assert_eq!(&*pt2, host_hello_json.as_bytes());
+    verify_host_key_proof(
+        &resp_signing_pub,
+        &init_h_pre,
+        &resp_static_pub,
+        &host_key_proof,
+    )?;
 
     let post_msg2_hash: [u8; 32] = *initiator.get_handshake_hash();
     assert_eq!(post_msg2_hash, *responder.get_handshake_hash());
@@ -1702,24 +1749,29 @@ fn build_v2_reconnect_vector(
     let dec1 = responder.read_message_vec(body1)?;
     assert_eq!(&*dec1, msg1_payload.as_slice());
 
-    let host_hello = HostHello {
-        host_id: device_id(&resp_static_pub),
-        proto_version: WIRE_VERSION_V2,
-        signing_pub: resp_signing.public_key().to_b64url(),
-        rotation: vec![],
-        upgrade: vec![],
-    };
-    let host_hello_json = serde_json::to_string(&host_hello)?;
-
     let hello_seal_key = hkdf_sha256_32(
         &reconnect_secret,
         &rendezvous_nonce,
         b"tendril-v2-hello-seal",
     );
+    let mut host_hello_json = String::new();
+    let mut host_key_proof = Vec::new();
     let mut pre_msg2_hash = [0u8; 32];
     let mut sealed_hello_envelope = Vec::new();
     let msg2_body = responder.write_msg2_with_hash(|h_pre| {
         pre_msg2_hash = *h_pre;
+        let proof = sign_host_key_proof_deterministic(&resp_signing, h_pre, &resp_static_pub)?;
+        let host_hello = HostHello {
+            host_id: device_id(&resp_static_pub),
+            proto_version: WIRE_VERSION_V2,
+            signing_pub: resp_signing.public_key().to_b64url(),
+            key_proof: b64url_encode(&proof),
+            rotation: vec![],
+            upgrade: vec![],
+        };
+        host_hello_json =
+            serde_json::to_string(&host_hello).map_err(|err| CoreError::Json(err.to_string()))?;
+        host_key_proof = proof;
         let env = seal_v2_hello_envelope(
             &reconnect_secret,
             &rendezvous_nonce,
@@ -1730,6 +1782,7 @@ fn build_v2_reconnect_vector(
         Ok(env)
     })?;
     let bucket_len = sealed_hello_envelope.len();
+    assert_eq!(bucket_len, V2_MSG2_ENVELOPE_LEN);
     let msg2_frame = encode_frame(&msg2_body)?;
     let (body2, _) = decode_frame(&msg2_frame)?;
     let (dec2, init_h_pre) = initiator.read_msg2_with_pre_payload_hash(body2)?;
@@ -1737,6 +1790,12 @@ fn build_v2_reconnect_vector(
     let unsealed_hello =
         unseal_v2_hello_envelope(&reconnect_secret, &rendezvous_nonce, &init_h_pre, &dec2)?;
     assert_eq!(&*unsealed_hello, host_hello_json.as_bytes());
+    verify_host_key_proof(
+        resp_signing.public_key(),
+        &init_h_pre,
+        &resp_static_pub,
+        &host_key_proof,
+    )?;
 
     let post_msg2_hash = *initiator.get_handshake_hash();
     assert_eq!(post_msg2_hash, *responder.get_handshake_hash());
@@ -1906,22 +1965,28 @@ fn build_v2_pake_vector(preamble: &[u8; 6]) -> Result<V2PakeVector, Box<dyn std:
     let dec1 = responder.read_message_vec(body1)?;
     assert_eq!(&*dec1, msg1_payload.as_slice());
 
-    let host_hello = HostHello {
-        host_id: device_id(&resp_static_pub),
-        proto_version: WIRE_VERSION_V2,
-        signing_pub: resp_signing.public_key().to_b64url(),
-        rotation: vec![],
-        upgrade: vec![],
-    };
-    let host_hello_json = serde_json::to_string(&host_hello)?;
-    let msg2_bucket_len = pake_msg2_bucket_for_hello_len(host_hello_json.len())?;
-
+    let mut host_hello_json = String::new();
+    let mut host_key_proof = Vec::new();
+    let mut msg2_bucket_len = 0usize;
     let mut pre_msg2_hash = [0u8; 32];
     let mut sealed_host_hello = Vec::new();
     let mut resp_confirm_mac = [0u8; 32];
     let mut msg2_payload = Vec::new();
     let msg2_body = responder.write_msg2_with_hash(|h_pre| {
         pre_msg2_hash = *h_pre;
+        let proof = sign_host_key_proof_deterministic(&resp_signing, h_pre, &resp_static_pub)?;
+        let host_hello = HostHello {
+            host_id: device_id(&resp_static_pub),
+            proto_version: WIRE_VERSION_V2,
+            signing_pub: resp_signing.public_key().to_b64url(),
+            key_proof: b64url_encode(&proof),
+            rotation: vec![],
+            upgrade: vec![],
+        };
+        host_hello_json =
+            serde_json::to_string(&host_hello).map_err(|err| CoreError::Json(err.to_string()))?;
+        host_key_proof = proof;
+        msg2_bucket_len = pake_msg2_bucket_for_hello_len(host_hello_json.len())?;
         sealed_host_hello =
             seal_pake_host_hello(&keys.pake_hello_key, h_pre, host_hello_json.as_bytes())?;
         resp_confirm_mac = compute_pake_resp_mac(&keys.pake_confirm_key, h_pre, &sealed_host_hello);
@@ -1939,6 +2004,7 @@ fn build_v2_pake_vector(preamble: &[u8; 6]) -> Result<V2PakeVector, Box<dyn std:
         msg2_payload = out.clone();
         Ok(out)
     })?;
+    assert_eq!(msg2_bucket_len, V2_MSG2_ENVELOPE_LEN);
     let msg2_frame = encode_frame(&msg2_body)?;
     let (body2, _) = decode_frame(&msg2_frame)?;
     let (dec2, init_h_pre) = initiator.read_msg2_with_pre_payload_hash(body2)?;
@@ -1946,6 +2012,12 @@ fn build_v2_pake_vector(preamble: &[u8; 6]) -> Result<V2PakeVector, Box<dyn std:
     assert_eq!(&*dec2, msg2_payload.as_slice());
     let unsealed = unseal_pake_host_hello(&keys.pake_hello_key, &init_h_pre, &sealed_host_hello)?;
     assert_eq!(&*unsealed, host_hello_json.as_bytes());
+    verify_host_key_proof(
+        resp_signing.public_key(),
+        &init_h_pre,
+        &resp_static_pub,
+        &host_key_proof,
+    )?;
 
     let post_msg2_hash = *initiator.get_handshake_hash();
     assert_eq!(post_msg2_hash, *responder.get_handshake_hash());
@@ -2117,7 +2189,8 @@ fn build_session_refusal_v1(
 
     let mut init = SessionMachine::new_initiator(&cli, host.host_id(), None, None, Some(init_eph))?;
     let mut resp =
-        SessionMachine::new_responder_with_refusal(&host, Some(resp_eph), RefusalMode::Enabled)?;
+        SessionMachine::new_responder_with_refusal(&host, Some(resp_eph), RefusalMode::Enabled)?
+            .with_deterministic_host_key_proof_for_testing_only();
     let mut limiter = RefusalLimiter::new();
     let start = v1_writes(&init.start()?);
     let msg2_frame = v1_writes(&resp.feed_bytes_with_limiter(
@@ -2162,13 +2235,6 @@ fn build_session_refusal_v1(
     let preamble = Preamble::v1(Intent::Session).encode();
     assert_eq!(&start[..6], &preamble);
     let msg1_frame = start[6..].to_vec();
-    let host_hello_json = serde_json::to_string(&HostHello {
-        host_id: host.host_id().to_string(),
-        proto_version: 1,
-        signing_pub: host.signing_key().public_key().to_b64url(),
-        rotation: vec![],
-        upgrade: vec![],
-    })?;
     let session_hello_json = serde_json::to_string(&SessionHello {
         device_id: cli_id.clone(),
         grant: None,
@@ -2201,7 +2267,24 @@ fn build_session_refusal_v1(
     let m1 = raw_init.write_message_vec(&[])?;
     assert_eq!(encode_frame(&m1)?, msg1_frame);
     raw_resp.read_message_vec(&m1)?;
-    let m2 = raw_resp.write_message_vec(host_hello_json.as_bytes())?;
+    let mut host_hello_json = String::new();
+    let m2 = raw_resp.write_msg2_with_hash(|h_pre| {
+        let proof = sign_host_key_proof_deterministic(
+            host.signing_key(),
+            h_pre,
+            host.static_key().public_bytes(),
+        )?;
+        host_hello_json = serde_json::to_string(&HostHello {
+            host_id: host.host_id().to_string(),
+            proto_version: 1,
+            signing_pub: host.signing_key().public_key().to_b64url(),
+            key_proof: b64url_encode(&proof),
+            rotation: vec![],
+            upgrade: vec![],
+        })
+        .map_err(|err| CoreError::Json(err.to_string()))?;
+        Ok(host_hello_json.as_bytes().to_vec())
+    })?;
     assert_eq!(encode_frame(&m2)?, msg2_frame);
     raw_init.read_message_vec(&m2)?;
     let m3 = raw_init.write_message_vec(session_hello_json.as_bytes())?;
@@ -2271,7 +2354,7 @@ fn build_v2_refusal_vector() -> Result<V2RefusalVector, Box<dyn std::error::Erro
     let reconnect_secret = seq_bytes(0xC1);
     let nonce: [u8; 16] = seq_bytes(0xD1)[..16].try_into()?;
     let h_pre = seq_bytes(0xE1);
-    let bucket = 4096usize;
+    let bucket = V2_MSG2_ENVELOPE_LEN;
     let remote_static = *StaticKeypair::from_scalar(seq_bytes(0xF1)).public_bytes();
     let refusal_key = derive_refusal_seal_key(&reconnect_secret, &nonce);
     let hello_key = hkdf_sha256_32(&reconnect_secret, &nonce, b"tendril-v2-hello-seal");
