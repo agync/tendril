@@ -647,6 +647,21 @@ enum Command {
         #[command(subcommand)]
         cmd: PendingCommand,
     },
+    /// List paired peers in the local roster (read-only).
+    ///
+    /// Prints active and pending peers by default. Pass `--revoked` or `--all` to include
+    /// revoked entries, and `--json` for one JSON line `{"peers": [...]}`.
+    Peers {
+        /// Include revoked peers in the output.
+        #[arg(long)]
+        revoked: bool,
+        /// Include all peers regardless of state (active, pending, and revoked).
+        #[arg(long)]
+        all: bool,
+        /// Emit one JSON line `{"peers": [...]}`.
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect and manage a paired peer's stored Day-2 routes.
     Route {
         #[command(subcommand)]
@@ -814,6 +829,195 @@ fn print_json_line<T: Serialize>(value: &T) {
         let line = Zeroizing::new(line);
         println!("{}", *line);
     }
+}
+
+/// Strips Unicode control characters (C0, DEL, and C1) from untrusted peer-chosen text.
+fn sanitize_peer_text(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Loads `roster.json` for read-only inspection without creating directories, creating lock
+/// files, or changing permissions.
+fn load_roster_read_only(state_dir: &Path) -> Result<Roster, Box<dyn std::error::Error>> {
+    match std::fs::symlink_metadata(state_dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Roster::new()),
+        Err(err) => return Err(err.into()),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "state directory '{}' must be a regular directory, not a symlink",
+                    state_dir.display()
+                )
+                .into());
+            }
+        }
+    }
+
+    // Take a shared advisory lock only if `.roster.lock` already exists as a regular non-symlink
+    // file; never create or modify it. Plain writes use atomic temp-file rename, so reading
+    // without a lock file is still atomic.
+    let lock_path = state_dir.join(".roster.lock");
+    let _lock = match std::fs::symlink_metadata(&lock_path) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+            std::fs::File::open(&lock_path).ok().inspect(|file| {
+                #[cfg(not(target_os = "android"))]
+                let _ = file.lock_shared();
+            })
+        }
+        _ => None,
+    };
+
+    let roster_path = state_dir.join("roster.json");
+    match std::fs::symlink_metadata(&roster_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::symlink_metadata(state_dir.join("rt-roster.sealed")).is_ok() {
+                return Err(
+                    "state directory holds a sealed roster (rt-roster.sealed); tendril peers \
+                     reads plain CLI state directories only"
+                        .into(),
+                );
+            }
+            return Ok(Roster::new());
+        }
+        Err(err) => return Err(err.into()),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "state file '{}' must be a regular file, not a symlink",
+                    roster_path.display()
+                )
+                .into());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = meta.permissions().mode() & 0o777;
+                if (mode & 0o077) != 0 {
+                    return Err(format!(
+                        "state file '{}' has insecure mode {mode:#o}; expected group/other zeroed",
+                        roster_path.display()
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+
+    let mut file = std::fs::File::open(&roster_path)?;
+    let opened_meta = file.metadata()?;
+    if !opened_meta.is_file() {
+        return Err(format!(
+            "state file '{}' must be a regular file",
+            roster_path.display()
+        )
+        .into());
+    }
+    let mut raw = Zeroizing::new(String::new());
+    file.read_to_string(&mut raw)?;
+    let roster: Roster = serde_json::from_str(&raw).map_err(|err| {
+        format!(
+            "invalid roster json: {}",
+            tendril_runtime::redact::redact_json_error(&err)
+        )
+    })?;
+    Ok(roster)
+}
+
+/// Filters `Roster::peers_json()` rows by revocation visibility and strips control characters from
+/// peer-chosen text fields (`name`, `kind`).
+fn prepare_peer_rows(roster: &Roster, include_revoked: bool) -> (Vec<serde_json::Value>, usize) {
+    let mut rows = Vec::new();
+    let mut hidden_revoked = 0usize;
+    if let Some(items) = roster.peers_json().as_array() {
+        for item in items {
+            let is_revoked =
+                item.get("state").and_then(serde_json::Value::as_str) == Some("revoked");
+            if is_revoked && !include_revoked {
+                hidden_revoked += 1;
+                continue;
+            }
+            let mut row = item.clone();
+            if let Some(obj) = row.as_object_mut() {
+                for field in ["name", "kind"] {
+                    if let Some(val) = obj.get(field).and_then(serde_json::Value::as_str) {
+                        let clean = sanitize_peer_text(val);
+                        obj.insert(field.to_owned(), serde_json::Value::String(clean));
+                    }
+                }
+            }
+            rows.push(row);
+        }
+    }
+    (rows, hidden_revoked)
+}
+
+struct PeerDisplayRow {
+    peer_id: String,
+    state: String,
+    direction: String,
+    device_id: String,
+    fingerprint: String,
+    name: String,
+}
+
+/// Renders peer rows as a column-aligned table for terminal display.
+fn format_peers_table(rows: &[serde_json::Value], hidden_revoked: usize) -> String {
+    if rows.is_empty() {
+        return if hidden_revoked > 0 {
+            format!(
+                "No active or pending peers ({hidden_revoked} revoked hidden; pass --all or \
+                 --revoked to show)."
+            )
+        } else {
+            "No peers.".to_owned()
+        };
+    }
+    let field_str = |row: &serde_json::Value, key: &str| -> String {
+        sanitize_peer_text(
+            row.get(key)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default(),
+        )
+    };
+    let parsed: Vec<PeerDisplayRow> = rows
+        .iter()
+        .map(|row| PeerDisplayRow {
+            peer_id: field_str(row, "peer_id"),
+            state: field_str(row, "state"),
+            direction: field_str(row, "direction"),
+            device_id: field_str(row, "device_id"),
+            fingerprint: field_str(row, "fingerprint"),
+            name: field_str(row, "name"),
+        })
+        .collect();
+    let peer_w = parsed
+        .iter()
+        .fold("PEER_ID".len(), |w, r| w.max(r.peer_id.chars().count()));
+    let state_w = parsed
+        .iter()
+        .fold("STATE".len(), |w, r| w.max(r.state.chars().count()));
+    let dir_w = parsed
+        .iter()
+        .fold("DIRECTION".len(), |w, r| w.max(r.direction.chars().count()));
+    let dev_w = parsed
+        .iter()
+        .fold("DEVICE_ID".len(), |w, r| w.max(r.device_id.chars().count()));
+    let fp_w = parsed.iter().fold("FINGERPRINT".len(), |w, r| {
+        w.max(r.fingerprint.chars().count())
+    });
+    let mut lines = Vec::with_capacity(parsed.len() + 1);
+    lines.push(format!(
+        "{:<peer_w$}  {:<state_w$}  {:<dir_w$}  {:<dev_w$}  {:<fp_w$}  NAME",
+        "PEER_ID", "STATE", "DIRECTION", "DEVICE_ID", "FINGERPRINT"
+    ));
+    for row in parsed {
+        let line = format!(
+            "{:<peer_w$}  {:<state_w$}  {:<dir_w$}  {:<dev_w$}  {:<fp_w$}  {}",
+            row.peer_id, row.state, row.direction, row.device_id, row.fingerprint, row.name
+        );
+        lines.push(line.trim_end().to_owned());
+    }
+    lines.join("\n")
 }
 
 const MAX_CREDENTIAL_FILE_BYTES: u64 = 16 * 1024;
@@ -3186,6 +3390,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_writer(std::io::stderr)
             .init();
     }
+    if let Command::Peers { revoked, all, json } = &cli.cmd {
+        let roster = load_roster_read_only(&cli.state_dir)?;
+        let (rows, hidden_revoked) = prepare_peer_rows(&roster, *revoked || *all);
+        if *json {
+            print_json_line(&serde_json::json!({ "peers": rows }));
+        } else {
+            println!("{}", format_peers_table(&rows, hidden_revoked));
+        }
+        return Ok(());
+    }
     let store = match StateStore::open_or_create(&cli.state_dir) {
         Ok(store) => Arc::new(store),
         // For `pipe` an unusable state directory is wrong usage, as its exit codes say.
@@ -4737,6 +4951,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 print_json_line(&serde_json::json!({ "revoked_pending": device_id }));
             }
         },
+        Command::Peers { .. } => unreachable!("handled before opening writable store"),
         Command::Route { cmd } => {
             let access = RosterAccess::from_store(Arc::clone(&store))?;
             // A store without a readable identity has no host CRL of its own to keep.
@@ -6193,5 +6408,46 @@ mod tests {
             .expect("the client confirms with the same SAS");
         meeting.close(&opened.id).await.expect("close");
         relay.stop().await.expect("stop relay");
+    }
+
+    #[test]
+    fn sanitize_peer_text_strips_c0_del_and_c1_controls() {
+        assert_eq!(
+            sanitize_peer_text("Tab\u{1b}[31m\u{9b}2J\x07\r\n\x7flet"),
+            "Tab[31m2Jlet"
+        );
+        assert_eq!(sanitize_peer_text("Laptop (home)"), "Laptop (home)");
+    }
+
+    #[test]
+    fn peers_cli_parses_read_only_flags() {
+        let parsed = Cli::try_parse_from(["tendril", "peers"]).expect("default peers");
+        assert!(matches!(
+            parsed.cmd,
+            Command::Peers {
+                revoked: false,
+                all: false,
+                json: false,
+            }
+        ));
+        let parsed =
+            Cli::try_parse_from(["tendril", "peers", "--revoked", "--json"]).expect("revoked json");
+        assert!(matches!(
+            parsed.cmd,
+            Command::Peers {
+                revoked: true,
+                all: false,
+                json: true,
+            }
+        ));
+        let parsed = Cli::try_parse_from(["tendril", "peers", "--all"]).expect("all peers");
+        assert!(matches!(
+            parsed.cmd,
+            Command::Peers {
+                revoked: false,
+                all: true,
+                json: false,
+            }
+        ));
     }
 }

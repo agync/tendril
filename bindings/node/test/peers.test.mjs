@@ -13,6 +13,7 @@ const { Endpoint } = tendril;
 
 const PEER_FIELDS = [
   "device_id",
+  "direction",
   "fingerprint",
   "has_routes",
   "kind",
@@ -107,8 +108,11 @@ test("peers lists states after pairing, revoke and reopen", async (t) => {
   const [row] = await peers(host);
   assert.deepEqual(Object.keys(row).sort(), PEER_FIELDS);
   assert.equal(row.state, "active");
+  assert.equal(row.direction, "device");
   assert.equal(row.device_id, deviceId);
   assert.ok(!(await host.peers()).includes(sas));
+  const [cliRow] = await peers(cli);
+  assert.equal(cliRow.direction, "host");
 
   assert.deepEqual(host.revokePeer(deviceId), []);
   assert.deepEqual(await peerStates(host), { [deviceId]: "revoked" });

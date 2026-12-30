@@ -134,6 +134,9 @@ type Peer struct {
 	// Name and Kind are chosen by the peer: treat them as untrusted display text.
 	Name string `json:"name"`
 	Kind string `json:"kind"`
+	// Direction is "host" when Kind is "host" and "device" otherwise. It reflects the stored Kind
+	// field rather than an authenticated host-pin distinction (an inbound peer can choose "host").
+	Direction string `json:"direction"`
 	// State is "pending", "active" or "revoked".
 	State          string `json:"state"`
 	Fingerprint    string `json:"fingerprint"`

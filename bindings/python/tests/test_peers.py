@@ -14,6 +14,7 @@ import tendril
 
 PEER_FIELDS = [
     "device_id",
+    "direction",
     "fingerprint",
     "has_routes",
     "kind",
@@ -123,8 +124,11 @@ class PeersListTest(PeersTestCase):
         (row,) = json.loads(host.peers())
         self.assertEqual(sorted(row), PEER_FIELDS)
         self.assertEqual(row["state"], "active")
+        self.assertEqual(row["direction"], "device")
         self.assertEqual(row["device_id"], device_id)
         self.assertNotIn(sas, host.peers())
+        (cli_row,) = json.loads(cli.peers())
+        self.assertEqual(cli_row["direction"], "host")
 
         self.assertEqual(host.revoke_peer(device_id), [])
         self.assertEqual(peer_states(host), {device_id: "revoked"})
