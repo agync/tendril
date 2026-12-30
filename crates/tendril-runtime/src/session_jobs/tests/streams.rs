@@ -302,33 +302,85 @@ async fn each_end_from_the_peer_has_its_cause() {
 async fn a_stream_frame_with_a_pending_close_does_not_deliver_or_change_the_error() {
     for wire in WIRES {
         let (host, client) = pair(wire).await;
-        let host = Arc::new(host);
-        let host_poll = tokio::spawn({
-            let host = Arc::clone(&host);
-            async move { host.rest().await }
-        });
         client.frame(OPEN).await.unwrap();
         client.session.ping(7).await.unwrap();
-        assert_eq!(client.next().await, "pong 7", "{wire:?}");
-        with_end!(host, |shared| {
-            let mut core = lock(&shared.core);
-            core.fail_stream(StreamError::PeerRevoked);
-            core.request_close(StreamClose {
-                code: 4001,
-                reason: "",
-            });
-        });
-        client.frame(StreamFrame::Bytes(b"late")).await.unwrap();
-        client.frame(StreamFrame::Fin).await.unwrap();
-        assert_eq!(
-            host_poll.await.unwrap(),
-            (vec![], "peer_revoked"),
-            "{wire:?}"
-        );
+        // Drive reads directly so a concurrent roster change cannot trigger check_peer first.
+        macro_rules! feed_late {
+            ($session:expr) => {{
+                let shared = &$session.shared;
+                let read = &mut *$session.reader.lock().await;
+                let ctx = PollContext {
+                    activity: &IdleActivity::new(None),
+                    ingest: &IngestSlot::default(),
+                    store: None,
+                    #[cfg(feature = "webrtc")]
+                    webrtc: &Mutex::new(None),
+                };
+                while let Some(input) = shared.next_input(read, None).unwrap() {
+                    shared.feed(read, &ctx, input, now(), host.access.roster());
+                }
+                {
+                    let deadline = tokio::time::Instant::now() + WAIT;
+                    let mut pong = pin!(client.next());
+                    loop {
+                        tokio::select! {
+                            biased;
+                            got = &mut pong => {
+                                assert_eq!(got, "pong 7", "{wire:?}");
+                                break;
+                            }
+                            received = tokio::time::timeout_at(
+                                deadline,
+                                read.reader.recv_chunk(&mut read.recv_buf),
+                            ) => {
+                                let received = received.unwrap().unwrap();
+                                assert!(received > 0, "{wire:?}: unexpected eof");
+                                if let Some(input) =
+                                    shared.next_input(read, Some(received)).unwrap()
+                                {
+                                    shared.feed(read, &ctx, input, now(), host.access.roster());
+                                }
+                                while let Some(input) = shared.next_input(read, None).unwrap() {
+                                    shared.feed(read, &ctx, input, now(), host.access.roster());
+                                }
+                            }
+                        }
+                    }
+                }
+                {
+                    let mut core = lock(&shared.core);
+                    core.fail_stream(StreamError::PeerRevoked);
+                    core.request_close(StreamClose {
+                        code: 4001,
+                        reason: "",
+                    });
+                }
+                client.frame(StreamFrame::Bytes(b"late")).await.unwrap();
+                client.frame(StreamFrame::Fin).await.unwrap();
+                let input = loop {
+                    if let Some(input) = shared.next_input(read, None).unwrap() {
+                        break input;
+                    }
+                    let received = timeout(WAIT, read.reader.recv_chunk(&mut read.recv_buf))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    if let Some(input) = shared.next_input(read, Some(received)).unwrap() {
+                        break input;
+                    }
+                };
+                shared.feed(read, &ctx, input, now(), host.access.roster());
+            }};
+        }
+        match &host.session {
+            Session::V1(session) => feed_late!(session),
+            Session::V2(session) => feed_late!(session),
+        }
         assert!(
             with_end!(host, |shared| lock(&shared.unfed).is_some()),
             "{wire:?}"
         );
+        assert_eq!(host.rest().await, (vec![], "peer_revoked"), "{wire:?}");
         let (events, _) = client.rest().await;
         assert_eq!(events, ["closed 4001 "], "{wire:?}");
     }
