@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -391,14 +392,18 @@ async fn forward(
         "service": service,
     }));
     let (mut from, mut to) = tcp.split();
+    let half_closed = AtomicBool::new(false);
     let outbound = async {
         let mut theirs = &stream;
         tokio::io::copy(&mut from, &mut theirs).await?;
+        if half_closed.swap(true, Ordering::AcqRel) {
+            wait_closed(from.as_ref()).await?;
+        }
         theirs.shutdown().await
     };
     let inbound = async {
         tokio::select! {
-            done = deliver(&stream, &mut to) => done,
+            done = deliver(&stream, &mut to, &half_closed) => done,
             err = not_taken(&stream) => Err(err),
         }
     };
@@ -409,7 +414,11 @@ async fn forward(
 
 /// Writes what the peer sends to the service, then ends that direction. A service that has reset
 /// the connection is an error also when the kernel took every write.
-async fn deliver(mut stream: &SessionStream, to: &mut WriteHalf<'_>) -> io::Result<()> {
+async fn deliver(
+    mut stream: &SessionStream,
+    to: &mut WriteHalf<'_>,
+    half_closed: &AtomicBool,
+) -> io::Result<()> {
     let mut chunk = vec![0; CHUNK];
     loop {
         let n = tokio::select! {
@@ -427,7 +436,11 @@ async fn deliver(mut stream: &SessionStream, to: &mut WriteHalf<'_>) -> io::Resu
     SockRef::from(to.as_ref()).set_linger(None)?;
     // Tokio takes the `ENOTCONN` of a reset connection for success.
     to.shutdown().await?;
-    pending_error(to.as_ref())
+    if half_closed.swap(true, Ordering::AcqRel) {
+        wait_closed(to.as_ref()).await
+    } else {
+        pending_error(to.as_ref())
+    }
 }
 
 /// Returns [`LAST_WRITE`] after the stream is over. All that is left then is in one write to the
@@ -446,6 +459,42 @@ async fn not_taken(stream: &SessionStream) -> io::Error {
 
 fn pending_error(tcp: &TcpStream) -> io::Result<()> {
     tcp.take_error()?.map_or(Ok(()), Err)
+}
+
+/// Waits briefly after both directions half-close until the kernel leaves `LAST_ACK` for `CLOSE`,
+/// so a loopback reset is reported via `SO_ERROR` without stalling a late reader behind zero window.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+async fn wait_closed(tcp: &TcpStream) -> io::Result<()> {
+    const SETTLE: Duration = Duration::from_millis(100);
+    let wait = async {
+        let mut pause = Duration::from_millis(1);
+        loop {
+            pending_error(tcp)?;
+            if let Err(err) = tcp.peer_addr() {
+                // Linux sets `sk_err` with a write barrier before moving to `TCP_CLOSE`.
+                pending_error(tcp)?;
+                return if err.kind() == io::ErrorKind::NotConnected {
+                    Ok(())
+                } else {
+                    Err(err)
+                };
+            }
+            tokio::select! {
+                err = broken(tcp) => return Err(err),
+                () = tokio::time::sleep(pause) => {}
+            }
+            pause = (pause * 2).min(Duration::from_millis(20));
+        }
+    };
+    timeout(SETTLE, wait)
+        .await
+        .unwrap_or_else(|_| pending_error(tcp))
+}
+
+/// Elsewhere `getpeername` teardown timing is not guaranteed, so check `SO_ERROR` once.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+async fn wait_closed(tcp: &TcpStream) -> io::Result<()> {
+    pending_error(tcp)
 }
 
 /// The error the kernel records on a connection that nobody reads or writes, such as a reset.
@@ -1126,5 +1175,100 @@ mod tests {
         carried.expect("a clean end");
         end.expect("an end, not a reset");
         assert_eq!(got, filled + 4);
+    }
+
+    /// A connected loopback TCP pair: the host's end, then the service's.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpSocket::new_v4().expect("socket");
+        listener
+            .bind("127.0.0.1:0".parse().expect("addr"))
+            .expect("bind");
+        let listener = listener.listen(1).expect("listen");
+        let host = TcpStream::connect(listener.local_addr().expect("addr"))
+            .await
+            .expect("connect");
+        let (service, _) = listener.accept().await.expect("accept");
+        (host, service)
+    }
+
+    /// `wait_closed` stays in `LAST_ACK` until a reset arrives rather than returning after one
+    /// synchronous `take_error` check.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn wait_closed_reports_a_reset_after_shutdown() {
+        let (mut host, mut service, _) = full_connection().await;
+        service.shutdown().await.expect("the service's end");
+        assert_eq!(
+            host.read_u8().await.unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        host.shutdown().await.expect("shutdown");
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(1)).await;
+            drop(service);
+        });
+        let err = wait_closed(&host).await.expect_err("a reset");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    /// A late reader still receives a complete 512 KiB upload after `carry_to_service` returns.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn a_late_reader_keeps_a_complete_upload() {
+        let (near, far) = stream_pair().await;
+        let (host, mut service) = tcp_pair().await;
+        service.shutdown().await.expect("the service's end");
+        let upload = vec![3; 512 * 1024];
+        let carried = carry_to_service(far, host, "peer", "late");
+        let client = async {
+            let (mut reader, mut writer) = (&near, &near);
+            assert_eq!(reader.read_u8().await.expect("reply"), ACCEPTED);
+            writer.write_all(&upload).await.expect("write");
+            writer.shutdown().await.expect("end");
+            reader
+                .read_to_end(&mut Vec::new())
+                .await
+                .expect("their end");
+        };
+        let (carried, ()) = tokio::join!(carried, client);
+        carried.expect("a clean end");
+        let (got, end) = drain(&mut service).await;
+        end.expect("an end, not a reset");
+        assert_eq!(got, upload.len());
+    }
+
+    /// A service that sends `FIN` and closes before a final write fails `carry_to_service`
+    /// whether `outbound` or `deliver` finishes first.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn a_post_shutdown_reset_is_reported() {
+        let data = [5u8; 8 * 1024];
+        for deliver_first in [false, true] {
+            let (near, far) = stream_pair().await;
+            let (host, mut service) = tcp_pair().await;
+            service.shutdown().await.expect("the service's end");
+            let carried = carry_to_service(far, host, "peer", "deaf");
+            let client = async {
+                let (mut reader, mut writer) = (&near, &near);
+                assert_eq!(reader.read_u8().await.expect("reply"), ACCEPTED);
+                if deliver_first {
+                    drop(service);
+                    writer.write_all(&data).await.expect("write");
+                    let _ = writer.shutdown().await;
+                    let _ = reader.read_to_end(&mut Vec::new()).await;
+                } else {
+                    reader
+                        .read_to_end(&mut Vec::new())
+                        .await
+                        .expect("their end");
+                    drop(service);
+                    writer.write_all(&data).await.expect("write");
+                    let _ = writer.shutdown().await;
+                }
+            };
+            let (carried, ()) = tokio::join!(carried, client);
+            assert!(carried.is_err(), "deliver_first={deliver_first}");
+        }
     }
 }
