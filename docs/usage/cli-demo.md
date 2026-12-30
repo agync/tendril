@@ -137,7 +137,8 @@ ssh -o ProxyCommand='tendril --state-dir /path/to/cli-state pipe --target my-hos
 - To take it back, `tendril revoke-token <nonce>` withdraws **one grant** (the `nonce` is in its
   JSON) and `tendril revoke <device_id>` withdraws the **device**.
   A device can have more than one entry: [find and revoke them all](#find-every-entry-of-a-device).
-  `revoke-token` does not end a group v2 grant; a revocation list does (`group v2 sign-crl`,
+  `revoke-token` does not end a group v2 grant; a revocation list does
+  (`group v2 revoke-grant` in a 1-of-1 group, or `group v2 sign-crl`,
   `assemble-crl`, `ingest-crl`).
 
 **The service name** is `[a-z0-9][a-z0-9-]{0,31}`. **The address** is a loopback IP address and a
@@ -757,7 +758,13 @@ To shut the device out completely, put its device id in `revoked_devices` of the
    The same output shows the list in force as `active_crl`, with its `seq`, `revoked_devices` and `revoked_nonces`. If it is not null, the new list takes its place: use a higher `seq` and repeat all its entries, else they stop counting. List each entry once, sorted in byte order (`LC_ALL=C sort`). `sign-crl` and `assemble-crl` do not check this, `ingest-crl` does.
 
    **Look at `active_crl` on every root first, not on one only.** A root can lack a list that another one has, above all after a root change. Take over the entries of all of them, and use a `seq` above the highest one. No command warns about an entry you leave out: a device that only the earlier list shut out is let in again.
-3. Sign the list and store it on one root:
+3. In a 1-of-1 group, run one command to build, sign, and store the next revocation list:
+
+   ```bash
+   tendril --state-dir ./a-state group v2 revoke-grant <group_id> <nonce>
+   ```
+
+   Otherwise, sign the list and store it on one root:
 
    ```bash
    tendril --state-dir ./a-state group v2 sign-crl --proposal-file list.json --out share-a.json
