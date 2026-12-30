@@ -259,9 +259,11 @@ pub async fn run(store: Arc<StateStore>, cmd: GroupCommand) -> Result<(), Box<dy
         } => {
             let identity = load_identity(&store)?;
             let pool = open_pool(&store, identity, &group_id, &dial, timeout).await?;
+            let limit = Duration::from_secs(timeout.max(1));
+            // One limit to dial, one for the answer: the process ends after this.
             let outcome = tokio::time::timeout(
-                Duration::from_secs(timeout.max(1)),
-                pool.broadcast(cap.as_deref(), message.as_bytes()),
+                limit.saturating_mul(2),
+                pool.broadcast_acknowledged(cap.as_deref(), message.as_bytes(), limit),
             )
             .await
             .map_err(|_| "group broadcast timed out")?;

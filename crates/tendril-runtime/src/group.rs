@@ -35,7 +35,7 @@ use tendril_core::v2::{
     MAX_PADDED_PAYLOAD_LEN, PaddingPolicy, V2GroupMsg1Candidate, canonical_relay_host,
 };
 use tendril_core::wire::{Intent, Preamble};
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, timeout};
 use zeroize::Zeroizing;
@@ -101,7 +101,8 @@ pub const MAX_PENDING_BOOTSTRAP_COMMITS_PER_PEER: usize = 2;
 /// Per-peer outcome of one [`GroupPool::broadcast`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct BroadcastReport {
-    /// Peers whose session accepted the frame.
+    /// Peers whose session accepted the frame; after [`GroupPool::broadcast_acknowledged`], peers
+    /// whose session answered for it.
     pub delivered: Vec<String>,
     /// Peers that could not be reached within the dial budget.
     pub offline: Vec<String>,
@@ -339,6 +340,21 @@ struct Link {
     cancel: Notify,
     /// A message that its reader took from the session after the link was over.
     in_work: Mutex<Option<Vec<u8>>>,
+    /// Callers that wait for the `0x06 PONG` of their ping, by cookie.
+    pongs: Mutex<HashMap<u64, oneshot::Sender<()>>>,
+}
+
+/// Removes a `Link::pongs` waiter cookie when [`Link::acknowledged`] ends, times out, or is
+/// dropped.
+struct PongWaiter<'a> {
+    link: &'a Link,
+    cookie: u64,
+}
+
+impl Drop for PongWaiter<'_> {
+    fn drop(&mut self) {
+        self.link.waiting_pongs().remove(&self.cookie);
+    }
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -386,6 +402,29 @@ impl Link {
             return;
         }
         notified.await;
+    }
+
+    fn waiting_pongs(&self) -> std::sync::MutexGuard<'_, HashMap<u64, oneshot::Sender<()>>> {
+        lock_unpoisoned(&self.pongs)
+    }
+
+    /// Sends `0x05 PING` and waits for the matching pong, which the peer's session sends after it
+    /// has read every earlier frame. `false` when the link ends first. The link reader must be
+    /// running.
+    async fn acknowledged(&self, cookie: u64) -> bool {
+        let (answered, mut pong) = oneshot::channel();
+        self.waiting_pongs().insert(cookie, answered);
+        let _guard = PongWaiter { link: self, cookie };
+        let sent = match &self.io {
+            LinkIo::V1(s) => s.send_ping(cookie).await,
+            LinkIo::V2(s) => s.send_ping(cookie).await,
+        };
+        sent.is_ok()
+            && tokio::select! {
+                biased;
+                res = &mut pong => res.is_ok(),
+                () = self.cancelled() => pong.try_recv().is_ok(),
+            }
     }
 
     fn close_transport(self: &Arc<Self>) {
@@ -1485,12 +1524,42 @@ impl GroupPool {
     /// Sender and recipient authority are re-checked right before each write, and a revocation
     /// cancels queued and in-flight writes to the revoked peer.
     ///
-    /// `delivered` means written to the connection, not received by the app. If a message matters,
+    /// `delivered` means written to the connection, not received by the app. A process that ends
+    /// right after should use [`Self::broadcast_acknowledged`]; if end-to-end delivery matters,
     /// let the receiver answer it.
     pub async fn broadcast(
         &self,
         cap: Option<&str>,
         payload: &[u8],
+    ) -> Result<BroadcastReport, RuntimeError> {
+        self.fan_out(cap, payload, None).await
+    }
+
+    /// [`Self::broadcast`] for a caller that closes the pool right after, such as a one-shot
+    /// process.
+    ///
+    /// A peer is listed in `delivered` only after its session answers a `0x05 PING` sent behind
+    /// the frame. That proves the peer's session read both frames, not that the group accepted or
+    /// delivered the message to the application. A peer that does not answer within `ack_timeout`
+    /// is listed in `failed` and may or may not have the frame.
+    ///
+    /// A peer queues at most 8 pending `0x06 PONG` replies, so more than 8 concurrent calls
+    /// sharing one link can drop older cookies and report `failed` even when the peer read the
+    /// frame.
+    pub async fn broadcast_acknowledged(
+        &self,
+        cap: Option<&str>,
+        payload: &[u8],
+        ack_timeout: Duration,
+    ) -> Result<BroadcastReport, RuntimeError> {
+        self.fan_out(cap, payload, Some(ack_timeout)).await
+    }
+
+    async fn fan_out(
+        &self,
+        cap: Option<&str>,
+        payload: &[u8],
+        ack_timeout: Option<Duration>,
     ) -> Result<BroadcastReport, RuntimeError> {
         self.inner.ensure_open()?;
         self.ensure_book_watcher();
@@ -1535,11 +1604,24 @@ impl GroupPool {
             let inner = Arc::clone(&self.inner);
             let check = Arc::clone(&check);
             async move {
-                let outcome = inner
-                    .deliver(&member, check, |link, auth| async move {
-                        link.send_data(payload, &auth).await
+                let mut used = None;
+                let mut outcome = inner
+                    .deliver(&member, check, |link, auth| {
+                        used = Some(Arc::clone(&link));
+                        async move { link.send_data(payload, &auth).await }
                     })
                     .await;
+                if let (Delivery::Delivered, Some(link), Some(limit)) =
+                    (&outcome, used, ack_timeout)
+                {
+                    let cookie = inner.next_link_id.fetch_add(1, Ordering::Relaxed);
+                    if !timeout(limit, link.acknowledged(cookie))
+                        .await
+                        .unwrap_or(false)
+                    {
+                        outcome = Delivery::Failed("message not acknowledged".to_owned());
+                    }
+                }
                 (member.device_id, outcome)
             }
         }))
@@ -4818,6 +4900,7 @@ impl Inner {
             closed: AtomicBool::new(false),
             cancel: Notify::new(),
             in_work: Mutex::default(),
+            pongs: Mutex::default(),
         });
         if let Some(old) = st.slots.get(&link.peer_id).filter(|l| !l.is_closed()) {
             if old.initiator_id < link.initiator_id {
@@ -4887,6 +4970,15 @@ impl Inner {
         Ok(link)
     }
 
+    /// Refreshes the stored view and reports whether `link`'s peer is still admitted.
+    fn peer_still_admitted(&self, link: &Link) -> bool {
+        let mut st = self.lock_state();
+        self.refresh_locked(&mut st).is_ok()
+            && self
+                .admit_locked(&st, &link.peer_id, &link.peer_static)
+                .is_ok()
+    }
+
     /// Pushes the stored manifest (initiator, or responder with a newer `seq`) and, for an
     /// admin, the current rendezvous key. Each frame re-checks the recipient (and admin
     /// authority for the key) under the writer lock right before sealing.
@@ -4935,8 +5027,22 @@ impl Inner {
         };
         match res {
             Ok(Ok(())) => {}
-            Ok(Err(_)) if recipient.was_denied() => {}
-            _ => {
+            Ok(Err(_)) if recipient.was_denied() => {
+                if !self.peer_still_admitted(link) {
+                    self.remove_slot(link);
+                    link.close_transport();
+                }
+            }
+            Ok(Err(err)) => {
+                // Leave the link to its reader so it drains what it read and then ends; keep the
+                // immediate cut for a revoked or removed peer.
+                tracing::debug!(peer = %link.peer_id, error = %err, "initial push write failed");
+                if !self.peer_still_admitted(link) {
+                    self.remove_slot(link);
+                    link.close_transport();
+                }
+            }
+            Err(_) => {
                 self.remove_slot(link);
                 link.close_transport();
             }
@@ -5274,6 +5380,12 @@ impl Inner {
                 if let Err(err) = res {
                     let ev = self.audit(&link.peer_id, "group.rendezvous", err.to_string());
                     self.emit_control(ev);
+                }
+                !link.is_closed()
+            }
+            SessionEvent::PongReceived(cookie) => {
+                if let Some(answered) = link.waiting_pongs().remove(&cookie) {
+                    let _ = answered.send(());
                 }
                 !link.is_closed()
             }

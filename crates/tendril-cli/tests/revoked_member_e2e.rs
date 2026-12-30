@@ -442,10 +442,9 @@ fn revoked_device_is_cut_from_a_v1_group() {
     let synced = run_ok(laptop, &["group", "sync", &gid]);
     assert!(synced["delivered"].to_string().contains(&phone_id));
     phone_serve.wait_event("group_rendezvous_ingested");
-    serve.send_until_arrived("group_data", "before", || {
-        let sent = run_ok(phone, &["group", "broadcast", &gid, "--message", "before"]);
-        assert!(sent["delivered"].to_string().contains(&laptop_id), "{sent}");
-    });
+    let sent = run_ok(phone, &["group", "broadcast", &gid, "--message", "before"]);
+    assert!(sent["delivered"].to_string().contains(&laptop_id), "{sent}");
+    serve.wait_matching("group_data", |e| e["utf8"] == "before");
 
     let out = run_ok(laptop, &["revoke", &phone_id]);
     assert_eq!(out["revoked"], phone_id);
