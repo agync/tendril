@@ -259,9 +259,13 @@ export class Endpoint {
    * Resolves to the roster as a JSON array ordered by `peer_id`. Each row holds `peer_id`,
    * `device_id`, `name`, `kind`, `direction` (`host` when `kind === "host"`, `device` otherwise;
    * reflects stored `kind`, not an authenticated host-pin check), `state` (`pending`, `active`
-   * or `revoked`), `fingerprint`, `min_wire_version` and `has_routes`. `name` and `kind` are
-   * chosen by the peer: treat them as untrusted display text. A host paired without a pinned key
-   * is listed by `pendingHosts`, not here, until `confirmPeer`.
+   * or `revoked`), `fingerprint`, `min_wire_version`, `has_routes`, `unlinked_key_hint` and
+   * `shared_signing_key_peers`. `name` and `kind` are chosen by the peer: treat them as
+   * untrusted display text. `shared_signing_key_peers` lists other non-manifest-pinned
+   * `peer_id`s (sorted) sharing the same signing key with a different static key, and
+   * `unlinked_key_hint` is `true` when that list is non-empty: a hint, not proof that they are
+   * one device (revoking one still revokes the other). A host paired without a pinned key is
+   * listed by `pendingHosts`, not here, until `confirmPeer`.
    */
   peers(): Promise<string>;
   /**

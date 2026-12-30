@@ -21,7 +21,9 @@ PEER_FIELDS = [
     "min_wire_version",
     "name",
     "peer_id",
+    "shared_signing_key_peers",
     "state",
+    "unlinked_key_hint",
 ]
 
 
@@ -126,14 +128,48 @@ class PeersListTest(PeersTestCase):
         self.assertEqual(row["state"], "active")
         self.assertEqual(row["direction"], "device")
         self.assertEqual(row["device_id"], device_id)
+        self.assertFalse(row["unlinked_key_hint"])
+        self.assertEqual(row["shared_signing_key_peers"], [])
         self.assertNotIn(sas, host.peers())
         (cli_row,) = json.loads(cli.peers())
         self.assertEqual(cli_row["direction"], "host")
+        self.assertFalse(cli_row["unlinked_key_hint"])
+        self.assertEqual(cli_row["shared_signing_key_peers"], [])
 
         self.assertEqual(host.revoke_peer(device_id), [])
         self.assertEqual(peer_states(host), {device_id: "revoked"})
         host.close()
         self.assertEqual(peer_states(self.endpoint(host_dir, None)), {device_id: "revoked"})
+
+    def test_flags_shared_signing_key_with_different_static_key(self) -> None:
+        host_dir = self.state_dir()
+        host = self.endpoint(host_dir, "hint-host")
+        addr = host.serve_direct("127.0.0.1:0")
+        ids = []
+        for label in ("a", "b", "c"):
+            cli = self.endpoint(None, f"hint-cli-{label}")
+            device_id, sas = self.pair(host, cli, addr)
+            host.confirm_peer(device_id, sas)
+            ids.append(device_id)
+        id_a, id_b, id_c = ids
+        host.close()
+
+        roster_path = os.path.join(host_dir, "roster.json")
+        with open(roster_path, encoding="utf-8") as handle:
+            doc = json.load(handle)
+        doc["entries"][id_b]["signing_pub"] = doc["entries"][id_a]["signing_pub"]
+        with open(roster_path, "w", encoding="utf-8") as handle:
+            json.dump(doc, handle)
+        os.chmod(roster_path, 0o600)
+
+        reopened = self.endpoint(host_dir, None)
+        by_id = {row["peer_id"]: row for row in json.loads(reopened.peers())}
+        self.assertTrue(by_id[id_a]["unlinked_key_hint"])
+        self.assertEqual(by_id[id_a]["shared_signing_key_peers"], [id_b])
+        self.assertTrue(by_id[id_b]["unlinked_key_hint"])
+        self.assertEqual(by_id[id_b]["shared_signing_key_peers"], [id_a])
+        self.assertFalse(by_id[id_c]["unlinked_key_hint"])
+        self.assertEqual(by_id[id_c]["shared_signing_key_peers"], [])
 
 
 class RevokeListingTest(PeersTestCase):

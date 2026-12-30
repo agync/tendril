@@ -3054,7 +3054,8 @@ impl Endpoint {
         Ok(())
     }
 
-    /// The roster as a JSON array ordered by `peer_id`.
+    /// The roster as a JSON array ordered by `peer_id`, including `direction`,
+    /// `unlinked_key_hint` and `shared_signing_key_peers` (a hint, not proof of one device).
     #[napi]
     pub async fn peers(&self) -> Result<String> {
         let access = self.access.clone();

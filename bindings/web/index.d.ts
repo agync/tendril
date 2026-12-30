@@ -114,6 +114,17 @@ export interface Peer {
   fingerprint: string;
   min_wire_version: number;
   has_routes: boolean;
+  /**
+   * `true` when another non-manifest-pinned roster entry shares a signing key with this entry
+   * while holding a different static key. Always emitted by `peers()`. This is a hint, not proof
+   * that they are one device; revoking either entry still revokes the other.
+   */
+  unlinked_key_hint?: boolean;
+  /**
+   * Other non-manifest-pinned `peer_id`s in this roster (sorted) that share a signing key with
+   * this entry while holding a different static key. Always emitted by `peers()`.
+   */
+  shared_signing_key_peers?: string[];
 }
 
 /** One unconfirmed host claim, as listed by `TendrilWebClient.pendingHosts`. */

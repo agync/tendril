@@ -46,7 +46,7 @@ SDK calls are in one file that a desktop JVM also runs, shown in the
 
 | Also | Call | Note |
 |---|---|---|
-| List peers | `peers()` | JSON ordered by `peer_id`. `name` and `kind` are peer-chosen text |
+| List peers | `peers()` | JSON ordered by `peer_id` with `direction` (`host`/`device`), `unlinked_key_hint` and `shared_signing_key_peers` (a hint, not proof of one device; revoking one blocks the other). `name` and `kind` are peer-chosen text |
 | Show the path | `session.path()` | `direct`, `p2p`, `relay` and so on |
 | Check a capability | `authorize(cap)` | The text is matched as it is, with no path rules |
 | Check a path | `authorizePath(action, path)` | Percent-encode spaces and non-ASCII with uppercase hex ([rule](https://github.com/agync/tendril/blob/main/spec/grants-v1.md)) |

@@ -339,3 +339,73 @@ fn peers_fails_on_corrupt_roster_like_pending_list() {
     assert_eq!(peers.status.code(), pending.status.code());
     assert_eq!(peers_json.status.code(), pending.status.code());
 }
+
+#[test]
+fn peers_flags_shared_signing_key_as_hint_not_proof() {
+    let dir = TempDir::new().expect("dir");
+    assert!(run_tendril(dir.path(), &["init"]).status.success());
+    let store = StateStore::open_or_create(dir.path()).expect("store");
+
+    let (laptop_id, tablet_id, phone_id) = store
+        .update_roster(|roster| {
+            // Two-way pair (same static_pub + same signing_pub) under "laptop" and its device_id.
+            let laptop_static = *StaticKeypair::from_scalar([0x41; 32]).public_bytes();
+            let shared_sig = SigningKeypair::from_seed([0x51; 32]).public_key().clone();
+            roster.insert_pinned_host(
+                "laptop".into(),
+                "Laptop".into(),
+                laptop_static,
+                Some(shared_sig),
+                0,
+                vec![],
+            )?;
+            let laptop_id = pair_device(roster, 0x41, 0x51, "Laptop", "cli", true);
+            // Distinct static_pub sharing the same signing key: split-roster hint.
+            let tablet_id = pair_device(roster, 0x42, 0x51, "Tablet", "cli", true);
+            // Distinct static_pub and distinct signing key: no hint.
+            let phone_id = pair_device(roster, 0x43, 0x53, "Phone", "ios", true);
+            Ok((laptop_id, tablet_id, phone_id))
+        })
+        .expect("seed split roster");
+
+    let json = json_out(&run_tendril(dir.path(), &["peers", "--json"]));
+    let rows = json["peers"].as_array().expect("peers array");
+    let row_for = |id: &str| rows.iter().find(|r| r["peer_id"] == id).expect(id);
+
+    assert_eq!(row_for("laptop")["unlinked_key_hint"], true);
+    assert_eq!(
+        row_for("laptop")["shared_signing_key_peers"],
+        serde_json::json!([tablet_id])
+    );
+    assert_eq!(row_for(&laptop_id)["unlinked_key_hint"], true);
+    assert_eq!(
+        row_for(&laptop_id)["shared_signing_key_peers"],
+        serde_json::json!([tablet_id])
+    );
+    let mut expected_for_tablet = vec![laptop_id.clone(), "laptop".to_owned()];
+    expected_for_tablet.sort();
+    assert_eq!(row_for(&tablet_id)["unlinked_key_hint"], true);
+    assert_eq!(
+        row_for(&tablet_id)["shared_signing_key_peers"],
+        serde_json::json!(expected_for_tablet)
+    );
+    assert_eq!(row_for(&phone_id)["unlinked_key_hint"], false);
+    assert_eq!(
+        row_for(&phone_id)["shared_signing_key_peers"],
+        serde_json::json!([])
+    );
+
+    let human = run_tendril(dir.path(), &["peers"]);
+    assert!(human.status.success());
+    let stdout = String::from_utf8(human.stdout).expect("utf8");
+    assert!(
+        stdout.contains("hint: shares a signing key with"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("hint only, not proof they are one device"),
+        "{stdout}"
+    );
+    assert!(stdout.contains(&tablet_id), "{stdout}");
+    assert!(stdout.contains(&expected_for_tablet.join(", ")), "{stdout}");
+}

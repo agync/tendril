@@ -2,9 +2,14 @@ package tendril_test
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -102,7 +107,8 @@ func TestPeersAfterPairingRevokeAndReopen(t *testing.T) {
 	got := onlyPeer(t, host)
 	if got.PeerID != acc.DeviceID || got.DeviceID != acc.DeviceID || got.State != "pending" ||
 		got.Name != "go-phone" || got.Kind != "go" || got.Direction != "device" ||
-		got.MinWireVersion != 1 || got.Fingerprint == "" || got.HasRoutes {
+		got.MinWireVersion != 1 || got.Fingerprint == "" || got.HasRoutes ||
+		got.UnlinkedKeyHint || len(got.SharedSigningKeyPeers) != 0 {
 		t.Fatalf("unexpected pending peer: %+v", got)
 	}
 	if err := host.ConfirmPeer(acc.DeviceID, acc.SAS); err != nil {
@@ -122,8 +128,100 @@ func TestPeersAfterPairingRevokeAndReopen(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 	reopened := newPeer(t, dir, "go-peers-host")
-	if again := onlyPeer(t, reopened); again != got {
+	if again := onlyPeer(t, reopened); !reflect.DeepEqual(again, got) {
 		t.Fatalf("reopened peer %+v, want %+v", again, got)
+	}
+}
+
+func TestPeersFlagsSharedSigningKeyHint(t *testing.T) {
+	dir := t.TempDir()
+	host := newPeer(t, dir, "go-hint-host")
+	addr, err := host.ServeDirect("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ServeDirect: %v", err)
+	}
+	pairOne := func(name string) (string, *tendril.Endpoint, string) {
+		t.Helper()
+		client := newPeer(t, "", name)
+		code, err := host.IssueCode("lan")
+		if err != nil {
+			t.Fatalf("IssueCode: %v", err)
+		}
+		ch := make(chan acceptOutcome, 1)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			res, err := host.PairAccept(30_000)
+			ch <- acceptOutcome{res, err}
+		}()
+		t.Cleanup(func() {
+			_ = host.Close()
+			<-done
+		})
+		initRes, err := client.PairInitiate(addr, "", code, name, "go")
+		if err != nil {
+			t.Fatalf("PairInitiate %s: %v", name, err)
+		}
+		acc := <-ch
+		if acc.err != nil {
+			t.Fatalf("PairAccept %s: %v", name, acc.err)
+		}
+		if err := host.ConfirmPeer(acc.res.DeviceID, acc.res.SAS); err != nil {
+			t.Fatalf("ConfirmPeer %s: %v", name, err)
+		}
+		return acc.res.DeviceID, client, initRes.SAS
+	}
+	idA, clientA, sasA := pairOne("go-hint-a")
+	idB, _, _ := pairOne("go-hint-b")
+	idC, _, _ := pairOne("go-hint-c")
+	if err := clientA.ConfirmPeer("go-hint-host", sasA); err != nil {
+		t.Fatalf("client ConfirmPeer: %v", err)
+	}
+	if hostRow := onlyPeer(t, clientA); hostRow.Direction != "host" || hostRow.UnlinkedKeyHint {
+		t.Fatalf("unexpected client host row: %+v", hostRow)
+	}
+	if err := host.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	rosterPath := filepath.Join(dir, "roster.json")
+	raw, err := os.ReadFile(rosterPath)
+	if err != nil {
+		t.Fatalf("ReadFile roster.json: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("Unmarshal roster.json: %v", err)
+	}
+	entries := doc["entries"].(map[string]any)
+	entryA := entries[idA].(map[string]any)
+	entryB := entries[idB].(map[string]any)
+	entryB["signing_pub"] = entryA["signing_pub"]
+	updated, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("Marshal roster.json: %v", err)
+	}
+	if err := os.WriteFile(rosterPath, updated, 0o600); err != nil {
+		t.Fatalf("WriteFile roster.json: %v", err)
+	}
+
+	reopened := newPeer(t, dir, "go-hint-host")
+	peers, err := reopened.Peers()
+	if err != nil {
+		t.Fatalf("Peers: %v", err)
+	}
+	byID := make(map[string]tendril.Peer, len(peers))
+	for _, p := range peers {
+		byID[p.PeerID] = p
+	}
+	if !byID[idA].UnlinkedKeyHint || !slices.Equal(byID[idA].SharedSigningKeyPeers, []string{idB}) {
+		t.Fatalf("peer A hint mismatch: %+v", byID[idA])
+	}
+	if !byID[idB].UnlinkedKeyHint || !slices.Equal(byID[idB].SharedSigningKeyPeers, []string{idA}) {
+		t.Fatalf("peer B hint mismatch: %+v", byID[idB])
+	}
+	if byID[idC].UnlinkedKeyHint || len(byID[idC].SharedSigningKeyPeers) != 0 {
+		t.Fatalf("peer C should not have hint: %+v", byID[idC])
 	}
 }
 

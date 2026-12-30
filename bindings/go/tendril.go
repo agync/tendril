@@ -142,6 +142,13 @@ type Peer struct {
 	Fingerprint    string `json:"fingerprint"`
 	MinWireVersion uint8  `json:"min_wire_version"`
 	HasRoutes      bool   `json:"has_routes"`
+	// UnlinkedKeyHint is true when another non-manifest-pinned roster entry shares a signing key
+	// with this entry while holding a different static key. This is a hint, not proof that they
+	// are one device; revoking either entry still revokes the other.
+	UnlinkedKeyHint bool `json:"unlinked_key_hint"`
+	// SharedSigningKeyPeers lists, in sorted peer_id order, the other non-manifest-pinned entries
+	// in this roster that share a signing key with this entry while holding a different static key.
+	SharedSigningKeyPeers []string `json:"shared_signing_key_peers"`
 }
 
 // AlsoRevoked is a peer or trust anchor that a revoke reached beside the named peer.

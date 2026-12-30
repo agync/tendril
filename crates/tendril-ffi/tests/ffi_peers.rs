@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use common::while_blocked;
 use serde_json::Value;
 use tempfile::TempDir;
-use tendril_core::crypto::b64url_decode;
+use tendril_core::crypto::{SigningKeypair, StaticKeypair, b64url_decode, device_id};
 use tendril_core::grants::{GrantUnsigned, sign_grant};
 use tendril_ffi::{
     TENDRIL_ERR_INVALID_ARG, TENDRIL_ERR_NOT_FOUND, TENDRIL_ERR_PROTOCOL, TENDRIL_OK,
@@ -320,6 +320,8 @@ fn peers_lists_states_in_order_without_secrets() {
         assert_eq!(peer["state"], state, "{peer}");
         assert_eq!(peer["device_id"], id.as_str());
         assert_eq!(peer["direction"], "device");
+        assert_eq!(peer["unlinked_key_hint"], false);
+        assert_eq!(peer["shared_signing_key_peers"], serde_json::json!([]));
         let fields: Vec<&str> = peer
             .as_object()
             .expect("object")
@@ -337,15 +339,26 @@ fn peers_lists_states_in_order_without_secrets() {
                 "min_wire_version",
                 "name",
                 "peer_id",
-                "state"
+                "shared_signing_key_peers",
+                "state",
+                "unlinked_key_hint"
             ]
         );
+        for (field, value) in peer.as_object().expect("object") {
+            let rendered = value.to_string();
+            for word in ["sas", "_pub", "key", "secret", "grant", "sig", "relay"] {
+                assert!(
+                    !rendered.contains(word),
+                    "{word} listed in {field}: {rendered}"
+                );
+            }
+        }
     }
     let text = host.peers_text();
     for secret in &sas {
         assert!(!text.contains(secret.as_str()), "SAS listed: {text}");
     }
-    for word in ["sas", "_pub", "key", "secret", "grant", "sig", "relay"] {
+    for word in ["sas", "_pub", "secret", "grant", "relay"] {
         assert!(!text.contains(word), "{word} listed: {text}");
     }
 
@@ -356,6 +369,67 @@ fn peers_lists_states_in_order_without_secrets() {
     assert_eq!(pinned[0]["direction"], "host");
     assert_eq!(pinned[0]["state"], "active");
     assert_eq!(pinned[0]["has_routes"], true);
+    assert_eq!(pinned[0]["unlinked_key_hint"], false);
+    assert_eq!(pinned[0]["shared_signing_key_peers"], serde_json::json!([]));
+}
+
+#[test]
+fn peers_flags_shared_signing_key_with_different_static_key() {
+    let host = Ep::open("hint-host");
+    let shared_sig = SigningKeypair::from_seed([0x61; 32]).public_key().clone();
+    let other_sig = SigningKeypair::from_seed([0x62; 32]).public_key().clone();
+    let s1 = *StaticKeypair::from_scalar([0x71; 32]).public_bytes();
+    let s2 = *StaticKeypair::from_scalar([0x72; 32]).public_bytes();
+    let s3 = *StaticKeypair::from_scalar([0x73; 32]).public_bytes();
+    let (id1, id2, id3) = (device_id(&s1), device_id(&s2), device_id(&s3));
+    StateStore::open_or_create(host.dir.path())
+        .expect("store")
+        .update_roster(|roster| {
+            roster.record_pending_pair(
+                s1,
+                Some(shared_sig.clone()),
+                "A".into(),
+                "cli".into(),
+                "1".into(),
+            )?;
+            roster.confirm_peer(&id1, Some("1"))?;
+            roster.record_pending_pair(
+                s2,
+                Some(shared_sig),
+                "B".into(),
+                "cli".into(),
+                "2".into(),
+            )?;
+            roster.confirm_peer(&id2, Some("2"))?;
+            roster.record_pending_pair(
+                s3,
+                Some(other_sig),
+                "C".into(),
+                "cli".into(),
+                "3".into(),
+            )?;
+            roster.confirm_peer(&id3, Some("3"))?;
+            Ok(())
+        })
+        .expect("seed");
+
+    let peers = host.peers();
+    let row_for = |id: &str| peers.iter().find(|p| p["peer_id"] == id).expect("peer");
+    assert_eq!(row_for(&id1)["unlinked_key_hint"], true);
+    assert_eq!(
+        row_for(&id1)["shared_signing_key_peers"],
+        serde_json::json!([id2])
+    );
+    assert_eq!(row_for(&id2)["unlinked_key_hint"], true);
+    assert_eq!(
+        row_for(&id2)["shared_signing_key_peers"],
+        serde_json::json!([id1])
+    );
+    assert_eq!(row_for(&id3)["unlinked_key_hint"], false);
+    assert_eq!(
+        row_for(&id3)["shared_signing_key_peers"],
+        serde_json::json!([])
+    );
 }
 
 /// Connects `client` to `host` and returns the client and host sessions.

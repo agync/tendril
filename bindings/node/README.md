@@ -170,10 +170,12 @@ All rules: [granting on an open session](https://github.com/agync/tendril/blob/m
 ## Peers, paths and pairing codes
 
 ```js
-JSON.parse(await host.peers()); // [{ peer_id, state: "active", ... }], ordered by peer_id
+JSON.parse(await host.peers()); // [{ peer_id, direction: "device", state: "active", ... }]
 session.path; // "direct", "p2p", "relay", ...
 session.authorizePath("fs.read", "/photos/Summer%202026.jpg");
 ```
+
+Each row from `peers()` includes `direction` (`"host"` or `"device"`), `unlinked_key_hint`, and `shared_signing_key_peers`. When `unlinked_key_hint` is `true`, another entry in the roster pins the same signing key under a different static key: that is a hint, not proof that they are one device, and revoking either entry still revokes the other.
 
 `Session.authorize` and `authorizePath` return a plain boolean. `authorize` matches a capability as opaque text: check paths with `authorizePath`. A space, an accent or a `%` in a path must be percent-encoded with uppercase hex digits, in the grant and in the check alike ([the rule](https://github.com/agync/tendril/blob/main/spec/grants-v1.md)). Write each segment with `encodeURIComponent` and join them with `/`: every Tendril binding names this one form (Python: `quote(segment, safe="!'()")`). A `*` has no accepted form in a path, raw or escaped, so the check refuses the `*` that `encodeURIComponent` leaves raw. To open a file, call `decodeURIComponent(path)` on the checked text, once, after the check. Never parse the path as a URL.
 
