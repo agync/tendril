@@ -67,7 +67,7 @@ Every `P2pListener` and `P2pDialer` is one `iroh` endpoint and opens the sockets
 | UDP IPv6 QUIC socket | At bind, `[::]:0` by default (`AllInterfaces`), best effort (failure is ignored) | `P2pOptions::bind_addrs` |
 | Port mapping: UPnP discovery multicast (SSDP, `239.255.255.250:1900`) and NAT-PMP/PCP datagrams to the gateway (UDP 5351) from short-lived UDP sockets | At bind and on each network report that has a relay map. Needs an IPv4 QUIC socket with a non-zero port | `P2pOptions::port_mapping` (`true` on standard desktop listeners; `false` on mobile/`low_power` listeners and all dialers) |
 | Relay TCP/TLS WebSocket connection and the network-report HTTPS probes (`/generate_204`, latency GET) to each relay | When the relay map is non-empty (`N0Public`, `Custom`, `CustomMany`) | `P2pRelayMode` |
-| DNS lookups for relay host names | When the relay map is non-empty; operator endpoints answer from pinned addresses | `P2pRelayMode` |
+| DNS lookups for relay host names | When the relay map is non-empty; operator endpoints answer from pinned addresses | `P2pRelayMode`, `P2pOptions::dns_fallback` (default `true`; set `false` via `with_dns_fallback(false)` to disable public nameserver fallback) |
 | n0 address lookup: DNS queries to `dns.iroh.link` and Pkarr HTTPS reads from `dns.iroh.link/pkarr` | When `resolve_pkarr` is on and the endpoint is not the hint dialer | `P2pOptions::resolve_pkarr` |
 | Pkarr HTTPS publish to `dns.iroh.link/pkarr` | When `publish_pkarr` is on and the endpoint is not the hint dialer (listeners only in the defaults) | `P2pOptions::publish_pkarr` |
 

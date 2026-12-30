@@ -198,6 +198,12 @@ pub struct P2pOptions {
     pub port_mapping: bool,
     /// Local UDP addresses the endpoint binds. Defaults to every interface.
     pub bind_addrs: P2pBindAddrs,
+    /// Whether `iroh`'s DNS resolver may fall back to public nameservers when the system DNS
+    /// configuration is empty or fails to answer.
+    ///
+    /// Defaults to `true` (`iroh::dns::FallbackMode::Deferred`). Set to `false` to select
+    /// `iroh::dns::FallbackMode::Never` so lookups use only the system DNS configuration.
+    pub dns_fallback: bool,
     /// `true` when `relay_mode` was derived from an untrusted peer URI rather than supplied by
     /// the caller, so its relays never count as operator-trusted.
     pub(crate) uri_derived_relays: bool,
@@ -237,6 +243,7 @@ impl P2pOptions {
             relay_auth: None,
             port_mapping: default_p2p_listener_port_mapping(),
             bind_addrs: P2pBindAddrs::AllInterfaces,
+            dns_fallback: true,
             uri_derived_relays: false,
             ephemeral: false,
             hint_dialer: false,
@@ -258,6 +265,7 @@ impl P2pOptions {
             relay_auth: None,
             port_mapping: default_p2p_listener_port_mapping(),
             bind_addrs: P2pBindAddrs::AllInterfaces,
+            dns_fallback: true,
             uri_derived_relays: false,
             ephemeral: false,
             hint_dialer: false,
@@ -293,6 +301,7 @@ impl P2pOptions {
             relay_auth: None,
             port_mapping: default_p2p_dialer_port_mapping(),
             bind_addrs: P2pBindAddrs::AllInterfaces,
+            dns_fallback: true,
             uri_derived_relays: false,
             ephemeral: false,
             hint_dialer: false,
@@ -432,6 +441,14 @@ impl P2pOptions {
     #[must_use]
     pub fn with_bind_addrs(mut self, bind_addrs: P2pBindAddrs) -> Self {
         self.bind_addrs = bind_addrs;
+        self
+    }
+
+    /// Controls whether `iroh`'s DNS resolver falls back to public nameservers when system DNS
+    /// is empty or fails (`false` selects `iroh::dns::FallbackMode::Never`).
+    #[must_use]
+    pub fn with_dns_fallback(mut self, fallback: bool) -> Self {
+        self.dns_fallback = fallback;
         self
     }
 
@@ -780,6 +797,16 @@ fn iroh_portmapper_config(port_mapping: bool) -> iroh::endpoint::PortmapperConfi
     }
 }
 
+/// Builds the inner `iroh::dns::DnsResolver` builder for [`PinnedDnsResolver`].
+fn inner_dns_resolver_builder(dns_fallback: bool) -> iroh::dns::Builder {
+    let builder = iroh::dns::DnsResolver::builder().with_system_defaults();
+    if dns_fallback {
+        builder
+    } else {
+        builder.with_fallback_mode(iroh::dns::FallbackMode::Never)
+    }
+}
+
 /// Bytes a listener's connection takes unread until its peer is authenticated.
 const P2P_PRE_AUTH_WINDOW: u32 = 64 * 1024;
 
@@ -844,7 +871,7 @@ fn assemble_iroh_builder(
     }
     builder = builder.dns_resolver(iroh::dns::DnsResolver::custom(PinnedDnsResolver {
         pins: pins.clone(),
-        inner: iroh::dns::DnsResolver::new(),
+        inner: inner_dns_resolver_builder(options.dns_fallback).build(),
     }));
     if options.publish_pkarr && !options.hint_dialer {
         builder = builder.address_lookup(EgressLookup::new(
@@ -3566,6 +3593,56 @@ pub(crate) mod tests {
             iroh_portmapper_config(true),
             iroh::endpoint::PortmapperConfig::Enabled { .. }
         ));
+    }
+
+    #[test]
+    fn dns_fallback_defaults_on_and_selects_never_when_disabled() {
+        for (name, opts) in all_option_sets() {
+            assert!(opts.dns_fallback, "{name}");
+            assert!(
+                !opts.clone().with_dns_fallback(false).dns_fallback,
+                "{name}"
+            );
+            assert!(
+                opts.with_dns_fallback(false)
+                    .with_dns_fallback(true)
+                    .dns_fallback,
+                "{name}"
+            );
+        }
+        assert!(P2pOptions::default().dns_fallback);
+
+        // Pinned to the iroh `dns::Builder` Debug output; revisit on an iroh upgrade.
+        let default_builder = format!("{:?}", inner_dns_resolver_builder(true));
+        assert!(
+            default_builder.contains("use_system_defaults: true"),
+            "{default_builder}"
+        );
+        assert!(
+            default_builder.contains("fallback_mode: Deferred"),
+            "{default_builder}"
+        );
+
+        let no_fallback_builder = format!("{:?}", inner_dns_resolver_builder(false));
+        assert!(
+            no_fallback_builder.contains("use_system_defaults: true"),
+            "{no_fallback_builder}"
+        );
+        assert!(
+            no_fallback_builder.contains("fallback_mode: Never"),
+            "{no_fallback_builder}"
+        );
+
+        let key = SecretKey::from_bytes(&[44u8; 32]);
+        let assembled = assemble_iroh_builder(
+            &P2pOptions::for_listener(P2pRelayMode::Disabled).with_dns_fallback(false),
+            key,
+            None,
+            Vec::new(),
+            &DnsPinTable::new(&[], false),
+        )
+        .expect("assemble");
+        assert!(format!("{assembled:?}").contains("PinnedDnsResolver"));
     }
 
     #[test]
