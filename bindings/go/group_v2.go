@@ -169,6 +169,44 @@ func (ep *Endpoint) GroupV2InitSingle(
 	return manifest, err
 }
 
+// GroupV2RemoveMember removes and permanently revokes a non-root member from a v2 quorum group.
+// Returns JSON `{"status":"signed","manifest":...}` when the local root meets quorum (atomically
+// rotating 0x0B secrets for min_wire_version == 2), or `{"status":"proposal","proposal":...}` for
+// multi-root min_wire_version == 1 groups. Multi-root min_wire_version == 2 groups fail closed
+// with code "group_unauthorized".
+func (ep *Endpoint) GroupV2RemoveMember(
+	groupID, peerID string,
+	ttlSecs uint64,
+	supersedeSigned bool,
+) (string, error) {
+	var res string
+	err := ep.withHandle(func(h *C.TendrilEndpoint) error {
+		cgid, err := toCStr(groupID, "groupID")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(cgid))
+		cpeer, err := toCStr(peerID, "peerID")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(cpeer))
+		var supersede C.uint8_t
+		if supersedeSigned {
+			supersede = 1
+		}
+		var out *C.char
+		if rc := C.tendril_group_v2_remove_member(
+			h, cgid, cpeer, C.uint64_t(ttlSecs), supersede, &out,
+		); rc != C.TENDRIL_OK {
+			return groupV2Err(rc)
+		}
+		res = takeOutCStr(out)
+		return nil
+	})
+	return res, err
+}
+
 // GroupV2ValidateProposal runs read-only R12 epoch-overlap validation for a manifest proposal.
 func (ep *Endpoint) GroupV2ValidateProposal(proposalJSON, preSignedSharesJSON string) (string, error) {
 	return ep.groupV2ProposalOp(proposalJSON, preSignedSharesJSON, func(h *C.TendrilEndpoint, cp, cs *C.char, out **C.char) C.int32_t {

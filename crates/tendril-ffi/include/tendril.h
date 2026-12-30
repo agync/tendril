@@ -801,6 +801,20 @@ int32_t tendril_group_v2_init_single(
     uint64_t ttl_secs,
     char **out_manifest_json
 );
+/* Removes and permanently revokes a non-root member from a v2 quorum group.
+ * supersede_signed: 0 refuses to overtake an unstored signed seq; non-zero supersedes it.
+ * On success writes JSON to *out_result_json (free with tendril_string_free):
+ *   {"status":"signed","manifest":<GroupManifestV2>}
+ *   {"status":"proposal","proposal":<GroupManifestV2Unsigned>}
+ * Multi-root min_wire_version == 2 groups fail closed with group_unauthorized. */
+int32_t tendril_group_v2_remove_member(
+    TendrilEndpoint *ep,
+    const char *group_id,
+    const char *peer_id,
+    uint64_t ttl_secs,
+    uint8_t supersede_signed,
+    char **out_result_json
+);
 int32_t tendril_group_v2_validate_proposal(
     TendrilEndpoint *ep,
     const char *proposal_json,

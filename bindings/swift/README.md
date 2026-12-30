@@ -37,6 +37,7 @@ QR code or typed code. In short:
 | Check a path | `authorizePath(_:path:)` | Percent-encode spaces and non-ASCII with uppercase hex ([rule](https://github.com/agync/tendril/blob/main/spec/grants-v1.md)) |
 | Handle a failed pairing | `TendrilError.pairing(code:message:)` | For example `pairing_auth_failed`, `pairing_sas_mismatch` |
 | Handle a failed grant | `TendrilError.grant(code:message:)` | `peer_revoked` is not `closed` |
+| Remove a group v2 member | `groupV2RemoveMember(groupId:peerId:ttlSecs:supersedeSigned:)` | Returns `{"status":"signed","manifest":...}` (single-root) or `{"status":"proposal","proposal":...}` (multi-root `min_wire_version == 1`); multi-root `min_wire_version == 2` throws `TendrilError.groupV2(code: "group_unauthorized", ...)` |
 
 ## Granting
 

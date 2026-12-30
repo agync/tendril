@@ -40,8 +40,9 @@ use tendril_ffi::{
     tendril_group_v2_init_single, tendril_group_v2_list_json, tendril_group_v2_local_endpoint,
     tendril_group_v2_open, tendril_group_v2_poll_event, tendril_group_v2_prepare_and_sign_manifest,
     tendril_group_v2_push_quorum_grant, tendril_group_v2_register_pinned_genesis,
-    tendril_group_v2_send_to, tendril_group_v2_set_mesh_routes_edges, tendril_group_v2_sign_crl,
-    tendril_group_v2_sign_grant, tendril_group_v2_sync, tendril_group_v2_validate_proposal,
+    tendril_group_v2_remove_member, tendril_group_v2_send_to,
+    tendril_group_v2_set_mesh_routes_edges, tendril_group_v2_sign_crl, tendril_group_v2_sign_grant,
+    tendril_group_v2_sync, tendril_group_v2_validate_proposal,
     tendril_group_v2_verified_member_pins_json, tendril_last_error, tendril_last_error_code,
     tendril_session_accept, tendril_session_free, tendril_session_poll_event,
     tendril_session_shutdown, tendril_string_free,
@@ -1765,4 +1766,310 @@ fn null_invalid_args_and_use_after_close_are_safe() {
     });
     assert_eq!(closed, TENDRIL_OK);
     assert_eq!(polled, TENDRIL_EOF);
+}
+
+#[test]
+fn remove_member_single_root_multi_root_and_error_codes() {
+    let r1 = Node::new();
+    let r2 = Node::new();
+    let member = Node::new();
+
+    // 1. Single-root wire_v2: add member at seq=2, remove at seq=3 with rv_seq 1->2 rotation.
+    let m1_json = r1.init_single("ffi-rm-v2", 2, &[], 86_400);
+    let m1: GroupManifestV2 = serde_json::from_str(&m1_json).unwrap();
+    let gid = m1.group_id.clone();
+    let mut add_body = m1.unsigned();
+    add_body.seq = 2;
+    add_body.genesis = None;
+    add_body.root_signing_pubs = None;
+    add_body
+        .members
+        .push(member.member("mesh", GroupMemberMode::Mesh, &gid, Vec::new()));
+    add_body
+        .members
+        .sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    let add_json = serde_json::to_string(&add_body).unwrap();
+    let add_share = r1.prepare_sign(&add_json, None).unwrap();
+    let m2_json = assemble_manifest(&add_json, &[add_share]);
+    r1.ingest_manifest(&m2_json);
+
+    let mut out = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            tendril_group_v2_remove_member(
+                r1.ep,
+                cstr(&gid).as_ptr(),
+                cstr(&member.id).as_ptr(),
+                3600,
+                0,
+                &raw mut out,
+            )
+        },
+        TENDRIL_OK,
+        "{}",
+        last_err()
+    );
+    let rm_raw = unsafe { take_cstr(out) };
+    assert_no_secrets(&rm_raw);
+    let rm_val: Value = serde_json::from_str(&rm_raw).unwrap();
+    assert_eq!(rm_val["status"], "signed");
+    assert_eq!(rm_val["manifest"]["seq"], 3);
+    assert_eq!(rm_val["manifest"]["rv_seq"], 2);
+    assert_eq!(
+        rm_val["manifest"]["revoked_members"],
+        serde_json::json!([member.id])
+    );
+    assert_ne!(
+        rm_val["manifest"]["rendezvous_key_hash"].as_str(),
+        m1.rendezvous_key_hash.as_deref()
+    );
+    assert_ne!(
+        rm_val["manifest"]["edge_bootstrap_hash"].as_str(),
+        m1.edge_bootstrap_hash.as_deref()
+    );
+
+    // Error code mapping checks.
+    out = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            tendril_group_v2_remove_member(
+                r1.ep,
+                cstr(&gid).as_ptr(),
+                cstr(&member.id).as_ptr(),
+                3600,
+                0,
+                &raw mut out,
+            )
+        },
+        TENDRIL_ERR_PROTOCOL
+    );
+    assert_eq!(last_err_code(), "group_member_revoked");
+    assert!(out.is_null());
+
+    assert_eq!(
+        unsafe {
+            tendril_group_v2_remove_member(
+                r1.ep,
+                cstr(&gid).as_ptr(),
+                cstr(&r1.id).as_ptr(),
+                3600,
+                0,
+                &raw mut out,
+            )
+        },
+        TENDRIL_ERR_PROTOCOL
+    );
+    assert_eq!(last_err_code(), "group_unauthorized");
+
+    assert_eq!(
+        unsafe {
+            tendril_group_v2_remove_member(
+                r1.ep,
+                cstr(&gid).as_ptr(),
+                cstr("dev_0000000000000000").as_ptr(),
+                3600,
+                0,
+                &raw mut out,
+            )
+        },
+        TENDRIL_ERR_NOT_FOUND
+    );
+    assert_eq!(last_err_code(), "peer_not_found");
+
+    assert_eq!(
+        unsafe {
+            tendril_group_v2_remove_member(
+                r1.ep,
+                cstr("grp_missing").as_ptr(),
+                cstr(&member.id).as_ptr(),
+                3600,
+                0,
+                &raw mut out,
+            )
+        },
+        TENDRIL_ERR_NOT_FOUND
+    );
+    assert_eq!(last_err_code(), "group_not_found");
+
+    assert_eq!(
+        unsafe {
+            tendril_group_v2_remove_member(
+                r1.ep,
+                cstr(&gid).as_ptr(),
+                cstr(&member.id).as_ptr(),
+                0,
+                0,
+                &raw mut out,
+            )
+        },
+        TENDRIL_ERR_INVALID_ARG
+    );
+    assert_eq!(last_err_code(), "invalid_group_manifest");
+
+    assert_eq!(
+        unsafe {
+            tendril_group_v2_remove_member(
+                r1.ep,
+                cstr(&gid).as_ptr(),
+                cstr(&member.id).as_ptr(),
+                3600,
+                0,
+                ptr::null_mut(),
+            )
+        },
+        TENDRIL_ERR_INVALID_ARG
+    );
+
+    // 2. Multi-root wire_v1 returns proposal envelope; multi-root wire_v2 refuses.
+    let now = now_unix();
+    let make_council = |salt: [u8; 16], wire: u8| -> String {
+        let mut init_roots = vec![
+            GenesisRoot {
+                device_id: r1.id.clone(),
+                signing_pub_hash: r1.signing_pub_hash_b64.clone(),
+                votes: 1,
+            },
+            GenesisRoot {
+                device_id: r2.id.clone(),
+                signing_pub_hash: r2.signing_pub_hash_b64.clone(),
+                votes: 1,
+            },
+        ];
+        init_roots.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+        let anchor = GenesisAnchor {
+            v: GROUP_V2_VERSION,
+            salt: b64url_encode(&salt),
+            threshold: 2,
+            initial_roots: init_roots,
+            recovery_commitment: None,
+        };
+        let c_anchor = cstr(&serde_json::to_string(&anchor).unwrap());
+        let mut derived_out = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                tendril_group_v2_derive_genesis_json(c_anchor.as_ptr(), &raw mut derived_out)
+            },
+            TENDRIL_OK
+        );
+        let derived: Value = serde_json::from_str(&unsafe { take_cstr(derived_out) }).unwrap();
+        let c_gid = derived["group_id"].as_str().unwrap().to_owned();
+        let c_gh_b64 = derived["genesis_hash"].as_str().unwrap().to_owned();
+        let c_gh = b64url_decode_array::<32>(&c_gh_b64).unwrap();
+        let mut roots = vec![
+            GroupRootV2 {
+                device_id: r1.id.clone(),
+                votes: 1,
+            },
+            GroupRootV2 {
+                device_id: r2.id.clone(),
+                votes: 1,
+            },
+        ];
+        roots.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+        let mut members = vec![
+            r1.member("r1", GroupMemberMode::Root, &c_gid, Vec::new()),
+            r2.member("r2", GroupMemberMode::Root, &c_gid, Vec::new()),
+            member.member("mesh", GroupMemberMode::Mesh, &c_gid, Vec::new()),
+        ];
+        members.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+        let (rv_seq, rv_hash, edge_hash) = if wire == 2 {
+            let sec = V2GroupSecrets::generate(1).unwrap();
+            let edge = derive_edge_bootstrap(sec.group_rendezvous_key(), &c_gh, &c_gid).unwrap();
+            (
+                1,
+                Some(rendezvous_key_hash_b64url(&c_gid, sec.group_rendezvous_key()).unwrap()),
+                Some(edge_bootstrap_hash_b64url(&c_gid, &edge).unwrap()),
+            )
+        } else {
+            (0, None, None)
+        };
+        let body = GroupManifestV2Unsigned {
+            v: GROUP_V2_VERSION,
+            group_id: c_gid.clone(),
+            genesis_hash: c_gh_b64.clone(),
+            name: format!("ffi-council-v{wire}"),
+            seq: 1,
+            root_epoch: 1,
+            rv_seq,
+            min_wire_version: wire,
+            ts: rfc3339(now),
+            expires_at: rfc3339(now + 86_400),
+            sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+            threshold: 2,
+            roots,
+            genesis: Some(anchor),
+            prev_epoch_hash: None,
+            root_signing_pubs: Some(BTreeMap::from([
+                (r1.id.clone(), r1.signing_pub_b64.clone()),
+                (r2.id.clone(), r2.signing_pub_b64.clone()),
+            ])),
+            recovery_commitment: None,
+            recovery: None,
+            rendezvous_key_hash: rv_hash,
+            edge_bootstrap_hash: edge_hash,
+            members,
+            revoked_members: Vec::new(),
+        };
+        let body_json = serde_json::to_string(&body).unwrap();
+        r1.pin_genesis(&c_gh_b64, 0, None);
+        r2.pin_genesis(&c_gh_b64, 0, None);
+        let s1 = r1.prepare_sign(&body_json, None).unwrap();
+        let s2 = r2.prepare_sign(&body_json, None).unwrap();
+        let signed = assemble_manifest(&body_json, &[s1, s2]);
+        r1.ingest_manifest(&signed);
+        r2.ingest_manifest(&signed);
+        c_gid
+    };
+
+    let c1_gid = make_council([0x31; 16], 1);
+    let mut prop_out = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            tendril_group_v2_remove_member(
+                r1.ep,
+                cstr(&c1_gid).as_ptr(),
+                cstr(&member.id).as_ptr(),
+                3600,
+                0,
+                &raw mut prop_out,
+            )
+        },
+        TENDRIL_OK,
+        "{}",
+        last_err()
+    );
+    let prop_raw = unsafe { take_cstr(prop_out) };
+    assert_no_secrets(&prop_raw);
+    let prop_val: Value = serde_json::from_str(&prop_raw).unwrap();
+    assert_eq!(prop_val["status"], "proposal");
+    assert_eq!(prop_val["proposal"]["seq"], 2);
+    assert_eq!(prop_val["proposal"]["rv_seq"], 0);
+    assert_eq!(
+        prop_val["proposal"]["revoked_members"],
+        serde_json::json!([member.id])
+    );
+    let prop_str = serde_json::to_string(&prop_val["proposal"]).unwrap();
+    let ps1 = r1.prepare_sign(&prop_str, None).unwrap();
+    let ps2 = r2.prepare_sign(&prop_str, None).unwrap();
+    let m2_council = assemble_manifest(&prop_str, &[ps1, ps2]);
+    let ingested = r1.ingest_manifest(&m2_council);
+    assert_eq!(ingested["seq"], 2);
+
+    let c2_gid = make_council([0x32; 16], 2);
+    let mut v2_out = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            tendril_group_v2_remove_member(
+                r1.ep,
+                cstr(&c2_gid).as_ptr(),
+                cstr(&member.id).as_ptr(),
+                3600,
+                0,
+                &raw mut v2_out,
+            )
+        },
+        TENDRIL_ERR_PROTOCOL
+    );
+    assert_eq!(last_err_code(), "group_unauthorized");
+    assert!(v2_out.is_null());
 }

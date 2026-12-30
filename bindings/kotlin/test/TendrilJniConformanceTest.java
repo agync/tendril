@@ -3793,6 +3793,7 @@ public final class TendrilJniConformanceTest {
     verifyMeetingFlow(root);
     System.out.println("JNI_MEETING_OK=true");
     verifyGroupV2();
+    verifyGroupV2RemoveMember();
     System.out.println("JNI_GROUP_V2_OK=true");
   }
 
@@ -3974,6 +3975,225 @@ public final class TendrilJniConformanceTest {
       TendrilNative.endpointFree(peer);
       TendrilNative.endpointClose(ep);
       TendrilNative.endpointFree(ep);
+    }
+  }
+
+  private static String makeCouncilV2ForRemovalTest(
+      long r1,
+      Map<String, Object> i1,
+      long r2,
+      Map<String, Object> i2,
+      Map<String, Object> im,
+      byte[] salt,
+      int wire)
+      throws Exception {
+    List<Map<String, Object>> initRoots = new ArrayList<>();
+    for (Map<String, Object> info : List.of(i1, i2)) {
+      Map<String, Object> r = new LinkedHashMap<>();
+      r.put("device_id", asStr(info.get("device_id")));
+      r.put("signing_pub_hash", asStr(info.get("signing_pub_hash")));
+      r.put("votes", 1);
+      initRoots.add(r);
+    }
+    initRoots.sort(java.util.Comparator.comparing(m -> asStr(m.get("device_id"))));
+    Map<String, Object> anchor = new LinkedHashMap<>();
+    anchor.put("v", 2);
+    anchor.put("salt", b64Url(salt));
+    anchor.put("threshold", 2);
+    anchor.put("initial_roots", initRoots);
+    Map<String, Object> derived =
+        asObj(Json.parse(TendrilNative.groupV2DeriveGenesisJson(Json.stringify(anchor))));
+    String cGid = asStr(derived.get("group_id"));
+    String cGh = asStr(derived.get("genesis_hash"));
+    List<String> caps = List.of("group.send:" + cGid, "group.recv:" + cGid);
+
+    List<Map<String, Object>> roots = new ArrayList<>();
+    for (Map<String, Object> info : List.of(i1, i2)) {
+      Map<String, Object> r = new LinkedHashMap<>();
+      r.put("device_id", asStr(info.get("device_id")));
+      r.put("votes", 1);
+      roots.add(r);
+    }
+    roots.sort(java.util.Comparator.comparing(m -> asStr(m.get("device_id"))));
+
+    List<Map<String, Object>> members = new ArrayList<>();
+    Object[][] spec = {{i1, "r1", "root"}, {i2, "r2", "root"}, {im, "mesh", "mesh"}};
+    for (Object[] row : spec) {
+      @SuppressWarnings("unchecked")
+      Map<String, Object> info = (Map<String, Object>) row[0];
+      Map<String, Object> m = new LinkedHashMap<>();
+      m.put("device_id", asStr(info.get("device_id")));
+      m.put("static_pub", asStr(info.get("static_pub")));
+      m.put("name", (String) row[1]);
+      m.put("mode", (String) row[2]);
+      m.put("signing_pub_hash", asStr(info.get("signing_pub_hash")));
+      m.put("relay_pub", asStr(info.get("relay_pub")));
+      m.put("endpoints", List.of());
+      m.put("caps", caps);
+      members.add(m);
+    }
+    members.sort(java.util.Comparator.comparing(m -> asStr(m.get("device_id"))));
+
+    Map<String, Object> rootPubs = new LinkedHashMap<>();
+    rootPubs.put(asStr(i1.get("device_id")), asStr(i1.get("signing_pub")));
+    rootPubs.put(asStr(i2.get("device_id")), asStr(i2.get("signing_pub")));
+
+    Map<String, Object> body = new LinkedHashMap<>();
+    body.put("v", 2);
+    body.put("group_id", cGid);
+    body.put("genesis_hash", cGh);
+    body.put("name", "jni-rm-council-v" + wire);
+    body.put("seq", 1);
+    body.put("root_epoch", 1);
+    body.put("rv_seq", wire == 1 ? 0 : 1);
+    body.put("min_wire_version", wire);
+    body.put("ts", rfc3339Offset(0L));
+    body.put("expires_at", rfc3339Offset(86400L));
+    body.put("sig_scheme", "hybrid-ed25519-mldsa65-v1");
+    body.put("threshold", 2);
+    body.put("roots", roots);
+    body.put("genesis", anchor);
+    body.put("root_signing_pubs", rootPubs);
+    if (wire == 2) {
+      byte[] rvH = new byte[32];
+      rvH[0] = 1;
+      byte[] edgeH = new byte[32];
+      edgeH[0] = 2;
+      body.put("rendezvous_key_hash", b64Url(rvH));
+      body.put("edge_bootstrap_hash", b64Url(edgeH));
+    }
+    body.put("members", members);
+    body.put("revoked_members", List.of());
+    String bodyJson = Json.stringify(body);
+    TendrilNative.groupV2RegisterPinnedGenesis(r1, cGh, 0L, null);
+    TendrilNative.groupV2RegisterPinnedGenesis(r2, cGh, 0L, null);
+    String s1 = TendrilNative.groupV2PrepareAndSignManifest(r1, bodyJson, null);
+    String s2 = TendrilNative.groupV2PrepareAndSignManifest(r2, bodyJson, null);
+    String signed = TendrilNative.groupV2AssembleManifest(bodyJson, "[" + s1 + "," + s2 + "]");
+    TendrilNative.groupV2IngestManifest(r1, signed, null, null);
+    TendrilNative.groupV2IngestManifest(r2, signed, null, null);
+    return cGid;
+  }
+
+  private static void verifyGroupV2RemoveMember() throws Exception {
+    Path d1 = Files.createTempDirectory("tendril-jni-group-v2-rm1-");
+    Path d2 = Files.createTempDirectory("tendril-jni-group-v2-rm2-");
+    Path dm = Files.createTempDirectory("tendril-jni-group-v2-rmm-");
+    long r1 = TendrilNative.endpointNew(d1.toString(), null);
+    long r2 = TendrilNative.endpointNew(d2.toString(), null);
+    long member = TendrilNative.endpointNew(dm.toString(), null);
+    try {
+      Map<String, Object> i1 = asObj(Json.parse(TendrilNative.endpointInfoJson(r1)));
+      Map<String, Object> i2 = asObj(Json.parse(TendrilNative.endpointInfoJson(r2)));
+      Map<String, Object> im = asObj(Json.parse(TendrilNative.endpointInfoJson(member)));
+      String r1Id = asStr(i1.get("device_id"));
+      String memberId = asStr(im.get("device_id"));
+
+      // 1. Single-root wire_v2: add mesh member at seq=2, remove at seq=3 with rv_seq 1->2.
+      Map<String, Object> m1 =
+          asObj(Json.parse(TendrilNative.groupV2InitSingle(r1, "jni-rm-v2", 2, null, 86400L)));
+      String gid = asStr(m1.get("group_id"));
+      String oldRvHash = asStr(m1.get("rendezvous_key_hash"));
+      String oldEdgeHash = asStr(m1.get("edge_bootstrap_hash"));
+
+      Map<String, Object> m2Body = new LinkedHashMap<>(m1);
+      m2Body.remove("sigs");
+      m2Body.remove("genesis");
+      m2Body.remove("root_signing_pubs");
+      m2Body.put("seq", 2);
+      List<Map<String, Object>> members = new ArrayList<>();
+      for (Object item : asArr(m1.get("members"))) {
+        members.add(asObj(item));
+      }
+      Map<String, Object> meshMember = new LinkedHashMap<>();
+      meshMember.put("device_id", memberId);
+      meshMember.put("static_pub", asStr(im.get("static_pub")));
+      meshMember.put("name", "mesh");
+      meshMember.put("mode", "mesh");
+      meshMember.put("signing_pub_hash", asStr(im.get("signing_pub_hash")));
+      meshMember.put("relay_pub", asStr(im.get("relay_pub")));
+      meshMember.put("endpoints", List.of());
+      meshMember.put("caps", List.of("group.send:" + gid, "group.recv:" + gid));
+      members.add(meshMember);
+      members.sort(java.util.Comparator.comparing(m -> asStr(m.get("device_id"))));
+      m2Body.put("members", members);
+      String m2BodyJson = Json.stringify(m2Body);
+      String addShare = TendrilNative.groupV2PrepareAndSignManifest(r1, m2BodyJson, null);
+      String m2Signed = TendrilNative.groupV2AssembleManifest(m2BodyJson, "[" + addShare + "]");
+      TendrilNative.groupV2IngestManifest(r1, m2Signed, null, null);
+
+      String rmRaw = TendrilNative.groupV2RemoveMember(r1, gid, memberId, 3600L, false);
+      check(!rmRaw.contains("group_rendezvous_key"), "secret leaked in removeMember");
+      check(!rmRaw.contains("edge_bootstrap_key"), "edge secret leaked in removeMember");
+      Map<String, Object> rm = asObj(Json.parse(rmRaw));
+      check("signed".equals(rm.get("status")), "expected status=signed: " + rm);
+      Map<String, Object> manifest = asObj(rm.get("manifest"));
+      check(((Number) manifest.get("seq")).longValue() == 3L, "expected seq=3: " + manifest);
+      check(((Number) manifest.get("rv_seq")).longValue() == 2L, "expected rv_seq=2: " + manifest);
+      check(!oldRvHash.equals(asStr(manifest.get("rendezvous_key_hash"))), "rv hash unchanged");
+      check(!oldEdgeHash.equals(asStr(manifest.get("edge_bootstrap_hash"))), "edge hash unchanged");
+      check(
+          List.of(memberId).equals(asArr(manifest.get("revoked_members"))),
+          "unexpected revoked_members: " + manifest.get("revoked_members"));
+
+      checkGroupV2Code(
+          "group_member_revoked",
+          () -> TendrilNative.groupV2RemoveMember(r1, gid, memberId, 3600L, false));
+      checkGroupV2Code(
+          "group_unauthorized",
+          () -> TendrilNative.groupV2RemoveMember(r1, gid, r1Id, 3600L, false));
+      checkGroupV2Code(
+          "peer_not_found",
+          () -> TendrilNative.groupV2RemoveMember(r1, gid, "dev_0000000000000000", 3600L, false));
+      checkGroupV2Code(
+          "group_not_found",
+          () -> TendrilNative.groupV2RemoveMember(r1, "grp_missing", memberId, 3600L, false));
+      checkGroupV2Code(
+          "invalid_group_manifest",
+          () -> TendrilNative.groupV2RemoveMember(r1, gid, memberId, 0L, false));
+      boolean negRejected = false;
+      try {
+        TendrilNative.groupV2RemoveMember(r1, gid, memberId, -1L, false);
+      } catch (IllegalArgumentException e) {
+        negRejected = true;
+      }
+      check(negRejected, "negative ttl_secs must throw IllegalArgumentException");
+
+      // 2. Multi-root 2-of-2: wire_v1 returns signable proposal; wire_v2 fails closed.
+      String c1Gid =
+          makeCouncilV2ForRemovalTest(
+              r1, i1, r2, i2, im, "jni-rm-council-1".getBytes(StandardCharsets.UTF_8), 1);
+      String propRaw = TendrilNative.groupV2RemoveMember(r1, c1Gid, memberId, 3600L, false);
+      check(!propRaw.contains("group_rendezvous_key"), "secret leaked in proposal");
+      Map<String, Object> propWrap = asObj(Json.parse(propRaw));
+      check("proposal".equals(propWrap.get("status")), "expected status=proposal: " + propWrap);
+      Map<String, Object> proposal = asObj(propWrap.get("proposal"));
+      check(((Number) proposal.get("seq")).longValue() == 2L, "expected proposal seq=2");
+      check(((Number) proposal.get("rv_seq")).longValue() == 0L, "expected proposal rv_seq=0");
+      check(
+          List.of(memberId).equals(asArr(proposal.get("revoked_members"))),
+          "unexpected proposal revoked_members");
+      String propJson = Json.stringify(proposal);
+      String ps1 = TendrilNative.groupV2PrepareAndSignManifest(r1, propJson, null);
+      String ps2 = TendrilNative.groupV2PrepareAndSignManifest(r2, propJson, null);
+      String m2Council = TendrilNative.groupV2AssembleManifest(propJson, "[" + ps1 + "," + ps2 + "]");
+      Map<String, Object> ingested =
+          asObj(Json.parse(TendrilNative.groupV2IngestManifest(r1, m2Council, null, null)));
+      check(((Number) ingested.get("seq")).longValue() == 2L, "expected ingested seq=2");
+
+      String c2Gid =
+          makeCouncilV2ForRemovalTest(
+              r1, i1, r2, i2, im, "jni-rm-council-2".getBytes(StandardCharsets.UTF_8), 2);
+      checkGroupV2Code(
+          "group_unauthorized",
+          () -> TendrilNative.groupV2RemoveMember(r1, c2Gid, memberId, 3600L, false));
+    } finally {
+      TendrilNative.endpointClose(member);
+      TendrilNative.endpointFree(member);
+      TendrilNative.endpointClose(r2);
+      TendrilNative.endpointFree(r2);
+      TendrilNative.endpointClose(r1);
+      TendrilNative.endpointFree(r1);
     }
   }
 }

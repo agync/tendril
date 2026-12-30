@@ -25,11 +25,12 @@ use tendril_core::group_v2::{
 use tendril_runtime::redact::redact_text;
 use tendril_runtime::{
     DirectListener, GroupHub, GroupPoolConfig, GroupPoolV2, GroupV2Event, GroupV2FrameKind,
-    GroupV2FrameOutcome, GroupV2GrantSender, PathListener, RuntimeError, SessionEvent, StateStore,
-    group_v2_forget, group_v2_ingest_crl, group_v2_ingest_epoch_batch, group_v2_ingest_local_grant,
-    group_v2_ingest_manifest, group_v2_init_single, group_v2_install_secrets,
-    group_v2_prepare_and_sign_manifest, group_v2_register_pinned_genesis,
-    group_v2_validate_proposal, handle_session_group_frame, handle_session_group_v2_frame,
+    GroupV2FrameOutcome, GroupV2GrantSender, GroupV2Removal, PathListener, RuntimeError,
+    SessionEvent, StateStore, group_v2_forget, group_v2_ingest_crl, group_v2_ingest_epoch_batch,
+    group_v2_ingest_local_grant, group_v2_ingest_manifest, group_v2_init_single,
+    group_v2_install_secrets, group_v2_prepare_and_sign_manifest, group_v2_register_pinned_genesis,
+    group_v2_remove_member, group_v2_validate_proposal, handle_session_group_frame,
+    handle_session_group_v2_frame,
 };
 use tokio::runtime::Runtime;
 use zeroize::{Zeroize, Zeroizing};
@@ -467,6 +468,75 @@ pub unsafe extern "C" fn tendril_group_v2_init_single(
             Err(e) => return fail_group(&e),
         };
         write_wire_json(out_manifest_json, result.manifest_wire_bytes)
+    })
+}
+
+/// Removes and permanently revokes a non-root member from a v2 quorum group.
+///
+/// Writes `{"status":"signed","manifest":<GroupManifestV2>}` when the local root meets quorum
+/// (atomically rotating and storing `0x0B` secrets when `min_wire_version == 2`, which never
+/// cross FFI), or `{"status":"proposal","proposal":<GroupManifestV2Unsigned>}` on a multi-root
+/// `min_wire_version == 1` group. Multi-root `min_wire_version == 2` groups fail closed with
+/// `group_unauthorized`.
+///
+/// # Safety
+/// `ep` must be a valid endpoint pointer; `group_id` and `peer_id` NUL-terminated;
+/// `out_result_json` non-null (free with [`crate::tendril_string_free`]).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tendril_group_v2_remove_member(
+    ep: *mut TendrilEndpoint,
+    group_id: *const c_char,
+    peer_id: *const c_char,
+    ttl_secs: u64,
+    supersede_signed: u8,
+    out_result_json: *mut *mut c_char,
+) -> i32 {
+    ffi_i32(|| {
+        if out_result_json.is_null() {
+            set_last_error("null out_result_json");
+            return TENDRIL_ERR_INVALID_ARG;
+        }
+        let (ep, store) = match unsafe { group_admin_ep(ep) } {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        let group_id = match unsafe { cstr_to_str(group_id, "group_id") } {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        let peer_id = match unsafe { cstr_to_str(peer_id, "peer_id") } {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        let outcome = match group_v2_remove_member(
+            store,
+            &ep.identity,
+            group_id,
+            peer_id,
+            ttl_secs,
+            supersede_signed != 0,
+            now_unix(),
+        ) {
+            Ok(v) => v,
+            Err(RuntimeError::Core(
+                e @ (CoreError::InvalidGroupManifest(_) | CoreError::InvalidTimestamp(_)),
+            )) => {
+                set_last_typed_error(e.to_string(), e.code());
+                return TENDRIL_ERR_INVALID_ARG;
+            }
+            Err(e) => return fail_group(&e),
+        };
+        let envelope = match outcome {
+            GroupV2Removal::Signed(manifest) => serde_json::json!({
+                "status": "signed",
+                "manifest": manifest,
+            }),
+            GroupV2Removal::Proposal(proposal) => serde_json::json!({
+                "status": "proposal",
+                "proposal": proposal,
+            }),
+        };
+        write_serde_json(out_result_json, &envelope, "group v2 removal")
     })
 }
 

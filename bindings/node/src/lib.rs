@@ -2507,6 +2507,26 @@ impl Endpoint {
     }
 
     #[napi]
+    pub async fn group_v2_remove_member(
+        &self,
+        group_id: String,
+        peer_id: String,
+        ttl_secs: Option<f64>,
+        supersede_signed: Option<bool>,
+    ) -> Result<String> {
+        let store = self.group_store()?;
+        let ttl = group_v2::parse_ttl_secs(ttl_secs)?;
+        let supersede = supersede_signed.unwrap_or(false);
+        self.sync_roster_from_store().await?;
+        let identity = Arc::clone(&self.identity);
+        tokio::task::spawn_blocking(move || {
+            group_v2::remove_member(&store, &identity, &group_id, &peer_id, ttl, supersede)
+        })
+        .await
+        .map_err(to_generic_err)?
+    }
+
+    #[napi]
     pub async fn group_v2_validate_proposal(
         &self,
         proposal_json: String,

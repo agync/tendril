@@ -292,6 +292,9 @@ final class TendrilNative {
   public static native String groupV2InitSingle(
       long epPtr, String name, int minWireVersion, String endpointsJson, long ttlSecs);
 
+  public static native String groupV2RemoveMember(
+      long epPtr, String groupId, String peerId, long ttlSecs, boolean supersedeSigned);
+
   public static native String groupV2ValidateProposal(
       long epPtr, String proposalJson, String preSignedSharesJson);
 

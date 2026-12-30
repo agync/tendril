@@ -533,6 +533,12 @@ export class Endpoint {
     endpoints?: string[] | null,
     ttlSecs?: number | null
   ): Promise<string>;
+  groupV2RemoveMember(
+    groupId: string,
+    peerId: string,
+    ttlSecs?: number | null,
+    supersedeSigned?: boolean | null
+  ): Promise<string>;
   groupV2ValidateProposal(
     proposalJson: string,
     preSignedSharesJson?: string | null

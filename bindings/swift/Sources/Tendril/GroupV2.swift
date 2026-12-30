@@ -102,6 +102,28 @@ extension TendrilEndpoint {
     }
   }
 
+  public func groupV2RemoveMember(
+    groupId: String,
+    peerId: String,
+    ttlSecs: UInt64 = 2_592_000,
+    supersedeSigned: Bool = false
+  ) throws -> String {
+    try groupV2ManifestCall("tendril_group_v2_remove_member") { h, out in
+      try withValidatedCString(groupId, name: "groupId") { cGroup in
+        try withValidatedCString(peerId, name: "peerId") { cPeer in
+          tendril_group_v2_remove_member(
+            h,
+            cGroup,
+            cPeer,
+            ttlSecs,
+            supersedeSigned ? 1 : 0,
+            &out
+          )
+        }
+      }
+    }
+  }
+
   public func groupV2ValidateProposal(
     proposalJson: String,
     preSignedSharesJson: String? = nil

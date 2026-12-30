@@ -342,6 +342,13 @@ class Endpoint:
         endpoints: list[str] | None = None,
         ttl_secs: int = 2592000,
     ) -> str: ...
+    def group_v2_remove_member(
+        self,
+        group_id: str,
+        peer_id: str,
+        ttl_secs: int = 2592000,
+        supersede_signed: bool = False,
+    ) -> str: ...
     def group_v2_validate_proposal(
         self, proposal_json: str, pre_signed_shares_json: str | None = None
     ) -> str: ...

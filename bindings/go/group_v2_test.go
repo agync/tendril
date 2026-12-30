@@ -415,3 +415,270 @@ func TestGroupV2LifecycleEpochEquivocationGrantCrlAndClose(t *testing.T) {
 		t.Fatal("Sync after Close must fail")
 	}
 }
+
+func TestGroupV2RemoveMember(t *testing.T) {
+	r1, r2, member := newGroupNode(t), newGroupNode(t), newGroupNode(t)
+
+	// 1. Single-root wire_v2: add mesh member at seq=2, then remove at seq=3 with rv_seq 1->2.
+	m1JSON, err := r1.ep.GroupV2InitSingle("go-rm-v2", 2, nil, 86400)
+	if err != nil {
+		t.Fatalf("GroupV2InitSingle: %v", err)
+	}
+	var m1 map[string]any
+	if err := json.Unmarshal([]byte(m1JSON), &m1); err != nil {
+		t.Fatal(err)
+	}
+	gid := m1["group_id"].(string)
+	oldRvHash := m1["rendezvous_key_hash"].(string)
+	oldEdgeHash := m1["edge_bootstrap_hash"].(string)
+
+	m2Body := make(map[string]any, len(m1))
+	for k, v := range m1 {
+		if k == "sigs" || k == "genesis" || k == "root_signing_pubs" {
+			continue
+		}
+		m2Body[k] = v
+	}
+	m2Body["seq"] = 2
+	rawMembers := m1["members"].([]any)
+	members := make([]map[string]any, 0, len(rawMembers)+1)
+	for _, item := range rawMembers {
+		members = append(members, item.(map[string]any))
+	}
+	members = append(members, map[string]any{
+		"device_id":        member.info.DeviceID,
+		"static_pub":       member.info.StaticPub,
+		"name":             "mesh",
+		"mode":             "mesh",
+		"signing_pub_hash": member.info.SigningPubHash,
+		"relay_pub":        member.info.RelayPub,
+		"endpoints":        []string{},
+		"caps":             []string{"group.send:" + gid, "group.recv:" + gid},
+	})
+	sort.Slice(members, func(i, j int) bool {
+		return members[i]["device_id"].(string) < members[j]["device_id"].(string)
+	})
+	m2Body["members"] = members
+	m2BodyJSON, err := json.Marshal(m2Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addShare, err := r1.ep.GroupV2PrepareAndSignManifest(string(m2BodyJSON), "")
+	if err != nil {
+		t.Fatalf("sign seq=2: %v", err)
+	}
+	m2Signed, err := tendril.GroupV2AssembleManifest(string(m2BodyJSON), "["+addShare+"]")
+	if err != nil {
+		t.Fatalf("assemble seq=2: %v", err)
+	}
+	if _, err := r1.ep.GroupV2IngestManifest(m2Signed, "", ""); err != nil {
+		t.Fatalf("ingest seq=2: %v", err)
+	}
+
+	rmJSON, err := r1.ep.GroupV2RemoveMember(gid, member.info.DeviceID, 3600, false)
+	if err != nil {
+		t.Fatalf("GroupV2RemoveMember single-root: %v", err)
+	}
+	assertNoV2Secrets(t, rmJSON)
+	var rm map[string]any
+	if err := json.Unmarshal([]byte(rmJSON), &rm); err != nil {
+		t.Fatal(err)
+	}
+	if rm["status"] != "signed" {
+		t.Fatalf("expected status=signed, got %v", rm["status"])
+	}
+	manifest := rm["manifest"].(map[string]any)
+	if int(manifest["seq"].(float64)) != 3 || int(manifest["rv_seq"].(float64)) != 2 {
+		t.Fatalf("unexpected seq/rv_seq: %v/%v", manifest["seq"], manifest["rv_seq"])
+	}
+	if manifest["rendezvous_key_hash"].(string) == oldRvHash {
+		t.Fatal("rendezvous_key_hash did not rotate")
+	}
+	if manifest["edge_bootstrap_hash"].(string) == oldEdgeHash {
+		t.Fatal("edge_bootstrap_hash did not rotate")
+	}
+	revoked := manifest["revoked_members"].([]any)
+	if len(revoked) != 1 || revoked[0].(string) != member.info.DeviceID {
+		t.Fatalf("unexpected revoked_members: %v", revoked)
+	}
+
+	assertCode := func(err error, want string) {
+		t.Helper()
+		var gv2Err *tendril.GroupV2Error
+		if !errors.As(err, &gv2Err) || gv2Err.Code != want {
+			t.Fatalf("expected GroupV2Error(%q), got %v", want, err)
+		}
+	}
+	_, err = r1.ep.GroupV2RemoveMember(gid, member.info.DeviceID, 3600, false)
+	assertCode(err, "group_member_revoked")
+	_, err = r1.ep.GroupV2RemoveMember(gid, r1.info.DeviceID, 3600, false)
+	assertCode(err, "group_unauthorized")
+	_, err = r1.ep.GroupV2RemoveMember(gid, "dev_0000000000000000", 3600, false)
+	assertCode(err, "peer_not_found")
+	_, err = r1.ep.GroupV2RemoveMember("grp_missing", member.info.DeviceID, 3600, false)
+	assertCode(err, "group_not_found")
+	_, err = r1.ep.GroupV2RemoveMember(gid, member.info.DeviceID, 0, false)
+	assertCode(err, "invalid_group_manifest")
+
+	// 2. Multi-root 2-of-2 helper for wire_v1 (returns signable proposal) and wire_v2 (refused).
+	now := time.Now().UTC()
+	makeCouncil := func(salt string, wire uint8) string {
+		t.Helper()
+		initRoots := []map[string]any{
+			{"device_id": r1.info.DeviceID, "signing_pub_hash": r1.info.SigningPubHash, "votes": 1},
+			{"device_id": r2.info.DeviceID, "signing_pub_hash": r2.info.SigningPubHash, "votes": 1},
+		}
+		sort.Slice(initRoots, func(i, j int) bool {
+			return initRoots[i]["device_id"].(string) < initRoots[j]["device_id"].(string)
+		})
+		anchor := map[string]any{
+			"v":             2,
+			"salt":          base64.RawURLEncoding.EncodeToString([]byte(salt)),
+			"threshold":     2,
+			"initial_roots": initRoots,
+		}
+		anchorJSON, _ := json.Marshal(anchor)
+		derivedJSON, err := tendril.GroupV2DeriveGenesis(string(anchorJSON))
+		if err != nil {
+			t.Fatalf("derive council: %v", err)
+		}
+		var derived map[string]string
+		if err := json.Unmarshal([]byte(derivedJSON), &derived); err != nil {
+			t.Fatal(err)
+		}
+		cGid, cGh := derived["group_id"], derived["genesis_hash"]
+		caps := []string{"group.send:" + cGid, "group.recv:" + cGid}
+		roots := []map[string]any{
+			{"device_id": r1.info.DeviceID, "votes": 1},
+			{"device_id": r2.info.DeviceID, "votes": 1},
+		}
+		sort.Slice(roots, func(i, j int) bool {
+			return roots[i]["device_id"].(string) < roots[j]["device_id"].(string)
+		})
+		cMembers := []map[string]any{
+			{
+				"device_id":        r1.info.DeviceID,
+				"static_pub":       r1.info.StaticPub,
+				"name":             "r1",
+				"mode":             "root",
+				"signing_pub_hash": r1.info.SigningPubHash,
+				"relay_pub":        r1.info.RelayPub,
+				"endpoints":        []string{},
+				"caps":             caps,
+			},
+			{
+				"device_id":        r2.info.DeviceID,
+				"static_pub":       r2.info.StaticPub,
+				"name":             "r2",
+				"mode":             "root",
+				"signing_pub_hash": r2.info.SigningPubHash,
+				"relay_pub":        r2.info.RelayPub,
+				"endpoints":        []string{},
+				"caps":             caps,
+			},
+			{
+				"device_id":        member.info.DeviceID,
+				"static_pub":       member.info.StaticPub,
+				"name":             "mesh",
+				"mode":             "mesh",
+				"signing_pub_hash": member.info.SigningPubHash,
+				"relay_pub":        member.info.RelayPub,
+				"endpoints":        []string{},
+				"caps":             caps,
+			},
+		}
+		sort.Slice(cMembers, func(i, j int) bool {
+			return cMembers[i]["device_id"].(string) < cMembers[j]["device_id"].(string)
+		})
+		body := map[string]any{
+			"v":                2,
+			"group_id":         cGid,
+			"genesis_hash":     cGh,
+			"name":             "go-rm-council",
+			"seq":              1,
+			"root_epoch":       1,
+			"rv_seq":           0,
+			"min_wire_version": wire,
+			"ts":               now.Format("2006-01-02T15:04:05Z"),
+			"expires_at":       now.Add(24 * time.Hour).Format("2006-01-02T15:04:05Z"),
+			"sig_scheme":       "hybrid-ed25519-mldsa65-v1",
+			"threshold":        2,
+			"roots":            roots,
+			"genesis":          anchor,
+			"root_signing_pubs": map[string]string{
+				r1.info.DeviceID: r1.info.SigningPub,
+				r2.info.DeviceID: r2.info.SigningPub,
+			},
+			"members":         cMembers,
+			"revoked_members": []string{},
+		}
+		if wire == 2 {
+			body["rv_seq"] = 1
+			body["rendezvous_key_hash"] = base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+			edgeH := make([]byte, 32)
+			edgeH[0] = 1
+			body["edge_bootstrap_hash"] = base64.RawURLEncoding.EncodeToString(edgeH)
+		}
+		bodyJSON, _ := json.Marshal(body)
+		for _, n := range []*groupNode{r1, r2} {
+			if _, err := n.ep.GroupV2RegisterPinnedGenesis(cGh, 0, ""); err != nil {
+				t.Fatalf("pin council: %v", err)
+			}
+		}
+		s1, err := r1.ep.GroupV2PrepareAndSignManifest(string(bodyJSON), "")
+		if err != nil {
+			t.Fatalf("sign r1: %v", err)
+		}
+		s2, err := r2.ep.GroupV2PrepareAndSignManifest(string(bodyJSON), "")
+		if err != nil {
+			t.Fatalf("sign r2: %v", err)
+		}
+		signed, err := tendril.GroupV2AssembleManifest(string(bodyJSON), "["+s1+","+s2+"]")
+		if err != nil {
+			t.Fatalf("assemble council: %v", err)
+		}
+		for _, n := range []*groupNode{r1, r2} {
+			if _, err := n.ep.GroupV2IngestManifest(signed, "", ""); err != nil {
+				t.Fatalf("ingest council: %v", err)
+			}
+		}
+		return cGid
+	}
+
+	c1Gid := makeCouncil("go-rm-council-v1", 1)
+	propWrapJSON, err := r1.ep.GroupV2RemoveMember(c1Gid, member.info.DeviceID, 3600, false)
+	if err != nil {
+		t.Fatalf("GroupV2RemoveMember multi-root v1: %v", err)
+	}
+	assertNoV2Secrets(t, propWrapJSON)
+	var propWrap map[string]any
+	if err := json.Unmarshal([]byte(propWrapJSON), &propWrap); err != nil {
+		t.Fatal(err)
+	}
+	if propWrap["status"] != "proposal" {
+		t.Fatalf("expected status=proposal, got %v", propWrap["status"])
+	}
+	propJSON, err := json.Marshal(propWrap["proposal"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps1, err := r1.ep.GroupV2PrepareAndSignManifest(string(propJSON), "")
+	if err != nil {
+		t.Fatalf("co-sign r1: %v", err)
+	}
+	ps2, err := r2.ep.GroupV2PrepareAndSignManifest(string(propJSON), "")
+	if err != nil {
+		t.Fatalf("co-sign r2: %v", err)
+	}
+	m2Council, err := tendril.GroupV2AssembleManifest(string(propJSON), "["+ps1+","+ps2+"]")
+	if err != nil {
+		t.Fatalf("assemble removal: %v", err)
+	}
+	if _, err := r1.ep.GroupV2IngestManifest(m2Council, "", ""); err != nil {
+		t.Fatalf("ingest removal: %v", err)
+	}
+
+	c2Gid := makeCouncil("go-rm-council-v2", 2)
+	_, err = r1.ep.GroupV2RemoveMember(c2Gid, member.info.DeviceID, 3600, false)
+	assertCode(err, "group_unauthorized")
+}

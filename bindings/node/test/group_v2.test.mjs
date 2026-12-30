@@ -293,3 +293,161 @@ test("endpoint close closes open v2 groups", async () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("groups-v2 removeMember single-root wire_v2 and multi-root", async () => {
+  const dirs = [tmpDir(), tmpDir(), tmpDir()];
+  const [r1, r2, member] = dirs.map((d) => new Endpoint(d));
+  const byDeviceId = (a, b) =>
+    a.device_id < b.device_id ? -1 : a.device_id > b.device_id ? 1 : 0;
+  try {
+    const [i1, i2, im] = [r1, r2, member].map((ep) => JSON.parse(ep.infoJson()));
+
+    // 1. Single-root wire_v2: add mesh member at seq=2, remove at seq=3 with rv_seq 1->2.
+    const m1 = JSON.parse(await r1.groupV2InitSingle("node-rm-v2", 2, [], 86400));
+    const gid = m1.group_id;
+    const oldRvHash = m1.rendezvous_key_hash;
+    const oldEdgeHash = m1.edge_bootstrap_hash;
+    const { sigs: _sigs, genesis: _gen, root_signing_pubs: _rsp, ...m2Base } = m1;
+    const m2Body = {
+      ...m2Base,
+      seq: 2,
+      members: [
+        ...m1.members,
+        {
+          device_id: im.device_id,
+          static_pub: im.static_pub,
+          name: "mesh",
+          mode: "mesh",
+          signing_pub_hash: im.signing_pub_hash,
+          relay_pub: im.relay_pub,
+          endpoints: [],
+          caps: [`group.send:${gid}`, `group.recv:${gid}`],
+        },
+      ].sort(byDeviceId),
+    };
+    const m2BodyJson = JSON.stringify(m2Body);
+    const addShare = await r1.groupV2PrepareAndSignManifest(m2BodyJson, null);
+    const m2Signed = groupV2AssembleManifest(m2BodyJson, `[${addShare}]`);
+    await r1.groupV2IngestManifest(m2Signed);
+
+    const rmRaw = await r1.groupV2RemoveMember(gid, im.device_id, 3600, false);
+    assertNoSecrets(rmRaw);
+    const rm = JSON.parse(rmRaw);
+    assert.equal(rm.status, "signed");
+    assert.equal(rm.manifest.seq, 3);
+    assert.equal(rm.manifest.rv_seq, 2);
+    assert.deepEqual(rm.manifest.revoked_members, [im.device_id]);
+    assert.notEqual(rm.manifest.rendezvous_key_hash, oldRvHash);
+    assert.notEqual(rm.manifest.edge_bootstrap_hash, oldEdgeHash);
+
+    for (const [badGid, badPeer, badTtl, code] of [
+      [gid, im.device_id, 3600, "group_member_revoked"],
+      [gid, i1.device_id, 3600, "group_unauthorized"],
+      [gid, "dev_0000000000000000", 3600, "peer_not_found"],
+      ["grp_missing", im.device_id, 3600, "group_not_found"],
+      [gid, im.device_id, 0, "invalid_group_manifest"],
+    ]) {
+      await assert.rejects(
+        () => r1.groupV2RemoveMember(badGid, badPeer, badTtl, false),
+        (err) => err.code === code
+      );
+    }
+
+    // 2. Multi-root 2-of-2: wire_v1 returns signable proposal; wire_v2 fails closed.
+    const makeCouncil = async (salt, wire) => {
+      const initRoots = [i1, i2]
+        .map((i) => ({ device_id: i.device_id, signing_pub_hash: i.signing_pub_hash, votes: 1 }))
+        .sort(byDeviceId);
+      const anchor = {
+        v: 2,
+        salt: b64urlEncode(salt),
+        threshold: 2,
+        initial_roots: initRoots,
+      };
+      const derived = JSON.parse(groupV2DeriveGenesis(JSON.stringify(anchor)));
+      const cGid = derived.group_id;
+      const cGh = derived.genesis_hash;
+      const caps = [`group.send:${cGid}`, `group.recv:${cGid}`];
+      const roots = [i1, i2].map((i) => ({ device_id: i.device_id, votes: 1 })).sort(byDeviceId);
+      const members = [
+        [i1, "r1", "root"],
+        [i2, "r2", "root"],
+        [im, "mesh", "mesh"],
+      ]
+        .map(([i, name, mode]) => ({
+          device_id: i.device_id,
+          static_pub: i.static_pub,
+          name,
+          mode,
+          signing_pub_hash: i.signing_pub_hash,
+          relay_pub: i.relay_pub,
+          endpoints: [],
+          caps,
+        }))
+        .sort(byDeviceId);
+      const body = {
+        v: 2,
+        group_id: cGid,
+        genesis_hash: cGh,
+        name: `node-rm-council-v${wire}`,
+        seq: 1,
+        root_epoch: 1,
+        rv_seq: wire === 1 ? 0 : 1,
+        min_wire_version: wire,
+        ts: rfc3339(0),
+        expires_at: rfc3339(86400),
+        sig_scheme: "hybrid-ed25519-mldsa65-v1",
+        threshold: 2,
+        roots,
+        genesis: anchor,
+        root_signing_pubs: {
+          [i1.device_id]: i1.signing_pub,
+          [i2.device_id]: i2.signing_pub,
+        },
+        members,
+        revoked_members: [],
+      };
+      if (wire === 2) {
+        body.rendezvous_key_hash = b64urlEncode(Buffer.alloc(32, 0x11));
+        body.edge_bootstrap_hash = b64urlEncode(Buffer.alloc(32, 0x22));
+      }
+      const bodyJson = JSON.stringify(body);
+      for (const ep of [r1, r2]) {
+        await ep.groupV2RegisterPinnedGenesis(cGh, 0, null);
+      }
+      const s1 = await r1.groupV2PrepareAndSignManifest(bodyJson, null);
+      const s2 = await r2.groupV2PrepareAndSignManifest(bodyJson, null);
+      const signed = groupV2AssembleManifest(bodyJson, `[${s1},${s2}]`);
+      for (const ep of [r1, r2]) {
+        await ep.groupV2IngestManifest(signed);
+      }
+      return cGid;
+    };
+
+    const c1Gid = await makeCouncil("node-rm-council1", 1);
+    const propRaw = await r1.groupV2RemoveMember(c1Gid, im.device_id, 3600, false);
+    assertNoSecrets(propRaw);
+    const propWrap = JSON.parse(propRaw);
+    assert.equal(propWrap.status, "proposal");
+    assert.equal(propWrap.proposal.seq, 2);
+    assert.equal(propWrap.proposal.rv_seq, 0);
+    assert.deepEqual(propWrap.proposal.revoked_members, [im.device_id]);
+    const propJson = JSON.stringify(propWrap.proposal);
+    const ps1 = await r1.groupV2PrepareAndSignManifest(propJson, null);
+    const ps2 = await r2.groupV2PrepareAndSignManifest(propJson, null);
+    const m2Council = groupV2AssembleManifest(propJson, `[${ps1},${ps2}]`);
+    const ingested = JSON.parse(await r1.groupV2IngestManifest(m2Council));
+    assert.equal(ingested.seq, 2);
+
+    const c2Gid = await makeCouncil("node-rm-council2", 2);
+    await assert.rejects(
+      () => r1.groupV2RemoveMember(c2Gid, im.device_id, 3600, false),
+      (err) => err.code === "group_unauthorized"
+    );
+  } finally {
+    member.close();
+    r2.close();
+    r1.close();
+    for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
+  }
+});
