@@ -458,7 +458,12 @@ pub(crate) struct SplitFrom<C: SessionCore> {
 impl<C: SessionCore> Shared<C> {
     pub(crate) fn new(from: SplitFrom<C>) -> Self {
         let closed = from.core.is_closed();
-        let stop = if closed { Stop::Shutdown } else { Stop::Run };
+        // Polls still deliver what a peer sent that left with its handshake.
+        let stop = if closed && !from.peer.has_left_with_handshake() {
+            Stop::Shutdown
+        } else {
+            Stop::Run
+        };
         Self {
             is_stream: from.core.is_stream(),
             stream_permit: Mutex::new(from.stream_permit.filter(|_| !closed)),
@@ -964,14 +969,19 @@ impl<C: SessionCore> Shared<C> {
         now_unix: u64,
         roster: &Mutex<Roster>,
     ) -> Result<(), Option<CloseWait>> {
-        let ends = {
+        let (ends, already_closed) = {
             let mut core = lock(&self.core);
             let checked = self.peer.check(&mut *core, || now_unix, &lock(roster));
-            checked.is_err() || core.close_is_pending()
+            (
+                checked.is_err() || core.close_is_pending(),
+                core.is_closed(),
+            )
         };
         if ends {
             self.drain_stream();
-            return Err(self.start_pending_close());
+            return Err((!already_closed)
+                .then(|| self.start_pending_close())
+                .flatten());
         }
         Ok(())
     }
@@ -1503,6 +1513,9 @@ impl<C: SessionCore> Shared<C> {
                 popped
             };
             if let Some(event) = event {
+                if matches!(event, SessionEvent::Closed { .. }) {
+                    self.peer.mark_drained();
+                }
                 self.delivers(&event, ctx);
                 return Ok(Some(event));
             }

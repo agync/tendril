@@ -3217,3 +3217,167 @@ async fn a_waiting_second_link_does_not_hang_on_abort_close_or_dropped_runtime()
     assert!(!res);
     w._sender.close();
 }
+
+/// An accepted stream of a slow host: what the peer sends after our first message is read in
+/// one piece, together with everything else that arrives before the peer goes quiet.
+struct LateReads {
+    inner: Box<dyn PathStream>,
+    answered: bool,
+}
+
+#[async_trait]
+impl PathStream for LateReads {
+    fn provider_id(&self) -> ProviderId {
+        self.inner.provider_id()
+    }
+
+    fn peer_ip(&self) -> Option<std::net::IpAddr> {
+        self.inner.peer_ip()
+    }
+
+    async fn send_chunk(&mut self, bytes: &[u8]) -> Result<(), RuntimeError> {
+        self.answered = true;
+        self.inner.send_chunk(bytes).await
+    }
+
+    async fn recv_chunk(&mut self, buf: &mut [u8]) -> Result<usize, RuntimeError> {
+        let mut len = self.inner.recv_chunk(buf).await?;
+        if !std::mem::take(&mut self.answered) {
+            return Ok(len);
+        }
+        let quiet = Duration::from_millis(500);
+        while len > 0 && len < buf.len() {
+            match tokio::time::timeout(quiet, self.inner.recv_chunk(&mut buf[len..])).await {
+                Ok(Ok(n)) if n > 0 => len += n,
+                _ => break,
+            }
+        }
+        Ok(len)
+    }
+
+    async fn close(&mut self) -> Result<(), RuntimeError> {
+        self.inner.close().await
+    }
+
+    fn into_split(self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>) {
+        self.inner.into_split()
+    }
+}
+
+struct LateListener(DirectListener);
+
+#[async_trait]
+impl PathListener for LateListener {
+    async fn accept(&mut self) -> Result<Box<dyn PathStream>, RuntimeError> {
+        Ok(Box::new(LateReads {
+            inner: self.0.accept().await?,
+            answered: false,
+        }))
+    }
+
+    fn local_endpoint(&self) -> String {
+        self.0.local_endpoint()
+    }
+}
+
+/// One message to a member that reads late, from a pool that is closed right after, as a
+/// one-shot process does it. The member then has no link left.
+async fn one_shot_to_a_late_reader(sender_is_root: bool) {
+    let mut root = Node::new(0).await;
+    let mut member = Node::new(1).await;
+    let (gid, ..) = seed(&root, &[&member], 1);
+    let (sender, receiver) = if sender_is_root {
+        (&root, &mut member)
+    } else {
+        (&member, &mut root)
+    };
+    let pool_in = open_pool(receiver, &gid);
+    pool_in.serve(Box::new(LateListener(receiver.listener.take().unwrap())));
+    let pool_out = open_pool(sender, &gid);
+    let report = pool_out.broadcast(None, b"one shot").await.unwrap();
+    assert_eq!(report.delivered.len(), 1, "{report:?}");
+    pool_out.close();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match pool_in.poll_event(left).await {
+            Some(GroupEvent::AppData { payload, .. }) => {
+                assert_eq!(payload, b"one shot");
+                break;
+            }
+            Some(_) => {}
+            None => panic!("the message reported as delivered never arrived"),
+        }
+    }
+    while !pool_in.inner.lock_state().slots.is_empty() {
+        assert!(Instant::now() < deadline, "the ended link keeps its slot");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    pool_in.close();
+}
+
+#[tokio::test]
+async fn a_one_shot_message_reaches_a_member_that_reads_late() {
+    one_shot_to_a_late_reader(true).await;
+}
+
+/// The admin pushes the group key to a new link, here to one that its peer has left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_one_shot_message_reaches_an_admin_that_reads_late() {
+    for _ in 0..5 {
+        one_shot_to_a_late_reader(false).await;
+    }
+}
+
+/// Revoking a member in the local roster drops queued data in `poll_event` even while the
+/// manifest still lists the member.
+#[tokio::test]
+async fn poll_event_drops_queued_data_after_local_roster_revoke() {
+    let mut host = Node::new(146).await;
+    let member = Node::new(147).await;
+    let (gid, ..) = seed(&host, &[&member], 1);
+    let member_static = *member.identity.static_key().public_bytes();
+    let member_signing = member.identity.signing_key().public_key().clone();
+    host.store
+        .update_roster(|r| {
+            r.record_pending_pair(
+                member_static,
+                Some(member_signing),
+                "m".into(),
+                "cli".into(),
+                "1234".into(),
+            )?;
+            r.confirm_peer(&member.id(), Some("1234"))?;
+            Ok(())
+        })
+        .unwrap();
+    let pool = host.serve(&gid);
+    let sender = open_pool(&member, &gid);
+    sender.broadcast(None, b"queued-1").await.unwrap();
+    sender.broadcast(None, b"queued-2").await.unwrap();
+    wait_until(|| pool.inner.events.data_is_next()).await;
+
+    host.store
+        .update_roster(|r| {
+            r.revoke_peer_at(&member.id(), true, current_unix_secs())?;
+            Ok(())
+        })
+        .unwrap();
+
+    let mut data = Vec::new();
+    let mut dropped_audits = 0usize;
+    while let Some(event) = pool.poll_event(Duration::from_millis(200)).await {
+        match event {
+            GroupEvent::AppData { payload, .. } => data.push(payload),
+            GroupEvent::Audit(audit) if audit.reason.contains("waiting messages dropped") => {
+                dropped_audits += 1;
+            }
+            _ => {}
+        }
+    }
+    assert!(data.is_empty(), "revoked member data leaked: {data:?}");
+    assert_eq!(dropped_audits, 1);
+    pool.close();
+    sender.close();
+}

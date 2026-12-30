@@ -10,17 +10,20 @@ use std::time::Duration;
 use clap::{Args, Subcommand};
 use serde::Serialize;
 use tendril_core::error::CoreError;
+use tendril_core::grants::Capability;
 use tendril_core::group::{
     DEFAULT_MANIFEST_VALIDITY_SECS, GroupBook, GroupManifest, MAX_REVOKED_MEMBERS, V2GroupSecrets,
+    root_crl, roster_revokes_member,
 };
 use tendril_core::identity::EndpointIdentity;
+use tendril_core::roster::Roster;
 use tendril_runtime::{
     BroadcastReport, BrokerDialer, DirectDialer, GroupEvent, GroupFrameKind, GroupHub, GroupPool,
     GroupPoolConfig, GroupPoolV2, GroupV2Event, GroupV2FrameKind, HalfOpenGuard, InboundSession,
     LocalDialer, OverlayDialer, P2pDialer, P2pOptions, PathDialer, PathStream, PowerProfile,
-    PreAuthRateLimiter, RelayClientAuth, RelayDialer, SessionEvent, StateStore, V2ResponderState,
-    group_add_member, group_create, group_remove_member, group_renew, group_v2_install_secrets,
-    handle_session_group_frame, handle_session_group_v2_frame,
+    PreAuthRateLimiter, RelayClientAuth, RelayDialer, RosterStamp, RuntimeError, SessionEvent,
+    StateStore, V2ResponderState, group_add_member, group_create, group_remove_member, group_renew,
+    group_v2_install_secrets, handle_session_group_frame, handle_session_group_v2_frame,
 };
 use tokio::task::JoinHandle;
 
@@ -524,6 +527,8 @@ pub fn handle_group_or_v2_frame(
 /// pools (and registers their relay mailboxes) without waiting for an inbound stream.
 pub struct ServeGroups {
     hub: GroupHub,
+    store: Arc<StateStore>,
+    local_id: String,
     redact_logs: bool,
     printers: StdMutex<Vec<JoinHandle<()>>>,
 }
@@ -560,8 +565,11 @@ impl ServeGroups {
         if let Some(opts) = p2p.dialer_options {
             config = config.with_p2p_options(opts);
         }
+        let local_id = identity.device_id();
         Arc::new(Self {
             hub: GroupHub::new((*store).clone(), identity, config, None),
+            store,
+            local_id,
             redact_logs,
             printers: StdMutex::new(Vec::new()),
         })
@@ -574,7 +582,12 @@ impl ServeGroups {
                 let mut printers = self.printers.lock().unwrap_or_else(|e| e.into_inner());
                 printers.retain(|p| !p.is_finished());
                 for pool in opened {
-                    printers.push(spawn_event_printer(pool, self.redact_logs));
+                    printers.push(spawn_event_printer(
+                        pool,
+                        Arc::clone(&self.store),
+                        self.local_id.clone(),
+                        self.redact_logs,
+                    ));
                 }
             }
             Err(err) => tracing::debug!(error = %err, "group pools not synced"),
@@ -584,7 +597,12 @@ impl ServeGroups {
                 let mut printers = self.printers.lock().unwrap_or_else(|e| e.into_inner());
                 printers.retain(|p| !p.is_finished());
                 for pool in opened {
-                    printers.push(spawn_v2_event_printer(pool, self.redact_logs));
+                    printers.push(spawn_v2_event_printer(
+                        pool,
+                        Arc::clone(&self.store),
+                        self.local_id.clone(),
+                        self.redact_logs,
+                    ));
                 }
             }
             Err(err) => tracing::debug!(error = %err, "group v2 pools not synced"),
@@ -634,9 +652,150 @@ impl ServeGroups {
     }
 }
 
-fn spawn_event_printer(pool: GroupPool, redact_logs: bool) -> JoinHandle<()> {
+/// Re-checks stored roster and group state before `serve` prints a queued group data line,
+/// matching the ordinary session print check in `main.rs`.
+struct GroupPrintGuard {
+    store: Arc<StateStore>,
+    local_id: String,
+    roster: Option<Roster>,
+    roster_stamp: Option<RosterStamp>,
+    book: Option<GroupBook>,
+    groups_stamp: Option<RosterStamp>,
+}
+
+impl GroupPrintGuard {
+    fn new(store: Arc<StateStore>, local_id: String) -> Self {
+        Self {
+            store,
+            local_id,
+            roster: None,
+            roster_stamp: None,
+            book: None,
+            groups_stamp: None,
+        }
+    }
+
+    fn refresh(&mut self) -> Result<(), RuntimeError> {
+        let roster_stamp = self.store.roster_stamp()?;
+        if self.roster.is_none() || roster_stamp != self.roster_stamp {
+            let (roster, fresh) = self.store.load_roster_with_stamp()?;
+            self.roster = Some(roster);
+            self.roster_stamp = fresh;
+        }
+        let groups_stamp = self.store.groups_stamp()?;
+        if self.book.is_none() || groups_stamp != self.groups_stamp {
+            let book = self.store.load_group_book()?;
+            self.book = Some(book);
+            self.groups_stamp = groups_stamp;
+        }
+        Ok(())
+    }
+
+    fn allow_v1_sender(&mut self, group_id: &str, sender: &str) -> bool {
+        if self.refresh().is_err() {
+            tracing::warn!(
+                group_id,
+                sender,
+                "group data not printed: stored state unreadable"
+            );
+            return false;
+        }
+        let (Some(roster), Some(book)) = (self.roster.as_ref(), self.book.as_ref()) else {
+            return false;
+        };
+        let Some(manifest) = book.manifest(group_id) else {
+            return false;
+        };
+        if !is_active_member(manifest, &self.local_id) {
+            return false;
+        }
+        let Some(member) = manifest.members.iter().find(|m| m.device_id == sender) else {
+            return false;
+        };
+        if roster_revokes_member(
+            roster,
+            sender,
+            &member.static_pub,
+            &member.relay_pub,
+            &member.signing_pub_hash,
+        ) {
+            return false;
+        }
+        let (Some(root_id), Some(root_pub)) = (
+            book.root_device_id(group_id),
+            book.root_signing_pub(group_id),
+        ) else {
+            return false;
+        };
+        let Ok(crl) = root_crl(roster, &root_id, root_pub, Some(&self.local_id)) else {
+            return false;
+        };
+        if crl
+            .as_ref()
+            .is_some_and(|c| c.revoked_devices.iter().any(|d| d == &self.local_id))
+        {
+            return false;
+        }
+        book.check_accepted_data(group_id, sender, crl.as_ref())
+            .is_ok()
+    }
+
+    fn allow_v2_sender(&mut self, group_id: &str, sender: &str) -> bool {
+        if self.refresh().is_err() {
+            tracing::warn!(
+                group_id,
+                sender,
+                "group v2 data not printed: stored state unreadable"
+            );
+            return false;
+        }
+        let (Some(roster), Some(book)) = (self.roster.as_ref(), self.book.as_ref()) else {
+            return false;
+        };
+        let Some(manifest) = book.manifest_v2(group_id) else {
+            return false;
+        };
+        let crl = book.active_crl_v2(group_id);
+        let revoked_in_group = |id: &str| {
+            manifest.revoked_members.iter().any(|r| r == id)
+                || crl.is_some_and(|c| c.revoked_devices.iter().any(|r| r == id))
+        };
+        if revoked_in_group(&self.local_id) || revoked_in_group(sender) {
+            return false;
+        }
+        if let Some(member) = manifest.members.iter().find(|m| m.device_id == sender) {
+            if roster_revokes_member(
+                roster,
+                sender,
+                &member.static_pub,
+                &member.relay_pub,
+                &member.signing_pub_hash,
+            ) {
+                return false;
+            }
+            let Ok(send_cap) = Capability::parse(&format!("group.send:{group_id}")) else {
+                return false;
+            };
+            return member
+                .caps
+                .iter()
+                .any(|raw| Capability::parse(raw).is_ok_and(|held| held.covers(&send_cap)));
+        }
+        // Senders absent from manifest.members are v2 edge (QuorumGrant) senders; grant and key
+        // checks already ran in v2_pool.rs.
+        !roster.revokes_device_id(sender)
+    }
+}
+
+fn spawn_event_printer(
+    pool: GroupPool,
+    store: Arc<StateStore>,
+    local_id: String,
+    redact_logs: bool,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let group_id = pool.group_id().to_owned();
+        let mut guard = GroupPrintGuard::new(store, local_id);
         loop {
             let Some(event) = pool.poll_event(Duration::from_millis(500)).await else {
                 if pool.is_closed() {
@@ -644,6 +803,13 @@ fn spawn_event_printer(pool: GroupPool, redact_logs: bool) -> JoinHandle<()> {
                 }
                 continue;
             };
+            if let GroupEvent::AppData {
+                sender_device_id, ..
+            } = &event
+                && !guard.allow_v1_sender(&group_id, sender_device_id)
+            {
+                continue;
+            }
             print_group_event(&group_id, &event, redact_logs);
         }
     })
@@ -694,9 +860,15 @@ fn print_group_event(group_id: &str, event: &GroupEvent, redact_logs: bool) {
     }
 }
 
-fn spawn_v2_event_printer(pool: GroupPoolV2, redact_logs: bool) -> JoinHandle<()> {
+fn spawn_v2_event_printer(
+    pool: GroupPoolV2,
+    store: Arc<StateStore>,
+    local_id: String,
+    redact_logs: bool,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let group_id = pool.group_id().to_owned();
+        let mut guard = GroupPrintGuard::new(store, local_id);
         loop {
             let Some(event) = pool.poll_event(Duration::from_millis(500)).await else {
                 if pool.is_closed() {
@@ -704,6 +876,13 @@ fn spawn_v2_event_printer(pool: GroupPoolV2, redact_logs: bool) -> JoinHandle<()
                 }
                 continue;
             };
+            if let GroupV2Event::AppData {
+                sender_device_id, ..
+            } = &event
+                && !guard.allow_v2_sender(&group_id, sender_device_id)
+            {
+                continue;
+            }
             print_group_v2_event(&group_id, &event, redact_logs);
         }
     })
@@ -763,5 +942,62 @@ fn print_group_v2_event(group_id: &str, event: &GroupV2Event, redact_logs: bool)
             "allow": audit.allow,
             "reason": audit.reason,
         })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tendril_runtime::group_v2_init_single;
+
+    #[test]
+    fn print_guard_drops_revoked_v1_and_v2_senders() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = Arc::new(StateStore::open_or_create(dir.path()).expect("open store"));
+        let root = store.load_or_generate_identity(None).expect("root id");
+        let peer = EndpointIdentity::generate().expect("peer id");
+        let peer_id = peer.device_id();
+        store
+            .update_roster(|roster| {
+                roster.record_pending_pair(
+                    *peer.static_key().public_bytes(),
+                    Some(peer.signing_key().public_key().clone()),
+                    "peer".to_owned(),
+                    "cli".to_owned(),
+                    "1234".to_owned(),
+                )?;
+                roster.confirm_peer(&peer_id, Some("1234"))?;
+                Ok(())
+            })
+            .expect("pair peer");
+
+        let manifest = group_create(&store, &root, "team", 1, vec![]).expect("create v1 group");
+        let gid = manifest.group_id;
+        group_add_member(&store, &root, &gid, &peer_id, vec![], vec![]).expect("add v1 member");
+
+        let v2 = group_v2_init_single(
+            &store,
+            &root,
+            "team-v2",
+            1,
+            vec![],
+            DEFAULT_MANIFEST_VALIDITY_SECS,
+            crate::now_unix(),
+        )
+        .expect("create v2 group");
+
+        let mut guard = GroupPrintGuard::new(Arc::clone(&store), root.device_id());
+        assert!(guard.allow_v1_sender(&gid, &peer_id));
+        assert!(guard.allow_v2_sender(&v2.group_id, &peer_id));
+
+        store
+            .update_roster(|roster| {
+                roster.revoke_peer_at(&peer_id, true, crate::now_unix())?;
+                Ok(())
+            })
+            .expect("revoke peer");
+
+        assert!(!guard.allow_v1_sender(&gid, &peer_id));
+        assert!(!guard.allow_v2_sender(&v2.group_id, &peer_id));
     }
 }

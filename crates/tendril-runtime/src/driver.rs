@@ -557,6 +557,19 @@ pub(crate) const fn is_application_event(event: &SessionEvent) -> bool {
     )
 }
 
+const fn is_application_action(action: &SessionAction) -> bool {
+    matches!(
+        action,
+        SessionAction::AppData(_)
+            | SessionAction::GrantUpdated(_)
+            | SessionAction::RevocationUpdated { .. }
+            | SessionAction::GroupManifestReceived(_)
+            | SessionAction::GroupRendezvousReceived(_)
+            | SessionAction::GroupBundleReceived(_)
+            | SessionAction::GroupEdgeBootstrapReceived(_)
+    )
+}
+
 /// Wire v1 initiator `groups-v2` `SessionHello` configuration.
 #[derive(Debug, Clone)]
 pub struct V1GroupV2Init {
@@ -3162,6 +3175,9 @@ impl SessionDriver {
             #[cfg(feature = "webrtc")]
             self.auto_respond_pending_offer().await;
             if let Some(ev) = self.pending_events.pop_front() {
+                if matches!(ev, SessionEvent::Closed { .. }) {
+                    self.peer.mark_drained();
+                }
                 if is_application_event(&ev) {
                     self.activity.touch();
                 }
@@ -3281,7 +3297,7 @@ impl SessionDriver {
             }
             let now_ms = self.elapsed_ms();
             let chunk = self.recv_buf[..n].to_vec();
-            let actions = self
+            let mut actions = self
                 .feed_with_roster(&chunk, now_unix, now_ms, roster)
                 .await?;
             if let Some(refused) = self.write_refusal(&actions, deadline).await? {
@@ -3290,7 +3306,24 @@ impl SessionDriver {
                 self._half_open.take();
                 return Err(RuntimeError::Closed);
             }
+            // An admitted peer that sends and leaves at once: its messages and its CLOSE can be
+            // read together with the end of the handshake. A stream cannot carry data yet.
+            let keep_closed = !self.initiator
+                && !self.is_stream()
+                && self.machine.is_closed()
+                && actions
+                    .iter()
+                    .any(|action| matches!(action, SessionAction::Established { .. }))
+                && actions.iter().any(is_application_action);
+            if keep_closed {
+                // Nobody waits for an answer, and a failed write would cost the events.
+                actions.retain(|action| !matches!(action, SessionAction::WriteBytes(_)));
+            }
             self.apply_actions(actions).await?;
+            if keep_closed {
+                self.peer.left_with_handshake();
+                break;
+            }
         }
 
         self._half_open.take();
@@ -3986,6 +4019,12 @@ impl ConcurrentSession {
     /// write goes on without this call.
     pub async fn send_close(&self, code: u16, reason: &str) -> Result<(), RuntimeError> {
         self.shared.close_and_store(code, reason).await
+    }
+
+    /// Whether the peer closed this session together with its handshake. Nothing can be sent
+    /// then, but what the peer sent is still to be read.
+    pub(crate) fn peer_left_with_handshake(&self) -> bool {
+        self.shared.peer.has_left_with_handshake()
     }
 
     /// [`Self::send_close`] for a group pool, which shuts a link down to stop its readers and
@@ -5278,6 +5317,10 @@ impl RouteSetSink for ConcurrentSession {
         payload: &[u8],
         authority: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<bool, RuntimeError> {
+        if self.peer_left_with_handshake() {
+            // A failure would end the session before the application has read it.
+            return Ok(false);
+        }
         let mut refused = false;
         let check = || {
             refused = !authority();

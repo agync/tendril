@@ -4891,6 +4891,10 @@ impl Inner {
     /// admin, the current rendezvous key. Each frame re-checks the recipient (and admin
     /// authority for the key) under the writer lock right before sealing.
     async fn initial_push(self: &Arc<Self>, link: &Arc<Link>, initiator: bool) {
+        if matches!(&link.io, LinkIo::V1(s) if s.peer_left_with_handshake()) {
+            // `run_link` hands out what the peer sent and then ends the link.
+            return;
+        }
         let Ok((book, crl, _)) = self.view() else {
             self.remove_slot(link);
             link.close_transport();

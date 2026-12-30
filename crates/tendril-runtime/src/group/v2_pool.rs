@@ -5475,6 +5475,9 @@ impl InnerV2 {
         is_initiator: bool,
         force_full_sync: bool,
     ) -> Result<(), RuntimeError> {
+        if matches!(&link.io, LinkV2Io::V1(s) if s.peer_left_with_handshake()) {
+            return Ok(());
+        }
         if link.is_push_held() || link.is_catch_up() {
             return Ok(());
         }

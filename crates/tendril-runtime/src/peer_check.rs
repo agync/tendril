@@ -57,6 +57,11 @@ pub(crate) struct PeerCheck {
     cut: AtomicBool,
     /// A group secret admitted the peer of this session, not the roster.
     by_group: bool,
+    /// The peer closed the session together with its handshake, and what it sent waits for a
+    /// poll. Such a session is checked although it is closed.
+    left: bool,
+    /// Every event from a session that closed with its handshake has been handed out.
+    drained: AtomicBool,
 }
 
 impl Default for PeerCheck {
@@ -68,6 +73,8 @@ impl Default for PeerCheck {
             refused: Mutex::default(),
             cut: AtomicBool::new(false),
             by_group: false,
+            left: false,
+            drained: AtomicBool::new(false),
         }
     }
 }
@@ -82,9 +89,23 @@ impl PeerCheck {
         }
     }
 
-    /// Checks the peer of `core`, never its grant. When `roster` no longer admits it, the core has
-    /// recorded its CLOSE. Call it before a feed and before the core checks its authority: a core
-    /// that finds out there ends without a CLOSE.
+    /// Notes that the peer sent messages and its CLOSE together with its handshake.
+    pub(crate) const fn left_with_handshake(&mut self) {
+        self.left = true;
+    }
+
+    pub(crate) const fn has_left_with_handshake(&self) -> bool {
+        self.left
+    }
+
+    /// Marks that every event from a closed-with-handshake session has been handed out.
+    pub(crate) fn mark_drained(&self) {
+        self.drained.store(true, Ordering::Release);
+    }
+
+    /// Checks the peer of `core`, never its grant. When `roster` no longer admits it, an open
+    /// core has recorded its CLOSE. Call it before a feed and before the core checks its
+    /// authority: a core that finds out there ends without a CLOSE.
     pub(crate) fn check<C: SessionCore>(
         &self,
         core: &mut C,
@@ -95,7 +116,12 @@ impl PeerCheck {
         if revision != 0 && self.admitted_by.load(Ordering::Relaxed) == revision {
             return Ok(());
         }
-        if core.is_closed() || core.close_is_pending() {
+        if core.close_is_pending()
+            || (core.is_closed()
+                && (!self.left
+                    || self.cut.load(Ordering::Acquire)
+                    || self.drained.load(Ordering::Acquire)))
+        {
             // The session ends anyway, and nobody was looked up.
             return Ok(());
         }
@@ -103,7 +129,12 @@ impl PeerCheck {
             self.admitted_by.store(revision, Ordering::Relaxed);
             return Ok(());
         }
-        if let Err(err) = core.check_admitted(now_unix(), roster) {
+        let admitted = if core.is_closed() {
+            self.refusal(core, roster).map_or(Ok(()), Err)
+        } else {
+            core.check_admitted(now_unix(), roster)
+        };
+        if let Err(err) = admitted {
             if !core.is_stream() {
                 *lock(&self.refused) = Some(err.clone());
                 self.cut.store(true, Ordering::Release);

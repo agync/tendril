@@ -88,7 +88,7 @@ A tick checks the peer and the grant first. An expired or revoked grant is dropp
 | How the roster changed | When the session sees it |
 |---|---|
 | `RosterAccess`, or a revocation list that another session received | At once in a waiting poll; before the next frame of a send |
-| The application edits the roster through its own mutex, or polls with another roster | At the next received frame or tick |
+| The application edits the roster through its own mutex, or polls with another roster | Before waiting data is handed out, or at the next received frame or tick |
 | Another process changes the store | When this process loads the roster again |
 
 A send has no roster at hand. It looks only after `follow_roster(&access)`, which the C ABI, Node and Python call for each session they accept and `set_route_ingest` calls for a dialed one. The last call wins: Node and Python name the roster of the endpoint again after a dial, because the dial writes to a copy. Without it a host that only sends is stopped at its next poll or tick.
