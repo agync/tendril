@@ -2045,7 +2045,13 @@ fn recheck_admin_secret(
     let listed_revoked = book.manifest_v2(group_id).is_some_and(|manifest| {
         manifest.members.iter().any(|m| {
             m.device_id == peer_device_id
-                && roster_revokes_member(roster, &m.device_id, &m.static_pub, &m.relay_pub)
+                && roster_revokes_member(
+                    roster,
+                    &m.device_id,
+                    &m.static_pub,
+                    &m.relay_pub,
+                    &m.signing_pub_hash,
+                )
         })
     });
     if listed_revoked {

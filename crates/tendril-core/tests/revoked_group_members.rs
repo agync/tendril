@@ -1,6 +1,6 @@
 //! Which group members a roster revokes, and what is left to do about them.
 
-use tendril_core::crypto::{SigningKeypair, StaticKeypair};
+use tendril_core::crypto::{SigningKeypair, StaticKeypair, b64url_encode};
 use tendril_core::grants::{RevocationList, RevocationListUnsigned, sign_crl};
 use tendril_core::group::{
     GroupBook, GroupBuildParams, GroupMember, GroupSigner, RevokedMemberAction, add_member,
@@ -51,7 +51,13 @@ fn pin(roster: &mut Roster, peer: &EndpointIdentity) {
 
 fn blocked(roster: &Roster, peer: &EndpointIdentity) -> bool {
     let m = member(peer);
-    roster_revokes_member(roster, &m.device_id, &m.static_pub, &m.relay_pub)
+    roster_revokes_member(
+        roster,
+        &m.device_id,
+        &m.static_pub,
+        &m.relay_pub,
+        &m.signing_pub_hash,
+    )
 }
 
 fn list(issuer: &EndpointIdentity, revoked: &[String]) -> RevocationList {
@@ -96,8 +102,28 @@ fn a_revoked_peer_is_blocked_by_any_of_its_identities() {
         &roster,
         &m.device_id,
         "?",
-        &m.relay_pub
+        &m.relay_pub,
+        &m.signing_pub_hash,
     ));
+    assert!(roster_revokes_member(
+        &roster,
+        &m.device_id,
+        &m.static_pub,
+        &m.relay_pub,
+        "?",
+    ));
+    let foreign_relay = b64url_encode(SigningKeypair::from_seed([0x7E; 32]).ed25519_public_bytes());
+    let spoofed = member(&keys(0x31, 0x12, None));
+    assert!(
+        roster_revokes_member(
+            &roster,
+            &spoofed.device_id,
+            &spoofed.static_pub,
+            &foreign_relay,
+            &spoofed.signing_pub_hash,
+        ),
+        "same signing_pub_hash with foreign relay_pub"
+    );
 }
 
 #[test]
@@ -217,6 +243,40 @@ fn a_revoked_trust_anchor_is_blocked() {
     assert!(!blocked(&roster, &anchor));
     roster.revoke_trust_anchor("ops").unwrap();
     assert!(blocked(&roster, &anchor));
+    let m = member(&keys(0x31, 0x12, None));
+    let foreign_relay = b64url_encode(SigningKeypair::from_seed([0x7E; 32]).ed25519_public_bytes());
+    assert!(
+        roster_revokes_member(
+            &roster,
+            &m.device_id,
+            &m.static_pub,
+            &foreign_relay,
+            &m.signing_pub_hash,
+        ),
+        "revoked trust anchor matched by signing_pub_hash"
+    );
+}
+
+#[test]
+fn a_revoked_peer_is_listed_when_only_signing_pub_hash_matches() {
+    let (root, phone) = (id(0x11, None), id(0x21, None));
+    let rotated = keys(0x31, 0x22, None);
+    let mut disguised = member(&rotated);
+    disguised.relay_pub =
+        b64url_encode(SigningKeypair::from_seed([0x7E; 32]).ed25519_public_bytes());
+    let params = GroupBuildParams::new(NOW);
+    let (m1, s1) = create_group(root.signing_key(), "home", 1, member(&root), params).unwrap();
+    let signer = GroupSigner::root(root.signing_key());
+    let (m2, _) = add_member(&m1, &signer, disguised, &s1, params).unwrap();
+    let mut book = GroupBook::new();
+    book.ingest_group_manifest(&m2, NOW, None).unwrap();
+
+    let mut roster = Roster::new();
+    pin(&mut roster, &phone);
+    roster.revoke_peer(&phone.device_id()).unwrap();
+    let found = book.revoked_memberships(&roster, &root.device_id(), &phone.device_id());
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].member, rotated.device_id());
 }
 
 #[test]

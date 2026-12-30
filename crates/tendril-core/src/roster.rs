@@ -1314,18 +1314,20 @@ impl Roster {
     }
 
     /// Whether this roster revokes the device that `device_id`, `static_pub`, and the Ed25519 half
-    /// of its signing key describe. One match is enough, so a revoked device stays revoked under
-    /// another label, after a key rotation, or as a former trust anchor. A list received from
-    /// another host ([`Self::ingest_received_crl`]) counts only against that host.
+    /// or SHA-256 hash of its signing key describe. One match is enough, so a revoked device stays
+    /// revoked under another label, after a key rotation, or as a former trust anchor. A list
+    /// received from another host ([`Self::ingest_received_crl`]) counts only against that host.
     #[must_use]
     pub fn revokes_device(
         &self,
         device_id: &str,
         static_pub: &[u8; 32],
         signing_ed25519: Option<&[u8; 32]>,
+        signing_hash: Option<&[u8; 32]>,
     ) -> bool {
         let same_signer = |key: &HybridSigningPublicKey| {
             signing_ed25519.is_some_and(|sig| key.ed25519_bytes() == sig)
+                || signing_hash.is_some_and(|hash| key.sha256_hash() == *hash)
         };
         // A host chooses its label, so a label counts only for the key an entry had before it
         // rotated, and only while no entry pins that key.
@@ -1376,6 +1378,7 @@ impl Roster {
             &entry.device_id,
             &entry.static_pub,
             signing.map(HybridSigningPublicKey::ed25519_bytes),
+            None,
         )
     }
 

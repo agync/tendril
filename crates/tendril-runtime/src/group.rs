@@ -607,7 +607,13 @@ fn admin_check(group_id: &str, local_id: &str) -> Arc<AuthorityCheck> {
 fn roster_ok(roster: &Roster, manifest: &GroupManifest, peer: &str) -> Result<(), RuntimeError> {
     let revoked = manifest.members.iter().any(|m| {
         m.device_id == peer
-            && core_group::roster_revokes_member(roster, peer, &m.static_pub, &m.relay_pub)
+            && core_group::roster_revokes_member(
+                roster,
+                peer,
+                &m.static_pub,
+                &m.relay_pub,
+                &m.signing_pub_hash,
+            )
     });
     if revoked {
         return Err(CoreError::GroupMemberRevoked(peer.to_owned()).into());

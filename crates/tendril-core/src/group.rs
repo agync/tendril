@@ -1938,20 +1938,30 @@ pub(crate) fn peer_handles(roster: &Roster, key: &str, entry: &RosterEntry) -> B
 }
 
 /// Whether `roster` revokes the group member (v1 or v2) with these manifest fields, by
-/// [`Roster::revokes_device`]. `relay_pub` is the Ed25519 half of the member's signing key. A
-/// member whose static key does not decode counts as revoked.
+/// [`Roster::revokes_device`]. `relay_pub` is the Ed25519 half of the member's signing key and
+/// `signing_pub_hash` is the SHA-256 of the full hybrid signing key. A member whose static key
+/// or `signing_pub_hash` does not decode counts as revoked.
 #[must_use]
 pub fn roster_revokes_member(
     roster: &Roster,
     device_id: &str,
     static_pub: &str,
     relay_pub: &str,
+    signing_pub_hash: &str,
 ) -> bool {
     let Ok(static_pub) = b64url_decode_array::<32>(static_pub) else {
         return true;
     };
+    let Ok(signing_hash) = b64url_decode_array::<32>(signing_pub_hash) else {
+        return true;
+    };
     let signing = b64url_decode_array::<32>(relay_pub).ok();
-    roster.revokes_device(device_id, &static_pub, signing.as_ref())
+    roster.revokes_device(
+        device_id,
+        &static_pub,
+        signing.as_ref(),
+        Some(&signing_hash),
+    )
 }
 
 /// How a group that still lists a revoked device can be freed of it.
@@ -2006,14 +2016,20 @@ impl GroupBook {
             return Vec::new();
         };
         let handles = peer_handles(roster, key, peer);
-        let signer = peer
+        let signer_relay = peer
             .signing_pub
             .as_ref()
             .map(|key| b64url_encode(key.ed25519_bytes()));
-        let is_peer = |id: &str, static_pub: &str, relay_pub: &str| {
+        let signer_hash = peer
+            .signing_pub
+            .as_ref()
+            .map(|key| b64url_encode(&key.sha256_hash()));
+        let is_peer = |id: &str, static_pub: &str, relay_pub: &str, signing_pub_hash: &str| {
             id != local_device_id
-                && (handles.contains(id) || signer.as_deref() == Some(relay_pub))
-                && roster_revokes_member(roster, id, static_pub, relay_pub)
+                && (handles.contains(id)
+                    || signer_relay.as_deref() == Some(relay_pub)
+                    || signer_hash.as_deref() == Some(signing_pub_hash))
+                && roster_revokes_member(roster, id, static_pub, relay_pub, signing_pub_hash)
         };
         let mut out = Vec::new();
         for (group_id, record) in &self.groups {
@@ -2023,7 +2039,12 @@ impl GroupBook {
             }
             let Some(member) = manifest.members.iter().find(|m| {
                 is_active_member(manifest, &m.device_id)
-                    && is_peer(&m.device_id, &m.static_pub, &m.relay_pub)
+                    && is_peer(
+                        &m.device_id,
+                        &m.static_pub,
+                        &m.relay_pub,
+                        &m.signing_pub_hash,
+                    )
             }) else {
                 continue;
             };
@@ -2060,7 +2081,13 @@ impl GroupBook {
                 continue;
             }
             let Some(member) = manifest.members.iter().find(|m| {
-                active(&m.device_id) && is_peer(&m.device_id, &m.static_pub, &m.relay_pub)
+                active(&m.device_id)
+                    && is_peer(
+                        &m.device_id,
+                        &m.static_pub,
+                        &m.relay_pub,
+                        &m.signing_pub_hash,
+                    )
             }) else {
                 continue;
             };
@@ -2118,7 +2145,13 @@ fn unrevoked_roots_v2(record: &GroupRecordV2, roster: &Roster) -> (Vec<String>, 
         .filter(|root| {
             !record.manifest.members.iter().any(|m| {
                 m.device_id == root.device_id
-                    && roster_revokes_member(roster, &m.device_id, &m.static_pub, &m.relay_pub)
+                    && roster_revokes_member(
+                        roster,
+                        &m.device_id,
+                        &m.static_pub,
+                        &m.relay_pub,
+                        &m.signing_pub_hash,
+                    )
             })
         })
         .collect();

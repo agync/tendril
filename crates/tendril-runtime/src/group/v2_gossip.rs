@@ -272,6 +272,7 @@ pub(crate) fn roster_revokes(roster: &Roster, member: &GroupMemberV2) -> bool {
         &member.device_id,
         &member.static_pub,
         &member.relay_pub,
+        &member.signing_pub_hash,
     )
 }
 
@@ -288,7 +289,7 @@ pub(crate) fn peer_revoked_here(
         (None, None) => roster.revokes_device_id(peer_id),
         (member, key) => {
             member.is_some_and(|m| roster_revokes(roster, m))
-                || key.is_some_and(|key| roster.revokes_device(peer_id, key, None))
+                || key.is_some_and(|key| roster.revokes_device(peer_id, key, None, None))
         }
     }
 }

@@ -60,9 +60,9 @@ fn crl_revokes(crl: Option<&RevocationList>, device_id: &str) -> bool {
 
 /// Whether `roster` revokes the group member `device_id`: its manifest key rule, or an entry
 /// whose static key derives `device_id` and that is revoked.
-fn member_revoked(roster: &Roster, device_id: &str, keys: Option<(&str, &str)>) -> bool {
-    if let Some((static_pub, relay_pub)) = keys
-        && core_roster_revokes_member(roster, device_id, static_pub, relay_pub)
+fn member_revoked(roster: &Roster, device_id: &str, keys: Option<(&str, &str, &str)>) -> bool {
+    if let Some((static_pub, relay_pub, signing_pub_hash)) = keys
+        && core_roster_revokes_member(roster, device_id, static_pub, relay_pub, signing_pub_hash)
     {
         return true;
     }
@@ -76,6 +76,7 @@ fn member_revoked(roster: &Roster, device_id: &str, keys: Option<(&str, &str)>) 
                         .signing_pub
                         .as_ref()
                         .map(HybridSigningPublicKey::ed25519_bytes),
+                    None,
                 ))
     })
 }
@@ -85,7 +86,11 @@ fn member_revoked(roster: &Roster, device_id: &str, keys: Option<(&str, &str)>) 
 fn roster_ok(roster: &Roster, manifest: &GroupManifest, device_id: &str) -> Result<(), String> {
     let revoked = manifest.members.iter().any(|m| {
         m.device_id == device_id
-            && member_revoked(roster, device_id, Some((&m.static_pub, &m.relay_pub)))
+            && member_revoked(
+                roster,
+                device_id,
+                Some((&m.static_pub, &m.relay_pub, &m.signing_pub_hash)),
+            )
     });
     if revoked {
         return Err(CoreError::GroupMemberRevoked(device_id.to_owned()).to_string());
@@ -272,7 +277,11 @@ impl WasmGroupBook {
                 if member_revoked(
                     roster,
                     device_id,
-                    Some((&member.static_pub, &member.relay_pub)),
+                    Some((
+                        &member.static_pub,
+                        &member.relay_pub,
+                        &member.signing_pub_hash,
+                    )),
                 ) {
                     return Err(CoreError::GroupMemberRevoked(device_id.to_owned()));
                 }
@@ -292,7 +301,11 @@ impl WasmGroupBook {
                 && member_revoked(
                     roster,
                     device_id,
-                    Some((&member.static_pub, &member.relay_pub)),
+                    Some((
+                        &member.static_pub,
+                        &member.relay_pub,
+                        &member.signing_pub_hash,
+                    )),
                 )
         });
         if revoked {
