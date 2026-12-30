@@ -1899,3 +1899,168 @@ async fn case_9_what_an_honest_root_signs() {
         b64url_encode(dev.signing().ed25519_public_bytes())
     );
 }
+
+fn foreign_signing_pub_hash() -> String {
+    b64url_encode(&SigningKeypair::from_seed([0x7E; 32]).signing_pub_hash())
+}
+
+#[tokio::test]
+async fn v2_root_refuses_proposal_with_conflicting_roster_keys() {
+    let t = now();
+    let w = World::new(Ver::V2, 2).await;
+    let base = w.sign(&w.body);
+    w.install(&w.root, &base, w.key);
+    pair(&w.root, &w.old, 1);
+
+    let (new_static, _) = Listed::NewStatic.device().await;
+    let cases = [
+        {
+            let mut e = new_static.entry();
+            e.relay_pub = Some(foreign_relay_pub());
+            ("new static, foreign relay_pub, known hash", e, None)
+        },
+        {
+            let e = new_static.entry();
+            (
+                "new static, known relay_pub, foreign hash",
+                e,
+                Some(foreign_signing_pub_hash()),
+            )
+        },
+        {
+            let mut e = w.old.entry();
+            e.relay_pub = Some(foreign_relay_pub());
+            (
+                "known static, foreign relay_pub, foreign hash",
+                e,
+                Some(foreign_signing_pub_hash()),
+            )
+        },
+        {
+            let mut e = w.old.entry();
+            e.relay_pub = Some(foreign_relay_pub());
+            ("known static, foreign relay_pub, known hash", e, None)
+        },
+    ];
+    for (label, entry, hash_override) in cases {
+        let Body::V2(mut body) = w.next(&w.list(&w.body, &entry)) else {
+            unreachable!()
+        };
+        let target_id = tendril_core::crypto::device_id(&entry.static_pub);
+        if let Some(hash) = hash_override {
+            body.members
+                .iter_mut()
+                .find(|m| m.device_id == target_id)
+                .unwrap()
+                .signing_pub_hash = hash;
+        }
+        let err =
+            group_v2_prepare_and_sign_manifest(&w.root.store, &body, &w.root.identity, &[], t)
+                .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RuntimeError::Core(CoreError::InvalidGroupManifest(ref msg))
+                    if msg.contains(&target_id)
+            ),
+            "{label}: {err:?}"
+        );
+    }
+
+    // No signing guard was recorded on refusal, so signing the valid entry at the same seq works.
+    let Body::V2(valid) = w.next(&w.list(&w.body, &w.old.entry())) else {
+        unreachable!()
+    };
+    group_v2_prepare_and_sign_manifest(&w.root.store, &valid, &w.root.identity, &[], t).unwrap();
+}
+
+#[tokio::test]
+async fn v2_root_refuses_proposal_conflicting_with_trust_anchor() {
+    let t = now();
+    let w = World::new(Ver::V2, 2).await;
+    let base = w.sign(&w.body);
+    w.install(&w.root, &base, w.key);
+    w.root
+        .store
+        .update_roster(|r| {
+            r.add_trust_anchor("ops".into(), w.old.signing_pub())?;
+            Ok(())
+        })
+        .unwrap();
+
+    let (new_static, entry) = Listed::NewStaticForeignRelay.device().await;
+    let Body::V2(body) = w.next(&w.list(&w.body, &entry)) else {
+        unreachable!()
+    };
+    let err = group_v2_prepare_and_sign_manifest(&w.root.store, &body, &w.root.identity, &[], t)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        RuntimeError::Core(CoreError::InvalidGroupManifest(ref msg))
+            if msg.contains(&new_static.id())
+    ));
+}
+
+#[tokio::test]
+async fn v2_root_allows_unknown_member_and_ignores_pending_claim() {
+    let t = now();
+    let w = World::new(Ver::V2, 2).await;
+    let base = w.sign(&w.body);
+    w.install(&w.root, &base, w.key);
+
+    // An unknown device with a mismatched relay_pub cannot be checked against the roster.
+    let (unknown, mut entry) = Listed::NewKeys.device().await;
+    entry.relay_pub = Some(foreign_relay_pub());
+    let Body::V2(unknown_body) = w.next(&w.list(&w.body, &entry)) else {
+        unreachable!()
+    };
+    group_v2_prepare_and_sign_manifest(&w.root.store, &unknown_body, &w.root.identity, &[], t)
+        .unwrap();
+
+    // An unconfirmed Pending entry sharing a member's Ed25519 prefix must not block signing.
+    let attacker = Node::new(0x61, 0x62).await;
+    let mut bogus = *unknown.signing_pub().as_bytes();
+    bogus[32..].copy_from_slice(
+        SigningKeypair::from_seed([0x7D; 32])
+            .public_key()
+            .mldsa65_bytes(),
+    );
+    let bogus = HybridSigningPublicKey::from_bytes(&bogus).unwrap();
+    let w2 = World::new(Ver::V2, 2).await;
+    w2.install(&w2.root, &base, w2.key);
+    w2.root
+        .store
+        .update_roster(|r| {
+            r.record_pending_pair(
+                attacker.static_pub(),
+                Some(bogus),
+                "claim".into(),
+                "device".into(),
+                "2222".into(),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let Body::V2(victim_body) = w2.next(&w2.list(&w2.body, &unknown.entry())) else {
+        unreachable!()
+    };
+    group_v2_prepare_and_sign_manifest(&w2.root.store, &victim_body, &w2.root.identity, &[], t)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn v2_renew_refuses_stored_manifest_with_conflicting_keys() {
+    let t = now();
+    let w = World::new(Ver::V2, 2).await;
+    let (dev, entry) = Listed::NewStaticForeignRelay.device().await;
+    let bad = w.sign(&w.list(&w.body, &entry));
+    pair(&w.root, &w.old, 1);
+    w.install(&w.root, &bad, w.key);
+
+    let err = group_v2_renew(&w.root.store, &w.root.identity, &w.gid, 3600, false, t).unwrap_err();
+    assert!(matches!(
+        err,
+        RuntimeError::Core(CoreError::InvalidGroupManifest(ref msg))
+            if msg.contains(&dev.id())
+    ));
+}
