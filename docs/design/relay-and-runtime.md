@@ -69,7 +69,7 @@ A split session (`into_concurrent()`) reads while its writes wait. Every frame i
 
 | Task | Does | What a poll sees |
 |---|---|---|
-| PONG | Answers one queued `PING` cookie per writer lock. The newest 8 cookies are kept | nothing |
+| PONG | Answers one queued `PING` cookie per writer lock. The newest 8 cookies are kept. On Wire v1 accept, `PONG` replies are deferred until admission checks pass and the session is polled | nothing |
 | Offer | Answers a WebRTC offer | the offer, before the answer is sent |
 | Disk | Stores a revocation list, then route sets | the event of a list only after the list is stored. When a v2 session's own store fails, the error, and the session ends |
 | Close | Sends at most one `CLOSE` and closes the transport, in about `4 s` at most: up to `2 s` for the writer, `1 s` for the `CLOSE` and `1 s` for the transport. The first close picks the code, unless the session records a close of its own (such as `1002`) before the `CLOSE` is sealed | the end, after a `CLOSE` of ours is on the wire or given up |

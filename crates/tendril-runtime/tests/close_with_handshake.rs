@@ -11,11 +11,13 @@ use tendril_core::noise::{NoiseHfsHandshakeBuilder, NoiseTransport};
 use tendril_core::policy::ProviderId;
 use tendril_core::roster::Roster;
 use tendril_core::wire::{
-    InnerFrameType, Intent, Preamble, SessionHello, encode_frame, encode_inner_frame,
+    InnerFrameType, Intent, Preamble, SessionHello, decode_inner_frame, encode_frame,
+    encode_inner_frame,
 };
 use tendril_runtime::{
     DEFAULT_PRE_AUTH_TIMEOUT, MAX_OUTER_FRAME_LEN, PathReader, PathStream, PathWriter,
     PreAuthConfig, PreAuthRateLimiter, RefusalState, RuntimeError, SessionDriver, SessionEvent,
+    SessionStreamConfig,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::timeout;
@@ -209,6 +211,10 @@ fn data(text: &str) -> Frame {
     (InnerFrameType::Data, text.as_bytes().to_vec())
 }
 
+fn ping(cookie: u64) -> Frame {
+    (InnerFrameType::Ping, cookie.to_be_bytes().to_vec())
+}
+
 fn close(code: u16, reason: &str) -> Frame {
     let mut payload = code.to_be_bytes().to_vec();
     payload.extend(reason.as_bytes());
@@ -271,6 +277,32 @@ async fn v1_peer_open(
     }
     end.send_chunk(&batch).await.unwrap();
     (end, sealer)
+}
+
+/// Reads and decrypts one inner frame sent by the host, returning `None` on EOF.
+async fn read_peer_frame(
+    end: &mut PeerEnd,
+    sealer: &mut NoiseTransport,
+    buf: &mut Vec<u8>,
+) -> Option<(InnerFrameType, Vec<u8>)> {
+    let mut chunk = vec![0; MAX_OUTER_FRAME_LEN];
+    loop {
+        if let Some((len_bytes, rest)) = buf.split_first_chunk::<2>() {
+            let body_len = usize::from(u16::from_be_bytes(*len_bytes));
+            if rest.len() >= body_len {
+                let body = rest[..body_len].to_vec();
+                buf.drain(..2 + body_len);
+                let pt = sealer.read_message_vec(&body).unwrap();
+                let (kind, payload) = decode_inner_frame(&pt).unwrap();
+                return Some((kind, payload.to_vec()));
+            }
+        }
+        let n = end.recv_chunk(&mut chunk).await.unwrap();
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
 }
 
 /// A Wire v1 peer that seals whatever it is told, also after its CLOSE. Runs `leaving` when
@@ -886,6 +918,222 @@ async fn a_stream_session_that_ended_with_the_handshake_is_not_accepted() {
         match accepted {
             Ok(driver) => assert!(admitted && driver.is_stream()),
             Err(err) => assert!(!admitted && matches!(err, RuntimeError::Closed), "{err:?}"),
+        }
+    }
+}
+
+/// A peer that sends handshake, DATA, and PING in one piece must receive no PONG when the
+/// per-peer rate limiter refuses the connection after the handshake.
+#[tokio::test]
+async fn a_rate_limited_peer_gets_no_pong_for_a_ping_with_the_handshake() {
+    let (host, _) = StateHost::new(Wire::V1);
+    let limiter = PreAuthRateLimiter::new(PreAuthConfig {
+        peer_burst: 1,
+        peer_refill_per_sec: 0,
+        ..PreAuthConfig::default()
+    });
+    let host_id = identities().0;
+
+    let (end1, peer1, seen1) = connection(Reads::Single);
+    let accept1 = SessionDriver::accept_locked_with_state(
+        Box::new(end1),
+        &host_id,
+        host.access.roster(),
+        now(),
+        &host.state,
+        Some(&limiter),
+        None,
+        DEFAULT_PRE_AUTH_TIMEOUT,
+        Vec::new(),
+        None,
+    );
+    let (res1, (_peer_end1, _sealer1)) = tokio::join!(
+        accept1,
+        v1_peer_open(peer1, hello(), vec![data("one"), ping(11)])
+    );
+    let _driver1 = res1.unwrap();
+    assert_eq!(seen1.wrote.lock().unwrap().len(), 1, "no PONG before poll");
+
+    let (end2, peer2, seen2) = connection(Reads::Single);
+    let accept2 = SessionDriver::accept_locked_with_state(
+        Box::new(end2),
+        &host_id,
+        host.access.roster(),
+        now(),
+        &host.state,
+        Some(&limiter),
+        None,
+        DEFAULT_PRE_AUTH_TIMEOUT,
+        Vec::new(),
+        None,
+    );
+    let (res2, (mut peer_end2, mut sealer2)) = tokio::join!(
+        accept2,
+        v1_peer_open(peer2, hello(), vec![data("two"), ping(22)])
+    );
+    let err = res2.err().unwrap();
+    assert!(matches!(err, RuntimeError::RateLimited(_)), "{err:?}");
+    assert_eq!(
+        seen2.wrote.lock().unwrap().len(),
+        1,
+        "rate-limited peer received bytes beyond msg2"
+    );
+    let mut buf = Vec::new();
+    let frame = timeout(
+        HANGS,
+        read_peer_frame(&mut peer_end2, &mut sealer2, &mut buf),
+    )
+    .await
+    .expect("peer read hangs");
+    assert!(
+        frame.is_none(),
+        "unexpected reply to rate-limited peer: {frame:?}"
+    );
+}
+
+/// On Wire v1 accept, a PING read with the handshake is answered only once the session is
+/// admitted and polled, never before polling or after a pre-poll revocation.
+#[tokio::test]
+async fn a_wire_v1_pong_with_the_handshake_waits_for_admission_and_poll() {
+    let peer_id = identities().1.device_id();
+    for split in [false, true] {
+        // Admitted peer: no PONG before poll, PONG arrives once polled.
+        let (host, _) = StateHost::new(Wire::V1);
+        let roster = host.access.roster();
+        let (end, peer, seen) = connection(Reads::Single);
+        let (accepted, (mut peer_end, mut sealer)) = tokio::join!(
+            accept(&host, Wire::V1, end),
+            v1_peer_open(peer, hello(), vec![data("one"), ping(42)])
+        );
+        let driver = accepted.unwrap();
+        assert_eq!(
+            seen.wrote.lock().unwrap().len(),
+            1,
+            "no PONG during accept (split={split})"
+        );
+        let mut session = Host::new(driver, split);
+        assert_eq!(
+            seen.wrote.lock().unwrap().len(),
+            1,
+            "no PONG before poll (split={split})"
+        );
+        assert_eq!(session.next(roster).await.unwrap(), Some(app_data("one")));
+        let mut buf = Vec::new();
+        let reply = timeout(HANGS, read_peer_frame(&mut peer_end, &mut sealer, &mut buf))
+            .await
+            .expect("PONG timed out");
+        assert_eq!(
+            reply,
+            Some((InnerFrameType::Pong, 42u64.to_be_bytes().to_vec())),
+            "split={split}"
+        );
+
+        // Revoked before first poll: no PONG is ever sent.
+        let (host, _) = StateHost::new(Wire::V1);
+        let roster = host.access.roster();
+        let (end, peer, seen) = connection(Reads::Single);
+        let (accepted, (mut peer_end, mut sealer)) = tokio::join!(
+            accept(&host, Wire::V1, end),
+            v1_peer_open(peer, hello(), vec![data("one"), ping(99)])
+        );
+        let driver = accepted.unwrap();
+        assert_eq!(seen.wrote.lock().unwrap().len(), 1);
+        let mut session = Host::new(driver, split);
+        revoke(&mut roster.lock().unwrap(), &peer_id);
+        let (events, end_reason) = session.rest(roster).await;
+        assert_eq!(messages(&events), [""; 0], "split={split}");
+        assert!(
+            end_reason.contains("PeerRevoked"),
+            "split={split}: {end_reason}"
+        );
+        drop(session);
+        let mut buf = Vec::new();
+        while let Some((kind, _)) =
+            timeout(HANGS, read_peer_frame(&mut peer_end, &mut sealer, &mut buf))
+                .await
+                .expect("peer drain hangs")
+        {
+            assert_ne!(
+                kind,
+                InnerFrameType::Pong,
+                "revoked peer received PONG (split={split})"
+            );
+        }
+    }
+}
+
+/// A Wire v1 stream session defers PONGs read with the handshake: a peer refused by stream slot
+/// limits receives no PONG, and an admitted stream session answers once opened/polled.
+#[tokio::test]
+async fn a_stream_session_defers_handshake_pongs_until_admitted_and_polled() {
+    let (host, _) = StateHost::new(Wire::V1);
+    host.state.set_stream_limits(1, 1);
+    let open = (InnerFrameType::Data, vec![1, 0, 1, 0, 0]);
+    let stream_hello = SessionHello {
+        upgrade: vec!["stream/v1".to_owned()],
+        ..hello()
+    };
+
+    // First stream session is admitted and holds the single slot.
+    let (end1, peer1, seen1) = connection(Reads::Single);
+    let (accepted1, (mut peer_end1, mut sealer1)) = tokio::join!(
+        accept(&host, Wire::V1, end1),
+        v1_peer_open(peer1, stream_hello.clone(), vec![open.clone(), ping(55)])
+    );
+    let driver1 = accepted1.unwrap();
+    assert!(driver1.is_stream());
+    assert_eq!(seen1.wrote.lock().unwrap().len(), 1, "no PONG before poll");
+
+    // Second stream session exceeds the limit and must receive no PONG.
+    let (end2, peer2, _) = connection(Reads::Single);
+    let (accepted2, (mut peer_end2, mut sealer2)) = tokio::join!(
+        accept(&host, Wire::V1, end2),
+        v1_peer_open(peer2, stream_hello, vec![open, ping(77)])
+    );
+    assert!(
+        matches!(accepted2, Err(RuntimeError::CapacityExceeded(_))),
+        "expected stream capacity error"
+    );
+    let mut buf2 = Vec::new();
+    while let Some((kind, _)) = timeout(
+        HANGS,
+        read_peer_frame(&mut peer_end2, &mut sealer2, &mut buf2),
+    )
+    .await
+    .expect("refused stream peer read hangs")
+    {
+        assert_ne!(
+            kind,
+            InnerFrameType::Pong,
+            "capacity-refused stream peer received PONG"
+        );
+    }
+
+    // Opening the admitted stream starts its reader task and flushes the deferred PONG.
+    let Session::V1(session1) = driver1.into_session() else {
+        unreachable!("expected Wire v1 session");
+    };
+    assert_eq!(
+        seen1.wrote.lock().unwrap().len(),
+        1,
+        "no PONG before open_stream / poll"
+    );
+    let _stream = session1
+        .open_stream(host.access.clone(), SessionStreamConfig::new())
+        .await
+        .unwrap();
+    let mut buf1 = Vec::new();
+    loop {
+        let frame = timeout(
+            HANGS,
+            read_peer_frame(&mut peer_end1, &mut sealer1, &mut buf1),
+        )
+        .await
+        .expect("waiting for stream PONG timed out")
+        .expect("stream host closed before sending PONG");
+        if frame.0 == InnerFrameType::Pong {
+            assert_eq!(frame.1, 55u64.to_be_bytes().to_vec());
+            break;
         }
     }
 }
