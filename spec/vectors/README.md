@@ -9,7 +9,7 @@ ML-KEM-768) handshake transcripts.
 
 - `fingerprints.json`: `device_id`, `host_fingerprint`, `device_fingerprint`, and `pairing_sas`
 - `pairing_mac.json`: 3-group and 2-group normalized codes, `argon2id` keys, `code_mac`, and the human signing key claim (`key_proof`)
-- `rotation.json`: hybrid-signed `RotationRecord` links (`seq = 1`, `seq = 2`, 4031-byte signed payloads) and fork rejection vector
+- `rotation.json`: hybrid-signed `RotationRecord` links (`seq = 1`, `seq = 2`, 4031-byte `sig` and 4040-byte `new_sig` signed payloads), cross-domain replay rejection, and fork rejection vector
 - `grants.json`: JCS canonical grant signing (hybrid Ed25519 + ML-DSA-65), valid delegation, invalid widened delegation, and `RevocationList`
 - `handshake.json`: full deterministic `pair` and `session` `Noise_XXhfs_25519+MLKEM768_ChaChaPoly_SHA256` transcripts including `0x04 REKEY`, and `session_refusal_v1`: a session with a revoked initiator, driven through the real responder, ending in the 21-byte encrypted `0x07 CLOSE 4001` (`close_inner_hex`, `close_frame_hex`). Its ephemeral seeds are the expanded `x25519`, ML-KEM keygen (`d || z`) and encapsulation (`m`) seeds, and `responder_signing_seed_hex` / `responder_signing_mldsa_seed_hex` rebuild the `HostHello` key
 - `m2m_enrollment.json`: signed M2M `pair.enroll` token, 3373-byte hybrid `enroll_proof`, `PairClaim`, replay rejection, and enrollment reply `route_set` (host-signed and other-signer) vectors

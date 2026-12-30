@@ -5133,7 +5133,8 @@ mod tests {
         let old_static = *StaticKeypair::from_scalar([0x21; 32]).public_bytes();
         let old_sk = SigningKeypair::from_seed([0x22; 32]);
         let next_static = *StaticKeypair::from_scalar([0x31; 32]).public_bytes();
-        let next_sig = SigningKeypair::from_seed([0x32; 32]).public_key().clone();
+        let next_sk = SigningKeypair::from_seed([0x32; 32]);
+        let next_sig = next_sk.public_key().clone();
 
         let mut roster = Roster::new();
         roster
@@ -5162,7 +5163,7 @@ mod tests {
             .ingest_crl(crl, "root-id", root_sk.public_key())
             .unwrap();
 
-        let rec = sign_rotation(1, &old_sk, &next_sig, &next_static, 1_795_133_000).unwrap();
+        let rec = sign_rotation(1, &old_sk, &next_sk, &next_static, 1_795_133_000).unwrap();
         assert!(matches!(
             roster.apply_verified_rotation("rotating-host", &[rec], &next_static, &next_sig),
             Err(CoreError::PeerRevoked(_))
@@ -5426,11 +5427,12 @@ mod tests {
             .unwrap();
 
         let next_stat_1 = *StaticKeypair::from_scalar([0x41; 32]).public_bytes();
-        let next_sig_1 = SigningKeypair::from_seed([0x42; 32]).public_key().clone();
+        let next_sk_1 = SigningKeypair::from_seed([0x42; 32]);
+        let next_sig_1 = next_sk_1.public_key().clone();
         let next_stat_2 = *StaticKeypair::from_scalar([0x51; 32]).public_bytes();
-        let next_sig_2 = SigningKeypair::from_seed([0x52; 32]).public_key().clone();
-        let rec1 = sign_rotation(1, &fork_sk, &next_sig_1, &next_stat_1, 1_795_133_000).unwrap();
-        let rec2 = sign_rotation(1, &fork_sk, &next_sig_2, &next_stat_2, 1_795_133_001).unwrap();
+        let next_sk_2 = SigningKeypair::from_seed([0x52; 32]);
+        let rec1 = sign_rotation(1, &fork_sk, &next_sk_1, &next_stat_1, 1_795_133_000).unwrap();
+        let rec2 = sign_rotation(1, &fork_sk, &next_sk_2, &next_stat_2, 1_795_133_001).unwrap();
 
         let fork_res =
             roster.apply_verified_rotation("fork-a", &[rec1, rec2], &next_stat_1, &next_sig_1);
@@ -5651,7 +5653,7 @@ mod tests {
                 vec![],
             )
             .unwrap();
-        let rec = sign_rotation(1, &s0, s1.public_key(), &k1, 1_795_133_000).unwrap();
+        let rec = sign_rotation(1, &s0, &s1, &k1, 1_795_133_000).unwrap();
         active
             .apply_verified_rotation("act", &[rec], &k1, s1.public_key())
             .unwrap();
@@ -5961,7 +5963,7 @@ mod tests {
                 vec![],
             )
             .unwrap();
-        let rec = sign_rotation(1, &s0, s1.public_key(), &k1, 1_795_133_000).unwrap();
+        let rec = sign_rotation(1, &s0, &s1, &k1, 1_795_133_000).unwrap();
         rotated
             .apply_verified_rotation(&label, &[rec], &k1, s1.public_key())
             .unwrap();
@@ -6156,7 +6158,7 @@ mod tests {
                 vec![],
             )
             .unwrap();
-        let rec = sign_rotation(1, &s0, s1.public_key(), &k1, 1_795_133_000).unwrap();
+        let rec = sign_rotation(1, &s0, &s1, &k1, 1_795_133_000).unwrap();
         roster
             .apply_verified_rotation(&label, &[rec], &k1, s1.public_key())
             .unwrap();
@@ -6368,9 +6370,11 @@ mod refusal_tests {
         }
         let snapshot = roster.pin_snapshot("fork-b").unwrap();
         let (n1, s1) = keys(0x45);
-        let (n2, s2) = keys(0x47);
-        let rec1 = sign_rotation(1, &fork_sk, &s1, &n1, NOW).unwrap();
-        let rec2 = sign_rotation(1, &fork_sk, &s2, &n2, NOW + 1).unwrap();
+        let sk1 = SigningKeypair::from_seed([0x46; 32]);
+        let (n2, _) = keys(0x47);
+        let sk2 = SigningKeypair::from_seed([0x48; 32]);
+        let rec1 = sign_rotation(1, &fork_sk, &sk1, &n1, NOW).unwrap();
+        let rec2 = sign_rotation(1, &fork_sk, &sk2, &n2, NOW + 1).unwrap();
         let res = roster.apply_verified_rotation("fork-a", &[rec1.clone(), rec2.clone()], &n1, &s1);
         assert!(matches!(res, Err(CoreError::RotationForkDetected { .. })));
         for label in ["fork-a", "fork-b"] {
@@ -6706,9 +6710,11 @@ mod refusal_tests {
         // Re-activate alias-a so a fork can be detected on it; alias-b keeps its notice.
         roster.entries.get_mut("alias-a").unwrap().state = PeerState::Active;
         let (n1, s1) = keys(0x93);
-        let (n2, s2) = keys(0x95);
-        let rec1 = sign_rotation(1, &sk, &s1, &n1, NOW).unwrap();
-        let rec2 = sign_rotation(1, &sk, &s2, &n2, NOW + 1).unwrap();
+        let sk1 = SigningKeypair::from_seed([0x94; 32]);
+        let (n2, _) = keys(0x95);
+        let sk2 = SigningKeypair::from_seed([0x96; 32]);
+        let rec1 = sign_rotation(1, &sk, &sk1, &n1, NOW).unwrap();
+        let rec2 = sign_rotation(1, &sk, &sk2, &n2, NOW + 1).unwrap();
         let res = roster.apply_verified_rotation("alias-a", &[rec1, rec2], &n1, &s1);
         assert!(matches!(res, Err(CoreError::RotationForkDetected { .. })));
         assert!(

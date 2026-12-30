@@ -262,7 +262,7 @@ A pairing URI can list several endpoint hints (`spec/pairing-v1.md` Section 6). 
 
 ## 4. Signed Key Rotation (`RotationRecord`)
 
-`RotationRecord` format, exact 4031-byte binary signing input (`"tendril-rot-v1\0"`), and fork-detection rules are identical to `spec/wire-v1.md` Section 4.
+`RotationRecord` format, exact 4031-byte outgoing signing input (`"tendril-rot-v1\0"` for `sig`), exact 4040-byte incoming proof-of-possession signing input (`"tendril-rotation-new-v1\0"` for `new_sig`), single-frame 3-record wire bound, and fork-detection rules are identical to `spec/wire-v1.md` Section 4.
 
 ---
 

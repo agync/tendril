@@ -527,9 +527,9 @@ fn a_received_list_reaches_only_its_sender_through_a_chain_of_stores() {
     json["entries"].as_object_mut().unwrap().remove("first");
     let no_first: Roster = serde_json::from_value(json).unwrap();
     let mut rotated = all.clone();
-    let (to_static, to_signing) = (static_of(0x63), sk_of(0x23));
-    let to_signing = to_signing.public_key();
-    let record = sign_rotation(1, &sk_of(0x62), to_signing, &to_static, 1_795_000_000).unwrap();
+    let (to_static, to_signing_sk) = (static_of(0x63), sk_of(0x23));
+    let to_signing = to_signing_sk.public_key();
+    let record = sign_rotation(1, &sk_of(0x62), &to_signing_sk, &to_static, 1_795_000_000).unwrap();
     rotated
         .apply_verified_rotation("first", &[record], &to_static, to_signing)
         .unwrap();
@@ -657,9 +657,9 @@ fn a_revoke_holds_for_a_rotated_key_after_an_older_state_file_comes_back() {
     let dir = tempdir().unwrap();
     let a = access_to(dir.path(), &paired);
     let b = access_with_signer(&store_in(dir.path()));
-    let (key, to_static, to_signing) = (sk_of(0x62), static_of(0x63), sk_of(0x64));
-    let to_signing = to_signing.public_key().clone();
-    let record = sign_rotation(1, &key, &to_signing, &to_static, 1_795_000_000).unwrap();
+    let (key, to_static, to_signing_sk) = (sk_of(0x62), static_of(0x63), sk_of(0x64));
+    let to_signing = to_signing_sk.public_key().clone();
+    let record = sign_rotation(1, &key, &to_signing_sk, &to_static, 1_795_000_000).unwrap();
     a.update(|r| {
         r.apply_verified_rotation("first", &[record], &to_static, &to_signing)?;
         Ok(())
@@ -783,7 +783,7 @@ fn fixtures() -> &'static Fixtures {
                     sign_rotation(
                         1,
                         &peer_sk(i),
-                        fresh_sk(n).public_key(),
+                        &fresh_sk(n),
                         &fresh_static(n),
                         1_795_000_000,
                     )

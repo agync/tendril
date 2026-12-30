@@ -253,11 +253,12 @@ async fn sec03_fork_revocation_is_persisted_despite_transactional_rollback() {
         .expect("seed roster");
 
     let next_stat_1 = *StaticKeypair::from_scalar([0x41; 32]).public_bytes();
-    let next_sig_1 = SigningKeypair::from_seed([0x42; 32]).public_key().clone();
+    let next_sk_1 = SigningKeypair::from_seed([0x42; 32]);
+    let next_sig_1 = next_sk_1.public_key().clone();
     let next_stat_2 = *StaticKeypair::from_scalar([0x51; 32]).public_bytes();
-    let next_sig_2 = SigningKeypair::from_seed([0x52; 32]).public_key().clone();
-    let rec1 = sign_rotation(1, &signing, &next_sig_1, &next_stat_1, 1_795_133_000).unwrap();
-    let rec2 = sign_rotation(1, &signing, &next_sig_2, &next_stat_2, 1_795_133_001).unwrap();
+    let next_sk_2 = SigningKeypair::from_seed([0x52; 32]);
+    let rec1 = sign_rotation(1, &signing, &next_sk_1, &next_stat_1, 1_795_133_000).unwrap();
+    let rec2 = sign_rotation(1, &signing, &next_sk_2, &next_stat_2, 1_795_133_001).unwrap();
 
     let err = store
         .update_roster_persisting_revocations(|rst| {

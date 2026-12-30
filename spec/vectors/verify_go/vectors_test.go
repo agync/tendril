@@ -761,10 +761,12 @@ func TestRotation(t *testing.T) {
 		NewStaticPub   string `json:"new_static_pub"`
 		TS             string `json:"ts"`
 		Sig            string `json:"sig"`
+		NewSig         string `json:"new_sig"`
 	}
 	type rotStep struct {
-		SignedBytesHex string    `json:"signed_bytes_hex"`
-		Record         rotRecord `json:"record"`
+		SignedBytesHex    string    `json:"signed_bytes_hex"`
+		NewSignedBytesHex string    `json:"new_signed_bytes_hex"`
+		Record            rotRecord `json:"record"`
 	}
 	var v struct {
 		PinnedSigningSeedHex      string    `json:"pinned_signing_seed_hex"`
@@ -791,20 +793,22 @@ func TestRotation(t *testing.T) {
 		newSigPub := mustB64URL(t, step.Record.NewSigningPub)
 		newStatPub := mustB64URL(t, step.Record.NewStaticPub)
 		sig := mustB64URL(t, step.Record.Sig)
+		newSig := mustB64URL(t, step.Record.NewSig)
 		parsedTS, err := parseStrictUTC(step.Record.TS)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var buf bytes.Buffer
-		buf.WriteString("tendril-rot-v1\x00")
 		var seqB [8]byte
 		binary.BigEndian.PutUint64(seqB[:], step.Record.Seq)
+		var tsB [8]byte
+		binary.BigEndian.PutUint64(tsB[:], uint64(parsedTS.Unix()))
+
+		var buf bytes.Buffer
+		buf.WriteString("tendril-rot-v1\x00")
 		buf.Write(seqB[:])
 		buf.Write(prevPub)
 		buf.Write(newSigPub)
 		buf.Write(newStatPub)
-		var tsB [8]byte
-		binary.BigEndian.PutUint64(tsB[:], uint64(parsedTS.Unix()))
 		buf.Write(tsB[:])
 
 		if buf.Len() != 4031 {
@@ -815,6 +819,31 @@ func TestRotation(t *testing.T) {
 		}
 		if err := verifyHybridSig(prevPub, buf.Bytes(), sig); err != nil {
 			t.Fatalf("rotation signature invalid at seq %d: %v", step.Record.Seq, err)
+		}
+
+		var newBuf bytes.Buffer
+		newBuf.WriteString("tendril-rotation-new-v1\x00")
+		newBuf.Write(seqB[:])
+		newBuf.Write(prevPub)
+		newBuf.Write(newSigPub)
+		newBuf.Write(newStatPub)
+		newBuf.Write(tsB[:])
+
+		if newBuf.Len() != 4040 {
+			t.Fatalf("rotation new_sig signed bytes len = %d, want 4040", newBuf.Len())
+		}
+		if hex.EncodeToString(newBuf.Bytes()) != step.NewSignedBytesHex {
+			t.Fatalf("rotation new_sig signed bytes mismatch at seq %d", step.Record.Seq)
+		}
+		if err := verifyHybridSig(newSigPub, newBuf.Bytes(), newSig); err != nil {
+			t.Fatalf("rotation new_sig invalid at seq %d: %v", step.Record.Seq, err)
+		}
+		// Cross-domain / cross-key replay must fail.
+		if verifyHybridSig(newSigPub, newBuf.Bytes(), sig) == nil {
+			t.Fatalf("replayed prev sig unexpectedly verified as new_sig at seq %d", step.Record.Seq)
+		}
+		if verifyHybridSig(newSigPub, buf.Bytes(), newSig) == nil {
+			t.Fatalf("new_sig unexpectedly verified over prev domain at seq %d", step.Record.Seq)
 		}
 	}
 

@@ -18,8 +18,8 @@ use tendril_core::grants::{
     verify_grant_signature, verify_grant_with_chain,
 };
 use tendril_core::identity::{
-    RotationRecord, detect_rotation_fork, rotation_signed_bytes, sign_rotation,
-    verify_rotation_chain, verify_rotation_record,
+    RotationRecord, detect_rotation_fork, rotation_new_signed_bytes, rotation_signed_bytes,
+    sign_rotation, verify_rotation_chain, verify_rotation_record,
 };
 use tendril_core::meeting::{
     MAX_MEETING_CODE_TTL_SECS, MEETING_ED25519_INFO, MEETING_EPOCH_SECS, MEETING_PREAMBLE,
@@ -150,6 +150,7 @@ struct PairKeyProofCase {
 #[derive(Deserialize)]
 struct RotationStep {
     signed_bytes_hex: String,
+    new_signed_bytes_hex: String,
     record: RotationRecord,
 }
 
@@ -344,16 +345,31 @@ fn rotation_chain_and_fork_detection_match() {
             verified.ts_unix,
         );
         assert_eq!(hex::encode(bytes), step.signed_bytes_hex);
+        let new_bytes = rotation_new_signed_bytes(
+            verified.seq,
+            &verified.prev_signing_pub,
+            &verified.new_signing_pub,
+            &verified.new_static_pub,
+            verified.ts_unix,
+        );
+        assert_eq!(hex::encode(new_bytes), step.new_signed_bytes_hex);
+
+        // Replaying prev-key sig into new_sig must fail domain/key verification.
+        let mut replayed = step.record.clone();
+        replayed.new_sig = replayed.sig.clone();
+        assert_eq!(
+            verify_rotation_record(&replayed),
+            Err(CoreError::InvalidSignature)
+        );
     }
 
     let pinned_signing = decode_hybrid_pub(&v.pinned_signing_pub_hex);
     let pinned_static: [u8; 32] = decode_hex_array(&v.pinned_static_pub_hex);
-    let step2_signing_pub = SigningKeypair::from_seeds(
+    let step2_signing_kp = SigningKeypair::from_seeds(
         decode_hex_array::<32>(&v.step2_signing_seed_hex),
         decode_hex_array::<32>(&v.step2_signing_mldsa_seed_hex),
-    )
-    .public_key()
-    .clone();
+    );
+    let step2_signing_pub = step2_signing_kp.public_key().clone();
     let step2_static_pub = x25519_public_from_scalar(&decode_hex_array(&v.step2_static_scalar_hex));
 
     let records: Vec<RotationRecord> = v.chain.iter().map(|s| s.record.clone()).collect();
@@ -369,7 +385,17 @@ fn rotation_chain_and_fork_detection_match() {
     assert_eq!(seq, 2);
 
     // Fork at seq 2 must be detected immediately by both helpers.
-    verify_rotation_record(&v.fork_record.record).unwrap();
+    let fork_verified = verify_rotation_record(&v.fork_record.record).unwrap();
+    assert_eq!(
+        hex::encode(rotation_new_signed_bytes(
+            fork_verified.seq,
+            &fork_verified.prev_signing_pub,
+            &fork_verified.new_signing_pub,
+            &fork_verified.new_static_pub,
+            fork_verified.ts_unix,
+        )),
+        v.fork_record.new_signed_bytes_hex
+    );
     let mut forked = records.clone();
     forked.push(v.fork_record.record);
     assert_eq!(
@@ -393,7 +419,7 @@ fn rotation_chain_and_fork_detection_match() {
     let rogue_rec = sign_rotation(
         2,
         &rogue_sk,
-        &step2_signing_pub,
+        &step2_signing_kp,
         &step2_static_pub,
         1_795_219_300,
     )

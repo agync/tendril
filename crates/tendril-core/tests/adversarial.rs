@@ -1268,10 +1268,11 @@ fn adversarial_grants_crl_and_rotation_forks() {
     );
 
     // 5. Unanchored MITM fork in HostHello fails handshake WITHOUT revoking legitimate host entry.
+    let rogue_next_sk = SigningKeypair::from_seed([0xC1; 32]);
     let rogue_rot = sign_rotation(
         1,
         attacker_id.signing_key(),
-        SigningKeypair::from_seed([0xC1; 32]).public_key(),
+        &rogue_next_sk,
         StaticKeypair::from_scalar([0xC2; 32]).public_bytes(),
         NOW_UNIX + 50,
     )
@@ -1299,7 +1300,7 @@ fn adversarial_grants_crl_and_rotation_forks() {
     let fork_b = sign_rotation(
         1,
         host_id.signing_key(),
-        next_sig_b.public_key(),
+        &next_sig_b,
         next_stat_b.public_bytes(),
         NOW_UNIX + 200,
     )
@@ -1509,14 +1510,7 @@ fn batch1_sec09_rejects_low_order_curve25519_and_non_contributory_dh() {
             Err(CoreError::InvalidPairingUri(_))
         ));
 
-        let rot = sign_rotation(
-            1,
-            legit.signing_key(),
-            legit.signing_key().public_key(),
-            pt,
-            NOW_UNIX,
-        )
-        .unwrap();
+        let rot = sign_rotation(1, legit.signing_key(), legit.signing_key(), pt, NOW_UNIX).unwrap();
         assert!(matches!(
             tendril_core::identity::verify_rotation_record(&rot),
             Err(CoreError::IncompletePin(_))
@@ -3561,7 +3555,7 @@ fn pq_hybrid_kem_and_half_tampered_signature_adversarial_suite() {
     let rot = sign_rotation(
         1,
         host.signing_key(),
-        peer.signing_key().public_key(),
+        peer.signing_key(),
         peer.static_key().public_bytes(),
         NOW_UNIX,
     )
@@ -3573,6 +3567,14 @@ fn pq_hybrid_kem_and_half_tampered_signature_adversarial_suite() {
         tampered.sig = b64url_encode(&raw);
         assert_eq!(
             verify_rotation_record(&tampered),
+            Err(CoreError::InvalidSignature)
+        );
+        let mut tampered_new = rot.clone();
+        let mut raw_new = b64url_decode(&tampered_new.new_sig).unwrap();
+        raw_new[flip_idx] ^= 0x40;
+        tampered_new.new_sig = b64url_encode(&raw_new);
+        assert_eq!(
+            verify_rotation_record(&tampered_new),
             Err(CoreError::InvalidSignature)
         );
     }
@@ -4232,14 +4234,7 @@ fn external_mldsa_signer_roundtrip_and_fail_closed_adversarial_suite() {
     verify_group_manifest(&manifest, NOW_UNIX, None).unwrap();
 
     // 3. RotationRecord round-trip and chain verification.
-    let rot = sign_rotation(
-        1,
-        &ext_kp,
-        next_kp.public_key(),
-        peer_static.public_bytes(),
-        NOW_UNIX,
-    )
-    .unwrap();
+    let rot = sign_rotation(1, &ext_kp, &next_kp, peer_static.public_bytes(), NOW_UNIX).unwrap();
     assert_eq!(
         verify_rotation_chain(
             ext_kp.public_key(),
@@ -4253,13 +4248,7 @@ fn external_mldsa_signer_roundtrip_and_fail_closed_adversarial_suite() {
         1
     );
     assert_eq!(
-        sign_rotation_deterministic(
-            1,
-            &ext_kp,
-            next_kp.public_key(),
-            peer_static.public_bytes(),
-            NOW_UNIX,
-        ),
+        sign_rotation_deterministic(1, &ext_kp, &next_kp, peer_static.public_bytes(), NOW_UNIX,),
         Err(CoreError::ProtocolViolation(
             "deterministic signing requires software ML-DSA seed"
         ))

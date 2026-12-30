@@ -386,8 +386,8 @@ fn a_key_rotated_on_disk_still_verifies_a_held_crl_through_the_held_entry() {
     pin(&mut base, "rotating", &old);
     // Memory revokes the peer by a fork and holds a CRL signed by its old key.
     let mut memory = base.clone();
-    let rec_a = sign_rotation(1, &old.sk, &fork_a.pubkey(), &fork_a.static_pub, NOW).unwrap();
-    let rec_b = sign_rotation(1, &old.sk, &fork_b.pubkey(), &fork_b.static_pub, NOW + 1).unwrap();
+    let rec_a = sign_rotation(1, &old.sk, &fork_a.sk, &fork_a.static_pub, NOW).unwrap();
+    let rec_b = sign_rotation(1, &old.sk, &fork_b.sk, &fork_b.static_pub, NOW + 1).unwrap();
     let res = memory.apply_verified_rotation(
         "rotating",
         &[rec_a, rec_b],
@@ -404,7 +404,7 @@ fn a_key_rotated_on_disk_still_verifies_a_held_crl_through_the_held_entry() {
         .unwrap();
     // Disk rotated the peer to a new key, so no key on disk verifies the CRL.
     let mut disk = base.clone();
-    let rec = sign_rotation(1, &old.sk, &new.pubkey(), &new.static_pub, NOW).unwrap();
+    let rec = sign_rotation(1, &old.sk, &new.sk, &new.static_pub, NOW).unwrap();
     disk.apply_verified_rotation("rotating", &[rec], &new.static_pub, &new.pubkey())
         .unwrap();
 
@@ -596,8 +596,8 @@ fn a_crl_whose_issuer_key_arrives_in_the_same_fold_is_ingested_once() {
     pin(&mut base, "host-a", &old);
 
     let mut memory = base.clone();
-    let rec_a = sign_rotation(1, &old.sk, &fork_a.pubkey(), &fork_a.static_pub, NOW).unwrap();
-    let rec_b = sign_rotation(1, &old.sk, &fork_b.pubkey(), &fork_b.static_pub, NOW + 1).unwrap();
+    let rec_a = sign_rotation(1, &old.sk, &fork_a.sk, &fork_a.static_pub, NOW).unwrap();
+    let rec_b = sign_rotation(1, &old.sk, &fork_b.sk, &fork_b.static_pub, NOW + 1).unwrap();
     let res = memory.apply_verified_rotation(
         "host-a",
         &[rec_a, rec_b],
@@ -611,7 +611,7 @@ fn a_crl_whose_issuer_key_arrives_in_the_same_fold_is_ingested_once() {
         .unwrap();
 
     let mut disk = base.clone();
-    let rec = sign_rotation(1, &old.sk, &fresh.pubkey(), &fresh.static_pub, NOW).unwrap();
+    let rec = sign_rotation(1, &old.sk, &fresh.sk, &fresh.static_pub, NOW).unwrap();
     disk.apply_verified_rotation("host-a", &[rec], &fresh.static_pub, &fresh.pubkey())
         .unwrap();
 
@@ -685,8 +685,8 @@ fn a_label_sorting_before_the_keyless_id_still_gives_the_crl_a_key_in_one_fold()
         .unwrap();
     memory.confirm_peer(&id1, Some("sas")).unwrap();
     pin(&mut memory, "aaa-host", &old);
-    let rec_a = sign_rotation(1, &old.sk, &fork_a.pubkey(), &fork_a.static_pub, NOW).unwrap();
-    let rec_b = sign_rotation(1, &old.sk, &fork_b.pubkey(), &fork_b.static_pub, NOW + 1).unwrap();
+    let rec_a = sign_rotation(1, &old.sk, &fork_a.sk, &fork_a.static_pub, NOW).unwrap();
+    let rec_b = sign_rotation(1, &old.sk, &fork_b.sk, &fork_b.static_pub, NOW + 1).unwrap();
     let res = memory.apply_verified_rotation(
         "aaa-host",
         &[rec_a, rec_b],
@@ -701,7 +701,7 @@ fn a_label_sorting_before_the_keyless_id_still_gives_the_crl_a_key_in_one_fold()
 
     let mut disk = Roster::new();
     pin(&mut disk, "aaa-host", &old);
-    let rec = sign_rotation(1, &old.sk, &fresh.pubkey(), &fresh.static_pub, NOW).unwrap();
+    let rec = sign_rotation(1, &old.sk, &fresh.sk, &fresh.static_pub, NOW).unwrap();
     disk.apply_verified_rotation("aaa-host", &[rec], &fresh.static_pub, &fresh.pubkey())
         .unwrap();
     assert!(disk.get(&id1).is_none());
@@ -745,7 +745,7 @@ fn a_keyless_claim_never_gets_its_own_tombstone_next_to_a_keyed_one() {
 
         let mut disk = Roster::new();
         pin(&mut disk, keyed, &old);
-        let rec = sign_rotation(1, &old.sk, &fresh.pubkey(), &fresh.static_pub, NOW).unwrap();
+        let rec = sign_rotation(1, &old.sk, &fresh.sk, &fresh.static_pub, NOW).unwrap();
         disk.apply_verified_rotation(keyed, &[rec], &fresh.static_pub, &fresh.pubkey())
             .unwrap();
         pin(&mut disk, keyless, &other);
@@ -985,8 +985,8 @@ fn rotated_on_disk_revoked_in_memory(label_of: impl Fn(&Peer) -> String) {
     pin(&mut base, &label, &old);
 
     let mut memory = base.clone();
-    let rec_a = sign_rotation(1, &old.sk, &fork_a.pubkey(), &fork_a.static_pub, NOW).unwrap();
-    let rec_b = sign_rotation(1, &old.sk, &fork_b.pubkey(), &fork_b.static_pub, NOW + 1).unwrap();
+    let rec_a = sign_rotation(1, &old.sk, &fork_a.sk, &fork_a.static_pub, NOW).unwrap();
+    let rec_b = sign_rotation(1, &old.sk, &fork_b.sk, &fork_b.static_pub, NOW + 1).unwrap();
     let res = memory.apply_verified_rotation(
         &label,
         &[rec_a, rec_b],
@@ -997,7 +997,7 @@ fn rotated_on_disk_revoked_in_memory(label_of: impl Fn(&Peer) -> String) {
     assert_eq!(state(&memory, &label), Some(PeerState::Revoked));
 
     let mut disk = base.clone();
-    let rec = sign_rotation(1, &old.sk, &fresh.pubkey(), &fresh.static_pub, NOW).unwrap();
+    let rec = sign_rotation(1, &old.sk, &fresh.sk, &fresh.static_pub, NOW).unwrap();
     disk.apply_verified_rotation(&label, &[rec], &fresh.static_pub, &fresh.pubkey())
         .unwrap();
     assert_eq!(state(&disk, &label), Some(PeerState::Active));
@@ -1064,8 +1064,8 @@ fn revoked_on_disk_with_different_keys_revokes_an_active_entry_sharing_the_held_
     pin(&mut base, "host-k", &old);
 
     let mut memory = base.clone();
-    let rec_a = sign_rotation(1, &old.sk, &fork_a.pubkey(), &fork_a.static_pub, NOW).unwrap();
-    let rec_b = sign_rotation(1, &old.sk, &fork_b.pubkey(), &fork_b.static_pub, NOW + 1).unwrap();
+    let rec_a = sign_rotation(1, &old.sk, &fork_a.sk, &fork_a.static_pub, NOW).unwrap();
+    let rec_b = sign_rotation(1, &old.sk, &fork_b.sk, &fork_b.static_pub, NOW + 1).unwrap();
     let _ = memory.apply_verified_rotation(
         "host-k",
         &[rec_a, rec_b],
@@ -1075,7 +1075,7 @@ fn revoked_on_disk_with_different_keys_revokes_an_active_entry_sharing_the_held_
 
     // On disk K was rotated and then revoked: its old keys are gone from the entry.
     let mut disk = base.clone();
-    let rec = sign_rotation(1, &old.sk, &fresh.pubkey(), &fresh.static_pub, NOW).unwrap();
+    let rec = sign_rotation(1, &old.sk, &fresh.sk, &fresh.static_pub, NOW).unwrap();
     disk.apply_verified_rotation("host-k", &[rec], &fresh.static_pub, &fresh.pubkey())
         .unwrap();
     disk.revoke_peer("host-k").unwrap();

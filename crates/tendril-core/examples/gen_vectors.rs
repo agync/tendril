@@ -22,7 +22,8 @@ use tendril_core::grants::{
     sign_grant_deterministic,
 };
 use tendril_core::identity::{
-    EndpointIdentity, RotationRecord, rotation_signed_bytes, sign_rotation_deterministic,
+    EndpointIdentity, RotationRecord, rotation_new_signed_bytes, rotation_signed_bytes,
+    sign_rotation_deterministic,
 };
 use tendril_core::noise::{NoiseHfsHandshakeBuilder, NoiseHfsSeeds};
 use tendril_core::pairing::{
@@ -128,6 +129,7 @@ struct PairKeyProofCase {
 #[derive(Serialize)]
 struct RotationStep {
     signed_bytes_hex: String,
+    new_signed_bytes_hex: String,
     record: RotationRecord,
 }
 
@@ -680,13 +682,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ts2 = 1_795_219_200; // 2026-11-21T00:00:00Z
     let ts_fork = 1_795_219_260; // 2026-11-21T00:01:00Z
 
-    let rec1 = sign_rotation_deterministic(1, &key0, key1.public_key(), &static1_pub, ts1)?;
+    let rec1 = sign_rotation_deterministic(1, &key0, &key1, &static1_pub, ts1)?;
     let bytes1 = rotation_signed_bytes(1, key0.public_key(), key1.public_key(), &static1_pub, ts1);
-    let rec2 = sign_rotation_deterministic(2, &key1, key2.public_key(), &static2_pub, ts2)?;
+    let new_bytes1 =
+        rotation_new_signed_bytes(1, key0.public_key(), key1.public_key(), &static1_pub, ts1);
+    let rec2 = sign_rotation_deterministic(2, &key1, &key2, &static2_pub, ts2)?;
     let bytes2 = rotation_signed_bytes(2, key1.public_key(), key2.public_key(), &static2_pub, ts2);
-    let rec_fork =
-        sign_rotation_deterministic(2, &key1, fork_key.public_key(), &fork_static_pub, ts_fork)?;
+    let new_bytes2 =
+        rotation_new_signed_bytes(2, key1.public_key(), key2.public_key(), &static2_pub, ts2);
+    let rec_fork = sign_rotation_deterministic(2, &key1, &fork_key, &fork_static_pub, ts_fork)?;
     let bytes_fork = rotation_signed_bytes(
+        2,
+        key1.public_key(),
+        fork_key.public_key(),
+        &fork_static_pub,
+        ts_fork,
+    );
+    let new_bytes_fork = rotation_new_signed_bytes(
         2,
         key1.public_key(),
         fork_key.public_key(),
@@ -712,15 +724,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         chain: vec![
             RotationStep {
                 signed_bytes_hex: hex::encode(bytes1),
+                new_signed_bytes_hex: hex::encode(new_bytes1),
                 record: rec1,
             },
             RotationStep {
                 signed_bytes_hex: hex::encode(bytes2),
+                new_signed_bytes_hex: hex::encode(new_bytes2),
                 record: rec2,
             },
         ],
         fork_record: RotationStep {
             signed_bytes_hex: hex::encode(bytes_fork),
+            new_signed_bytes_hex: hex::encode(new_bytes_fork),
             record: rec_fork,
         },
     };
