@@ -1076,6 +1076,21 @@ impl<C: SessionCore> Shared<C> {
         tokio::spawn(task.run());
     }
 
+    /// Starts the PONG task for any `0x05 PING` queued before the session was polled (such as
+    /// one read with a Wire v1 handshake). Call only after admission checks pass.
+    fn flush_owed_pongs(self: &Arc<Self>) {
+        if self.is_lost() || self.is_shut_down() {
+            return;
+        }
+        let owes = {
+            let core = lock(&self.core);
+            core.owes_pong() && !core.is_closed() && !core.close_is_pending()
+        };
+        if owes {
+            self.start_pongs();
+        }
+    }
+
     /// Ends the session's transport, once, in a task of its own. Without a CLOSE it is not
     /// waited for. For a CLOSE this returns the running job, which can be an earlier one.
     fn start_close(self: &Arc<Self>, frame: CloseFrame) -> Option<CloseWait> {
@@ -1503,6 +1518,9 @@ impl<C: SessionCore> Shared<C> {
                 read.after = After::next(self.start_pending_close(), Some(None));
                 continue;
             }
+            if !check_peer {
+                self.flush_owed_pongs();
+            }
             let event = {
                 let mut events = lock(&self.pending_events);
                 self.peer.withhold(&mut events);
@@ -1539,11 +1557,12 @@ impl<C: SessionCore> Shared<C> {
                 continue;
             }
 
-            if std::mem::take(&mut check_peer)
-                && let Err(close) = self.check_peer(now_fn(), roster)
-            {
-                read.after = After::next(close, Some(None));
-                continue;
+            if std::mem::take(&mut check_peer) {
+                if let Err(close) = self.check_peer(now_fn(), roster) {
+                    read.after = After::next(close, Some(None));
+                    continue;
+                }
+                self.flush_owed_pongs();
             }
 
             let mut next = self.next_input(read, None);

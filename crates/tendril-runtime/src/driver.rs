@@ -2497,8 +2497,10 @@ impl SessionDriver {
         } else {
             RefusalMode::Off
         };
-        let machine = SessionMachine::new_responder_with_refusal(local_identity, None, mode)?
+        let mut machine = SessionMachine::new_responder_with_refusal(local_identity, None, mode)?
             .with_upgrade_caps(upgrade_caps)?;
+        // Defer 0x06 PONG until admission checks pass and the session is polled.
+        machine.defer_pongs();
         let mut driver = Self {
             stream,
             machine,
@@ -3153,7 +3155,7 @@ impl SessionDriver {
                 self.refresh_then_tick(&mut refresh, &mut roster, false)
                     .await?;
             }
-            if !self.is_stream() {
+            if !self.is_stream() || self.machine.has_deferred_pong() {
                 // A refusal has recorded its CLOSE, which goes out below.
                 let _ = roster.read(|r| self.peer.check(&mut self.machine, &mut now_fn, r));
             }
@@ -3172,6 +3174,7 @@ impl SessionDriver {
                 }
             }
             self.peer.withhold(&mut self.pending_events);
+            self.send_owed_pongs().await?;
             #[cfg(feature = "webrtc")]
             self.auto_respond_pending_offer().await;
             if let Some(ev) = self.pending_events.pop_front() {
@@ -3257,13 +3260,36 @@ impl SessionDriver {
             let Batch { records, events } = into_batch(actions);
             self.held.received(&events);
             self.pending_events.extend(events);
-            let written = self.write_records(&records).await;
+            let mut written = self.write_records(&records).await;
+            if written.is_ok() {
+                written = self.send_owed_pongs().await;
+            }
             if self.machine.is_closed() {
                 let _ = timeout(DEFAULT_WRITE_TIMEOUT, self.stream.close()).await;
             }
             self.drain_route_sets().await;
             written?;
         }
+    }
+
+    /// Answers queued `0x05 PING` cookies unless the session is closed, closing, or lost its
+    /// write side.
+    async fn send_owed_pongs(&mut self) -> Result<(), RuntimeError> {
+        while !self.write_failed
+            && !self.machine.is_closed()
+            && self.machine.pending_close().is_none()
+            && self.machine.has_deferred_pong()
+        {
+            let now_ms = self.elapsed_ms();
+            let actions = self
+                .machine
+                .send_next_pong(now_ms)
+                .map_err(|err| self.core_error(err))?;
+            let Batch { records, events } = into_batch(actions);
+            self.pending_events.extend(events);
+            self.write_records(&records).await?;
+        }
+        Ok(())
     }
 
     async fn drive_until_established(
