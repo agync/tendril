@@ -193,9 +193,10 @@ impl HybridSigningPublicKey {
         if !is_valid_ed25519_public_key(&ed) {
             return Err(CoreError::InvalidSignature);
         }
-        let mut mldsa = [0u8; MLDSA65_PUBLIC_LEN];
-        mldsa.copy_from_slice(&bytes[ED25519_PUBLIC_LEN..]);
-        ml_dsa_65::PublicKey::try_from_bytes(mldsa).map_err(|_| CoreError::InvalidSignature)?;
+        let mldsa: &[u8; MLDSA65_PUBLIC_LEN] = bytes[ED25519_PUBLIC_LEN..]
+            .try_into()
+            .expect("1952-byte ML-DSA-65 suffix");
+        validate_mldsa65_public_key(mldsa)?;
         Ok(Self(bytes))
     }
 
@@ -259,12 +260,11 @@ impl HybridSigningPublicKey {
         if signature.len() != HYBRID_SIG_LEN {
             return Err(CoreError::InvalidSignature);
         }
-        let mldsa_pk = ml_dsa_65::PublicKey::try_from_bytes(*self.mldsa65_bytes())
-            .map_err(|_| CoreError::InvalidSignature)?;
-        let mldsa_sig: [u8; MLDSA65_SIG_LEN] = signature[ED25519_SIG_LEN..]
+        let mldsa_sig: &[u8; MLDSA65_SIG_LEN] = signature[ED25519_SIG_LEN..]
             .try_into()
             .map_err(|_| CoreError::InvalidSignature)?;
-        if !mldsa_pk.verify(message, &mldsa_sig, HYBRID_MLDSA_CTX) {
+        let mldsa_pk = parse_mldsa65_public_key(self.mldsa65_bytes())?;
+        if !verify_mldsa65_inner(&mldsa_pk, message, mldsa_sig) {
             return Err(CoreError::InvalidSignature);
         }
         Ok(())
@@ -542,12 +542,13 @@ impl SigningKeypair {
         let mldsa_seed = Zeroizing::new(mldsa_seed);
         let ed_sk = SigningKey::from_bytes(&ed25519_seed);
         let ed_pub = ed_sk.verifying_key().to_bytes();
-        let (mldsa_pk, _mldsa_sk) = ml_dsa_65::KG::keygen_from_seed(&mldsa_seed);
-        let mldsa_pub = mldsa_pk.into_bytes();
 
-        let mut combined = Box::new([0u8; HYBRID_SIGNING_PUB_LEN]);
+        let mut combined = boxed_zero_array::<HYBRID_SIGNING_PUB_LEN>();
         combined[..ED25519_PUBLIC_LEN].copy_from_slice(&ed_pub);
-        combined[ED25519_PUBLIC_LEN..].copy_from_slice(&mldsa_pub);
+        let mldsa_out: &mut [u8; MLDSA65_PUBLIC_LEN] = (&mut combined[ED25519_PUBLIC_LEN..])
+            .try_into()
+            .expect("1952-byte ML-DSA-65 suffix");
+        write_mldsa65_public_bytes(&mldsa_seed, mldsa_out);
         Self {
             ed25519_seed,
             mldsa: MlDsaSigningKey::Software(mldsa_seed),
@@ -564,7 +565,7 @@ impl SigningKeypair {
         let ed_sk = SigningKey::from_bytes(&ed25519_seed);
         let ed_pub = ed_sk.verifying_key().to_bytes();
 
-        let mut combined = Box::new([0u8; HYBRID_SIGNING_PUB_LEN]);
+        let mut combined = boxed_zero_array::<HYBRID_SIGNING_PUB_LEN>();
         combined[..ED25519_PUBLIC_LEN].copy_from_slice(&ed_pub);
         combined[ED25519_PUBLIC_LEN..].copy_from_slice(mldsa.public_bytes());
         let public = HybridSigningPublicKey::from_boxed(combined)?;
@@ -659,8 +660,7 @@ impl SigningKeypair {
                 self.sign_software_with_rnd(message, mldsa_seed, &hedging)
             }
             MlDsaSigningKey::External(signer) => {
-                let mldsa_sig = signer.sign(message, HYBRID_MLDSA_CTX)?;
-                let out = self.assemble_hybrid_signature(message, &mldsa_sig);
+                let out = self.sign_external(signer.as_ref(), message)?;
                 self.public.verify(message, &out)?;
                 Ok(out)
             }
@@ -679,17 +679,34 @@ impl SigningKeypair {
         }
     }
 
+    #[inline(never)]
+    fn sign_external(
+        &self,
+        signer: &dyn ExternalMlDsaSigner,
+        message: &[u8],
+    ) -> Result<Vec<u8>, CoreError> {
+        let mldsa_sig = signer.sign(message, HYBRID_MLDSA_CTX)?;
+        Ok(self.assemble_hybrid_signature(message, &mldsa_sig))
+    }
+
+    #[inline(never)]
     fn sign_software_with_rnd(
         &self,
         message: &[u8],
         mldsa_seed: &[u8; 32],
         rnd: &[u8; 32],
     ) -> Result<Vec<u8>, CoreError> {
-        let (_pk, mldsa_sk) = ml_dsa_65::KG::keygen_from_seed(mldsa_seed);
-        let mldsa_sig = mldsa_sk
-            .try_sign_with_seed(rnd, message, HYBRID_MLDSA_CTX)
-            .map_err(|_| CoreError::InvalidSignature)?;
-        Ok(self.assemble_hybrid_signature(message, &mldsa_sig))
+        // Derive and drop keygen temporaries before entering sign_internal's stack frame.
+        let mldsa_sk = derive_mldsa65_private_key(mldsa_seed);
+        let mut out = vec![0u8; HYBRID_SIG_LEN];
+        let mldsa_out: &mut [u8; MLDSA65_SIG_LEN] = (&mut out[ED25519_SIG_LEN..])
+            .try_into()
+            .expect("3309-byte ML-DSA-65 suffix");
+        sign_mldsa65_with_seed(&mldsa_sk, rnd, message, mldsa_out)?;
+        drop(mldsa_sk);
+        let ed_sk = SigningKey::from_bytes(&self.ed25519_seed);
+        out[..ED25519_SIG_LEN].copy_from_slice(&ed_sk.sign(message).to_bytes());
+        Ok(out)
     }
 
     fn assemble_hybrid_signature(
@@ -719,6 +736,70 @@ impl fmt::Debug for SigningKeypair {
             .field("mldsa", &mldsa)
             .finish()
     }
+}
+
+fn boxed_zero_array<const N: usize>() -> Box<[u8; N]> {
+    vec![0u8; N]
+        .into_boxed_slice()
+        .try_into()
+        .expect("allocated slice has exact length N")
+}
+
+// Keep fips204 ML-DSA-65 frames separate so keygen, decode, sign, and verify do not overlap on
+// 512 KiB worker stacks. PublicKey and PrivateKey implement ZeroizeOnDrop, so Box drop wipes them.
+#[inline(never)]
+fn validate_mldsa65_public_key(bytes: &[u8; MLDSA65_PUBLIC_LEN]) -> Result<(), CoreError> {
+    ml_dsa_65::PublicKey::try_from_bytes(*bytes)
+        .map(drop)
+        .map_err(|_| CoreError::InvalidSignature)
+}
+
+#[inline(never)]
+fn parse_mldsa65_public_key(
+    bytes: &[u8; MLDSA65_PUBLIC_LEN],
+) -> Result<Box<ml_dsa_65::PublicKey>, CoreError> {
+    match ml_dsa_65::PublicKey::try_from_bytes(*bytes) {
+        Ok(pk) => Ok(Box::new(pk)),
+        Err(_) => Err(CoreError::InvalidSignature),
+    }
+}
+
+#[inline(never)]
+fn verify_mldsa65_inner(
+    pk: &ml_dsa_65::PublicKey,
+    message: &[u8],
+    sig: &[u8; MLDSA65_SIG_LEN],
+) -> bool {
+    pk.verify(message, sig, HYBRID_MLDSA_CTX)
+}
+
+#[inline(never)]
+fn write_mldsa65_public_bytes(seed: &[u8; 32], out: &mut [u8; MLDSA65_PUBLIC_LEN]) {
+    let (mldsa_pk, mldsa_sk) = ml_dsa_65::KG::keygen_from_seed(seed);
+    drop(mldsa_sk);
+    let bytes = mldsa_pk.into_bytes();
+    out.copy_from_slice(&bytes);
+}
+
+#[inline(never)]
+fn derive_mldsa65_private_key(seed: &[u8; 32]) -> Box<ml_dsa_65::PrivateKey> {
+    let (mldsa_pk, mldsa_sk) = ml_dsa_65::KG::keygen_from_seed(seed);
+    drop(mldsa_pk);
+    Box::new(mldsa_sk)
+}
+
+#[inline(never)]
+fn sign_mldsa65_with_seed(
+    sk: &ml_dsa_65::PrivateKey,
+    rnd: &[u8; 32],
+    message: &[u8],
+    out: &mut [u8; MLDSA65_SIG_LEN],
+) -> Result<(), CoreError> {
+    let sig = sk
+        .try_sign_with_seed(rnd, message, HYBRID_MLDSA_CTX)
+        .map_err(|_| CoreError::InvalidSignature)?;
+    out.copy_from_slice(&sig);
+    Ok(())
 }
 
 /// Derives a 32-byte subkey using single-block RFC 5869 HKDF-SHA256.
@@ -1000,5 +1081,29 @@ mod tests {
         ));
         let kp = SigningKeypair::from_ed25519_and_external([0x33; 32], signer).unwrap();
         let _ = kp.mldsa_seed_bytes();
+    }
+
+    // Unoptimized debug fips204 frames exceed 512 KiB; verify the stack bound in release builds.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn mldsa65_keygen_sign_verify_fit_on_512kib_stack() {
+        std::thread::Builder::new()
+            .name("mldsa65-512kib".to_owned())
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let msg = b"tendril-stack-headroom-check";
+                let kp = SigningKeypair::from_seeds([0x51; 32], [0x62; 32]);
+                let parsed = HybridSigningPublicKey::from_bytes(kp.public_bytes()).unwrap();
+                assert_eq!(&parsed, kp.public_key());
+
+                let sig = kp.sign(msg).unwrap();
+                parsed.verify(msg, &sig).unwrap();
+
+                let det_sig = kp.sign_deterministic(msg).unwrap();
+                parsed.verify(msg, &det_sig).unwrap();
+            })
+            .expect("spawn 512 KiB worker thread")
+            .join()
+            .expect("ML-DSA-65 operations must fit on a 512 KiB stack");
     }
 }
