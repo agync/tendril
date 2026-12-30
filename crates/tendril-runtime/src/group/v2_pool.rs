@@ -8177,6 +8177,8 @@ mod round1_tests {
             now,
         );
         let edge_key = *derive_edge_bootstrap(&rv, &gh, &gid).unwrap();
+        const GRANT_LIFETIME_SECS: u64 = 10;
+        let expires_at = now + GRANT_LIFETIME_SECS;
         let g_short = build_grant(
             &m1,
             &id_a,
@@ -8184,7 +8186,7 @@ mod round1_tests {
             GroupMemberMode::Spoke,
             [51; 16],
             now,
-            now + 2,
+            expires_at,
         );
         group_v2_register_pinned_genesis(&store_a, gh, None).unwrap();
         group_v2_ingest_manifest(
@@ -8322,11 +8324,11 @@ mod round1_tests {
             let st = pool_b.inner.lock_state();
             (st.stamp.clone(), st.roster_stamp.clone())
         };
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while current_unix_secs() < now + 2 && Instant::now() < deadline {
+        let deadline = Instant::now() + Duration::from_secs(GRANT_LIFETIME_SECS + 4);
+        while current_unix_secs() < expires_at && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(current_unix_secs() >= now + 2);
+        assert!(current_unix_secs() >= expires_at);
         assert_eq!(store_a.groups_stamp().unwrap(), stamp_a);
         assert_eq!(store_a.roster_stamp().unwrap(), rstamp_a);
         assert_eq!(store_b.groups_stamp().unwrap(), stamp_b);
