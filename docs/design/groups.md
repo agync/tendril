@@ -65,7 +65,7 @@ Authority is never cached. Admission is re-checked after pairwise persistence, a
 
 ### Co-admins in a group v1
 
-Trust a co-admin like the root: the members take what it signs. **If a group needs several admins, use a [group v2](#multi-root-quorum-groups-groups-v2)**, though no command there yet [removes a device with a new key](../usage/cli-demo.md#the-list-of-removed-devices). Only the core Rust API makes a v1 co-admin; no command and no binding does.
+Trust a co-admin like the root: the members take what it signs. **If a group needs several admins, use a [group v2](#multi-root-quorum-groups-groups-v2)**; single-root v2 groups remove a member and rotate the group key in one step with `tendril group v2 remove`, while multi-root `min_wire_version == 2` removals coordinate `rv_seq` rotation and `0x0B` secret distribution across roots ([The list of removed devices](../usage/cli-demo.md#the-list-of-removed-devices)). Only the core Rust API makes a v1 co-admin; no command and no binding does.
 
 The right of a co-admin cannot be taken back everywhere at once. This stays open:
 
@@ -184,6 +184,8 @@ Command-line use is covered in [CLI demo](../usage/cli-demo.md) and host-languag
 For weighted multi-root quorum governance (`v: 2`), epoch-chained root rotation, break-glass recovery, topological member modes (`root`, `mesh`, `spoke`, `observer`, `operator`), quorum-signed edge credentials (`QuorumGrant` and `QuorumRevocationList`), and chunked `0x0E`/`0x0F` framing, see [ADR 0007](../adr/0007-groups-v2-quorum.md) and `spec/groups-v2.md`. Groups v1 (`v: 1`) remains frozen and compatible.
 
 A newer grant replaces the earlier one only on its link. To end the earlier one before its `not_after`, the roots sign a revocation list that names its `nonce`, and every root and every mesh member that routes edges must store it: one without the list still accepts the earlier grant. In a 1-of-1 group, `tendril group v2 revoke-grant <group_id> <nonce>` builds, signs, and stores that next list in one step; multi-root groups require quorum signing (`sign-crl`, `assemble-crl`, `ingest-crl`). `tendril revoke-token` does not end a group grant. Steps: [End an earlier group grant](../usage/cli-demo.md#end-an-earlier-group-grant).
+
+To permanently remove a non-root member, `tendril group v2 remove <group_id> --peer <device_id>` (backed by `group_v2_remove_member` in `tendril-runtime`) moves the member into `revoked_members` at the next `seq`. When the local root holds a quorum on its own, it signs and commits atomically, rotating `rv_seq`, `rendezvous_key_hash`, `edge_bootstrap_hash`, and stored `0x0B` secrets when `min_wire_version == 2`. On multi-root `min_wire_version == 1` groups it returns an unsigned proposal for `prepare-sign` and `assemble-manifest`; on multi-root `min_wire_version == 2` groups it fails closed (`GroupUnauthorized`) because `rv_seq` rotation and sealed `0x0B` secret distribution must be coordinated across roots. Removing a root requires a dual-quorum root-epoch transition (`spec/groups-v2.md` R5/R9).
 
 ### Streams and a changed right to send
 

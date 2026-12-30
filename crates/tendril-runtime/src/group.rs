@@ -5560,13 +5560,13 @@ mod v2_secrets;
 mod v2_stream;
 mod v2_transport;
 pub use admin::{
-    GroupV2GrantSender, GroupV2InitResult, GroupV2Renewal, default_group_caps, format_rfc3339_utc,
-    group_add_member, group_create, group_forget, group_ingest_manifest, group_remove_member,
-    group_renew, group_v2_forget, group_v2_ingest_crl, group_v2_ingest_epoch_batch,
-    group_v2_ingest_local_grant, group_v2_ingest_manifest, group_v2_init_single,
-    group_v2_install_edge_secrets, group_v2_install_secrets, group_v2_prepare_and_sign_manifest,
-    group_v2_register_pinned_genesis, group_v2_renew, group_v2_validate_proposal,
-    normalize_endpoint_hint,
+    GroupV2GrantSender, GroupV2InitResult, GroupV2Removal, GroupV2Renewal, default_group_caps,
+    format_rfc3339_utc, group_add_member, group_create, group_forget, group_ingest_manifest,
+    group_remove_member, group_renew, group_v2_forget, group_v2_ingest_crl,
+    group_v2_ingest_epoch_batch, group_v2_ingest_local_grant, group_v2_ingest_manifest,
+    group_v2_init_single, group_v2_install_edge_secrets, group_v2_install_secrets,
+    group_v2_prepare_and_sign_manifest, group_v2_register_pinned_genesis, group_v2_remove_member,
+    group_v2_renew, group_v2_validate_proposal, normalize_endpoint_hint,
 };
 pub use tendril_core::group_v2::VerifiedMemberPinV2;
 pub use v2_gossip::{GroupV2FrameKind, GroupV2FrameOutcome, handle_session_group_v2_frame};
