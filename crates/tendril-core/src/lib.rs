@@ -33,6 +33,9 @@ pub use error::{AdmissionRefusalCode, RefusalReason};
 pub use grants::{
     authorize_path_capability, canonicalize_capability_path, verify_enrollment_grant_chain,
 };
+pub use identity::{
+    ROTATION_DOMAIN, ROTATION_NEW_DOMAIN, rotation_new_signed_bytes, rotation_signed_bytes,
+};
 pub use pairing::{
     DEFAULT_ENROLLMENT_TTL_SECS, ENROLL_PROOF_DOMAIN, EnrollmentPolicy, MAX_ENROLLMENT_TTL_SECS,
     MAX_LIVE_PAIRING_CODES, PAIR_KEY_PROOF_DOMAIN,

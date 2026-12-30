@@ -151,7 +151,7 @@ For human pairing, confirming the peer (`pair.confirm`) and minting capabilities
 
 ## 4. Signed Key Rotation (`RotationRecord`)
 
-A host rotates its `(X25519 static, hybrid Ed25519 + ML-DSA-65 signing)` keypair by signing a `RotationRecord` with the outgoing hybrid signing key.
+A host rotates its `(X25519 static, hybrid Ed25519 + ML-DSA-65 signing)` keypair by signing a `RotationRecord` with both the outgoing hybrid signing key (`sig`) and the incoming hybrid signing key (`new_sig`).
 
 ```jsonc
 RotationRecord = {
@@ -160,16 +160,26 @@ RotationRecord = {
   "new_signing_pub": string,        // b64url 1984-byte new hybrid public key
   "new_static_pub": string,         // b64url 32-byte new X25519 public key
   "ts": string,                     // RFC 3339 UTC timestamp at whole-second precision (YYYY-MM-DDTHH:MM:SSZ, no fractional seconds or numeric offsets)
-  "sig": string                     // b64url 3373-byte hybrid Ed25519 || ML-DSA-65 signature by prev_signing_pub
+  "sig": string,                    // b64url 3373-byte hybrid Ed25519 || ML-DSA-65 signature by prev_signing_pub
+  "new_sig": string                 // b64url 3373-byte hybrid Ed25519 || ML-DSA-65 proof-of-possession signature by new_signing_pub
 }
 ```
 
-### 4.1 Exact Signed Bytes (4031 bytes)
+### 4.1 Exact Signed Bytes (4031 bytes and 4040 bytes)
 
-Signatures MUST cover the raw concatenated bytes below (NOT the JSON text), verified using both strict Ed25519 verification and ML-DSA-65 verification with context `"tendril-hybrid-v1"`:
+Both signatures MUST cover the raw concatenated bytes below (NOT the JSON text), verified using both strict Ed25519 verification and ML-DSA-65 verification with context `"tendril-hybrid-v1"`:
 
 ```text
+// sig (by prev_signing_pub, 4031 bytes)
 domain_prefix      (  15 B) = ASCII "tendril-rot-v1\0" (0x74..0x31 0x00)
+seq_be8            (   8 B) = big-endian uint64(seq)
+prev_signing_pub   (1984 B) = raw outgoing hybrid public key (32 B Ed25519 || 1952 B ML-DSA-65)
+new_signing_pub    (1984 B) = raw new hybrid public key (32 B Ed25519 || 1952 B ML-DSA-65)
+new_static_pub     (  32 B) = raw new X25519 static public key
+ts_be8             (   8 B) = big-endian uint64 Unix seconds of ts (>= 1970-01-01T00:00:00Z)
+
+// new_sig (by new_signing_pub, 4040 bytes)
+domain_prefix_new  (  24 B) = ASCII "tendril-rotation-new-v1\0" (0x74..0x31 0x00)
 seq_be8            (   8 B) = big-endian uint64(seq)
 prev_signing_pub   (1984 B) = raw outgoing hybrid public key (32 B Ed25519 || 1952 B ML-DSA-65)
 new_signing_pub    (1984 B) = raw new hybrid public key (32 B Ed25519 || 1952 B ML-DSA-65)
@@ -177,14 +187,17 @@ new_static_pub     (  32 B) = raw new X25519 static public key
 ts_be8             (   8 B) = big-endian uint64 Unix seconds of ts (>= 1970-01-01T00:00:00Z)
 ```
 
+Because `sig` and `new_sig` use distinct NUL-terminated domain prefixes (`"tendril-rot-v1\0"` vs `"tendril-rotation-new-v1\0"`), a signature produced for one half can never be replayed into the other. Verifiers MUST fail closed if `new_sig` is missing (`Json`), fails base64url decoding (`Base64`), has the wrong length or fails either signature half (`InvalidSignature`).
+
 ### 4.2 Chain and Fork Detection Rules
 
 - Each link MUST satisfy `seq == prev_seq + 1` (with `seq >= 1` for the first link) and `link.prev_signing_pub == prev.new_signing_pub`, with no repeated `signing_pub` cycles.
 - Anchoring: when `chain` is non-empty, the link starting from `pinned_signing` MUST satisfy `seq == pinned_seq + 1` (or, if a peer already pinned the latest key and receives a historical prefix ending at `(pinned_signing, pinned_static, pinned_seq)`, the full chain MUST validate contiguously without forks or cycles).
 - Fast path (no rotation records provided, `chain` empty): both `current_static == pinned_static` AND `current_signing == pinned_signing` MUST hold.
 - Fork rule: if a verifier observes two distinct valid `RotationRecord`s sharing `(seq, prev_signing_pub)` where `prev_signing_pub` is `pinned_signing` or reachable from it through valid links with `seq > pinned_seq`, it MUST transition the peer entry immediately to `revoked`, reject the session, and raise a security alert. Unanchored records signed by unrelated keys fail chain verification without revoking the peer.
-- One device, one step: a verifier that accepts a chain for one roster entry MUST give the new static key, signing key and `seq` to every other `active` entry of the same device, in the same roster write. That is an entry that pins a `prev_signing_pub` of the chain together with the static key of that time (the `new_static_pub` of the record before, or `pinned_static` for `pinned_signing`), under a `rotation_seq` below the `seq` of the record. A record does not prove that its signer owns `new_signing_pub`, so an equal signing key alone MUST NOT move an entry. When the chain does not show the static key of its first `prev_signing_pub`, no entry with that signing key moves: a host does not prove at pairing that it owns the signing key it names. This also holds when the chain brings the dialed entry nothing new. Labels, grants and wire floors stay as they are. `pending` and `revoked` entries, entries a stored CRL revokes, and group sibling pins never change.
+- One device, one step: a verifier that accepts a chain for one roster entry MUST give the new static key, signing key and `seq` to every other `active` entry of the same device, in the same roster write. That is an entry that pins a `prev_signing_pub` of the chain together with the static key of that time (the `new_static_pub` of the record before, or `pinned_static` for `pinned_signing`), under a `rotation_seq` below the `seq` of the record. An equal signing key alone without matching static key MUST NOT move an entry, and when the chain does not show the static key of its first `prev_signing_pub`, no entry with that signing key moves. This also holds when the chain brings the dialed entry nothing new. Labels, grants and wire floors stay as they are. `pending` and `revoked` entries, entries a stored CRL revokes, and group sibling pins never change.
 - A chain is refused as revoked, and changes nothing, when any entry, stored CRL or trust anchor revokes the pinned keys or the keys of any record after `pinned_seq`, also one in the middle. Revoked keys from before `pinned_seq` do not count: the device was paired again since.
+- Single-frame wire bound: each serialized `RotationRecord` is ~14,453 bytes of JSON (`prev_signing_pub`, `new_signing_pub`, `sig`, and `new_sig` plus metadata).
 
 ---
 

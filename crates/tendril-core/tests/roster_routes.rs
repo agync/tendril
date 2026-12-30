@@ -1,6 +1,6 @@
 //! Roster routes, route metadata, announcements and Day-2 session authorization.
 
-use tendril_core::crypto::{HybridSigningPublicKey, SigningKeypair, StaticKeypair, b64url_encode};
+use tendril_core::crypto::{SigningKeypair, StaticKeypair, b64url_encode};
 use tendril_core::error::CoreError;
 use tendril_core::grants::{RevocationList, RevocationListUnsigned, sign_crl};
 use tendril_core::identity::{EndpointIdentity, sign_rotation};
@@ -1137,9 +1137,9 @@ fn reconcile_rotation_evidence_detects_forks_across_candidates() {
     let (mut roster, peer) = client_of(&host);
     let snapshot = roster.pin_snapshot(&peer).unwrap();
     assert_eq!(snapshot.rotation_seq(), 0);
-    let key = |tag: u8| -> (HybridSigningPublicKey, [u8; 32]) {
+    let key = |tag: u8| -> (SigningKeypair, [u8; 32]) {
         (
-            SigningKeypair::from_seed([tag; 32]).public_key().clone(),
+            SigningKeypair::from_seed([tag; 32]),
             *StaticKeypair::from_scalar([tag.wrapping_add(1); 32]).public_bytes(),
         )
     };
@@ -1194,11 +1194,11 @@ fn reconcile_rotation_evidence_rejects_a_snapshot_of_another_peer() {
     let snapshot_a = roster.pin_snapshot(&peer_a).unwrap();
     assert_eq!(snapshot_a.peer_id(), peer_a);
     let (k1a, s1a) = (
-        SigningKeypair::from_seed([0xD5; 32]).public_key().clone(),
+        SigningKeypair::from_seed([0xD5; 32]),
         *StaticKeypair::from_scalar([0xD6; 32]).public_bytes(),
     );
     let (k1b, s1b) = (
-        SigningKeypair::from_seed([0xD7; 32]).public_key().clone(),
+        SigningKeypair::from_seed([0xD7; 32]),
         *StaticKeypair::from_scalar([0xD8; 32]).public_bytes(),
     );
     let fork = [

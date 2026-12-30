@@ -14,12 +14,19 @@ use crate::error::CoreError;
 use crate::relay_auth::{RelayAuthRole, RelayTicket};
 use zeroize::Zeroizing;
 
-/// 15-byte domain separator prefix for binary `RotationRecord` signatures.
+/// 15-byte domain separator prefix for binary `RotationRecord.sig` signatures.
 pub const ROTATION_DOMAIN: &[u8] = b"tendril-rot-v1\0";
 
-/// Total byte length of the binary payload signed inside [`RotationRecord`] (`4031` bytes).
+/// 24-byte domain separator prefix for binary `RotationRecord.new_sig` proof-of-possession signatures.
+pub const ROTATION_NEW_DOMAIN: &[u8] = b"tendril-rotation-new-v1\0";
+
+/// Total byte length of the binary payload signed by `prev_signing_pub` inside [`RotationRecord`] (`4031` bytes).
 pub const ROTATION_SIGNED_LEN: usize =
     15 + 8 + HYBRID_SIGNING_PUB_LEN + HYBRID_SIGNING_PUB_LEN + 32 + 8;
+
+/// Total byte length of the binary payload signed by `new_signing_pub` inside [`RotationRecord`] (`4040` bytes).
+pub const ROTATION_NEW_SIGNED_LEN: usize =
+    ROTATION_NEW_DOMAIN.len() + 8 + HYBRID_SIGNING_PUB_LEN + HYBRID_SIGNING_PUB_LEN + 32 + 8;
 
 /// Out-of-band pin over either a full 1984-byte signing public key or its 32-byte SHA-256 hash.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,7 +214,7 @@ impl EndpointIdentity {
         hkdf_sha256_32(self.static_key.secret_bytes(), &[], P2P_IDENTITY_HKDF_LABEL)
     }
 
-    /// Signs a new [`RotationRecord`] using the outgoing signing key and rotates keys atomically.
+    /// Signs a new [`RotationRecord`] using both the outgoing and incoming signing keys and rotates keys atomically.
     pub fn rotate(
         &mut self,
         new_static: StaticKeypair,
@@ -226,7 +233,7 @@ impl EndpointIdentity {
         let rec = sign_rotation(
             next_seq,
             &self.signing_key,
-            new_signing.public_key(),
+            &new_signing,
             new_static.public_bytes(),
             now_unix,
         )?;
@@ -267,6 +274,7 @@ pub struct RotationRecord {
     pub new_static_pub: String,
     pub ts: String,
     pub sig: String,
+    pub new_sig: String,
 }
 
 /// Decoded and validated fields from one [`RotationRecord`].
@@ -305,18 +313,38 @@ pub fn rotation_signed_bytes(
     out
 }
 
-/// Signs a new [`RotationRecord`] using `prev_signing` over the 4031-byte binary payload.
+/// Builds the exact 4040-byte binary payload signed by the incoming hybrid signing key
+/// (`RotationRecord.new_sig`).
+#[must_use]
+pub fn rotation_new_signed_bytes(
+    seq: u64,
+    prev_signing_pub: &HybridSigningPublicKey,
+    new_signing_pub: &HybridSigningPublicKey,
+    new_static_pub: &[u8; 32],
+    ts_unix: u64,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ROTATION_NEW_SIGNED_LEN);
+    out.extend_from_slice(ROTATION_NEW_DOMAIN);
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(prev_signing_pub.as_bytes());
+    out.extend_from_slice(new_signing_pub.as_bytes());
+    out.extend_from_slice(new_static_pub);
+    out.extend_from_slice(&ts_unix.to_be_bytes());
+    out
+}
+
+/// Signs a new [`RotationRecord`] with `prev_signing` (`sig`) and `new_signing` (`new_sig`).
 pub fn sign_rotation(
     seq: u64,
     prev_signing: &SigningKeypair,
-    new_signing_pub: &HybridSigningPublicKey,
+    new_signing: &SigningKeypair,
     new_static_pub: &[u8; 32],
     ts_unix: u64,
 ) -> Result<RotationRecord, CoreError> {
     sign_rotation_impl(
         seq,
         prev_signing,
-        new_signing_pub,
+        new_signing,
         new_static_pub,
         ts_unix,
         false,
@@ -327,14 +355,14 @@ pub fn sign_rotation(
 pub fn sign_rotation_deterministic(
     seq: u64,
     prev_signing: &SigningKeypair,
-    new_signing_pub: &HybridSigningPublicKey,
+    new_signing: &SigningKeypair,
     new_static_pub: &[u8; 32],
     ts_unix: u64,
 ) -> Result<RotationRecord, CoreError> {
     sign_rotation_impl(
         seq,
         prev_signing,
-        new_signing_pub,
+        new_signing,
         new_static_pub,
         ts_unix,
         true,
@@ -344,7 +372,7 @@ pub fn sign_rotation_deterministic(
 fn sign_rotation_impl(
     seq: u64,
     prev_signing: &SigningKeypair,
-    new_signing_pub: &HybridSigningPublicKey,
+    new_signing: &SigningKeypair,
     new_static_pub: &[u8; 32],
     ts_unix: u64,
     deterministic: bool,
@@ -357,23 +385,33 @@ fn sign_rotation_impl(
     }
     let ts = format_rfc3339_utc(ts_unix)?;
     let prev_pub = prev_signing.public_key();
-    let payload = rotation_signed_bytes(seq, prev_pub, new_signing_pub, new_static_pub, ts_unix);
-    let sig = if deterministic {
-        prev_signing.sign_deterministic(&payload)?
+    let new_pub = new_signing.public_key();
+    let payload = rotation_signed_bytes(seq, prev_pub, new_pub, new_static_pub, ts_unix);
+    let new_payload = rotation_new_signed_bytes(seq, prev_pub, new_pub, new_static_pub, ts_unix);
+    let (sig, new_sig) = if deterministic {
+        (
+            prev_signing.sign_deterministic(&payload)?,
+            new_signing.sign_deterministic(&new_payload)?,
+        )
     } else {
-        prev_signing.sign(&payload)?
+        (
+            prev_signing.sign(&payload)?,
+            new_signing.sign(&new_payload)?,
+        )
     };
     Ok(RotationRecord {
         seq,
         prev_signing_pub: prev_pub.to_b64url(),
-        new_signing_pub: new_signing_pub.to_b64url(),
+        new_signing_pub: new_pub.to_b64url(),
         new_static_pub: b64url_encode(new_static_pub),
         ts,
         sig: b64url_encode(&sig),
+        new_sig: b64url_encode(&new_sig),
     })
 }
 
-/// Decodes and strictly verifies a single [`RotationRecord`].
+/// Decodes and strictly verifies a single [`RotationRecord`], checking both `sig` (under
+/// `prev_signing_pub`) and `new_sig` (under `new_signing_pub`).
 pub fn verify_rotation_record(record: &RotationRecord) -> Result<VerifiedRotation, CoreError> {
     if record.seq == 0 {
         return Err(CoreError::RotationNonMonotonicSeq {
@@ -390,6 +428,7 @@ pub fn verify_rotation_record(record: &RotationRecord) -> Result<VerifiedRotatio
         ));
     }
     let sig_bytes = b64url_decode(&record.sig)?;
+    let new_sig_bytes = b64url_decode(&record.new_sig)?;
     let ts_unix = parse_rfc3339_utc(&record.ts)?;
 
     let payload = rotation_signed_bytes(
@@ -400,6 +439,15 @@ pub fn verify_rotation_record(record: &RotationRecord) -> Result<VerifiedRotatio
         ts_unix,
     );
     prev_signing_pub.verify(&payload, &sig_bytes)?;
+
+    let new_payload = rotation_new_signed_bytes(
+        record.seq,
+        &prev_signing_pub,
+        &new_signing_pub,
+        &new_static_pub,
+        ts_unix,
+    );
+    new_signing_pub.verify(&new_payload, &new_sig_bytes)?;
 
     Ok(VerifiedRotation {
         seq: record.seq,
@@ -749,17 +797,52 @@ mod tests {
     #[test]
     fn rotation_record_rejects_seq_zero_and_tampering() {
         let (sk0, _, _) = mk_keys(0x01);
-        let (_, pk1, stat1) = mk_keys(0x02);
+        let (sk1, _, stat1) = mk_keys(0x02);
         assert_eq!(
-            sign_rotation(0, &sk0, &pk1, &stat1, 1_795_132_800),
+            sign_rotation(0, &sk0, &sk1, &stat1, 1_795_132_800),
             Err(CoreError::RotationNonMonotonicSeq {
                 expected_min: 1,
                 got: 0
             })
         );
 
-        let mut rec = sign_rotation(1, &sk0, &pk1, &stat1, 1_795_132_800).unwrap();
+        let mut rec = sign_rotation(1, &sk0, &sk1, &stat1, 1_795_132_800).unwrap();
         assert!(verify_rotation_record(&rec).is_ok());
+
+        // Legacy RotationRecord JSON missing new_sig fails deserialization.
+        let mut legacy = serde_json::to_value(&rec).unwrap();
+        legacy.as_object_mut().unwrap().remove("new_sig");
+        assert!(serde_json::from_value::<RotationRecord>(legacy).is_err());
+
+        // Replaying sig into new_sig fails even when prev and new signing keys match.
+        let mut same_key = sign_rotation(1, &sk0, &sk0, &stat1, 1_795_132_800).unwrap();
+        same_key.new_sig = same_key.sig.clone();
+        assert_eq!(
+            verify_rotation_record(&same_key),
+            Err(CoreError::InvalidSignature)
+        );
+
+        // Tampering Ed25519 and ML-DSA-65 halves of new_sig fails.
+        for flip_idx in [0usize, crate::crypto::ED25519_SIG_LEN + 10] {
+            let mut bad_new_sig = rec.clone();
+            let mut raw = b64url_decode(&bad_new_sig.new_sig).unwrap();
+            raw[flip_idx] ^= 0x01;
+            bad_new_sig.new_sig = b64url_encode(&raw);
+            assert_eq!(
+                verify_rotation_record(&bad_new_sig),
+                Err(CoreError::InvalidSignature)
+            );
+        }
+
+        // Signing new_sig with prev_signing instead of new_signing fails.
+        let mut wrong_new_signer = rec.clone();
+        let new_payload =
+            rotation_new_signed_bytes(1, sk0.public_key(), sk1.public_key(), &stat1, 1_795_132_800);
+        wrong_new_signer.new_sig = b64url_encode(&sk0.sign(&new_payload).unwrap());
+        assert_eq!(
+            verify_rotation_record(&wrong_new_signer),
+            Err(CoreError::InvalidSignature)
+        );
 
         rec.seq = 0;
         assert_eq!(
@@ -770,7 +853,7 @@ mod tests {
             })
         );
 
-        let mut bad_half_rec = sign_rotation(1, &sk0, &pk1, &stat1, 1_795_132_800).unwrap();
+        let mut bad_half_rec = sign_rotation(1, &sk0, &sk1, &stat1, 1_795_132_800).unwrap();
         let mut sig_raw = b64url_decode(&bad_half_rec.sig).unwrap();
         sig_raw[0] ^= 0x01;
         bad_half_rec.sig = b64url_encode(&sig_raw);
@@ -797,7 +880,7 @@ mod tests {
     fn rotation_chain_fast_path_historical_tail_and_cycles() {
         let (sk0, pk0, stat0) = mk_keys(0x01);
         let (sk1, pk1, stat1) = mk_keys(0x02);
-        let (_, pk2, stat2) = mk_keys(0x03);
+        let (sk2, pk2, stat2) = mk_keys(0x03);
         let ts = 1_795_132_800;
 
         // Empty chain fast path preserves pinned_seq and rejects key change.
@@ -810,8 +893,8 @@ mod tests {
             Err(CoreError::RotationEmptyChain)
         );
 
-        let r1 = sign_rotation(1, &sk0, &pk1, &stat1, ts).unwrap();
-        let r2 = sign_rotation(2, &sk1, &pk2, &stat2, ts + 60).unwrap();
+        let r1 = sign_rotation(1, &sk0, &sk1, &stat1, ts).unwrap();
+        let r2 = sign_rotation(2, &sk1, &sk2, &stat2, ts + 60).unwrap();
 
         // Already pinned at seq = 1 (mid-chain): advances to 2.
         assert_eq!(
@@ -827,7 +910,7 @@ mod tests {
         );
 
         // Skipping pinned_seq + 1 fails strict anchor monotonicity.
-        let skipped = sign_rotation(5, &sk0, &pk1, &stat1, ts).unwrap();
+        let skipped = sign_rotation(5, &sk0, &sk1, &stat1, ts).unwrap();
         assert_eq!(
             verify_rotation_chain(&pk0, &stat0, 0, &[skipped], &stat1, &pk1),
             Err(CoreError::RotationNonMonotonicSeq {
@@ -837,7 +920,7 @@ mod tests {
         );
 
         // Cycle K0 -> K1 -> K0 must be rejected even when pinned == current.
-        let r_back = sign_rotation(2, &sk1, &pk0, &stat0, ts + 60).unwrap();
+        let r_back = sign_rotation(2, &sk1, &sk0, &stat0, ts + 60).unwrap();
         assert_eq!(
             verify_rotation_chain(&pk0, &stat0, 0, &[r1.clone(), r_back], &stat0, &pk0),
             Err(CoreError::RotationNonContiguous)
@@ -853,7 +936,7 @@ mod tests {
 
         // Non-contiguous gap, wrong endpoint, and unrelated root.
         let (sk_other, pk_other, _) = mk_keys(0x09);
-        let bad_link = sign_rotation(2, &sk_other, &pk2, &stat2, ts + 60).unwrap();
+        let bad_link = sign_rotation(2, &sk_other, &sk2, &stat2, ts + 60).unwrap();
         assert_eq!(
             verify_rotation_chain(&pk0, &stat0, 0, &[r1.clone(), bad_link], &stat2, &pk2),
             Err(CoreError::RotationNonContiguous)
@@ -890,24 +973,31 @@ mod tests {
     #[test]
     fn rotation_fork_detection_rejects_unanchored_mitm_false_positive() {
         let (sk0, pk0, stat0) = mk_keys(0x11);
-        let (sk1, pk1, stat1) = mk_keys(0x12);
-        let (_, pk2, stat2) = mk_keys(0x13);
+        let (sk1, _, stat1) = mk_keys(0x12);
+        let (sk2, pk2, stat2) = mk_keys(0x13);
         let (sk_mitm, _, _) = mk_keys(0x99);
-        let (_, pk_a, stat_a) = mk_keys(0x9A);
-        let (_, pk_b, stat_b) = mk_keys(0x9B);
+        let (sk_a, _, stat_a) = mk_keys(0x9A);
+        let (sk_b, pk_b, stat_b) = mk_keys(0x9B);
         let ts = 1_795_132_800;
 
-        let r1 = sign_rotation(1, &sk0, &pk1, &stat1, ts).unwrap();
+        let r1 = sign_rotation(1, &sk0, &sk1, &stat1, ts).unwrap();
 
         // MITM injecting another record at seq = 1 signed by an unrelated key must NOT fork-revoke.
-        let mitm_seq1 = sign_rotation(1, &sk_mitm, &pk_a, &stat_a, ts + 5).unwrap();
-        let res1 = verify_rotation_chain(&pk0, &stat0, 0, &[r1.clone(), mitm_seq1], &stat1, &pk1);
+        let mitm_seq1 = sign_rotation(1, &sk_mitm, &sk_a, &stat_a, ts + 5).unwrap();
+        let res1 = verify_rotation_chain(
+            &pk0,
+            &stat0,
+            0,
+            &[r1.clone(), mitm_seq1],
+            &stat1,
+            sk1.public_key(),
+        );
         assert!(!matches!(res1, Err(CoreError::RotationForkDetected { .. })));
         assert!(res1.is_err());
 
         // MITM injecting two conflicting records signed by an unrelated key at seq = 2 must NOT fork-revoke.
-        let mitm_a = sign_rotation(2, &sk_mitm, &pk_a, &stat_a, ts + 10).unwrap();
-        let mitm_b = sign_rotation(2, &sk_mitm, &pk_b, &stat_b, ts + 20).unwrap();
+        let mitm_a = sign_rotation(2, &sk_mitm, &sk_a, &stat_a, ts + 10).unwrap();
+        let mitm_b = sign_rotation(2, &sk_mitm, &sk_b, &stat_b, ts + 20).unwrap();
         let res2 = verify_rotation_chain(
             &pk0,
             &stat0,
@@ -920,8 +1010,8 @@ mod tests {
         assert!(res2.is_err());
 
         // Authentic fork signed by K1 (reachable from K0) triggers RotationForkDetected { seq: 2 }.
-        let r2 = sign_rotation(2, &sk1, &pk2, &stat2, ts + 60).unwrap();
-        let r2_fork = sign_rotation(2, &sk1, &pk_a, &stat_a, ts + 90).unwrap();
+        let r2 = sign_rotation(2, &sk1, &sk2, &stat2, ts + 60).unwrap();
+        let r2_fork = sign_rotation(2, &sk1, &sk_a, &stat_a, ts + 90).unwrap();
         assert_eq!(
             verify_rotation_chain(&pk0, &stat0, 0, &[r1, r2, r2_fork], &stat2, &pk2),
             Err(CoreError::RotationForkDetected { seq: 2 })
@@ -933,17 +1023,17 @@ mod tests {
         let (sk0, pk0, stat0) = mk_keys(0x21);
         let (sk1, pk1, stat1) = mk_keys(0x22);
         let (sk_other, _, _) = mk_keys(0x23);
-        let (_, pk2, stat2) = mk_keys(0x24);
+        let (sk2, pk2, stat2) = mk_keys(0x24);
         let ts = 1_795_132_800;
 
-        let r_max = sign_rotation(u64::MAX, &sk_other, &pk1, &stat1, ts).unwrap();
-        let r_next = sign_rotation(1, &sk1, &pk2, &stat2, ts + 10).unwrap();
+        let r_max = sign_rotation(u64::MAX, &sk_other, &sk1, &stat1, ts).unwrap();
+        let r_next = sign_rotation(1, &sk1, &sk2, &stat2, ts + 10).unwrap();
         assert_eq!(
             verify_rotation_chain(&pk0, &stat0, 0, &[r_max, r_next], &stat2, &pk2),
             Err(CoreError::RotationNonContiguous)
         );
 
-        let r_pinned = sign_rotation(1, &sk0, &pk1, &stat1, ts).unwrap();
+        let r_pinned = sign_rotation(1, &sk0, &sk1, &stat1, ts).unwrap();
         assert_eq!(
             verify_rotation_chain(&pk0, &stat0, u64::MAX, &[r_pinned], &stat1, &pk1),
             Err(CoreError::RotationNonContiguous)

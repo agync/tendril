@@ -798,7 +798,7 @@ fn ffi_persists_host_rotation_and_fork_revocation_across_restart() {
     let rec_2a = sign_rotation(
         2,
         seq1_signing,
-        key_a_sig.public_key(),
+        &key_a_sig,
         key_a_stat.public_bytes(),
         now + 10,
     )
@@ -806,7 +806,7 @@ fn ffi_persists_host_rotation_and_fork_revocation_across_restart() {
     let rec_2b = sign_rotation(
         2,
         seq1_signing,
-        key_b_sig.public_key(),
+        &key_b_sig,
         key_b_stat.public_bytes(),
         now + 11,
     )
