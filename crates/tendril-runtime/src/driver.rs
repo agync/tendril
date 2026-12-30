@@ -1895,6 +1895,8 @@ pub struct SessionDriver {
     stream_permit: Option<StreamPermit>,
     #[cfg(feature = "webrtc")]
     webrtc_upgrade_handle: Option<WebRtcUpgradeHandle>,
+    #[cfg(feature = "webrtc")]
+    pending_offer: Option<PendingOffer>,
 }
 
 /// Refuses a dial to `peer_id` when the roster revokes its static key, under any entry and by a
@@ -2238,6 +2240,8 @@ impl SessionDriver {
             stream_permit: None,
             #[cfg(feature = "webrtc")]
             webrtc_upgrade_handle: None,
+            #[cfg(feature = "webrtc")]
+            pending_offer: None,
         };
         if !fast_open_sent {
             driver.apply_actions(start_actions).await?;
@@ -2502,6 +2506,8 @@ impl SessionDriver {
             stream_permit: None,
             #[cfg(feature = "webrtc")]
             webrtc_upgrade_handle: None,
+            #[cfg(feature = "webrtc")]
+            pending_offer: None,
         };
         let established = driver
             .drive_until_established(now_unix, &mut roster, rate_limiter, Some(handshake_timeout))
@@ -2581,6 +2587,8 @@ impl SessionDriver {
     fn session_ended(&mut self) {
         self.machine.disconnect_stream();
         self.stream_permit = None;
+        #[cfg(feature = "webrtc")]
+        self.clear_pending_offer();
     }
 
     /// Sends the CLOSE that the machine recorded, if any.
@@ -2791,6 +2799,8 @@ impl SessionDriver {
     /// transport are dropped without a notice.
     pub async fn send_close(&mut self, code: u16, reason: &str) -> Result<(), RuntimeError> {
         if self.write_failed {
+            #[cfg(feature = "webrtc")]
+            self.clear_pending_offer();
             return Err(RuntimeError::Closed);
         }
         let actions = self
@@ -2911,31 +2921,68 @@ impl SessionDriver {
     /// Sets or clears the host-side [`WebRtcUpgradeHandle`] on an established [`SessionDriver`].
     #[cfg(feature = "webrtc")]
     pub fn set_webrtc_upgrade_handle(&mut self, handle: Option<WebRtcUpgradeHandle>) {
+        if handle.is_none() {
+            self.clear_pending_offer();
+        }
         self.webrtc_upgrade_handle = handle;
     }
 
     #[cfg(feature = "webrtc")]
-    async fn maybe_auto_respond_offer(&mut self, upgrade_id: u64, protocol: &str, sdp: &str) {
-        let Some(ref handle) = self.webrtc_upgrade_handle else {
+    fn clear_pending_offer(&mut self) {
+        self.pending_offer = None;
+    }
+
+    #[cfg(feature = "webrtc")]
+    async fn auto_respond_pending_offer(&mut self) {
+        let Some(handle) = self.webrtc_upgrade_handle.clone() else {
+            self.clear_pending_offer();
             return;
         };
-        if protocol != UPGRADE_CAP_WEBRTC_V1 {
+        if self.write_failed || self.machine.is_closed() {
+            self.clear_pending_offer();
             return;
         }
-        let reply = match handle.accept_offer(sdp).await {
-            Ok(answer_sdp) => PathUpgradeMsg::Answer {
+        let (upgrade_id, sdp) = match self.pending_events.front() {
+            Some(SessionEvent::PathUpgrade(PathUpgradeMsg::Offer {
                 upgrade_id,
-                protocol: protocol.to_owned(),
-                sdp: answer_sdp,
-            },
-            Err(err) => PathUpgradeMsg::Reject {
-                upgrade_id,
-                reason: webrtc_reject_reason(&err),
-            },
+                protocol,
+                sdp,
+            })) if protocol == UPGRADE_CAP_WEBRTC_V1 => (*upgrade_id, sdp.clone()),
+            _ => {
+                self.clear_pending_offer();
+                return;
+            }
         };
+        if matches!(
+            self.pending_offer,
+            Some(PendingOffer::Sending { upgrade_id: id }) if id == upgrade_id
+        ) {
+            self.pending_offer = None;
+            return;
+        }
+        if !matches!(
+            self.pending_offer,
+            Some(PendingOffer::Answering { upgrade_id: id, .. }) if id == upgrade_id
+        ) {
+            self.clear_pending_offer();
+            let task = spawn_webrtc_offer_reply(handle, upgrade_id, sdp);
+            self.pending_offer = Some(PendingOffer::Answering { upgrade_id, task });
+        }
+        let reply = if let Some(PendingOffer::Answering { task, .. }) = self.pending_offer.as_mut()
+        {
+            task.await
+        } else {
+            return;
+        };
+        let Ok(reply) = reply else {
+            self.pending_offer = None;
+            return;
+        };
+        self.pending_offer = Some(PendingOffer::Sending { upgrade_id });
         if let Err(err) = self.send_path_upgrade(&reply).await {
             tracing::debug!(error = %err, "failed to send auto WebRTC path upgrade reply");
         }
+        self.pending_offer = None;
     }
 
     /// Returns the provider ID backing the active stream.
@@ -3112,19 +3159,11 @@ impl SessionDriver {
                 }
             }
             self.peer.withhold(&mut self.pending_events);
+            #[cfg(feature = "webrtc")]
+            self.auto_respond_pending_offer().await;
             if let Some(ev) = self.pending_events.pop_front() {
                 if is_application_event(&ev) {
                     self.activity.touch();
-                }
-                #[cfg(feature = "webrtc")]
-                if let SessionEvent::PathUpgrade(PathUpgradeMsg::Offer {
-                    upgrade_id,
-                    ref protocol,
-                    ref sdp,
-                }) = ev
-                {
-                    self.maybe_auto_respond_offer(upgrade_id, protocol, sdp)
-                        .await;
                 }
                 return Ok(Some(ev));
             }
@@ -4110,6 +4149,47 @@ impl StreamSource<'_> {
             Self::Dial { dialer, .. } => dialer.provider_id(),
         }
     }
+}
+
+#[cfg(feature = "webrtc")]
+pub(crate) enum PendingOffer {
+    Answering {
+        upgrade_id: u64,
+        task: tokio::task::JoinHandle<PathUpgradeMsg>,
+    },
+    Sending {
+        upgrade_id: u64,
+    },
+}
+
+#[cfg(feature = "webrtc")]
+impl Drop for PendingOffer {
+    fn drop(&mut self) {
+        if let Self::Answering { task, .. } = self {
+            task.abort();
+        }
+    }
+}
+
+#[cfg(feature = "webrtc")]
+pub(crate) fn spawn_webrtc_offer_reply(
+    handle: WebRtcUpgradeHandle,
+    upgrade_id: u64,
+    sdp: String,
+) -> tokio::task::JoinHandle<PathUpgradeMsg> {
+    tokio::spawn(async move {
+        match handle.accept_offer(&sdp).await {
+            Ok(answer_sdp) => PathUpgradeMsg::Answer {
+                upgrade_id,
+                protocol: UPGRADE_CAP_WEBRTC_V1.to_owned(),
+                sdp: answer_sdp,
+            },
+            Err(err) => PathUpgradeMsg::Reject {
+                upgrade_id,
+                reason: webrtc_reject_reason(&err),
+            },
+        }
+    })
 }
 
 #[cfg(feature = "webrtc")]
@@ -5897,6 +5977,8 @@ impl SessionDriver {
             stream_permit: None,
             #[cfg(feature = "webrtc")]
             webrtc_upgrade_handle: None,
+            #[cfg(feature = "webrtc")]
+            pending_offer: None,
         };
         let deadline = TokioInstant::now() + DEFAULT_PRE_AUTH_TIMEOUT;
         let now_unix = current_unix_secs();

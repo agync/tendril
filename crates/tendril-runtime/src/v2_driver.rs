@@ -54,13 +54,16 @@ use crate::announce::{RosterAccess, RouteSetSink, admission_changes, note_admiss
 use crate::driver::{
     AttemptError, CandidateError, CandidateFailure, ConnectOpts, ConnectPlan, ConnectResult,
     DEFAULT_PRE_AUTH_TIMEOUT, IngestSlot, PairPolicyOptions, PairPolicyResult, PairingPlan,
-    RaceEnd, RouteIngest, SessionEvent, SharedEvidence, StreamSource, WinnerFacts, close_briefly,
-    collect_failures, committable_route_check, committed_error, connect_exhausted,
-    current_unix_secs, day2_candidate_error, dial_source_with_init, dial_with_policy_candidates,
-    finalize_connect, has_complete_outer_frame, is_application_event, pairing_persist_plan,
-    plan_connect, plan_pairing, race_candidates, record_evidence, refuse_revoked_key,
-    rejected_event, reply_by, sleep_until_some, write_failed_event, write_protocol_bytes,
+    RaceEnd, RouteIngest, SessionEvent, SharedEvidence, StreamSource, WinnerFacts,
+    clone_runtime_error, close_briefly, collect_failures, committable_route_check, committed_error,
+    connect_exhausted, current_unix_secs, day2_candidate_error, dial_source_with_init,
+    dial_with_policy_candidates, finalize_connect, has_complete_outer_frame, is_application_event,
+    pairing_persist_plan, plan_connect, plan_pairing, race_candidates, record_evidence,
+    refuse_revoked_key, rejected_event, reply_by, sleep_until_some, write_failed_event,
+    write_protocol_bytes,
 };
+#[cfg(feature = "webrtc")]
+use crate::driver::{PendingOffer, spawn_webrtc_offer_reply};
 use crate::error::RuntimeError;
 use crate::hand_out::Leftovers;
 use crate::held_grant::{HeldGrants, Offer, warn_ignored};
@@ -2528,16 +2531,6 @@ async fn write_protocol_bytes_timed(
     }
 }
 
-async fn persist_ingested_crl_if_stored(
-    store: Option<&StateStore>,
-    ingested: Option<IngestedCrl>,
-) -> Result<(), RuntimeError> {
-    match store.cloned().zip(ingested) {
-        Some((store, crl)) => persist_ingested_crl(store, crl).await,
-        None => Ok(()),
-    }
-}
-
 /// Drives a Wire v2 (`0x02`) pseudonymous reconnect session initiator to `Established`.
 pub async fn drive_v2_session_initiator(
     stream: Box<dyn PathStream>,
@@ -2671,6 +2664,12 @@ impl V2GroupV2Init {
 ///
 /// Polls write their answers themselves, and a poll dropped in the middle of a write ends the
 /// session. To poll with a limit, use [`Self::into_concurrent`].
+#[derive(Default)]
+struct PendingCrlClose {
+    err: Option<RuntimeError>,
+    crl: Option<tokio::task::JoinHandle<Result<(), RuntimeError>>>,
+}
+
 pub struct V2SessionDriver {
     stream: Box<dyn PathStream>,
     core: V2TransportCore,
@@ -2682,7 +2681,7 @@ pub struct V2SessionDriver {
     peer_groups: Option<Vec<GroupSeq>>,
     applied_rotation: Vec<RotationRecord>,
     exported_secrets: Option<V2PeerSecrets>,
-    matched_rendezvous: Option<Zeroizing<[u8; 32]>>,
+    matched_rendezvous: Option<Box<Zeroizing<[u8; 32]>>>,
     matched_via_group_v2: bool,
     matched_group_v2_index: Option<usize>,
     jitter: ScheduleJitterPolicy,
@@ -2698,8 +2697,11 @@ pub struct V2SessionDriver {
     /// Until when a poll still reads after a lost write.
     drain_until: Option<TokioInstant>,
     stream_permit: Option<StreamPermit>,
+    pending_close: Option<Box<PendingCrlClose>>,
     #[cfg(feature = "webrtc")]
     webrtc_upgrade_handle: Option<WebRtcUpgradeHandle>,
+    #[cfg(feature = "webrtc")]
+    pending_offer: Option<PendingOffer>,
 }
 
 /// Persists a peer revocation observed while a v2 connect failed, before the error surfaces.
@@ -3356,8 +3358,11 @@ impl V2SessionDriver {
             write_timeout: None,
             drain_until: None,
             stream_permit: None,
+            pending_close: None,
             #[cfg(feature = "webrtc")]
             webrtc_upgrade_handle: None,
+            #[cfg(feature = "webrtc")]
+            pending_offer: None,
         };
         driver.check_stream_offered(wants_stream).await?;
         driver.stream.peer_authenticated();
@@ -3888,7 +3893,7 @@ impl V2SessionDriver {
         let exported_secrets = machine.exported_v2_secrets().cloned();
         let matched_rendezvous = machine
             .matched_rendezvous_secret()
-            .map(|s| Zeroizing::new(*s));
+            .map(|s| Box::new(Zeroizing::new(*s)));
         let negotiated_upgrade_caps = machine.negotiated_upgrade_caps().to_vec();
         let peer_upgrade_caps = machine.peer_upgrade_caps().to_vec();
         let mut upgrade_state = PathUpgradeState::new(false);
@@ -3954,8 +3959,11 @@ impl V2SessionDriver {
             write_timeout: None,
             drain_until: None,
             stream_permit: None,
+            pending_close: None,
             #[cfg(feature = "webrtc")]
             webrtc_upgrade_handle,
+            #[cfg(feature = "webrtc")]
+            pending_offer: None,
         };
         if driver.take_stream_slot(slots) {
             driver.stream.peer_authenticated();
@@ -4026,6 +4034,8 @@ impl V2SessionDriver {
     fn session_ended(&mut self) {
         self.core.intake.disconnect(StreamError::Reset);
         self.stream_permit = None;
+        #[cfg(feature = "webrtc")]
+        self.clear_pending_offer();
     }
 
     /// Sends the CLOSE that the core recorded, if any.
@@ -4299,6 +4309,8 @@ impl V2SessionDriver {
     /// transport are dropped without a notice.
     pub async fn send_close(&mut self, code: u16, reason: &str) -> Result<(), RuntimeError> {
         if self.core.write_failed {
+            #[cfg(feature = "webrtc")]
+            self.clear_pending_offer();
             return Err(RuntimeError::Closed);
         }
         let now_ms = self.elapsed_ms();
@@ -4428,7 +4440,7 @@ impl V2SessionDriver {
     /// Returns the reconnect secret that admitted an accepted session's `msg1` (responder only).
     #[must_use]
     pub fn matched_rendezvous_secret(&self) -> Option<&[u8; 32]> {
-        self.matched_rendezvous.as_deref()
+        self.matched_rendezvous.as_deref().map(|z| &**z)
     }
 
     /// Reports whether the accepted `msg1` matched a group-v2 candidate secret.
@@ -4632,31 +4644,106 @@ impl V2SessionDriver {
     /// Sets or clears the host-side [`WebRtcUpgradeHandle`] on an established [`V2SessionDriver`].
     #[cfg(feature = "webrtc")]
     pub fn set_webrtc_upgrade_handle(&mut self, handle: Option<WebRtcUpgradeHandle>) {
+        if handle.is_none() {
+            self.clear_pending_offer();
+        }
         self.webrtc_upgrade_handle = handle;
     }
 
     #[cfg(feature = "webrtc")]
-    async fn maybe_auto_respond_offer(&mut self, upgrade_id: u64, protocol: &str, sdp: &str) {
-        let Some(ref handle) = self.webrtc_upgrade_handle else {
+    fn clear_pending_offer(&mut self) {
+        self.pending_offer = None;
+    }
+
+    #[cfg(feature = "webrtc")]
+    async fn auto_respond_pending_offer(&mut self) {
+        let Some(handle) = self.webrtc_upgrade_handle.clone() else {
+            self.clear_pending_offer();
             return;
         };
-        if protocol != tendril_core::UPGRADE_CAP_WEBRTC_V1 {
+        if self.core.write_failed || self.core.closed {
+            self.clear_pending_offer();
             return;
         }
-        let reply = match handle.accept_offer(sdp).await {
-            Ok(answer_sdp) => PathUpgradeMsg::Answer {
+        let (upgrade_id, sdp) = match self.pending_events.front() {
+            Some(SessionEvent::PathUpgrade(PathUpgradeMsg::Offer {
                 upgrade_id,
-                protocol: protocol.to_owned(),
-                sdp: answer_sdp,
-            },
-            Err(err) => PathUpgradeMsg::Reject {
-                upgrade_id,
-                reason: crate::driver::webrtc_reject_reason(&err),
-            },
+                protocol,
+                sdp,
+            })) if protocol == tendril_core::UPGRADE_CAP_WEBRTC_V1 => (*upgrade_id, sdp.clone()),
+            _ => {
+                self.clear_pending_offer();
+                return;
+            }
         };
+        if matches!(
+            self.pending_offer,
+            Some(PendingOffer::Sending { upgrade_id: id }) if id == upgrade_id
+        ) {
+            self.pending_offer = None;
+            return;
+        }
+        if !matches!(
+            self.pending_offer,
+            Some(PendingOffer::Answering { upgrade_id: id, .. }) if id == upgrade_id
+        ) {
+            self.clear_pending_offer();
+            let task = spawn_webrtc_offer_reply(handle, upgrade_id, sdp);
+            self.pending_offer = Some(PendingOffer::Answering { upgrade_id, task });
+        }
+        let reply = if let Some(PendingOffer::Answering { task, .. }) = self.pending_offer.as_mut()
+        {
+            task.await
+        } else {
+            return;
+        };
+        let Ok(reply) = reply else {
+            self.pending_offer = None;
+            return;
+        };
+        self.pending_offer = Some(PendingOffer::Sending { upgrade_id });
         if let Err(err) = self.send_path_upgrade(&reply).await {
             tracing::debug!(error = %err, "failed to send auto WebRTC path upgrade reply");
         }
+        self.pending_offer = None;
+    }
+
+    fn set_close_err(&mut self, err: RuntimeError) {
+        self.pending_close.get_or_insert_default().err = Some(err);
+    }
+
+    fn has_close_err(&self) -> bool {
+        self.pending_close.as_ref().is_some_and(|p| p.err.is_some())
+    }
+
+    fn take_close_err(&mut self) -> Option<RuntimeError> {
+        let state = self.pending_close.as_mut()?;
+        let err = state.err.take();
+        if state.err.is_none() && state.crl.is_none() {
+            self.pending_close = None;
+        }
+        err
+    }
+
+    fn set_pending_crl(&mut self, task: tokio::task::JoinHandle<Result<(), RuntimeError>>) {
+        self.pending_close.get_or_insert_default().crl = Some(task);
+    }
+
+    async fn await_pending_crl(&mut self) -> Result<(), RuntimeError> {
+        let Some(task) = self.pending_close.as_mut().and_then(|p| p.crl.as_mut()) else {
+            return Ok(());
+        };
+        let res = task
+            .await
+            .map_err(|err| RuntimeError::Storage(format!("CRL persist task failed: {err}")))
+            .and_then(|res| res);
+        if let Some(state) = self.pending_close.as_mut() {
+            state.crl = None;
+            if state.err.is_none() {
+                self.pending_close = None;
+            }
+        }
+        res
     }
 
     /// Returns the next semantic event, reading and decrypting padded/cover transport frames.
@@ -4757,6 +4844,12 @@ impl V2SessionDriver {
                 let _ = roster.read(|r| self.peer.check(&mut self.core, &mut now_fn, r));
             }
             self.write_pending_close().await?;
+            if let Err(err) = self.await_pending_crl().await {
+                self.pending_events.clear();
+                self.core.closed = true;
+                self.session_ended();
+                self.set_close_err(clone_runtime_error(&err));
+            }
             if self.core.closed {
                 self.session_ended();
             }
@@ -4771,25 +4864,23 @@ impl V2SessionDriver {
                 }
             }
             self.peer.withhold(&mut self.pending_events);
+            #[cfg(feature = "webrtc")]
+            self.auto_respond_pending_offer().await;
             if let Some(ev) = self.pending_events.pop_front() {
                 if is_application_event(&ev) {
                     self.activity.touch();
                 }
-                #[cfg(feature = "webrtc")]
-                if let SessionEvent::PathUpgrade(PathUpgradeMsg::Offer {
-                    upgrade_id,
-                    ref protocol,
-                    ref sdp,
-                }) = ev
-                {
-                    self.maybe_auto_respond_offer(upgrade_id, protocol, sdp)
-                        .await;
-                }
                 return Ok(Some(ev));
             }
             if self.core.closed {
-                return match self.peer.take_refused() {
-                    Some(err) => Err(self.core.rt_err(err)),
+                if self.has_close_err() {
+                    let _ = timeout(DEFAULT_WRITE_TIMEOUT, self.stream.close()).await;
+                    self.route_ingest.run(Vec::new()).await;
+                }
+                let refused = self.peer.take_refused().map(|err| self.core.rt_err(err));
+                let close_err = self.take_close_err();
+                return match refused.or(close_err) {
+                    Some(err) => Err(err),
                     None => Ok(None),
                 };
             }
@@ -4888,16 +4979,30 @@ impl V2SessionDriver {
                         self.route_ingest
                             .note_crls(vec![(issuer.clone(), crl.clone())]);
                     }
-                    if let Err(err) =
-                        persist_ingested_crl_if_stored(self.store.as_ref(), ingested_crl).await
-                    {
+                    if let Some(ref err) = post_verify_err {
+                        self.core.closed = true;
+                        self.set_close_err(RuntimeError::Core(err.clone()));
+                    }
+                    let persist_res =
+                        if let Some((store, crl)) = self.store.clone().zip(ingested_crl) {
+                            self.set_pending_crl(tokio::spawn(persist_ingested_crl(store, crl)));
+                            self.await_pending_crl().await
+                        } else {
+                            Ok(())
+                        };
+                    if let Err(err) = persist_res {
+                        self.pending_events.clear();
                         self.core.closed = true;
                         self.session_ended();
+                        self.set_close_err(clone_runtime_error(&err));
                         let _ = timeout(DEFAULT_WRITE_TIMEOUT, self.stream.close()).await;
                         self.route_ingest.run(Vec::new()).await;
+                        let _ = self.take_close_err();
                         return Err(err);
                     }
-                    if let Err(err) = self.send_owed_pongs().await {
+                    if post_verify_err.is_none()
+                        && let Err(err) = self.send_owed_pongs().await
+                    {
                         self.route_ingest.run(Vec::new()).await;
                         return Err(err);
                     }
@@ -4908,7 +5013,7 @@ impl V2SessionDriver {
                         // A CRL that revoked the peer or this device is persisted before the
                         // session ends.
                         self.route_ingest.run(Vec::new()).await;
-                        return Err(err.into());
+                        return Err(self.take_close_err().unwrap_or_else(|| err.into()));
                     }
                     if should_close {
                         let _ = timeout(DEFAULT_WRITE_TIMEOUT, self.stream.close()).await;
@@ -4919,9 +5024,12 @@ impl V2SessionDriver {
                 Err(err) => {
                     self.core.closed = true;
                     self.session_ended();
+                    let rt_err = RuntimeError::from(err);
+                    self.set_close_err(clone_runtime_error(&rt_err));
                     let _ = timeout(DEFAULT_WRITE_TIMEOUT, self.stream.close()).await;
                     self.route_ingest.run(Vec::new()).await;
-                    return Err(err.into());
+                    let _ = self.take_close_err();
+                    return Err(rt_err);
                 }
             }
         }
@@ -5857,6 +5965,107 @@ mod tests {
         assert_eq!(
             store.load_roster().unwrap().get("host").unwrap().state,
             PeerState::Active
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_driver_with_refused_and_close_err_returns_eof_after_one_error() {
+        use crate::provider::{PathDialer, PathListener};
+        use crate::providers::direct::{DirectDialer, DirectListener};
+        use tendril_core::roster::V2PeerSecrets;
+
+        let host_id = EndpointIdentity::from_keys(
+            StaticKeypair::from_scalar([0x41; 32]),
+            SigningKeypair::from_seed([0x42; 32]),
+        )
+        .with_host_id("host");
+        let cli_id = EndpointIdentity::from_keys(
+            StaticKeypair::from_scalar([0x43; 32]),
+            SigningKeypair::from_seed([0x44; 32]),
+        );
+        let secrets = V2PeerSecrets::new([0x45; 32], [0x46; 32]);
+        let mut host_roster = Roster::new();
+        let mut cli_roster = Roster::new();
+        host_roster
+            .record_pending_pair(
+                *cli_id.static_key().public_bytes(),
+                None,
+                "Cli".to_owned(),
+                "cli".to_owned(),
+                "1234".to_owned(),
+            )
+            .unwrap();
+        host_roster
+            .confirm_peer(&cli_id.device_id(), Some("1234"))
+            .unwrap();
+        cli_roster
+            .insert_pinned_host(
+                host_id.host_id().to_owned(),
+                "Host".to_owned(),
+                *host_id.static_key().public_bytes(),
+                Some(host_id.signing_key().public_key().clone()),
+                0,
+                vec![],
+            )
+            .unwrap();
+        host_roster
+            .upgrade_peer_to_v2(&cli_id.device_id(), secrets.clone())
+            .unwrap();
+        cli_roster
+            .upgrade_peer_to_v2(host_id.host_id(), secrets)
+            .unwrap();
+        let mut listener = DirectListener::bind("127.0.0.1:0".parse().unwrap(), None)
+            .await
+            .unwrap();
+        let stream = DirectDialer::new()
+            .dial(&listener.local_endpoint())
+            .await
+            .unwrap();
+        let host_id_task = host_id.clone();
+        let host_task = tokio::spawn(async move {
+            let accepted = listener.accept().await.unwrap();
+            let state = V2ResponderState::new();
+            V2SessionDriver::accept(
+                accepted,
+                &host_id_task,
+                &mut host_roster,
+                1_700_000_000,
+                &state,
+                None,
+            )
+            .await
+            .unwrap()
+        });
+        let mut client = V2SessionDriver::connect(
+            stream,
+            &cli_id,
+            host_id.host_id(),
+            None,
+            &mut cli_roster,
+            1_700_000_000,
+        )
+        .await
+        .unwrap();
+        let _host = host_task.await.unwrap();
+
+        cli_roster.revoke_peer(host_id.host_id()).unwrap();
+        client
+            .pending_events
+            .push_back(SessionEvent::AppData(b"queued".to_vec()));
+        client.core.closed = true;
+        client.set_close_err(RuntimeError::Core(CoreError::ProtocolViolation(
+            "close error",
+        )));
+
+        let first = client.next_event(1_700_000_000, &mut cli_roster).await;
+        assert!(
+            matches!(first, Err(RuntimeError::Core(CoreError::PeerRevoked(_)))),
+            "expected PeerRevoked, got {first:?}"
+        );
+        let second = client.next_event(1_700_000_000, &mut cli_roster).await;
+        assert!(
+            matches!(second, Ok(None)),
+            "expected clean EOF after single error, got {second:?}"
         );
     }
 }
