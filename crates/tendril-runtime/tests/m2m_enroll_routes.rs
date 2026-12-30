@@ -263,15 +263,24 @@ async fn scripted_host(
                 }
                 if frames.len() == 1 {
                     hs.read_message_vec(&frames[0]).unwrap();
-                    let hello = serde_json::to_vec(&HostHello {
-                        host_id: identity.host_id().to_owned(),
-                        proto_version: 1,
-                        signing_pub: identity.signing_key().public_key().to_b64url(),
-                        rotation: identity.rotation_chain().to_vec(),
-                        upgrade: vec![],
-                    })
-                    .unwrap();
-                    let m2 = hs.write_message_vec(&hello).unwrap();
+                    let m2 = hs
+                        .write_msg2_with_hash(|h_pre| {
+                            let proof = tendril_core::identity::sign_host_key_proof(
+                                identity.signing_key(),
+                                h_pre,
+                                identity.static_key().public_bytes(),
+                            )?;
+                            serde_json::to_vec(&HostHello {
+                                host_id: identity.host_id().to_owned(),
+                                proto_version: 1,
+                                signing_pub: identity.signing_key().public_key().to_b64url(),
+                                key_proof: tendril_core::crypto::b64url_encode(&proof),
+                                rotation: identity.rotation_chain().to_vec(),
+                                upgrade: vec![],
+                            })
+                            .map_err(|err| tendril_core::error::CoreError::Json(err.to_string()))
+                        })
+                        .unwrap();
                     send_tendril_frame(stream.as_mut(), &m2).await.unwrap();
                 }
             }

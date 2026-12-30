@@ -23,9 +23,10 @@ use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::crypto::{
-    ARGON2_KEY_LEN, HybridSigningPublicKey, SigningKeypair, StaticKeypair, b64url_encode,
-    device_id, fingerprint_device, has_control_chars, hkdf_sha256_32, is_valid_ed25519_public_key,
-    is_valid_x25519_public_key, normalize_code, pairing_sas, random_bytes,
+    ARGON2_KEY_LEN, HYBRID_SIG_LEN, HybridSigningPublicKey, SigningKeypair, StaticKeypair,
+    b64url_decode, b64url_encode, device_id, fingerprint_device, has_control_chars, hkdf_sha256_32,
+    is_valid_ed25519_public_key, is_valid_x25519_public_key, normalize_code, pairing_sas,
+    random_bytes,
 };
 use crate::error::{CoreError, RefusalReason};
 use crate::grants::{
@@ -41,7 +42,8 @@ use crate::group_v2::{
     GroupV2SessionState, QuorumGrant, encode_group_edge_bootstrap_frame,
 };
 use crate::identity::{
-    EndpointIdentity, RotationRecord, SigningKeyPin, is_valid_host_id, verify_rotation_chain_pin,
+    EndpointIdentity, RotationRecord, SigningKeyPin, is_valid_host_id, sign_host_key_proof,
+    verify_host_key_proof, verify_rotation_chain_pin,
 };
 use crate::meeting::MeetingCode;
 use crate::noise::{MSG1_LEN, NoiseHfsHandshake, NoiseHfsHandshakeBuilder, NoiseTransport};
@@ -95,7 +97,7 @@ pub const MAX_RENDEZVOUS_REPLAY_ENTRIES: usize = 4096;
 pub const V2_RENDEZVOUS_MAX_SKEW_SECS: u64 = 300;
 
 /// Fixed minimum byte length of a standard v2 `msg2` sealed `HostHello` / decoy envelope.
-pub const V2_MSG2_ENVELOPE_LEN: usize = 4096;
+pub const V2_MSG2_ENVELOPE_LEN: usize = 8192;
 
 /// Byte length of the v2 `msg1` rendezvous proof (`16 B nonce || 8 B ts_be || 32 B HMAC`).
 pub const V2_RENDEZVOUS_PROOF_LEN: usize = 56;
@@ -157,7 +159,7 @@ pub const V2_PADDING_BUCKETS: [usize; 9] = [
     MAX_TRANSPORT_PLAINTEXT,
 ];
 
-const V2_HANDSHAKE_BUCKETS: [usize; 4] = [4096, 16_384, 32_768, 63_488];
+const V2_HANDSHAKE_BUCKETS: [usize; 5] = [4096, 8192, 16_384, 32_768, 63_488];
 const V2_MSG3_BUCKETS: [usize; 8] = [512, 1024, 2048, 4096, 8192, 16_384, 32_768, 63_488];
 
 const RELAY_V2_ED25519_INFO: &[u8] = b"tendril-relay-v2-ed25519";
@@ -2319,7 +2321,7 @@ pub fn seal_v2_hello_envelope(
     h_pre: &[u8; 32],
     host_hello_json: &[u8],
 ) -> Result<Vec<u8>, CoreError> {
-    let needed = 2 + host_hello_json.len() + AEAD_TAG_LEN;
+    let needed = (2 + host_hello_json.len() + AEAD_TAG_LEN).max(V2_MSG2_ENVELOPE_LEN);
     let bucket = select_handshake_bucket(needed)?;
     let pt_len = bucket - AEAD_TAG_LEN;
     let json_len = u16::try_from(host_hello_json.len()).map_err(|_| CoreError::FrameTooLarge {
@@ -3271,7 +3273,6 @@ impl V2SessionInitiator {
                 if host_hello.proto_version != WIRE_VERSION_V2 {
                     return Err(CoreError::UnsupportedVersion(host_hello.proto_version));
                 }
-                self.presented_rotation.clone_from(&host_hello.rotation);
                 if host_hello.host_id != self.target_host_id
                     || !is_valid_host_id(&host_hello.host_id)
                 {
@@ -3284,6 +3285,11 @@ impl V2SessionInitiator {
                 if !is_valid_x25519_public_key(&peer_static) {
                     return Err(CoreError::HostKeyUnverified);
                 }
+
+                let key_proof = b64url_decode(&host_hello.key_proof)
+                    .map_err(|_| CoreError::ProtocolViolation("invalid key_proof in HostHello"))?;
+                verify_host_key_proof(&host_signing_pub, &h_pre, &peer_static, &key_proof)?;
+                self.presented_rotation.clone_from(&host_hello.rotation);
 
                 let verified = verify_session_host(
                     roster,
@@ -3998,6 +4004,7 @@ pub struct V2SessionResponder {
     local_static_pub: [u8; 32],
     local_host_id: String,
     local_signing_pub: HybridSigningPublicKey,
+    local_signing_key: SigningKeypair,
     local_rotation_chain: Vec<RotationRecord>,
     padding: PaddingPolicy,
     jitter: ScheduleJitterPolicy,
@@ -4065,6 +4072,7 @@ impl V2SessionResponder {
             local_static_pub: *local_identity.static_key().public_bytes(),
             local_host_id: local_identity.host_id().to_string(),
             local_signing_pub: local_identity.signing_key().public_key().clone(),
+            local_signing_key: local_identity.signing_key().clone(),
             local_rotation_chain: local_identity.rotation_chain().to_vec(),
             padding: PaddingPolicy::v2_default(),
             jitter: ScheduleJitterPolicy::default(),
@@ -4392,17 +4400,24 @@ impl V2SessionResponder {
         self.exported_secrets.as_ref()
     }
 
-    fn build_host_hello_json(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    fn build_host_hello_json(&self, key_proof: String) -> Result<Zeroizing<Vec<u8>>, CoreError> {
         let hello = HostHello {
             host_id: self.local_host_id.clone(),
             proto_version: WIRE_VERSION_V2,
             signing_pub: self.local_signing_pub.to_b64url(),
+            key_proof,
             rotation: self.local_rotation_chain.clone(),
             upgrade: self.effective_local_upgrade_caps().to_vec(),
         };
         Ok(Zeroizing::new(
             serde_json::to_vec(&hello).map_err(|err| CoreError::Json(err.to_string()))?,
         ))
+    }
+
+    fn host_hello_bucket_size(&self) -> Result<usize, CoreError> {
+        let placeholder = b64url_encode(&[0u8; HYBRID_SIG_LEN]);
+        let hello_json = self.build_host_hello_json(placeholder)?;
+        select_handshake_bucket((2 + hello_json.len() + AEAD_TAG_LEN).max(V2_MSG2_ENVELOPE_LEN))
     }
 
     /// Feeds raw transport bytes into the v2 responder state machine using an internal replay cache.
@@ -4637,8 +4652,7 @@ impl V2SessionResponder {
                     _ => Msg1Route::Decoy,
                 };
 
-                let hello_json = self.build_host_hello_json()?;
-                let decoy_bucket = select_handshake_bucket(2 + hello_json.len() + AEAD_TAG_LEN)?;
+                let decoy_bucket = self.host_hello_bucket_size()?;
 
                 let decoy_static = StaticKeypair::generate()?;
                 let hs_priv: &[u8; 32] = if matches!(route, Msg1Route::Genuine(..)) {
@@ -4662,6 +4676,12 @@ impl V2SessionResponder {
                 let (msg2, authenticated_peer) = match route {
                     Msg1Route::Genuine(peer, secret) => {
                         let msg2 = hs.write_msg2_with_hash(|h_pre| {
+                            let proof = sign_host_key_proof(
+                                &self.local_signing_key,
+                                h_pre,
+                                &self.local_static_pub,
+                            )?;
+                            let hello_json = self.build_host_hello_json(b64url_encode(&proof))?;
                             seal_v2_hello_envelope(&secret, &r_nonce, h_pre, &hello_json)
                         })?;
                         if let Some(idx) = peer.group_v2_index {
@@ -5952,7 +5972,7 @@ pub fn unseal_pake_host_hello(
 /// Selects the `V2_HANDSHAKE_BUCKETS` length for a PAKE `msg2` carrying `hello_json_len` bytes.
 pub fn pake_msg2_bucket_for_hello_len(hello_json_len: usize) -> Result<usize, CoreError> {
     // 2 B sealed_len + hello_json_len + 16 B tag + 32 B resp_mac
-    select_handshake_bucket(2 + hello_json_len + AEAD_TAG_LEN + 32)
+    select_handshake_bucket((2 + hello_json_len + AEAD_TAG_LEN + 32).max(V2_MSG2_ENVELOPE_LEN))
 }
 
 /// Actions emitted by [`V2PakePairInitiator`] and [`V2PakePairResponder`].
@@ -6642,6 +6662,10 @@ impl V2PakePairInitiator {
                     return Err(CoreError::HostKeyUnverified);
                 }
 
+                let key_proof = b64url_decode(&host_hello.key_proof)
+                    .map_err(|_| CoreError::ProtocolViolation("invalid key_proof in HostHello"))?;
+                verify_host_key_proof(&host_signing_pub, &h_pre, &remote_static, &key_proof)?;
+
                 let mut verified_seq = None;
                 let pin = self
                     .route_binding
@@ -6895,8 +6919,9 @@ pub struct V2PakePairResponder {
     reader: ResumableFrameReader,
     local_static_priv: Zeroizing<[u8; 32]>,
     local_static_pub: [u8; 32],
-    host_hello: HostHello,
-    host_signing_pub: HybridSigningPublicKey,
+    host_id: String,
+    host_signing_key: SigningKeypair,
+    host_rotation_chain: Vec<RotationRecord>,
     path: PairingPathKind,
     params: PakeArgon2Params,
     sas_required: bool,
@@ -6909,7 +6934,7 @@ pub struct V2PakePairResponder {
 impl fmt::Debug for V2PakePairResponder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("V2PakePairResponder")
-            .field("host_id", &self.host_hello.host_id)
+            .field("host_id", &self.host_id)
             .field("path", &self.path)
             .finish()
     }
@@ -6930,14 +6955,9 @@ impl V2PakePairResponder {
             reader: ResumableFrameReader::with_preamble(),
             local_static_priv: Zeroizing::new(*identity.static_key().secret_bytes()),
             local_static_pub: *identity.static_key().public_bytes(),
-            host_hello: HostHello {
-                host_id: identity.host_id().to_string(),
-                proto_version: WIRE_VERSION_V2,
-                signing_pub: identity.signing_key().public_key().to_b64url(),
-                rotation: identity.rotation_chain().to_vec(),
-                upgrade: Vec::new(),
-            },
-            host_signing_pub: identity.signing_key().public_key().clone(),
+            host_id: identity.host_id().to_string(),
+            host_signing_key: identity.signing_key().clone(),
+            host_rotation_chain: identity.rotation_chain().to_vec(),
             path,
             params,
             sas_required: false,
@@ -6946,6 +6966,20 @@ impl V2PakePairResponder {
             #[cfg(test)]
             route_set_injection: None,
         })
+    }
+
+    fn build_host_hello_json(&self, key_proof: String) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        let hello = HostHello {
+            host_id: self.host_id.clone(),
+            proto_version: WIRE_VERSION_V2,
+            signing_pub: self.host_signing_key.public_key().to_b64url(),
+            key_proof,
+            rotation: self.host_rotation_chain.clone(),
+            upgrade: Vec::new(),
+        };
+        Ok(Zeroizing::new(
+            serde_json::to_vec(&hello).map_err(|err| CoreError::Json(err.to_string()))?,
+        ))
     }
 
     /// Records the initiator as a `Pending` entry that carries `sas_required` (a meeting
@@ -7157,10 +7191,8 @@ impl V2PakePairResponder {
     ) -> Result<(), CoreError> {
         let body = work.body.as_slice();
         let authenticated_match = matched.filter(|_| msg1_recorded);
-        let hello_json = Zeroizing::new(
-            serde_json::to_vec(&self.host_hello).map_err(|err| CoreError::Json(err.to_string()))?,
-        );
-        let msg2_bucket = pake_msg2_bucket_for_hello_len(hello_json.len())?;
+        let placeholder_json = self.build_host_hello_json(b64url_encode(&[0u8; HYBRID_SIG_LEN]))?;
+        let msg2_bucket = pake_msg2_bucket_for_hello_len(placeholder_json.len())?;
 
         if let Some((keys, code)) = authenticated_match {
             let prologue = pake_noise_prologue(&keys.pake_context_tag);
@@ -7178,12 +7210,21 @@ impl V2PakePairResponder {
             let pake_hello_key = Zeroizing::new(keys.pake_hello_key);
             let pake_confirm_key = Zeroizing::new(keys.pake_confirm_key);
             let msg2 = hs.write_msg2_with_hash(|h_pre| {
+                let proof =
+                    sign_host_key_proof(&self.host_signing_key, h_pre, &self.local_static_pub)?;
+                let hello_json = self.build_host_hello_json(b64url_encode(&proof))?;
                 let sealed_hello = seal_pake_host_hello(&pake_hello_key, h_pre, &hello_json)?;
                 let sealed_len =
                     u16::try_from(sealed_hello.len()).map_err(|_| CoreError::FrameTooLarge {
                         len: sealed_hello.len(),
                         max: MAX_FRAME_LEN,
                     })?;
+                if 2 + sealed_hello.len() + 32 > msg2_bucket {
+                    return Err(CoreError::FrameTooLarge {
+                        len: 2 + sealed_hello.len() + 32,
+                        max: msg2_bucket,
+                    });
+                }
                 let resp_mac = compute_pake_resp_mac(&pake_confirm_key, h_pre, &sealed_hello);
                 let mut out = vec![0u8; msg2_bucket];
                 out[..2].copy_from_slice(&sealed_len.to_be_bytes());
@@ -7348,7 +7389,7 @@ impl V2PakePairResponder {
                 let resp = PairResponse::Success {
                     device_id: peer_id.clone(),
                     status: "pending".to_string(),
-                    host_signing_pub: self.host_signing_pub.to_b64url(),
+                    host_signing_pub: self.host_signing_key.public_key().to_b64url(),
                     #[cfg(not(test))]
                     route_set: None,
                     #[cfg(test)]
@@ -7908,8 +7949,10 @@ mod tests {
     fn priv03_pake_msg3_padding_roundtrip_buckets_and_rejects_tampering() {
         let mac = [7u8; 32];
         let small = pad_pake_msg3_payload(&mac, b"{}").unwrap();
-        let large = pad_pake_msg3_payload(&mac, &[b'x'; 5000]).unwrap();
+        let medium = pad_pake_msg3_payload(&mac, &[b'x'; 5000]).unwrap();
+        let large = pad_pake_msg3_payload(&mac, &[b'x'; 9000]).unwrap();
         assert_eq!(small.len(), 4096);
+        assert_eq!(medium.len(), 8192);
         assert_eq!(large.len(), 16_384);
         let (got_mac, claim) = unpad_pake_msg3_payload(&small).unwrap();
         assert_eq!(got_mac, mac);

@@ -509,7 +509,7 @@ fn pseudonymous_v2_reconnect_hides_host_hello_from_active_scanners() {
 
     let now_unix = 1_795_564_800;
 
-    // Rotate host once: HostHello now exceeds 4096 B and moves to the 16384 B bucket.
+    // Rotate host once: HostHello now exceeds 8192 B and moves to the 32768 B bucket.
     let new_host_static = StaticKeypair::from_scalar([0x43; 32]);
     let new_host_signing = SigningKeypair::from_seed([0x44; 32]);
     host.rotate(new_host_static, new_host_signing, now_unix - 100)
@@ -565,7 +565,7 @@ fn pseudonymous_v2_reconnect_hides_host_hello_from_active_scanners() {
             .feed_bytes(&sm1, now_unix, 1, &mut host_roster)
             .unwrap(),
     );
-    // Rotated host decoy size MUST equal rotated legit msg2 size (16384 + 1200 + 2).
+    // Rotated host decoy size MUST equal rotated legit msg2 size (32768 + 1200 + 2).
     assert_eq!(sm2.len(), m2.len());
     assert!(m2.len() > V2_MSG2_ENVELOPE_LEN + 1200);
     let (sm2_body, _) = decode_frame(&sm2).unwrap();
@@ -2085,7 +2085,7 @@ fn new_claim_fits_pre_change_v2_responder() {
     assert!(claim.signing_pub.is_some() && claim.enroll_proof.is_some());
     let mac = [0x5A; 32];
     let padded = pad_pake_msg3_payload(&mac, keyed).unwrap();
-    assert_eq!(padded.len(), 16_384);
+    assert_eq!(padded.len(), 8192);
     assert_eq!(unpad_pake_msg3_payload(&padded).unwrap(), (mac, keyed));
 
     let keyless = serde_json::to_vec(&PairClaim {

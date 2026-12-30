@@ -184,6 +184,7 @@ fn upgrade_caps_and_hello_json_validation() {
         host_id: "h1".to_string(),
         proto_version: 1,
         signing_pub: "sig".to_string(),
+        key_proof: "proof".to_string(),
         rotation: vec![],
         upgrade: vec![],
     };
@@ -192,6 +193,16 @@ fn upgrade_caps_and_hello_json_validation() {
     assert_eq!(
         serde_json::from_str::<HostHello>(&host_json).unwrap(),
         base_host
+    );
+
+    // Missing mandatory key_proof must be rejected.
+    assert!(
+        serde_json::from_value::<HostHello>(serde_json::json!({
+            "host_id": "h1",
+            "proto_version": 1,
+            "signing_pub": "sig"
+        }))
+        .is_err()
     );
 
     let base_sess = SessionHello {
@@ -218,6 +229,7 @@ fn upgrade_caps_and_hello_json_validation() {
             "host_id": "h1",
             "proto_version": 1,
             "signing_pub": "sig",
+            "key_proof": "proof",
             "upgrade": []
         }))
         .is_err()
@@ -260,6 +272,7 @@ fn upgrade_caps_and_hello_json_validation() {
                 "host_id": "h1",
                 "proto_version": 1,
                 "signing_pub": "sig",
+                "key_proof": "proof",
                 "upgrade": bad
             }))
             .is_err()
@@ -417,15 +430,24 @@ fn pairing_rejects_host_hello_upgrade_caps_v1_and_v2_pake() {
     raw_resp
         .read_message_vec(decode_frame(&m1[6..]).unwrap().0)
         .unwrap();
-    let injected_hh = serde_json::to_vec(&HostHello {
-        host_id: host.host_id().to_string(),
-        proto_version: 1,
-        signing_pub: host.signing_key().public_key().to_b64url(),
-        rotation: vec![],
-        upgrade: vec![UPGRADE_CAP_WEBRTC_V1.to_string()],
-    })
-    .unwrap();
-    let m2 = raw_resp.write_message_vec(&injected_hh).unwrap();
+    let m2 = raw_resp
+        .write_msg2_with_hash(|h_pre| {
+            let proof = tendril_core::identity::sign_host_key_proof(
+                host.signing_key(),
+                h_pre,
+                host.static_key().public_bytes(),
+            )?;
+            serde_json::to_vec(&HostHello {
+                host_id: host.host_id().to_string(),
+                proto_version: 1,
+                signing_pub: host.signing_key().public_key().to_b64url(),
+                key_proof: tendril_core::crypto::b64url_encode(&proof),
+                rotation: vec![],
+                upgrade: vec![UPGRADE_CAP_WEBRTC_V1.to_string()],
+            })
+            .map_err(|err| CoreError::Json(err.to_string()))
+        })
+        .unwrap();
     let err = init_v1.feed_bytes(&encode_frame(&m2).unwrap()).unwrap_err();
     assert_eq!(
         err,
@@ -481,17 +503,23 @@ fn pairing_rejects_host_hello_upgrade_caps_v1_and_v2_pake() {
         .build_responder()
         .unwrap();
     let _pm1_dec = raw_pake.read_message_vec(pm1_body).unwrap();
-    let pake_hh = serde_json::to_vec(&HostHello {
-        host_id: host.host_id().to_string(),
-        proto_version: WIRE_VERSION_V2,
-        signing_pub: host.signing_key().public_key().to_b64url(),
-        rotation: vec![],
-        upgrade: vec![UPGRADE_CAP_WEBRTC_V1.to_string()],
-    })
-    .unwrap();
-    let bucket_len = pake_msg2_bucket_for_hello_len(pake_hh.len()).unwrap();
     let pm2 = raw_pake
         .write_msg2_with_hash(|h_pre| {
+            let proof = tendril_core::identity::sign_host_key_proof(
+                host.signing_key(),
+                h_pre,
+                host.static_key().public_bytes(),
+            )?;
+            let pake_hh = serde_json::to_vec(&HostHello {
+                host_id: host.host_id().to_string(),
+                proto_version: WIRE_VERSION_V2,
+                signing_pub: host.signing_key().public_key().to_b64url(),
+                key_proof: tendril_core::crypto::b64url_encode(&proof),
+                rotation: vec![],
+                upgrade: vec![UPGRADE_CAP_WEBRTC_V1.to_string()],
+            })
+            .map_err(|err| CoreError::Json(err.to_string()))?;
+            let bucket_len = pake_msg2_bucket_for_hello_len(pake_hh.len())?;
             let sealed = seal_pake_host_hello(&keys.pake_hello_key, h_pre, &pake_hh)?;
             let mac = compute_pake_resp_mac(&keys.pake_confirm_key, h_pre, &sealed);
             let mut pl = Vec::with_capacity(bucket_len);

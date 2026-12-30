@@ -9,7 +9,7 @@ use tendril_core::crypto::{
 };
 use tendril_core::error::CoreError;
 use tendril_core::grants::{GrantUnsigned, RevocationListUnsigned, sign_crl, sign_grant};
-use tendril_core::identity::{EndpointIdentity, sign_rotation};
+use tendril_core::identity::{EndpointIdentity, sign_host_key_proof, sign_rotation};
 use tendril_core::noise::NoiseHfsHandshakeBuilder;
 use tendril_core::pairing::{
     PairAction, PairOutcome, PairingCodeKind, PairingConfig, PairingInitiator, PairingManager,
@@ -934,15 +934,24 @@ fn adversarial_pairing_and_identity_faults() {
     mitm_to_client
         .read_message_vec(decode_frame(&c_m1[6..]).unwrap().0)
         .unwrap();
-    let mitm_hello = serde_json::to_vec(&HostHello {
-        host_id: mitm_id.host_id().to_string(),
-        proto_version: 1,
-        signing_pub: mitm_id.signing_key().public_key().to_b64url(),
-        rotation: vec![],
-        upgrade: vec![],
-    })
-    .unwrap();
-    let msg2_c = mitm_to_client.write_message_vec(&mitm_hello).unwrap();
+    let msg2_c = mitm_to_client
+        .write_msg2_with_hash(|h_pre| {
+            let proof = sign_host_key_proof(
+                mitm_id.signing_key(),
+                h_pre,
+                mitm_id.static_key().public_bytes(),
+            )?;
+            serde_json::to_vec(&HostHello {
+                host_id: mitm_id.host_id().to_string(),
+                proto_version: 1,
+                signing_pub: mitm_id.signing_key().public_key().to_b64url(),
+                key_proof: b64url_encode(&proof),
+                rotation: vec![],
+                upgrade: vec![],
+            })
+            .map_err(|err| CoreError::Json(err.to_string()))
+        })
+        .unwrap();
     let c_ev2 = c_init.feed_bytes(&encode_frame(&msg2_c).unwrap()).unwrap();
     let c_sas = c_ev2
         .iter()
@@ -1324,15 +1333,24 @@ fn adversarial_grants_crl_and_rotation_forks() {
     evil_resp
         .read_message_vec(decode_frame(&fork_m1[6..]).unwrap().0)
         .unwrap();
-    let forked_hello = serde_json::to_vec(&HostHello {
-        host_id: host_id.host_id().to_string(),
-        proto_version: 1,
-        signing_pub: host_id.signing_key().public_key().to_b64url(),
-        rotation: forked_chain,
-        upgrade: vec![],
-    })
-    .unwrap();
-    let fm2 = evil_resp.write_message_vec(&forked_hello).unwrap();
+    let fm2 = evil_resp
+        .write_msg2_with_hash(|h_pre| {
+            let proof = sign_host_key_proof(
+                host_id.signing_key(),
+                h_pre,
+                host_id.static_key().public_bytes(),
+            )?;
+            serde_json::to_vec(&HostHello {
+                host_id: host_id.host_id().to_string(),
+                proto_version: 1,
+                signing_pub: host_id.signing_key().public_key().to_b64url(),
+                key_proof: b64url_encode(&proof),
+                rotation: forked_chain.clone(),
+                upgrade: vec![],
+            })
+            .map_err(|err| CoreError::Json(err.to_string()))
+        })
+        .unwrap();
     let fork_err = s_fork_init
         .feed_bytes(
             &encode_frame(&fm2).unwrap(),
@@ -3266,15 +3284,21 @@ fn phase6_m2m_status_mismatch_and_forged_proof_fail_closed() {
     raw_resp
         .read_message_vec(decode_frame(&m1[6..]).unwrap().0)
         .unwrap();
-    let hh = serde_json::to_vec(&HostHello {
-        host_id: host.host_id().to_string(),
-        proto_version: 1,
-        signing_pub: host.signing_key().public_key().to_b64url(),
-        rotation: vec![],
-        upgrade: vec![],
-    })
-    .unwrap();
-    let msg2 = raw_resp.write_message_vec(&hh).unwrap();
+    let msg2 = raw_resp
+        .write_msg2_with_hash(|h_pre| {
+            let proof =
+                sign_host_key_proof(host.signing_key(), h_pre, host.static_key().public_bytes())?;
+            serde_json::to_vec(&HostHello {
+                host_id: host.host_id().to_string(),
+                proto_version: 1,
+                signing_pub: host.signing_key().public_key().to_b64url(),
+                key_proof: b64url_encode(&proof),
+                rotation: vec![],
+                upgrade: vec![],
+            })
+            .map_err(|err| CoreError::Json(err.to_string()))
+        })
+        .unwrap();
     let m3 = collect_pair_writes(&init_m2m.feed_bytes(&encode_frame(&msg2).unwrap()).unwrap());
     raw_resp
         .read_message_vec(decode_frame(&m3).unwrap().0)
@@ -3311,7 +3335,21 @@ fn phase6_m2m_status_mismatch_and_forged_proof_fail_closed() {
     raw_resp2
         .read_message_vec(decode_frame(&hm1[6..]).unwrap().0)
         .unwrap();
-    let hmsg2 = raw_resp2.write_message_vec(&hh).unwrap();
+    let hmsg2 = raw_resp2
+        .write_msg2_with_hash(|h_pre| {
+            let proof =
+                sign_host_key_proof(host.signing_key(), h_pre, host.static_key().public_bytes())?;
+            serde_json::to_vec(&HostHello {
+                host_id: host.host_id().to_string(),
+                proto_version: 1,
+                signing_pub: host.signing_key().public_key().to_b64url(),
+                key_proof: b64url_encode(&proof),
+                rotation: vec![],
+                upgrade: vec![],
+            })
+            .map_err(|err| CoreError::Json(err.to_string()))
+        })
+        .unwrap();
     let hm3 = collect_pair_writes(&init_hum.feed_bytes(&encode_frame(&hmsg2).unwrap()).unwrap());
     raw_resp2
         .read_message_vec(decode_frame(&hm3).unwrap().0)
@@ -3623,15 +3661,21 @@ fn pq_hybrid_kem_and_half_tampered_signature_adversarial_suite() {
     raw_host
         .read_message_vec(decode_frame(&pm1[6..]).unwrap().0)
         .unwrap();
-    let bad_hh = serde_json::to_vec(&HostHello {
-        host_id: host.host_id().to_string(),
-        proto_version: 1,
-        signing_pub: rogue.signing_key().public_key().to_b64url(),
-        rotation: vec![],
-        upgrade: vec![],
-    })
-    .unwrap();
-    let bad_msg2 = raw_host.write_message_vec(&bad_hh).unwrap();
+    let bad_msg2 = raw_host
+        .write_msg2_with_hash(|h_pre| {
+            let proof =
+                sign_host_key_proof(rogue.signing_key(), h_pre, host.static_key().public_bytes())?;
+            serde_json::to_vec(&HostHello {
+                host_id: host.host_id().to_string(),
+                proto_version: 1,
+                signing_pub: rogue.signing_key().public_key().to_b64url(),
+                key_proof: b64url_encode(&proof),
+                rotation: vec![],
+                upgrade: vec![],
+            })
+            .map_err(|err| CoreError::Json(err.to_string()))
+        })
+        .unwrap();
     assert_eq!(
         init_unverified_hh.feed_bytes(&encode_frame(&bad_msg2).unwrap()),
         Err(CoreError::HostKeyUnverified)
@@ -3659,15 +3703,21 @@ fn pq_hybrid_kem_and_half_tampered_signature_adversarial_suite() {
     raw_host2
         .read_message_vec(decode_frame(&pm1_ok[6..]).unwrap().0)
         .unwrap();
-    let ok_hh = serde_json::to_vec(&HostHello {
-        host_id: host.host_id().to_string(),
-        proto_version: 1,
-        signing_pub: host.signing_key().public_key().to_b64url(),
-        rotation: vec![],
-        upgrade: vec![],
-    })
-    .unwrap();
-    let ok_m2 = raw_host2.write_message_vec(&ok_hh).unwrap();
+    let ok_m2 = raw_host2
+        .write_msg2_with_hash(|h_pre| {
+            let proof =
+                sign_host_key_proof(host.signing_key(), h_pre, host.static_key().public_bytes())?;
+            serde_json::to_vec(&HostHello {
+                host_id: host.host_id().to_string(),
+                proto_version: 1,
+                signing_pub: host.signing_key().public_key().to_b64url(),
+                key_proof: b64url_encode(&proof),
+                rotation: vec![],
+                upgrade: vec![],
+            })
+            .map_err(|err| CoreError::Json(err.to_string()))
+        })
+        .unwrap();
     let pm3_ok = collect_pair_writes(
         &init_resp_mismatch
             .feed_bytes(&encode_frame(&ok_m2).unwrap())

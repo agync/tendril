@@ -152,15 +152,24 @@ fn scripted_raw_reply(
     let m1 = writes(&init.start().unwrap());
     resp.read_message_vec(decode_frame(&m1[6..]).unwrap().0)
         .unwrap();
-    let hello = serde_json::to_vec(&HostHello {
-        host_id: host.host_id().to_owned(),
-        proto_version: 1,
-        signing_pub: host.signing_key().public_key().to_b64url(),
-        rotation: host.rotation_chain().to_vec(),
-        upgrade: vec![],
-    })
-    .unwrap();
-    let m2 = resp.write_message_vec(&hello).unwrap();
+    let m2 = resp
+        .write_msg2_with_hash(|h_pre| {
+            let proof = tendril_core::identity::sign_host_key_proof(
+                host.signing_key(),
+                h_pre,
+                host.static_key().public_bytes(),
+            )?;
+            serde_json::to_vec(&HostHello {
+                host_id: host.host_id().to_owned(),
+                proto_version: 1,
+                signing_pub: host.signing_key().public_key().to_b64url(),
+                key_proof: b64url_encode(&proof),
+                rotation: host.rotation_chain().to_vec(),
+                upgrade: vec![],
+            })
+            .map_err(|err| CoreError::Json(err.to_string()))
+        })
+        .unwrap();
     let m3 = writes(&init.feed_bytes(&encode_frame(&m2).unwrap()).unwrap());
     let claim_json = resp.read_message_vec(decode_frame(&m3).unwrap().0).unwrap();
     let claim: PairClaim = serde_json::from_slice(&claim_json).unwrap();

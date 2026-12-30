@@ -1223,22 +1223,14 @@ func TestHandshake(t *testing.T) {
 	if hex.EncodeToString(encodeFrame(msg2)) != p.Msg2FrameHex {
 		t.Fatalf("pair msg2 mismatch:\ngot:  %x\nwant: %s", encodeFrame(msg2), p.Msg2FrameHex)
 	}
-	pt2, err := initHS.readMsg2(decodeFrame(t, mustHex(t, p.Msg2FrameHex)))
+	pt2, pHPre, err := initHS.readMsg2WithPreHash(decodeFrame(t, mustHex(t, p.Msg2FrameHex)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if string(pt2) != p.HostHelloJSON {
 		t.Fatalf("pair msg2 payload mismatch")
 	}
-	var hostHello struct {
-		SigningPub string `json:"signing_pub"`
-	}
-	if err := json.Unmarshal(pt2, &hostHello); err != nil {
-		t.Fatal(err)
-	}
-	if len(mustB64URL(t, hostHello.SigningPub)) != 1984 {
-		t.Fatalf("expected 1984-byte hybrid signing_pub in HostHello")
-	}
+	verifyHostKeyProof(t, pt2, pHPre, respHS.localPub)
 	h := initHS.h[:]
 	if hex.EncodeToString(h) != p.PostMsg2HandshakeHashHex {
 		t.Fatalf("pair post-msg2 h mismatch: %x != %s", h, p.PostMsg2HandshakeHashHex)
@@ -1334,9 +1326,14 @@ func TestHandshake(t *testing.T) {
 	if hex.EncodeToString(encodeFrame(sm2)) != s.Msg2FrameHex {
 		t.Fatalf("session msg2 mismatch")
 	}
-	if _, err := sInitHS.readMsg2(decodeFrame(t, mustHex(t, s.Msg2FrameHex))); err != nil {
+	spt2, sHPre, err := sInitHS.readMsg2WithPreHash(decodeFrame(t, mustHex(t, s.Msg2FrameHex)))
+	if err != nil {
 		t.Fatal(err)
 	}
+	if string(spt2) != s.HostHelloJSON {
+		t.Fatalf("session msg2 payload mismatch")
+	}
+	verifyHostKeyProof(t, spt2, sHPre, sRespHS.localPub)
 	if hex.EncodeToString(sInitHS.h[:]) != s.PostMsg2HandshakeHashHex {
 		t.Fatalf("session post-msg2 h mismatch")
 	}
@@ -1552,10 +1549,11 @@ func TestM2mEnrollment(t *testing.T) {
 	if hex.EncodeToString(encodeFrame(m2)) != v.Msg2FrameHex {
 		t.Fatalf("m2m msg2 frame mismatch")
 	}
-	pt2, err := initHS.readMsg2(decodeFrame(t, mustHex(t, v.Msg2FrameHex)))
+	pt2, m2mHPre, err := initHS.readMsg2WithPreHash(decodeFrame(t, mustHex(t, v.Msg2FrameHex)))
 	if err != nil || string(pt2) != v.HostHelloJSON {
 		t.Fatalf("m2m msg2 decrypt mismatch: %v", err)
 	}
+	verifyHostKeyProof(t, pt2, m2mHPre, respPub)
 
 	h := initHS.h[:]
 	if hex.EncodeToString(h) != v.PostMsg2HandshakeHashHex {
@@ -2157,6 +2155,9 @@ func TestWireV2AndRelayAuth(t *testing.T) {
 		t.Fatalf("reconnect readMsg1 failed: %v", err)
 	}
 
+	if rc.BucketLen != 8192 {
+		t.Fatalf("reconnect bucket_len = %d, want 8192", rc.BucketLen)
+	}
 	helloSealKey := hkdf32(t, reconnSecret, rNonce, []byte("tendril-v2-hello-seal"))
 	if hex.EncodeToString(helloSealKey) != rc.HelloSealKeyHex {
 		t.Fatalf("hello_seal_key mismatch")
@@ -2204,6 +2205,7 @@ func TestWireV2AndRelayAuth(t *testing.T) {
 	if string(unsealedEnv[2:2+helloLen]) != rc.HostHelloJSON {
 		t.Fatalf("unsealed HostHello mismatch")
 	}
+	verifyHostKeyProof(t, unsealedEnv[2:2+helloLen], rInitHPre, mustHex(t, rc.ResponderStaticPubHex))
 	if hex.EncodeToString(rInitHS.h[:]) != rc.PostMsg2HandshakeHashHex {
 		t.Fatalf("reconnect post_msg2_hash mismatch")
 	}
@@ -2365,6 +2367,9 @@ func TestWireV2AndRelayAuth(t *testing.T) {
 		t.Fatalf("PAKE readMsg1 failed: %v", err)
 	}
 
+	if pk.Msg2BucketLen != 8192 {
+		t.Fatalf("PAKE msg2_bucket_len = %d, want 8192", pk.Msg2BucketLen)
+	}
 	pm2, err := pRespHS.writeMsg2WithHash(func(hPre []byte) ([]byte, error) {
 		if hex.EncodeToString(hPre) != pk.PreMsg2HandshakeHashHex {
 			return nil, fmt.Errorf("PAKE pre_msg2_hash mismatch")
@@ -2409,6 +2414,7 @@ func TestWireV2AndRelayAuth(t *testing.T) {
 	if err != nil || string(unsealedPakeHello) != pk.HostHelloJSON {
 		t.Fatalf("PAKE unseal HostHello failed: %v", err)
 	}
+	verifyHostKeyProof(t, unsealedPakeHello, pInitHPre, mustHex(t, pk.ResponderStaticPubHex))
 	if hex.EncodeToString(pInitHS.h[:]) != pk.PostMsg2HandshakeHashHex {
 		t.Fatalf("PAKE post_msg2_hash mismatch")
 	}
@@ -2421,7 +2427,7 @@ func TestWireV2AndRelayAuth(t *testing.T) {
 		t.Fatalf("PAKE init_confirm_mac mismatch")
 	}
 	pMsg3Payload := padBucketed(
-		[]int{4096, 16384, 32768, 63488},
+		[]int{4096, 8192, 16384, 32768, 63488},
 		append(append([]byte(nil), initConfirmMac...), 0, 0),
 		[]byte(pk.PairClaimJSON),
 	)
@@ -2456,7 +2462,7 @@ func TestWireV2AndRelayAuth(t *testing.T) {
 	}
 
 	pRespPayload := padBucketed(
-		[]int{4096, 16384, 32768, 63488},
+		[]int{4096, 8192, 16384, 32768, 63488},
 		[]byte{0, 0},
 		[]byte(pk.PairResponseJSON),
 	)
@@ -2474,6 +2480,50 @@ func TestWireV2AndRelayAuth(t *testing.T) {
 	pDec4, err := pInitCS2.decryptWithAD(nil, decodeFrame(t, mustHex(t, pk.PairResponseFrameHex)))
 	if err != nil || !bytes.Equal(pDec4, pRespPayload) {
 		t.Fatalf("PAKE pair_response decrypt mismatch: %v", err)
+	}
+}
+
+// verifyHostKeyProof verifies HostHello.key_proof independently under "tendril-host-key-proof-v1\0"
+// bound to (hPre, respStaticPub), and confirms domain separation against pair-key proofs.
+func verifyHostKeyProof(t *testing.T, hostHelloJSON, hPre, respStaticPub []byte) {
+	t.Helper()
+	var hh struct {
+		SigningPub string `json:"signing_pub"`
+		KeyProof   string `json:"key_proof"`
+	}
+	if err := json.Unmarshal(hostHelloJSON, &hh); err != nil {
+		t.Fatalf("parse HostHello: %v", err)
+	}
+	signingPub := mustB64URL(t, hh.SigningPub)
+	if len(signingPub) != 1984 {
+		t.Fatalf("expected 1984-byte hybrid signing_pub in HostHello, got %d", len(signingPub))
+	}
+	keyProof := mustB64URL(t, hh.KeyProof)
+	if len(keyProof) != 3373 {
+		t.Fatalf("expected 3373-byte hybrid key_proof in HostHello, got %d", len(keyProof))
+	}
+	domain := []byte("tendril-host-key-proof-v1\x00")
+	var msg []byte
+	msg = append(msg, domain...)
+	msg = append(msg, hPre...)
+	msg = append(msg, respStaticPub...)
+	if len(msg) != 90 {
+		t.Fatalf("host key proof input len = %d, want 90", len(msg))
+	}
+	if err := verifyHybridSig(signingPub, msg, keyProof); err != nil {
+		t.Fatalf("HostHello.key_proof invalid: %v", err)
+	}
+	tampered := append([]byte{}, msg...)
+	tampered[len(domain)] ^= 1
+	if verifyHybridSig(signingPub, tampered, keyProof) == nil {
+		t.Fatalf("HostHello.key_proof verified over a different h_pre")
+	}
+	var wrongDomain []byte
+	wrongDomain = append(wrongDomain, []byte("tendril-pair-key-v1\x00")...)
+	wrongDomain = append(wrongDomain, hPre...)
+	wrongDomain = append(wrongDomain, respStaticPub...)
+	if verifyHybridSig(signingPub, wrongDomain, keyProof) == nil {
+		t.Fatalf("HostHello.key_proof verified under pair-key domain")
 	}
 }
 

@@ -24,7 +24,7 @@ use crate::grants::{
 };
 use crate::identity::{
     EndpointIdentity, RotationRecord, SigningKeyPin, format_rfc3339_utc, is_valid_host_id,
-    parse_rfc3339_utc, verify_rotation_chain_pin,
+    parse_rfc3339_utc, sign_host_key_proof, verify_host_key_proof, verify_rotation_chain_pin,
 };
 use crate::noise::{NoiseHfsHandshake, NoiseHfsHandshakeBuilder, NoiseTransport};
 use crate::policy::{ProviderId, is_numeric_host_addr};
@@ -4090,7 +4090,7 @@ impl PairingInitiator {
         let phase = std::mem::replace(&mut self.phase, InitiatorPhase::Closed);
         match phase {
             InitiatorPhase::AwaitMsg2(mut hs) => {
-                let pt = hs.read_message_vec(body)?;
+                let (pt, h_pre) = hs.read_msg2_with_pre_payload_hash(body)?;
                 let host_hello: HostHello =
                     serde_json::from_slice(&pt).map_err(|err| CoreError::Json(err.to_string()))?;
                 if host_hello.proto_version != 1 {
@@ -4119,6 +4119,10 @@ impl PairingInitiator {
                 if !is_valid_x25519_public_key(&remote_static) {
                     return Err(CoreError::HostKeyUnverified);
                 }
+
+                let key_proof = b64url_decode(&host_hello.key_proof)
+                    .map_err(|_| CoreError::ProtocolViolation("invalid key_proof in HostHello"))?;
+                verify_host_key_proof(&host_signing_pub, &h_pre, &remote_static, &key_proof)?;
 
                 if self.v2_floored_static_pubs.contains(&remote_static)
                     || self.v2_floored_host_ids.contains(&host_hello.host_id)
@@ -4421,19 +4425,18 @@ impl WellFormedClaim {
 pub struct PairingResponder {
     phase: ResponderPhase,
     reader: ResumableFrameReader,
-    host_hello: HostHello,
-    host_signing_pub: HybridSigningPublicKey,
+    host_id: String,
+    host_static_pub: [u8; 32],
+    host_signing_key: SigningKeypair,
+    host_rotation_chain: Vec<RotationRecord>,
     path: PairingPathKind,
     enrollment_policy: EnrollmentPolicy,
-    /// Static key and signing key for the enrolment reply route set (Section 7.5); held only
-    /// while M2M is enabled.
-    route_signer: Option<([u8; 32], SigningKeypair)>,
 }
 
 impl fmt::Debug for PairingResponder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PairingResponder")
-            .field("host_id", &self.host_hello.host_id)
+            .field("host_id", &self.host_id)
             .field("path", &self.path)
             .field("m2m_enabled", &self.enrollment_policy.enabled)
             .finish()
@@ -4470,21 +4473,11 @@ impl PairingResponder {
         Ok(Self {
             phase: ResponderPhase::AwaitPreamble(Box::new(hs)),
             reader: ResumableFrameReader::with_preamble(),
-            host_hello: HostHello {
-                host_id: identity.host_id().to_string(),
-                proto_version: 1,
-                signing_pub: identity.signing_key().public_key().to_b64url(),
-                rotation: identity.rotation_chain().to_vec(),
-                upgrade: Vec::new(),
-            },
-            host_signing_pub: identity.signing_key().public_key().clone(),
+            host_id: identity.host_id().to_string(),
+            host_static_pub: *identity.static_key().public_bytes(),
+            host_signing_key: identity.signing_key().clone(),
+            host_rotation_chain: identity.rotation_chain().to_vec(),
             path,
-            route_signer: enrollment_policy.enabled.then(|| {
-                (
-                    *identity.static_key().public_bytes(),
-                    identity.signing_key().clone(),
-                )
-            }),
             enrollment_policy,
         })
     }
@@ -4499,14 +4492,16 @@ impl PairingResponder {
     /// its sequence is above the claim's `route_seq`, signed by the current key. Any failure
     /// omits the set and leaves the enrolment unchanged.
     fn enrollment_route_set(&self, roster: &Roster, route_seq: u64) -> Option<String> {
-        let (static_pub, signing) = self.route_signer.as_ref()?;
+        if !self.enrollment_policy.enabled {
+            return None;
+        }
         let state = roster.local_routes()?;
         if state.seq() <= route_seq {
             return None;
         }
         let set = RouteSet::sign_for(
-            static_pub,
-            signing,
+            &self.host_static_pub,
+            &self.host_signing_key,
             state.seq(),
             state.issued_at(),
             state.routes().to_vec(),
@@ -4652,11 +4647,19 @@ impl PairingResponder {
                     ));
                 }
 
-                let hello_json = Zeroizing::new(
-                    serde_json::to_vec(&self.host_hello)
-                        .map_err(|err| CoreError::Json(err.to_string()))?,
-                );
-                let msg2 = hs.write_message_vec(&hello_json)?;
+                let msg2 = hs.write_msg2_with_hash(|h_pre| {
+                    let proof =
+                        sign_host_key_proof(&self.host_signing_key, h_pre, &self.host_static_pub)?;
+                    let hello = HostHello {
+                        host_id: self.host_id.clone(),
+                        proto_version: 1,
+                        signing_pub: self.host_signing_key.public_key().to_b64url(),
+                        key_proof: b64url_encode(&proof),
+                        rotation: self.host_rotation_chain.clone(),
+                        upgrade: Vec::new(),
+                    };
+                    serde_json::to_vec(&hello).map_err(|err| CoreError::Json(err.to_string()))
+                })?;
                 let post_msg2_hash = *hs.get_handshake_hash();
                 let frame2 = encode_frame(&msg2)?;
                 actions.push(PairAction::WriteBytes(frame2));
@@ -4782,7 +4785,7 @@ impl PairingResponder {
                     &mut transport,
                     &peer_id,
                     "pending",
-                    &self.host_signing_pub,
+                    self.host_signing_key.public_key(),
                     None,
                     PairOutcome::ResponderPending {
                         device_id: peer_id.clone(),
@@ -4829,8 +4832,8 @@ impl PairingResponder {
                 let peer_id = device_id(&peer_static);
                 let (_, na) = match verify_enrollment_token(
                     &token,
-                    &self.host_hello.host_id,
-                    &self.host_signing_pub,
+                    &self.host_id,
+                    self.host_signing_key.public_key(),
                     &peer_id,
                     now_unix,
                     &self.enrollment_policy,
@@ -4865,7 +4868,7 @@ impl PairingResponder {
                     &mut transport,
                     &registered_id,
                     "active",
-                    &self.host_signing_pub,
+                    self.host_signing_key.public_key(),
                     route_set,
                     PairOutcome::ResponderEnrolled {
                         device_id: registered_id.clone(),

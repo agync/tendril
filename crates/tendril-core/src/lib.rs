@@ -34,7 +34,9 @@ pub use grants::{
     authorize_path_capability, canonicalize_capability_path, verify_enrollment_grant_chain,
 };
 pub use identity::{
-    ROTATION_DOMAIN, ROTATION_NEW_DOMAIN, rotation_new_signed_bytes, rotation_signed_bytes,
+    HOST_KEY_PROOF_DOMAIN, HOST_KEY_PROOF_SIGNED_LEN, ROTATION_DOMAIN, ROTATION_NEW_DOMAIN,
+    host_key_proof_bytes, rotation_new_signed_bytes, rotation_signed_bytes, sign_host_key_proof,
+    sign_host_key_proof_deterministic, verify_host_key_proof,
 };
 pub use pairing::{
     DEFAULT_ENROLLMENT_TTL_SECS, ENROLL_PROOF_DOMAIN, EnrollmentPolicy, MAX_ENROLLMENT_TTL_SECS,

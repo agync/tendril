@@ -421,16 +421,24 @@ fn establish_v2_raw_responder(
         .build_responder()
         .unwrap();
     raw_resp.read_message_vec(msg1_body).unwrap();
-    let hh = HostHello {
-        host_id: host.host_id().into(),
-        proto_version: 2,
-        signing_pub: host.signing_key().public_key().to_b64url(),
-        rotation: Vec::new(),
-        upgrade: Vec::new(),
-    };
-    let hh_json = serde_json::to_vec(&hh).unwrap();
     let msg2 = raw_resp
-        .write_msg2_with_hash(|h_pre| seal_v2_hello_envelope(&secret, &r_nonce, h_pre, &hh_json))
+        .write_msg2_with_hash(|h_pre| {
+            let proof = tendril_core::identity::sign_host_key_proof(
+                host.signing_key(),
+                h_pre,
+                host.static_key().public_bytes(),
+            )?;
+            let hh = HostHello {
+                host_id: host.host_id().into(),
+                proto_version: 2,
+                signing_pub: host.signing_key().public_key().to_b64url(),
+                key_proof: b64url_encode(&proof),
+                rotation: Vec::new(),
+                upgrade: Vec::new(),
+            };
+            let hh_json = serde_json::to_vec(&hh).map_err(|e| CoreError::Json(e.to_string()))?;
+            seal_v2_hello_envelope(&secret, &r_nonce, h_pre, &hh_json)
+        })
         .unwrap();
     let m3 = v2_wire(
         init.feed_bytes(

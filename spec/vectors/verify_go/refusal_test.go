@@ -79,9 +79,14 @@ func TestSessionRefusalV1(t *testing.T) {
 	if hex.EncodeToString(encodeFrame(m2)) != r.Msg2FrameHex {
 		t.Fatal("refusal msg2 mismatch")
 	}
-	if _, err := initHS.readMsg2(m2); err != nil {
+	pt2, hPre, err := initHS.readMsg2WithPreHash(m2)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if string(pt2) != r.HostHelloJSON {
+		t.Fatal("refusal HostHello mismatch")
+	}
+	verifyHostKeyProof(t, pt2, hPre, respHS.localPub)
 	m3, _, initRead, err := initHS.writeMsg3([]byte(r.SessionHelloJSON))
 	if err != nil {
 		t.Fatal(err)
@@ -124,7 +129,7 @@ var (
 	errRefusalMalformed = errors.New("protocol_violation")
 )
 
-var v2HandshakeBuckets = []int{4096, 16384, 32768, 63488}
+var v2HandshakeBuckets = []int{4096, 8192, 16384, 32768, 63488}
 
 // lowOrderX25519 reports a public key whose shared secret with any scalar is all zero;
 // curve25519.X25519 rejects that output (RFC 7748 Section 6.1).
@@ -202,6 +207,9 @@ func TestV2Refusal(t *testing.T) {
 	}
 	loadVector(t, "wire_v2.json", &v)
 	r := v.V2Refusal
+	if r.Bucket != 8192 {
+		t.Fatalf("v2_refusal bucket = %d, want 8192", r.Bucket)
+	}
 	if r.RefusalSealInfo != "tendril-v2-refusal-seal" {
 		t.Fatalf("refusal info %q", r.RefusalSealInfo)
 	}
