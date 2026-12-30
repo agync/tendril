@@ -3219,10 +3219,12 @@ async fn a_waiting_second_link_does_not_hang_on_abort_close_or_dropped_runtime()
 }
 
 /// An accepted stream of a slow host: what the peer sends after our first message is read in
-/// one piece, together with everything else that arrives before the peer goes quiet.
+/// one piece, together with everything else that arrives before the peer goes quiet. With
+/// `deaf` the host reads none of it and sees the end of the stream instead.
 struct LateReads {
     inner: Box<dyn PathStream>,
     answered: bool,
+    deaf: bool,
 }
 
 #[async_trait]
@@ -3241,6 +3243,9 @@ impl PathStream for LateReads {
     }
 
     async fn recv_chunk(&mut self, buf: &mut [u8]) -> Result<usize, RuntimeError> {
+        if self.answered && self.deaf {
+            return Ok(0);
+        }
         let mut len = self.inner.recv_chunk(buf).await?;
         if !std::mem::take(&mut self.answered) {
             return Ok(len);
@@ -3264,25 +3269,29 @@ impl PathStream for LateReads {
     }
 }
 
-struct LateListener(DirectListener);
+struct LateListener {
+    inner: DirectListener,
+    deaf: bool,
+}
 
 #[async_trait]
 impl PathListener for LateListener {
     async fn accept(&mut self) -> Result<Box<dyn PathStream>, RuntimeError> {
         Ok(Box::new(LateReads {
-            inner: self.0.accept().await?,
+            inner: self.inner.accept().await?,
             answered: false,
+            deaf: self.deaf,
         }))
     }
 
     fn local_endpoint(&self) -> String {
-        self.0.local_endpoint()
+        self.inner.local_endpoint()
     }
 }
 
 /// One message to a member that reads late, from a pool that is closed right after, as a
 /// one-shot process does it. The member then has no link left.
-async fn one_shot_to_a_late_reader(sender_is_root: bool) {
+async fn one_shot_to_a_late_reader(sender_is_root: bool, acknowledged: bool) {
     let mut root = Node::new(0).await;
     let mut member = Node::new(1).await;
     let (gid, ..) = seed(&root, &[&member], 1);
@@ -3292,9 +3301,19 @@ async fn one_shot_to_a_late_reader(sender_is_root: bool) {
         (&member, &mut root)
     };
     let pool_in = open_pool(receiver, &gid);
-    pool_in.serve(Box::new(LateListener(receiver.listener.take().unwrap())));
+    pool_in.serve(Box::new(LateListener {
+        inner: receiver.listener.take().unwrap(),
+        deaf: false,
+    }));
     let pool_out = open_pool(sender, &gid);
-    let report = pool_out.broadcast(None, b"one shot").await.unwrap();
+    let report = if acknowledged {
+        pool_out
+            .broadcast_acknowledged(None, b"one shot", Duration::from_secs(5))
+            .await
+            .unwrap()
+    } else {
+        pool_out.broadcast(None, b"one shot").await.unwrap()
+    };
     assert_eq!(report.delivered.len(), 1, "{report:?}");
     pool_out.close();
 
@@ -3319,14 +3338,465 @@ async fn one_shot_to_a_late_reader(sender_is_root: bool) {
 
 #[tokio::test]
 async fn a_one_shot_message_reaches_a_member_that_reads_late() {
-    one_shot_to_a_late_reader(true).await;
+    one_shot_to_a_late_reader(true, false).await;
 }
 
 /// The admin pushes the group key to a new link, here to one that its peer has left.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_one_shot_message_reaches_an_admin_that_reads_late() {
     for _ in 0..5 {
-        one_shot_to_a_late_reader(false).await;
+        one_shot_to_a_late_reader(false, false).await;
+    }
+}
+
+#[tokio::test]
+async fn an_acknowledged_one_shot_reaches_a_member_that_reads_late() {
+    one_shot_to_a_late_reader(true, true).await;
+}
+
+#[tokio::test]
+async fn an_acknowledged_one_shot_reaches_an_admin_that_reads_late() {
+    one_shot_to_a_late_reader(false, true).await;
+}
+
+#[tokio::test]
+async fn a_member_that_never_reads_the_message_is_not_delivered() {
+    let root = Node::new(0).await;
+    let mut member = Node::new(1).await;
+    let (gid, ..) = seed(&root, &[&member], 1);
+    let pool_in = open_pool(&member, &gid);
+    pool_in.serve(Box::new(LateListener {
+        inner: member.listener.take().unwrap(),
+        deaf: true,
+    }));
+    let pool_out = open_pool(&root, &gid);
+
+    let report = pool_out
+        .broadcast_acknowledged(None, b"one shot", Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(report.delivered.is_empty(), "{report:?}");
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert_eq!(report.failed[0].0, member.id());
+    pool_out.close();
+    pool_in.close();
+}
+
+/// Fails the first post-split write (the admin's `initial_push`), then signals the reader to
+/// proceed. Optional `on_fail` runs right before returning the write error.
+struct FailPushStream {
+    inner: Box<dyn PathStream>,
+    push_failed: tokio::sync::watch::Sender<bool>,
+    on_fail: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+struct FailPushReader {
+    inner: Box<dyn PathReader>,
+    push_failed: tokio::sync::watch::Receiver<bool>,
+    waited: bool,
+}
+
+struct FailPushWriter {
+    inner: Box<dyn PathWriter>,
+    push_failed: tokio::sync::watch::Sender<bool>,
+    on_fail: Option<Box<dyn FnOnce() + Send + Sync>>,
+    failed_once: bool,
+}
+
+#[async_trait]
+impl PathReader for FailPushReader {
+    async fn recv_chunk(&mut self, buf: &mut [u8]) -> Result<usize, RuntimeError> {
+        if !self.waited {
+            self.waited = true;
+            let _ = self.push_failed.wait_for(|&done| done).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        self.inner.recv_chunk(buf).await
+    }
+}
+
+#[async_trait]
+impl PathWriter for FailPushWriter {
+    async fn send_chunk(&mut self, bytes: &[u8]) -> Result<(), RuntimeError> {
+        if !self.failed_once {
+            self.failed_once = true;
+            if let Some(cb) = self.on_fail.take() {
+                cb();
+            }
+            self.push_failed.send_replace(true);
+            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
+        }
+        self.inner.send_chunk(bytes).await
+    }
+
+    async fn close(&mut self) -> Result<(), RuntimeError> {
+        // Keep the underlying TCP half-open so the peer can still finish writing its frame.
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl PathStream for FailPushStream {
+    fn provider_id(&self) -> ProviderId {
+        self.inner.provider_id()
+    }
+
+    fn peer_ip(&self) -> Option<std::net::IpAddr> {
+        self.inner.peer_ip()
+    }
+
+    async fn send_chunk(&mut self, bytes: &[u8]) -> Result<(), RuntimeError> {
+        self.inner.send_chunk(bytes).await
+    }
+
+    async fn recv_chunk(&mut self, buf: &mut [u8]) -> Result<usize, RuntimeError> {
+        self.inner.recv_chunk(buf).await
+    }
+
+    async fn close(&mut self) -> Result<(), RuntimeError> {
+        self.inner.close().await
+    }
+
+    fn into_split(self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>) {
+        let (reader, writer) = self.inner.into_split();
+        let rx = self.push_failed.subscribe();
+        (
+            Box::new(FailPushReader {
+                inner: reader,
+                push_failed: rx,
+                waited: false,
+            }),
+            Box::new(FailPushWriter {
+                inner: writer,
+                push_failed: self.push_failed,
+                on_fail: self.on_fail,
+                failed_once: false,
+            }),
+        )
+    }
+}
+
+struct FailPushListener {
+    inner: DirectListener,
+    push_failed: tokio::sync::watch::Sender<bool>,
+    on_fail: Mutex<Option<Box<dyn FnOnce() + Send + Sync>>>,
+}
+
+#[async_trait]
+impl PathListener for FailPushListener {
+    async fn accept(&mut self) -> Result<Box<dyn PathStream>, RuntimeError> {
+        let on_fail = self.on_fail.lock().unwrap().take();
+        Ok(Box::new(FailPushStream {
+            inner: self.inner.accept().await?,
+            push_failed: self.push_failed.clone(),
+            on_fail,
+        }))
+    }
+
+    fn local_endpoint(&self) -> String {
+        self.inner.local_endpoint()
+    }
+}
+
+/// On a transport error in `initial_push`, an admitted peer's link stays with its reader so it
+/// drains what it read and then ends; a removed peer is still cut immediately.
+#[tokio::test]
+async fn initial_push_transport_error_drains_reader_but_revoke_cuts_immediately() {
+    // Part A: admitted peer -> transport error in `initial_push` drains the message, then ends.
+    let mut root = Node::new(148).await;
+    let member = Node::new(149).await;
+    let (gid, ..) = seed(&root, &[&member], 1);
+    let (push_tx, push_rx) = tokio::sync::watch::channel(false);
+    let pool_in = open_pool(&root, &gid);
+    pool_in.serve(Box::new(FailPushListener {
+        inner: root.listener.take().unwrap(),
+        push_failed: push_tx,
+        on_fail: Mutex::new(None),
+    }));
+    let pool_out = open_pool(&member, &gid);
+    let report = pool_out
+        .broadcast(None, b"drained-after-push-err")
+        .await
+        .unwrap();
+    assert_eq!(report.delivered, vec![root.id()], "{report:?}");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match pool_in.poll_event(left).await {
+            Some(GroupEvent::AppData { payload, .. }) => {
+                assert_eq!(payload, b"drained-after-push-err");
+                break;
+            }
+            Some(_) => {}
+            None => panic!("message lost after initial_push transport error"),
+        }
+    }
+    wait_until(|| *push_rx.borrow()).await;
+    pool_out.close();
+    wait_until(|| pool_in.inner.lock_state().slots.is_empty()).await;
+    pool_in.close();
+
+    // Part B: removed peer -> `initial_push` cuts the link immediately and delivers nothing.
+    let mut root = Node::new(150).await;
+    let member = Node::new(151).await;
+    let (gid, ..) = seed(&root, &[&member], 1);
+    let (push_tx, push_rx) = tokio::sync::watch::channel(false);
+    let pool_in = open_pool(&root, &gid);
+    let root_store = root.store.clone();
+    let root_id = Arc::clone(&root.identity);
+    let member_id = member.id();
+    let gid_remove = gid.clone();
+    pool_in.serve(Box::new(FailPushListener {
+        inner: root.listener.take().unwrap(),
+        push_failed: push_tx,
+        on_fail: Mutex::new(Some(Box::new(move || {
+            super::group_remove_member(&root_store, &root_id, &gid_remove, &member_id).unwrap();
+        }))),
+    }));
+    let pool_out = open_pool(&member, &gid);
+    let _ = pool_out.broadcast(None, b"revoked-during-push").await;
+    wait_until(|| *push_rx.borrow()).await;
+    wait_until(|| pool_in.inner.lock_state().slots.is_empty()).await;
+    no_app_data(&pool_in, b"revoked-during-push").await;
+    pool_out.close();
+    pool_in.close();
+}
+
+/// A message left in a link that is not kept (such as a tie-break loser) is not delivered and
+/// emits an audit event explaining why it was dropped.
+#[tokio::test]
+async fn an_unkept_link_drops_its_waiting_message_with_an_audit_event() {
+    let mut host = Node::new(152).await;
+    let member = Node::new(153).await;
+    let (gid, ..) = seed(&host, &[&member], 1);
+    let pool = host.serve(&gid);
+    let sender = open_pool(&member, &gid);
+    sender.broadcast(None, b"warm").await.unwrap();
+    wait_until(|| pool.inner.lock_state().slots.contains_key(&member.id())).await;
+    let link = pool
+        .inner
+        .lock_state()
+        .slots
+        .get(&member.id())
+        .cloned()
+        .expect("installed link");
+    pool.disconnect_all();
+    wait_until(|| pool.inner.lock_state().readers.links().count() == 0).await;
+    while pool.poll_event(Duration::from_millis(50)).await.is_some() {}
+
+    let _ = link.take_leftovers();
+    match &link.io {
+        LinkIo::V1(s) => s
+            .shared
+            .add_waiting_data(std::iter::once(b"unkept".to_vec())),
+        LinkIo::V2(s) => s
+            .shared
+            .add_waiting_data(std::iter::once(b"unkept".to_vec())),
+    }
+    pool.inner.finish_reader(&link, false);
+
+    let mut data = Vec::new();
+    let mut audits = Vec::new();
+    while let Some(event) = pool.poll_event(Duration::from_millis(200)).await {
+        match event {
+            GroupEvent::AppData { payload, .. } => data.push(payload),
+            GroupEvent::Audit(audit) => audits.push(audit),
+            _ => {}
+        }
+    }
+    assert!(data.is_empty(), "unkept link delivered data: {data:?}");
+    assert!(
+        audits.iter().any(|a| a.subject == member.id()
+            && a.reason
+                .contains("1 waiting messages dropped: the link was not kept")),
+        "missing drop audit: {audits:?}"
+    );
+    sender.close();
+    pool.close();
+}
+
+/// Keeps the connection open after the handshake while swallowing every post-handshake write
+/// from the receiver (including `0x06 PONG`), so `broadcast_acknowledged` must hit its timeout
+/// on an open link.
+struct SilentStream(Box<dyn PathStream>);
+
+struct SilentWriter(Box<dyn PathWriter>);
+
+#[async_trait]
+impl PathWriter for SilentWriter {
+    async fn send_chunk(&mut self, _bytes: &[u8]) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
+    async fn close(&mut self) -> Result<(), RuntimeError> {
+        self.0.close().await
+    }
+}
+
+#[async_trait]
+impl PathStream for SilentStream {
+    fn provider_id(&self) -> ProviderId {
+        self.0.provider_id()
+    }
+
+    fn peer_ip(&self) -> Option<std::net::IpAddr> {
+        self.0.peer_ip()
+    }
+
+    async fn send_chunk(&mut self, bytes: &[u8]) -> Result<(), RuntimeError> {
+        self.0.send_chunk(bytes).await
+    }
+
+    async fn recv_chunk(&mut self, buf: &mut [u8]) -> Result<usize, RuntimeError> {
+        self.0.recv_chunk(buf).await
+    }
+
+    async fn close(&mut self) -> Result<(), RuntimeError> {
+        self.0.close().await
+    }
+
+    fn into_split(self: Box<Self>) -> (Box<dyn PathReader>, Box<dyn PathWriter>) {
+        let (reader, writer) = self.0.into_split();
+        (reader, Box::new(SilentWriter(writer)))
+    }
+}
+
+struct SilentListener(DirectListener);
+
+#[async_trait]
+impl PathListener for SilentListener {
+    async fn accept(&mut self) -> Result<Box<dyn PathStream>, RuntimeError> {
+        Ok(Box::new(SilentStream(self.0.accept().await?)))
+    }
+
+    fn local_endpoint(&self) -> String {
+        self.0.local_endpoint()
+    }
+}
+
+/// The drop guard removes a waiter cookie from `Link::pongs` both when `ack_timeout` fires and
+/// when the caller drops `broadcast_acknowledged` early.
+#[tokio::test]
+async fn broadcast_acknowledged_clears_pong_waiter_on_timeout_and_drop() {
+    let root = Node::new(154).await;
+    let mut silent = Node::new(155).await;
+    let (gid, ..) = seed(&root, &[&silent], 1);
+    let pool_in = open_pool(&silent, &gid);
+    pool_in.serve(Box::new(SilentListener(silent.listener.take().unwrap())));
+    let pool_out = open_pool(&root, &gid);
+
+    // Timeout case: peer stays open and never answers PING.
+    let started = Instant::now();
+    let report = pool_out
+        .broadcast_acknowledged(None, b"timeout-me", Duration::from_millis(200))
+        .await
+        .unwrap();
+    assert!(report.delivered.is_empty(), "{report:?}");
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert_eq!(report.failed[0].0, silent.id());
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "elapsed={:?}",
+        started.elapsed()
+    );
+    let link = pool_out
+        .inner
+        .lock_state()
+        .slots
+        .get(&silent.id())
+        .cloned()
+        .expect("silent link remains open");
+    assert!(
+        link.waiting_pongs().is_empty(),
+        "pong waiter leaked after timeout"
+    );
+
+    // Dropped future case: abort while awaiting the PONG.
+    let task = tokio::spawn({
+        let pool = pool_out.clone();
+        async move {
+            pool.broadcast_acknowledged(None, b"drop-me", Duration::from_secs(30))
+                .await
+        }
+    });
+    wait_until(|| link.waiting_pongs().len() == 1).await;
+    task.abort();
+    let _ = task.await;
+    assert!(
+        link.waiting_pongs().is_empty(),
+        "pong waiter leaked after dropped call"
+    );
+
+    pool_out.close();
+    pool_in.close();
+}
+
+/// A silent peer that stays open beside a responsive member fails within `ack_timeout` without
+/// blocking the good member or leaking waiters, on both Wire v1 and Wire v2.
+#[tokio::test]
+async fn broadcast_acknowledged_isolates_silent_peer_beside_good_member() {
+    for wire in [1u8, 2u8] {
+        let base = 156 + wire * 3;
+        let root = Node::new(base).await;
+        let mut good = Node::new(base + 1).await;
+        let mut silent = Node::new(base + 2).await;
+        let (gid, ..) = seed(&root, &[&good, &silent], wire);
+
+        let pool_good = good.serve(&gid);
+        let pool_silent = open_pool(&silent, &gid);
+        pool_silent.serve(Box::new(SilentListener(silent.listener.take().unwrap())));
+        let pool_out = open_pool(&root, &gid);
+
+        let ack_timeout = Duration::from_millis(500);
+        let started = Instant::now();
+        let report = pool_out
+            .broadcast_acknowledged(None, b"hi-team", ack_timeout)
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(report.delivered, vec![good.id()], "wire={wire}: {report:?}");
+        assert!(report.offline.is_empty(), "wire={wire}: {report:?}");
+        assert_eq!(report.failed.len(), 1, "wire={wire}: {report:?}");
+        assert_eq!(report.failed[0].0, silent.id(), "wire={wire}: {report:?}");
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "wire={wire}: broadcast took {elapsed:?}"
+        );
+
+        let links: Vec<_> = pool_out
+            .inner
+            .lock_state()
+            .slots
+            .values()
+            .cloned()
+            .collect();
+        assert_eq!(links.len(), 2, "wire={wire}: expected both links open");
+        for link in &links {
+            assert!(
+                link.waiting_pongs().is_empty(),
+                "wire={wire}: pong waiter map not empty for {}",
+                link.peer_id
+            );
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match pool_good.poll_event(left).await {
+                Some(GroupEvent::AppData { payload, .. }) => {
+                    assert_eq!(payload, b"hi-team", "wire={wire}");
+                    break;
+                }
+                Some(_) => {}
+                None => panic!("wire={wire}: good member never received message"),
+            }
+        }
+
+        pool_out.close();
+        pool_good.close();
+        pool_silent.close();
     }
 }
 

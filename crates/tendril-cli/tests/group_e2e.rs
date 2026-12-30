@@ -1,9 +1,11 @@
 //! Hermetic three-node `tendril group` flow over loopback: A roots, B and C pair only with A.
 
-use std::io::{BufRead, BufReader};
-use std::net::TcpListener;
+use std::io::{BufRead, BufReader, ErrorKind, Read as _, Write as _};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
@@ -170,6 +172,63 @@ fn enroll_with_root(root_dir: &Path, root: &serde_json::Value, serve: &Serve, pe
         String::from_utf8_lossy(&enrolled.stderr)
     );
     serve.wait_event("enrolled");
+}
+
+/// A path to `to` that carries the handshake as far as the answer of `to`, then drops what the
+/// caller sends and hangs up: the member never reads anything behind the handshake.
+fn path_that_stops_after_the_answer(to: &str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind path");
+    let addr = listener.local_addr().expect("path addr").to_string();
+    let to = to.to_owned();
+    std::thread::spawn(move || {
+        for caller in listener.incoming().map_while(Result::ok) {
+            let member = TcpStream::connect(&to).expect("connect member");
+            carry_until_answered(caller, member);
+        }
+    });
+    addr
+}
+
+fn carry_until_answered(mut caller: TcpStream, mut member: TcpStream) {
+    let answered = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&answered);
+    let mut back_from = member.try_clone().expect("clone member");
+    let mut back_to = caller.try_clone().expect("clone caller");
+    std::thread::spawn(move || {
+        let mut buf = [0; 4096];
+        while let Ok(n @ 1..) = back_from.read(&mut buf) {
+            flag.store(true, Ordering::SeqCst);
+            if back_to.write_all(&buf[..n]).is_err() {
+                break;
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        let quiet = Some(Duration::from_millis(500));
+        caller.set_read_timeout(quiet).expect("read timeout");
+        let mut buf = [0; 4096];
+        loop {
+            let read = caller.read(&mut buf);
+            let done = answered.load(Ordering::SeqCst);
+            match read {
+                Ok(0) => break,
+                Ok(n) if !done => {
+                    if member.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    if done {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = caller.shutdown(Shutdown::Both);
+        let _ = member.shutdown(Shutdown::Both);
+    });
 }
 
 fn names(report: &serde_json::Value, key: &str) -> Vec<String> {
@@ -649,4 +708,38 @@ fn a_member_brings_a_restored_root_up_to_date() {
         shown["manifest"]["members"].as_array().map(Vec::len),
         Some(3)
     );
+}
+
+#[test]
+fn group_broadcast_reports_a_message_the_member_never_read_as_failed() {
+    let a_dir = TempDir::new().expect("a dir");
+    let b_dir = TempDir::new().expect("b dir");
+    let (a_dir, b_dir) = (a_dir.path(), b_dir.path());
+    let (a_addr, b_addr) = (free_addr(), free_addr());
+
+    let a_info = run_ok(a_dir, &["init"]);
+    let b_id = device_id(b_dir);
+    let enroll_serve = Serve::start(a_dir, &a_addr, &["--allow-enroll"]);
+    enroll_with_root(a_dir, &a_info, &enroll_serve, b_dir);
+    enroll_serve.stop();
+    let a_hint = format!("direct:{a_addr}");
+    let created = run_ok(
+        a_dir,
+        &["group", "create", "--name", "duo", "--endpoint", &a_hint],
+    );
+    let gid = created["group_id"].as_str().expect("group id").to_owned();
+
+    let _b_serve = Serve::start(b_dir, &b_addr, &[]);
+    let path = format!("direct:{}", path_that_stops_after_the_answer(&b_addr));
+    run_ok(
+        a_dir,
+        &["group", "add", &gid, "--peer", &b_id, "--endpoint", &path],
+    );
+
+    let report = run_ok(
+        a_dir,
+        &["group", "broadcast", &gid, "--message", "never-read"],
+    );
+    assert!(names(&report, "delivered").is_empty(), "{report}");
+    assert_eq!(names(&report, "failed"), vec![b_id], "{report}");
 }
