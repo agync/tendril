@@ -14,6 +14,7 @@ use tendril_core::group::{
     GroupBook, GroupBuildParams, GroupIngestOutcome, GroupManifest, GroupMember, GroupSigner,
     MAX_ENDPOINT_HINT_LEN, MAX_GROUP_NAME_CHARS, MAX_MEMBER_ENDPOINTS, V2GroupSecrets, add_member,
     create_group, group_id_from_root, remove_member, renew_manifest, resolve_group_peer,
+    roster_revokes_member,
 };
 use tendril_core::group_v2::{
     EdgeGrantSender, EpochBatch, EpochBatchOutcome, EvictedSquatV2, GROUP_V2_VERSION,
@@ -477,6 +478,39 @@ pub enum GroupV2Renewal {
     Proposal(GroupManifestV2Unsigned),
 }
 
+/// Refuses signing a v2 manifest that still lists any member revoked by the root's local roster.
+fn check_v2_members_not_revoked(
+    roster: &Roster,
+    manifest_body: &GroupManifestV2Unsigned,
+    renewing: bool,
+) -> Result<(), CoreError> {
+    for member in &manifest_body.members {
+        if roster_revokes_member(
+            roster,
+            &member.device_id,
+            &member.static_pub,
+            &member.relay_pub,
+            &member.signing_pub_hash,
+        ) {
+            let msg = if renewing {
+                format!(
+                    "{} is revoked in the local roster; cannot renew a manifest that still lists \
+                     it; propose a new manifest that removes {} (moving it to revoked_members and \
+                     rotating the group key when min_wire_version is 2) and re-sign",
+                    member.device_id, member.device_id
+                )
+            } else {
+                format!(
+                    "{} is revoked in the local roster; remove it from the manifest and re-sign",
+                    member.device_id
+                )
+            };
+            return Err(CoreError::GroupMemberRevoked(msg));
+        }
+    }
+    Ok(())
+}
+
 /// Refuses signing a v2 manifest whose member keys conflict with confirmed or revoked entries or
 /// trust anchors in the root's local roster.
 ///
@@ -548,10 +582,11 @@ fn check_v2_member_keys_against_roster(
 /// `ttl_secs` after `now_unix`. The caller must be an active root; an already expired group can
 /// be renewed.
 ///
-/// Refuses before recording an R12 signing guard when any member's `relay_pub` and
-/// `signing_pub_hash` conflict with confirmed or revoked keys in the local roster. When this root
-/// has signed a change that is not stored yet, renewing would overtake it (a removal would then
-/// not happen), so it is refused unless `supersede_signed` is set.
+/// Refuses before recording an R12 signing guard when any member is revoked by the local roster
+/// or when its `relay_pub` and `signing_pub_hash` conflict with confirmed or revoked keys in the
+/// local roster. When this root has signed a change that is not stored yet, renewing would
+/// overtake it (a removal would then not happen), so it is refused unless `supersede_signed` is
+/// set.
 pub fn group_v2_renew(
     store: &StateStore,
     identity: &EndpointIdentity,
@@ -623,6 +658,7 @@ pub fn group_v2_renew(
         body.root_signing_pubs = None;
         body.recovery = None;
 
+        check_v2_members_not_revoked(&roster, &body, true)?;
         check_v2_member_keys_against_roster(&roster, &body)?;
 
         let prepared = if votes < base.threshold {
@@ -736,10 +772,10 @@ pub fn group_v2_validate_proposal(
 /// Validates member keys against the local roster, then persists R12 signing guards under
 /// exclusive `.groups.lock` + `fsync` before signing.
 ///
-/// Refuses without recording signing guards if any member's `relay_pub` and `signing_pub_hash`
-/// conflict with an `Active` or `Revoked` roster entry or trust anchor. Unknown devices (not
-/// present in those roster records by `static_pub` or either half of a known signing key) are
-/// allowed because proposals omit the full hybrid signing key.
+/// Refuses without recording signing guards if any member is revoked by the local roster or if
+/// its `relay_pub` and `signing_pub_hash` conflict with an `Active` or `Revoked` roster entry or
+/// trust anchor. Unknown devices (not present in those roster records by `static_pub` or either
+/// half of a known signing key) are allowed because proposals omit the full hybrid signing key.
 pub fn group_v2_prepare_and_sign_manifest(
     store: &StateStore,
     manifest_body: &GroupManifestV2Unsigned,
@@ -748,6 +784,7 @@ pub fn group_v2_prepare_and_sign_manifest(
     now_unix: u64,
 ) -> Result<QuorumSignature, RuntimeError> {
     let roster = store.load_roster()?;
+    check_v2_members_not_revoked(&roster, manifest_body, false)?;
     check_v2_member_keys_against_roster(&roster, manifest_body)?;
     store.prepare_and_sign_manifest_v2(manifest_body, identity, pre_signed_new_shares, now_unix)
 }

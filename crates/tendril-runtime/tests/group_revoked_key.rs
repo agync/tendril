@@ -1835,8 +1835,9 @@ async fn case_9_what_an_honest_root_signs() {
         Listed::NewStatic,
         Listed::NewStaticForeignRelay,
     ] {
-        let (_, entry) = listed.device().await;
-        let Body::V2(body) = w.next(&w.list(&w.body, &entry)) else {
+        let (dev, entry) = listed.device().await;
+        let listed_body = w.list(&w.body, &entry);
+        let Body::V2(body) = w.next(&listed_body) else {
             unreachable!()
         };
         let fresh = World::new(Ver::V2, 2).await;
@@ -1849,31 +1850,25 @@ async fn case_9_what_an_honest_root_signs() {
             .store
             .update_roster(|r| Ok(r.revoke_peer(&w.old.id())?))
             .unwrap();
-        let sign =
-            |n: &Node| group_v2_prepare_and_sign_manifest(&n.store, &body, &n.identity, &[], t);
-        let (by_revoker, by_other) = (sign(&fresh.root), sign(&fresh.buddy));
-        if let (Ok(a), Ok(b)) = (by_revoker, by_other) {
-            let m = Manifest::V2(assemble_quorum_manifest(body, vec![a, b]).unwrap());
-            let _ = w.ingest(&fresh.root, &m);
-            if listed == Listed::NewStaticForeignRelay {
-                let r = group_v2_renew(
-                    &fresh.root.store,
-                    &fresh.root.identity,
-                    &w.gid,
-                    3600,
-                    true,
-                    t,
-                );
-                let Ok(GroupV2Renewal::Proposal(next)) = r else {
-                    panic!("two roots must sign: {r:?}");
-                };
-                assert!(
-                    next.members
-                        .iter()
-                        .any(|m| m.relay_pub == foreign_relay_pub())
-                );
-            }
-        }
+        let sign = |n: &Node, b: &GroupManifestV2Unsigned| {
+            group_v2_prepare_and_sign_manifest(&n.store, b, &n.identity, &[], t)
+        };
+        let err = sign(&fresh.root, &body).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RuntimeError::Core(CoreError::GroupMemberRevoked(ref msg))
+                    if msg.contains(&dev.id())
+            ),
+            "{listed:?}: {err:?}"
+        );
+        // The other root did not revoke it and can still sign.
+        sign(&fresh.buddy, &body).unwrap();
+        // Removing the revoked device and re-signing at the same seq still works.
+        let Body::V2(without) = w.remove(&listed_body, &dev.id(), &[0x79; 32]) else {
+            unreachable!()
+        };
+        sign(&fresh.root, &without).unwrap();
     }
 
     // v1: the root adds a device it paired with, and derives both values from the paired key.
@@ -2062,5 +2057,79 @@ async fn v2_renew_refuses_stored_manifest_with_conflicting_keys() {
         err,
         RuntimeError::Core(CoreError::InvalidGroupManifest(ref msg))
             if msg.contains(&dev.id())
+    ));
+}
+
+#[tokio::test]
+async fn v2_root_renew_refuses_locally_revoked_member_and_keeps_unrevoked_working() {
+    let t = now();
+    let mut w = World::new(Ver::V2, 2).await;
+    let listed = w.list(&w.body, &w.old.entry());
+    let base = w.sign(&listed);
+    for node in [&w.root, &w.buddy, &w.us] {
+        w.install(node, &base, w.key);
+    }
+    pair(&w.root, &w.old, 1);
+    w.root
+        .store
+        .update_roster(|r| Ok(r.revoke_peer(&w.old.id())?))
+        .unwrap();
+
+    let err = group_v2_renew(&w.root.store, &w.root.identity, &w.gid, 3600, false, t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RuntimeError::Core(CoreError::GroupMemberRevoked(ref msg))
+                if msg.contains(&w.old.id())
+                    && msg.contains("remove")
+                    && msg.contains("revoked_members")
+        ),
+        "{err:?}"
+    );
+    assert!(
+        w.root
+            .store
+            .load_group_book()
+            .unwrap()
+            .unstored_signed_seq_v2(&w.gid)
+            .is_none()
+    );
+
+    // The stored manifest still works for unrevoked members while blocking the revoked one.
+    let pool_root = w.open(&w.root);
+    let pool_buddy = w.open(&w.buddy);
+    let mut rx = serve(
+        w.root.listener.take().unwrap(),
+        Door::Pool(pool_root.clone()),
+    );
+    pool_buddy.send(&w.root.id(), b"still works").await.unwrap();
+    assert!(verdict(&mut rx, "buddy").await.is_ok());
+    assert!(
+        pool_root
+            .got(&w.buddy.id(), b"still works", Duration::from_secs(5))
+            .await
+    );
+    assert!(matches!(
+        pool_root.authorize(&w.old.id(), &format!("group.recv:{}", w.gid)),
+        Err(RuntimeError::Core(CoreError::GroupMemberRevoked(_)))
+    ));
+    pool_root.close();
+    pool_buddy.close();
+
+    // Removing the revoked member and re-signing without it succeeds, and renew works again.
+    let new_key = [0x7A; 32];
+    let Body::V2(without) = w.remove(&listed, &w.old.id(), &new_key) else {
+        unreachable!()
+    };
+    let s1 = group_v2_prepare_and_sign_manifest(&w.root.store, &without, &w.root.identity, &[], t)
+        .unwrap();
+    let s2 =
+        group_v2_prepare_and_sign_manifest(&w.buddy.store, &without, &w.buddy.identity, &[], t)
+            .unwrap();
+    let updated = Manifest::V2(assemble_quorum_manifest(without, vec![s1, s2]).unwrap());
+    w.install(&w.root, &updated, new_key);
+    assert!(matches!(
+        group_v2_renew(&w.root.store, &w.root.identity, &w.gid, 3600, false, t),
+        Ok(GroupV2Renewal::Proposal(_))
     ));
 }

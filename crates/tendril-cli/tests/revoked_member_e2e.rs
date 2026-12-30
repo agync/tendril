@@ -713,7 +713,7 @@ fn renew_names_a_v1_member_this_host_revoked() {
 }
 
 #[test]
-fn renew_names_a_v2_member_this_host_revoked_once() {
+fn renew_warns_for_crl_and_refuses_locally_revoked_v2_member() {
     let (laptop, phone) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let (laptop, phone) = (laptop.path(), phone.path());
     let addr = free_addr();
@@ -743,14 +743,7 @@ fn renew_names_a_v2_member_this_host_revoked_once() {
     let renew = ["group", "v2", "renew", gid.as_str()];
     assert_eq!(note(&renewed(laptop, &renew), "revoked_here"), None);
 
-    let revoked = run_ok(laptop, &["revoke", &phone_id]);
-    let out = renewed(laptop, &renew);
-    let named = note(&out, "revoked_here").expect("revoked member named");
-    assert_eq!(named, revoked["groups"]);
-    assert_eq!(named[0]["action"], "remove");
-    assert_eq!(note(&out, "listed_in_revocation_list"), None);
-
-    // On the group's own list as well: still named once.
+    // On the group's own revocation list only: still renews and warns once.
     let list = QuorumRevocationListUnsigned {
         v: GROUP_V2_VERSION,
         group_id: gid.clone(),
@@ -786,6 +779,17 @@ fn renew_names_a_v2_member_this_host_revoked_once() {
         Some(serde_json::json!([phone_id]))
     );
     assert_eq!(note(&out, "revoked_here"), None);
+
+    // Revoked locally on this root: renew refuses without advancing seq.
+    run_ok(laptop, &["revoke", &phone_id]);
+    let seq_before = stored_seq(laptop, &gid, true);
+    let refused = run(laptop, &renew);
+    assert!(!refused.status.success(), "expected renew to fail");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("GroupMemberRevoked"), "{stderr}");
+    assert!(stderr.contains(&phone_id), "{stderr}");
+    assert!(stderr.contains("removes"), "{stderr}");
+    assert_eq!(stored_seq(laptop, &gid, true), seq_before);
 }
 
 fn stored_seq(dir: &Path, gid: &str, v2: bool) -> u64 {
