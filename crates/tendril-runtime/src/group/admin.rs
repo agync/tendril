@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
-use tendril_core::crypto::{b64url_encode, device_id, random_bytes};
+use tendril_core::crypto::{b64url_decode_array, b64url_encode, device_id, random_bytes};
 use tendril_core::error::CoreError;
 use tendril_core::group::{
     GroupBook, GroupBuildParams, GroupIngestOutcome, GroupManifest, GroupMember, GroupSigner,
@@ -26,6 +26,7 @@ use tendril_core::group_v2::{
 };
 use tendril_core::identity::EndpointIdentity;
 use tendril_core::pairing::is_valid_pairing_endpoint_hint;
+use tendril_core::roster::{PeerState, Roster};
 
 use super::{
     check_group_capacity, current_unix_secs, ingest_pushed_manifest, require_group_identity,
@@ -476,12 +477,81 @@ pub enum GroupV2Renewal {
     Proposal(GroupManifestV2Unsigned),
 }
 
+/// Refuses signing a v2 manifest whose member keys conflict with confirmed or revoked entries or
+/// trust anchors in the root's local roster.
+///
+/// Unconfirmed `Pending` entries are ignored so an unconfirmed claim cannot block signing. A
+/// member unknown to the roster (neither `static_pub` nor either half of its signing key appears
+/// in any checked key) is allowed because the manifest carries only `signing_pub_hash` and
+/// `relay_pub`, not the full hybrid signing key.
+fn check_v2_member_keys_against_roster(
+    roster: &Roster,
+    manifest_body: &GroupManifestV2Unsigned,
+) -> Result<(), CoreError> {
+    type KnownSigningKey<'a> = ([u8; 32], &'a [u8; 32], Option<[u8; 32]>);
+    let known_keys: Vec<KnownSigningKey<'_>> = roster
+        .entries()
+        .filter(|(_, e)| matches!(e.state, PeerState::Active | PeerState::Revoked))
+        .filter_map(|(_, e)| {
+            e.signing_pub
+                .as_ref()
+                .map(|key| (key.sha256_hash(), key.ed25519_bytes(), Some(e.static_pub)))
+        })
+        .chain(roster.trust_anchors().map(|(_, a)| {
+            (
+                a.signing_pub.sha256_hash(),
+                a.signing_pub.ed25519_bytes(),
+                None,
+            )
+        }))
+        .collect();
+    for member in &manifest_body.members {
+        let static_pub = b64url_decode_array::<32>(&member.static_pub).map_err(|_| {
+            CoreError::InvalidGroupManifest(format!(
+                "member {} static_pub must be 32 bytes b64url",
+                member.device_id
+            ))
+        })?;
+        let relay_pub = b64url_decode_array::<32>(&member.relay_pub).map_err(|_| {
+            CoreError::InvalidGroupManifest(format!(
+                "member {} relay_pub must be 32 bytes b64url",
+                member.device_id
+            ))
+        })?;
+        let signing_hash = b64url_decode_array::<32>(&member.signing_pub_hash).map_err(|_| {
+            CoreError::InvalidGroupManifest(format!(
+                "member {} signing_pub_hash must be 32 bytes b64url",
+                member.device_id
+            ))
+        })?;
+        for &(known_hash, known_relay, entry_static) in &known_keys {
+            let hash_matches = known_hash == signing_hash;
+            let relay_matches = *known_relay == relay_pub;
+            if entry_static == Some(static_pub) && !(hash_matches && relay_matches) {
+                return Err(CoreError::InvalidGroupManifest(format!(
+                    "member {} relay_pub and signing_pub_hash do not match its roster signing key",
+                    member.device_id
+                )));
+            }
+            if hash_matches != relay_matches {
+                return Err(CoreError::InvalidGroupManifest(format!(
+                    "member {} relay_pub and signing_pub_hash conflict with a known signing key",
+                    member.device_id
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Renews a v2 group at the same epoch: same members and roots, a higher `seq`, and an expiry
 /// `ttl_secs` after `now_unix`. The caller must be an active root; an already expired group can
 /// be renewed.
 ///
-/// When this root has signed a change that is not stored yet, renewing would overtake it (a
-/// removal would then not happen), so it is refused unless `supersede_signed` is set.
+/// Refuses before recording an R12 signing guard when any member's `relay_pub` and
+/// `signing_pub_hash` conflict with confirmed or revoked keys in the local roster. When this root
+/// has signed a change that is not stored yet, renewing would overtake it (a removal would then
+/// not happen), so it is refused unless `supersede_signed` is set.
 pub fn group_v2_renew(
     store: &StateStore,
     identity: &EndpointIdentity,
@@ -492,6 +562,7 @@ pub fn group_v2_renew(
 ) -> Result<GroupV2Renewal, RuntimeError> {
     let expires_at = v2_expires_at(now_unix, ttl_secs)?;
     let local_id = identity.device_id();
+    let roster = store.load_roster()?;
     let not_found = || CoreError::GroupNotFound(group_id.to_owned());
     // Built and recorded as signed under one lock, so the body matches the stored manifest.
     let (base, body, prepared) = store.update_group_book(|book| {
@@ -551,6 +622,8 @@ pub fn group_v2_renew(
         body.prev_epoch_hash = None;
         body.root_signing_pubs = None;
         body.recovery = None;
+
+        check_v2_member_keys_against_roster(&roster, &body)?;
 
         let prepared = if votes < base.threshold {
             book.validate_manifest_proposal(&body, &local_id, &[], now_unix)?;
@@ -660,7 +733,13 @@ pub fn group_v2_validate_proposal(
     )
 }
 
-/// Persists R12 signing guards under exclusive `.groups.lock` + `fsync` before signing.
+/// Validates member keys against the local roster, then persists R12 signing guards under
+/// exclusive `.groups.lock` + `fsync` before signing.
+///
+/// Refuses without recording signing guards if any member's `relay_pub` and `signing_pub_hash`
+/// conflict with an `Active` or `Revoked` roster entry or trust anchor. Unknown devices (not
+/// present in those roster records by `static_pub` or either half of a known signing key) are
+/// allowed because proposals omit the full hybrid signing key.
 pub fn group_v2_prepare_and_sign_manifest(
     store: &StateStore,
     manifest_body: &GroupManifestV2Unsigned,
@@ -668,6 +747,8 @@ pub fn group_v2_prepare_and_sign_manifest(
     pre_signed_new_shares: &[QuorumSignature],
     now_unix: u64,
 ) -> Result<QuorumSignature, RuntimeError> {
+    let roster = store.load_roster()?;
+    check_v2_member_keys_against_roster(&roster, manifest_body)?;
     store.prepare_and_sign_manifest_v2(manifest_body, identity, pre_signed_new_shares, now_unix)
 }
 
