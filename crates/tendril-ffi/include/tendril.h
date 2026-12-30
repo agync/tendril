@@ -250,11 +250,14 @@ int32_t tendril_endpoint_set_refusal_policy_json(TendrilEndpoint *ep, const char
 int32_t tendril_endpoint_clear_refusal_notice(TendrilEndpoint *ep, const char *peer_id);
 /* The roster's peers. out_json: array ordered by peer_id (the key to connect, confirm or
  * revoke) of {"peer_id", "device_id", "name", "kind", "direction", "state", "fingerprint",
- * "min_wire_version", "has_routes"}; direction is "host" when kind is "host" and "device"
- * otherwise (reflects stored kind, not an authenticated host-pin check), state is "pending",
- * "active" or "revoked". name and kind are chosen by the peer: untrusted display text.
- * Unconfirmed host claims are listed by tendril_endpoint_pending_hosts. Free out_json with
- * tendril_string_free. */
+ * "min_wire_version", "has_routes", "unlinked_key_hint", "shared_signing_key_peers"}; direction
+ * is "host" when kind is "host" and "device" otherwise (reflects stored kind, not an
+ * authenticated host-pin check), state is "pending", "active" or "revoked". name and kind are
+ * chosen by the peer: untrusted display text. shared_signing_key_peers lists other
+ * non-manifest-pinned peer_ids (sorted) pinning the same signing key with a different static
+ * key, and unlinked_key_hint is true when that list is non-empty: a hint, not proof that they
+ * are one device (revoking one still revokes the other). Unconfirmed host claims are listed by
+ * tendril_endpoint_pending_hosts. Free out_json with tendril_string_free. */
 int32_t tendril_endpoint_peers(TendrilEndpoint *ep, char **out_json);
 /* Unconfirmed host claims left by unpinned pairing. out_json: array, oldest first, of
  * {"host_id", "device_id", "name", "static_pub", "signing_pub_hash", "rotation_seq",

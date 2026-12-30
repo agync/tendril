@@ -538,7 +538,7 @@ tendril --state-dir ./host-state clear-refusal-notice <client_device_id>
 
 | Command | Effect |
 |---|---|
-| `peers [--all\|--revoked] [--json]` | Read-only listing of the local roster (`peer_id`, `state`, `direction`, `device_id`, `fingerprint`, sanitized `name`). Active and pending entries appear by default; `--all` or `--revoked` includes revoked entries, and `--json` prints one `{"peers": [...]}` line. Never exposes secrets, grants, SAS or routes. |
+| `peers [--all\|--revoked] [--json]` | Read-only listing of the local roster (`peer_id`, `state`, `direction`, `device_id`, `fingerprint`, sanitized `name`). Active and pending entries appear by default; `--all` or `--revoked` includes revoked entries, and `--json` prints one `{"peers": [...]}` line including `unlinked_key_hint` and `shared_signing_key_peers`. Never exposes secrets, grants, SAS or routes. |
 | `revoke <peer_id> [--no-notify]` | Revokes the peer. Prints `{"revoked": "<peer_id>", "notice": true|false, "groups": [...], "also_revoked": [...]}`, where `notice` is `true` when a notice was recorded, `also_revoked` names [what else was revoked](#find-every-entry-of-a-device) and `groups` lists the groups that still contain the device (see [below](#revoked-devices-in-groups)). `--no-notify` and a policy TTL of `0` record none. |
 | `refusal-policy [--pending <bool>] [--revoked-ttl-secs <u64>]` | Without flags, prints the stored policy. With flags, replaces only the given fields, persists the policy and prints it. Notices already recorded keep their expiry. |
 | `clear-refusal-notice <peer_id>` | Drops the peer's notice and prints `{"cleared": <peer_id>}`. The peer stays `Revoked`. |
@@ -556,11 +556,11 @@ tendril --state-dir ./host-state revoke <peer_id>   # to block the device: once 
 
 A revoke is permanent. **To keep the device** and drop only an old key, first connect to the device once (`tendril dial`). The entry you connected to then has the current key (`device_id` and `fingerprint` identify the static key). Revoke only an entry that shares neither static key nor signing key with it: revoking any other one blocks the device.
 
-**Before you revoke a peer that shares a signing key with another entry:** two entries can share a signing key and still belong to different peers. Revoking one then blocks the other as well. A revoke reaches every entry and trust anchor with the same signing key or static key. It names each of them in `also_revoked` (`id`, `name`, `kind` of `peer` or `trust_anchor`, `reason` of `same_static_key` or `same_signing_key`) and in one line on stderr. To keep the other device, give it new keys first:
+**Before you revoke a peer that shares a signing key with another entry:** two entries can share a signing key and still belong to different peers. Revoking one then blocks the other as well. A revoke reaches every entry and trust anchor with the same signing key or static key. It names each of them in `also_revoked` (`id`, `name`, `kind` of `peer` or `trust_anchor`, `reason` of `same_static_key` or `same_signing_key`) and in one line on stderr. To see this before you revoke, run `tendril peers` (or `tendril peers --all --json`): when another entry shares the same signing key under a different static key, `tendril peers` prints a hint line naming those peer IDs (and JSON sets `unlinked_key_hint: true` and `shared_signing_key_peers`). That flag is a hint, not proof that the entries are one device. To keep the other device, give it new keys first:
 
 1. On that device, run `tendril rotate` and restart `tendril serve`.
 2. Dial it once from this host (`tendril dial --target <peer_id>`). If it only connects to this host, pair it again.
-3. Run `tendril peers --all` again. Revoke the other peer (`tendril revoke <peer_id>`) only when an entry of the device shares no key with it.
+3. Run `tendril peers --all` again. Revoke the other peer (`tendril revoke <peer_id>`) only when the device's entry no longer shares a static or signing key with it.
 
 After the rotation, hosts that the device dials must pair it again, and grants must be minted again for its new `dev_...` id. The bindings have no rotate call, so a device that uses them needs a new identity.
 
@@ -573,6 +573,7 @@ If the other peer is revoked already, the device is refused too. It comes back o
 | `direction` | `host` when the entry's stored `kind` is `host` (as for pinned hosts), `device` otherwise; this reflects stored `kind`, not an authenticated host-pin check (an inbound peer can supply `kind: "host"`) |
 | `name`, `kind` | The name and kind the device gave when it paired (untrusted display text; `tendril peers` strips control characters). After a rotation and a new pairing the two entries share no key, so these are the only hint |
 | `state` | `active` entries still work and `pending` entries await `confirm`. To block the device, go on until every entry of it is `revoked` |
+| `unlinked_key_hint`, `shared_signing_key_peers` | Present in `--json` (and printed as a hint line in table output when true): other entries sharing the same signing key under a different static key. Hint only, not proof that they are one device; revoking one blocks the others |
 
 `tendril peers` is read-only and never prints secrets, grants, SAS or routes. Use `tendril revoke-token <nonce>` to withdraw a single grant without revoking the peer.
 

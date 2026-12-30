@@ -718,9 +718,14 @@ class TendrilEndpoint private constructor(handle: Long) : Closeable {
 
   /**
    * The roster's peers as a JSON array ordered by `peer_id`, the key to pass to connect, confirm
-   * and revoke. Each row has `peer_id`, `device_id`, `name`, `kind`, `state` (`pending`, `active`
-   * or `revoked`), `fingerprint`, `min_wire_version` and `has_routes`. `name` and `kind` are chosen
-   * by the peer: treat them as untrusted display text.
+   * and revoke. Each row has `peer_id`, `device_id`, `name`, `kind`, `direction` (`host` when
+   * `kind == "host"`, `device` otherwise; reflects stored `kind`, not an authenticated host-pin
+   * check), `state` (`pending`, `active` or `revoked`), `fingerprint`, `min_wire_version`,
+   * `has_routes`, `unlinked_key_hint` and `shared_signing_key_peers`. `name` and `kind` are chosen
+   * by the peer: treat them as untrusted display text. `shared_signing_key_peers` lists other
+   * non-manifest-pinned `peer_id`s (sorted) sharing the same signing key with a different static
+   * key, and `unlinked_key_hint` is `true` when that list is non-empty: a hint, not proof that
+   * they are one device (revoking one still revokes the other).
    */
   fun peers(): String = withHandle { TendrilNative.endpointPeers(it) }
 

@@ -1792,12 +1792,16 @@ test("live: peers, session path and path checks", async () => {
       "min_wire_version",
       "name",
       "peer_id",
+      "shared_signing_key_peers",
       "state",
+      "unlinked_key_hint",
     ]);
     assert.equal(row.peer_id, paired.host_id);
     assert.equal(row.direction, "host");
     assert.equal(row.state, "active");
     assert.equal(row.has_routes, true);
+    assert.equal(row.unlinked_key_hint, false);
+    assert.deepEqual(row.shared_signing_key_peers, []);
     reopened = await TendrilWebClient.create({
       hostId: "peers-client",
       identityBytes: client.exportIdentityBytes(),
@@ -2057,5 +2061,42 @@ test("live: pair without a pairing URI checks the caller pin", async () => {
   } finally {
     client.free();
     host.close();
+  }
+});
+
+test("live: peers flags entries sharing a signing key with a different static key", async () => {
+  await ensureWasm();
+  const hosts = await Promise.all([
+    liveHost("hint-host-a"),
+    liveHost("hint-host-b"),
+    liveHost("hint-host-c"),
+  ]);
+  const client = await TendrilWebClient.create({ hostId: "hint-client" });
+  let reopened = null;
+  try {
+    for (const host of hosts) {
+      await pairByUri(host, client);
+    }
+    const doc = JSON.parse(client.exportRosterJson());
+    doc.entries["hint-host-b"].signing_pub = doc.entries["hint-host-a"].signing_pub;
+    reopened = await TendrilWebClient.create({
+      hostId: "hint-client",
+      identityBytes: client.exportIdentityBytes(),
+      rosterBytes: new TextEncoder().encode(JSON.stringify(doc)),
+    });
+    const byId = Object.fromEntries(reopened.peers().map((p) => [p.peer_id, p]));
+    assert.equal(byId["hint-host-a"].direction, "host");
+    assert.equal(byId["hint-host-a"].unlinked_key_hint, true);
+    assert.deepEqual(byId["hint-host-a"].shared_signing_key_peers, ["hint-host-b"]);
+    assert.equal(byId["hint-host-b"].unlinked_key_hint, true);
+    assert.deepEqual(byId["hint-host-b"].shared_signing_key_peers, ["hint-host-a"]);
+    assert.equal(byId["hint-host-c"].unlinked_key_hint, false);
+    assert.deepEqual(byId["hint-host-c"].shared_signing_key_peers, []);
+  } finally {
+    reopened?.free();
+    client.free();
+    for (const host of hosts) {
+      host.close();
+    }
   }
 });

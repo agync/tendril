@@ -3211,7 +3211,8 @@ impl Endpoint {
         })
     }
 
-    /// The roster as a JSON array ordered by `peer_id`.
+    /// The roster as a JSON array ordered by `peer_id`, including `direction`,
+    /// `unlinked_key_hint` and `shared_signing_key_peers` (a hint, not proof of one device).
     fn peers(&self, py: Python<'_>) -> PyResult<String> {
         let access = self.access.clone();
         py.detach(move || Ok(access.load().map_err(rt_err)?.peers_json().to_string()))

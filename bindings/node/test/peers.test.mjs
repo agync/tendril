@@ -20,7 +20,9 @@ const PEER_FIELDS = [
   "min_wire_version",
   "name",
   "peer_id",
+  "shared_signing_key_peers",
   "state",
+  "unlinked_key_hint",
 ];
 
 const info = (ep) => JSON.parse(ep.infoJson());
@@ -110,14 +112,49 @@ test("peers lists states after pairing, revoke and reopen", async (t) => {
   assert.equal(row.state, "active");
   assert.equal(row.direction, "device");
   assert.equal(row.device_id, deviceId);
+  assert.equal(row.unlinked_key_hint, false);
+  assert.deepEqual(row.shared_signing_key_peers, []);
   assert.ok(!(await host.peers()).includes(sas));
   const [cliRow] = await peers(cli);
   assert.equal(cliRow.direction, "host");
+  assert.equal(cliRow.unlinked_key_hint, false);
+  assert.deepEqual(cliRow.shared_signing_key_peers, []);
 
   assert.deepEqual(host.revokePeer(deviceId), []);
   assert.deepEqual(await peerStates(host), { [deviceId]: "revoked" });
   host.close();
   assert.deepEqual(await peerStates(s.endpoint(hostDir, null)), { [deviceId]: "revoked" });
+});
+
+test("peers flags entries sharing a signing key with a different static key", async (t) => {
+  const s = scope(t);
+  const hostDir = s.stateDir();
+  const host = s.endpoint(hostDir, "hint-host");
+  const addr = await host.serveDirect("127.0.0.1:0");
+  const ids = [];
+  for (const label of ["a", "b", "c"]) {
+    const cli = s.endpoint(null, `hint-cli-${label}`);
+    const { deviceId, sas } = await pair(host, cli, addr);
+    host.confirmPeer(deviceId, sas);
+    ids.push(deviceId);
+  }
+  const [idA, idB, idC] = ids;
+  host.close();
+
+  const rosterPath = path.join(hostDir, "roster.json");
+  const doc = JSON.parse(fs.readFileSync(rosterPath, "utf8"));
+  doc.entries[idB].signing_pub = doc.entries[idA].signing_pub;
+  fs.writeFileSync(rosterPath, JSON.stringify(doc), { mode: 0o600 });
+  fs.chmodSync(rosterPath, 0o600);
+
+  const reopened = s.endpoint(hostDir, null);
+  const byId = Object.fromEntries((await peers(reopened)).map((p) => [p.peer_id, p]));
+  assert.equal(byId[idA].unlinked_key_hint, true);
+  assert.deepEqual(byId[idA].shared_signing_key_peers, [idB]);
+  assert.equal(byId[idB].unlinked_key_hint, true);
+  assert.deepEqual(byId[idB].shared_signing_key_peers, [idA]);
+  assert.equal(byId[idC].unlinked_key_hint, false);
+  assert.deepEqual(byId[idC].shared_signing_key_peers, []);
 });
 
 test("revokePeer returns what else shares a key", async (t) => {

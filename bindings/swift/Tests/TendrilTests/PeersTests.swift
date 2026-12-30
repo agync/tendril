@@ -1,3 +1,4 @@
+import CTendril
 import Dispatch
 import Foundation
 import Testing
@@ -102,11 +103,121 @@ struct PeersTests {
     let pending = try #require(try peerRows(host).first)
     #expect(pending["peer_id"] as? String == paired.peerId)
     #expect(pending["state"] as? String == "pending")
+    #expect(pending["direction"] as? String == "device")
+    #expect(pending["unlinked_key_hint"] as? Bool == false)
+    #expect(pending["shared_signing_key_peers"] as? [String] == [])
     #expect(pending["name"] as? String == "swift-phone")
     try host.confirmPeer(peerId: paired.peerId, sas: paired.sas)
+    try client.confirmPeer(peerId: paired.hostId, sas: paired.sas)
+    let clientHostRow = try #require(try peerRows(client).first)
+    #expect(clientHostRow["direction"] as? String == "host")
+    #expect(clientHostRow["unlinked_key_hint"] as? Bool == false)
+    #expect(clientHostRow["shared_signing_key_peers"] as? [String] == [])
     #expect(try peerRows(host).first?["state"] as? String == "active")
     try host.revokePeer(peerId: paired.peerId)
     #expect(try peerRows(host).first?["state"] as? String == "revoked")
+  }
+
+  @Test
+  func peersFlagsSharedSigningKeyHint() throws {
+    let hostPtr = try #require("swift-hint-host".withCString { tendril_endpoint_new(nil, $0) })
+    defer {
+      tendril_endpoint_close(hostPtr)
+      tendril_endpoint_free(hostPtr)
+    }
+    var epOut: UnsafeMutablePointer<CChar>?
+    #expect(
+      "127.0.0.1:0".withCString { tendril_endpoint_serve_direct(hostPtr, $0, &epOut) }
+        == TENDRIL_OK.rawValue)
+    let address = String(cString: try #require(epOut))
+    tendril_string_free(epOut)
+
+    let hostAddr = UInt(bitPattern: hostPtr)
+    var peerIds: [String] = []
+    for label in ["a", "b", "c"] {
+      let client = try TendrilEndpoint(hostId: "swift-hint-\(label)")
+      defer { client.close() }
+      var codeOut: UnsafeMutablePointer<CChar>?
+      #expect(
+        "lan".withCString { tendril_endpoint_issue_code(hostPtr, $0, &codeOut) }
+          == TENDRIL_OK.rawValue)
+      let code = String(cString: try #require(codeOut))
+      tendril_string_free(codeOut)
+
+      var acceptDone = false
+      let accept = Outcome {
+        let ptr = OpaquePointer(bitPattern: hostAddr)!
+        var accOut: UnsafeMutablePointer<CChar>?
+        let rc = tendril_endpoint_pair_accept(ptr, 30_000, &accOut)
+        guard rc == TENDRIL_OK.rawValue, let accOut else {
+          throw TendrilError.ffi(code: rc, message: "tendril_endpoint_pair_accept failed")
+        }
+        defer { tendril_string_free(accOut) }
+        return String(cString: accOut)
+      }
+      defer {
+        if !acceptDone {
+          tendril_endpoint_close(hostPtr)
+          _ = try? accept.wait()
+        }
+      }
+      let initiated = try object(
+        client.pairInitiate(endpoint: address, code: code, deviceName: "swift-\(label)"))
+      let acceptResult = try accept.wait()
+      acceptDone = true
+      let accepted = try object(acceptResult.get())
+      let peerId = try #require(accepted["device_id"] as? String)
+      let sas = try #require(initiated["sas"] as? String)
+      #expect(
+        peerId.withCString { cPeer in
+          sas.withCString { cSas in tendril_endpoint_confirm_peer(hostPtr, cPeer, cSas) }
+        } == TENDRIL_OK.rawValue)
+      peerIds.append(peerId)
+    }
+
+    var rosterOut: UnsafeMutablePointer<CChar>?
+    #expect(tendril_endpoint_export_roster_json(hostPtr, &rosterOut) == TENDRIL_OK.rawValue)
+    let rosterJson = String(cString: try #require(rosterOut))
+    tendril_string_free(rosterOut)
+
+    var doc = try object(rosterJson)
+    var entries = try #require(doc["entries"] as? [String: Any])
+    let idA = peerIds[0]
+    let idB = peerIds[1]
+    let idC = peerIds[2]
+    let entryA = try #require(entries[idA] as? [String: Any])
+    var entryB = try #require(entries[idB] as? [String: Any])
+    entryB["signing_pub"] = entryA["signing_pub"]
+    entries[idB] = entryB
+    doc["entries"] = entries
+    let modifiedData = try JSONSerialization.data(withJSONObject: doc)
+    let modifiedJson = String(decoding: modifiedData, as: UTF8.self)
+
+    let loaded = try #require(
+      modifiedJson.withCString { cRoster in
+        "swift-hint-host".withCString { cHost in
+          tendril_endpoint_new_from_state(nil, cRoster, cHost)
+        }
+      })
+    defer {
+      tendril_endpoint_close(loaded)
+      tendril_endpoint_free(loaded)
+    }
+    var peersOut: UnsafeMutablePointer<CChar>?
+    #expect(tendril_endpoint_peers(loaded, &peersOut) == TENDRIL_OK.rawValue)
+    let peersJson = String(cString: try #require(peersOut))
+    tendril_string_free(peersOut)
+    let rows = try #require(
+      try JSONSerialization.jsonObject(with: Data(peersJson.utf8)) as? [[String: Any]])
+    let rowFor: (String) throws -> [String: Any] = { id in
+      try #require(rows.first { ($0["peer_id"] as? String) == id })
+    }
+    #expect(try rowFor(idA)["unlinked_key_hint"] as? Bool == true)
+    #expect(try rowFor(idA)["shared_signing_key_peers"] as? [String] == [idB])
+    #expect(try rowFor(idB)["unlinked_key_hint"] as? Bool == true)
+    #expect(try rowFor(idB)["shared_signing_key_peers"] as? [String] == [idA])
+    #expect(try rowFor(idC)["unlinked_key_hint"] as? Bool == false)
+    #expect(try rowFor(idC)["shared_signing_key_peers"] as? [String] == [])
   }
 
   #if canImport(CryptoKit) && canImport(Security)

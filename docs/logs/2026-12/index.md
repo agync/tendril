@@ -83,3 +83,4 @@ Entries from December 2026.
 - [The docs say that a group can still hand over messages that had already arrived from a device when it is revoked](29-the-docs-say-that-a-group.md)
 - [The HTTP guide names Tendril 0.6 as the first release with byte streams](29-the-http-guide-names-tendril-0.md)
 - [Fix close-with-handshake drops, defer Wire v1 PONGs, confirm one-shot broadcasts, and harden group revocation](30-fix-close-with-handshake-drops-defer.md)
+- [Add tendril peers command and split-roster hint across core, FFI, WASM, and bindings](30-add-tendril-peers-and-split-roster-hint.md)

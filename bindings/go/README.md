@@ -257,6 +257,18 @@ func main() {
 }
 ```
 
+## Peers
+
+`Endpoint.Peers()` lists the roster ordered by `PeerID`. Each `Peer` includes `Direction` (`"host"`
+when stored `Kind == "host"`, `"device"` otherwise; reflects stored `Kind`, not an authenticated
+host-pin check), `State`, `DeviceID`, `Fingerprint`, and peer-chosen display text `Name` and `Kind`.
+When another entry in the roster pins the same signing key under a different static key,
+`UnlinkedKeyHint` is `true` and `SharedSigningKeyPeers` lists those peer IDs. That is a hint, not
+proof that the entries belong to one device; revoking either entry still revokes the other.
+
+Because `Peer` carries the `SharedSigningKeyPeers []string` slice, `Peer` values are not comparable
+with `==` or `!=` in Go; compare fields directly or use `reflect.DeepEqual`.
+
 ## Granting
 
 In the accept loop, check, and grant if the check fails. Choose the capabilities by the peer id:

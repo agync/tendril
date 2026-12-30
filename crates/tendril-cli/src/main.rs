@@ -650,7 +650,9 @@ enum Command {
     /// List paired peers in the local roster (read-only).
     ///
     /// Prints active and pending peers by default. Pass `--revoked` or `--all` to include
-    /// revoked entries, and `--json` for one JSON line `{"peers": [...]}`.
+    /// revoked entries, and `--json` for one JSON line `{"peers": [...]}`. Entries that share a
+    /// signing key under a different static key are flagged as a hint, not proof that they are
+    /// one device.
     Peers {
         /// Include revoked peers in the output.
         #[arg(long)]
@@ -958,6 +960,8 @@ struct PeerDisplayRow {
     device_id: String,
     fingerprint: String,
     name: String,
+    unlinked_key_hint: bool,
+    shared_signing_key_peers: Vec<String>,
 }
 
 /// Renders peer rows as a column-aligned table for terminal display.
@@ -981,13 +985,31 @@ fn format_peers_table(rows: &[serde_json::Value], hidden_revoked: usize) -> Stri
     };
     let parsed: Vec<PeerDisplayRow> = rows
         .iter()
-        .map(|row| PeerDisplayRow {
-            peer_id: field_str(row, "peer_id"),
-            state: field_str(row, "state"),
-            direction: field_str(row, "direction"),
-            device_id: field_str(row, "device_id"),
-            fingerprint: field_str(row, "fingerprint"),
-            name: field_str(row, "name"),
+        .map(|row| {
+            let shared_signing_key_peers = row
+                .get("shared_signing_key_peers")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(sanitize_peer_text)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let unlinked_key_hint = row
+                .get("unlinked_key_hint")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            PeerDisplayRow {
+                peer_id: field_str(row, "peer_id"),
+                state: field_str(row, "state"),
+                direction: field_str(row, "direction"),
+                device_id: field_str(row, "device_id"),
+                fingerprint: field_str(row, "fingerprint"),
+                name: field_str(row, "name"),
+                unlinked_key_hint,
+                shared_signing_key_peers,
+            }
         })
         .collect();
     let peer_w = parsed
@@ -1016,6 +1038,13 @@ fn format_peers_table(rows: &[serde_json::Value], hidden_revoked: usize) -> Stri
             row.peer_id, row.state, row.direction, row.device_id, row.fingerprint, row.name
         );
         lines.push(line.trim_end().to_owned());
+        if row.unlinked_key_hint && !row.shared_signing_key_peers.is_empty() {
+            lines.push(format!(
+                "  hint: shares a signing key with {} (different static key; hint only, not \
+                 proof they are one device; revoking one blocks the others)",
+                row.shared_signing_key_peers.join(", ")
+            ));
+        }
     }
     lines.join("\n")
 }

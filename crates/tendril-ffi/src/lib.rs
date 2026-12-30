@@ -4366,10 +4366,14 @@ pub unsafe extern "C" fn tendril_endpoint_pending_hosts(
 
 /// Lists the roster's peers as a JSON array ordered by `peer_id`, the key to connect, confirm
 /// or revoke: `{"peer_id", "device_id", "name", "kind", "direction", "state", "fingerprint",
-/// "min_wire_version", "has_routes"}`. `direction` is `host` when `kind == "host"` and `device`
-/// otherwise (reflects the stored `kind`, not an authenticated host-pin check). `state` is
-/// `pending`, `active` or `revoked`. `name` and `kind` are chosen by the peer: untrusted display
-/// text. Unconfirmed host claims are listed by [`tendril_endpoint_pending_hosts`].
+/// "min_wire_version", "has_routes", "unlinked_key_hint", "shared_signing_key_peers"}`.
+/// `direction` is `host` when `kind == "host"` and `device` otherwise (reflects the stored
+/// `kind`, not an authenticated host-pin check). `state` is `pending`, `active` or `revoked`.
+/// `name` and `kind` are chosen by the peer: untrusted display text. `shared_signing_key_peers`
+/// lists other non-manifest-pinned `peer_id`s (sorted) sharing the same signing key with a
+/// different static key, and `unlinked_key_hint` is `true` when that list is non-empty: a hint,
+/// not proof that they are one device (revoking one still revokes the other). Unconfirmed host
+/// claims are listed by [`tendril_endpoint_pending_hosts`].
 ///
 /// # Safety
 /// `ep` and `out_json` must be valid non-null pointers; free the result with

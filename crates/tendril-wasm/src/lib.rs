@@ -2149,7 +2149,10 @@ impl WasmRoster {
         self.inner.pending_hosts_json().to_string()
     }
 
-    /// The roster as a JSON array ordered by `peer_id`.
+    /// The roster as a JSON array ordered by `peer_id`. Each row includes `direction` (`"host"`
+    /// or `"device"`), `unlinked_key_hint`, and `shared_signing_key_peers` (other
+    /// non-manifest-pinned `peer_id`s pinning the same signing key with a different static key:
+    /// a hint, not proof that they are one device).
     #[wasm_bindgen]
     #[must_use]
     pub fn peers_json(&self) -> String {
@@ -10171,5 +10174,72 @@ mod meeting_tests {
         assert!(edge_outcome_seqs.windows(2).all(|w| w[0] < w[1]));
         assert!(bundle_outcome_seqs.windows(2).all(|w| w[0] < w[1]));
         let _ = cli_dev_id;
+    }
+
+    #[test]
+    fn wasm_roster_peers_json_reports_direction_and_shared_signing_key_hint() {
+        let mut roster = WasmRoster::new();
+        let shared_sig = SigningKeypair::from_seed([0x61; 32]).public_key().clone();
+        let other_sig = SigningKeypair::from_seed([0x62; 32]).public_key().clone();
+        let s1 = *StaticKeypair::from_scalar([0x71; 32]).public_bytes();
+        let s2 = *StaticKeypair::from_scalar([0x72; 32]).public_bytes();
+        let s3 = *StaticKeypair::from_scalar([0x73; 32]).public_bytes();
+        let id2 = tendril_core::crypto::device_id(&s2);
+        let id3 = tendril_core::crypto::device_id(&s3);
+        roster
+            .inner
+            .insert_pinned_host(
+                "studio".into(),
+                "Studio".into(),
+                s1,
+                Some(shared_sig.clone()),
+                0,
+                vec![],
+            )
+            .unwrap();
+        roster
+            .inner
+            .record_pending_pair(
+                s2,
+                Some(shared_sig),
+                "Tablet".into(),
+                "web".into(),
+                "1".into(),
+            )
+            .unwrap();
+        roster.inner.confirm_peer(&id2, Some("1")).unwrap();
+        roster
+            .inner
+            .record_pending_pair(
+                s3,
+                Some(other_sig),
+                "Phone".into(),
+                "web".into(),
+                "2".into(),
+            )
+            .unwrap();
+        roster.inner.confirm_peer(&id3, Some("2")).unwrap();
+
+        let parsed: serde_json::Value = serde_json::from_str(&roster.peers_json()).unwrap();
+        let rows = parsed.as_array().unwrap();
+        let row_for = |id: &str| rows.iter().find(|r| r["peer_id"] == id).unwrap();
+        assert_eq!(row_for("studio")["direction"], "host");
+        assert_eq!(row_for("studio")["unlinked_key_hint"], true);
+        assert_eq!(
+            row_for("studio")["shared_signing_key_peers"],
+            serde_json::json!([id2])
+        );
+        assert_eq!(row_for(&id2)["direction"], "device");
+        assert_eq!(row_for(&id2)["unlinked_key_hint"], true);
+        assert_eq!(
+            row_for(&id2)["shared_signing_key_peers"],
+            serde_json::json!(["studio"])
+        );
+        assert_eq!(row_for(&id3)["direction"], "device");
+        assert_eq!(row_for(&id3)["unlinked_key_hint"], false);
+        assert_eq!(
+            row_for(&id3)["shared_signing_key_peers"],
+            serde_json::json!([])
+        );
     }
 }

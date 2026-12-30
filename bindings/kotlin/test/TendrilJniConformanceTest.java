@@ -948,6 +948,9 @@ public final class TendrilJniConformanceTest {
       check(
           peerId.equals(peer.get("peer_id"))
               && "pending".equals(peer.get("state"))
+              && "device".equals(peer.get("direction"))
+              && Boolean.FALSE.equals(peer.get("unlinked_key_hint"))
+              && asArr(peer.get("shared_signing_key_peers")).isEmpty()
               && "jni-phone".equals(peer.get("name")),
           "pending peer: " + peer);
       check(
@@ -971,6 +974,12 @@ public final class TendrilJniConformanceTest {
       TendrilNative.endpointConfirmPeer(host, peerId, sas);
       TendrilNative.endpointConfirmPeer(client, "jni-peers-host", sas);
       check("active".equals(onlyPeer(host).get("state")), "active peer");
+      Map<String, Object> clientHostRow = onlyPeer(client);
+      check(
+          "host".equals(clientHostRow.get("direction"))
+              && Boolean.FALSE.equals(clientHostRow.get("unlinked_key_hint"))
+              && asArr(clientHostRow.get("shared_signing_key_peers")).isEmpty(),
+          "client host row: " + clientHostRow);
 
       verifyWriteLimitKey(host);
       verifyPathChecks(host, client, peerId, addr);
@@ -1012,6 +1021,82 @@ public final class TendrilJniConformanceTest {
         TendrilNative.endpointFree(host);
       }
       TendrilNative.endpointFree(client);
+    }
+  }
+
+  private static void verifyPeersSharedSigningKeyHint() throws Exception {
+    String dir = tempStateDir("tendril-jni-hint-");
+    long host = TendrilNative.endpointNew(dir, "jni-hint-host");
+    boolean hostOpen = true;
+    List<Long> clients = new ArrayList<>();
+    try {
+      String addr = TendrilNative.endpointServeDirect(host, "127.0.0.1:0");
+      List<String> ids = new ArrayList<>();
+      for (String label : new String[] {"a", "b", "c"}) {
+        long cli = TendrilNative.endpointNew(null, "jni-hint-" + label);
+        clients.add(cli);
+        String code = TendrilNative.endpointIssueCode(host, "lan");
+        final String[] acc = new String[1];
+        Thread t = new Thread(() -> acc[0] = TendrilNative.endpointPairAccept(host, 30000));
+        t.start();
+        Map<String, Object> init =
+            asObj(
+                Json.parse(
+                    TendrilNative.endpointPairInitiate(
+                        cli, addr, null, code, "jni-" + label, "jni")));
+        t.join(30000);
+        String id = asStr(asObj(Json.parse(acc[0])).get("device_id"));
+        String sas = asStr(init.get("sas"));
+        TendrilNative.endpointConfirmPeer(host, id, sas);
+        ids.add(id);
+      }
+      TendrilNative.endpointClose(host);
+      TendrilNative.endpointFree(host);
+      hostOpen = false;
+
+      String idA = ids.get(0);
+      String idB = ids.get(1);
+      String idC = ids.get(2);
+      Path rosterFile = Paths.get(dir).resolve("roster.json");
+      Map<String, Object> doc = asObj(Json.parse(Files.readString(rosterFile)));
+      Map<String, Object> entries = asObj(doc.get("entries"));
+      asObj(entries.get(idB)).put("signing_pub", asObj(entries.get(idA)).get("signing_pub"));
+      Files.writeString(rosterFile, Json.stringify(doc));
+      Files.setPosixFilePermissions(
+          rosterFile, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+
+      long reopened = TendrilNative.endpointNew(dir, "jni-hint-host");
+      try {
+        Map<String, Map<String, Object>> byId = new LinkedHashMap<>();
+        for (Object item : asArr(Json.parse(TendrilNative.endpointPeers(reopened)))) {
+          Map<String, Object> row = asObj(item);
+          byId.put(asStr(row.get("peer_id")), row);
+        }
+        check(
+            Boolean.TRUE.equals(byId.get(idA).get("unlinked_key_hint"))
+                && List.of(idB).equals(asArr(byId.get(idA).get("shared_signing_key_peers"))),
+            "peer A hint: " + byId.get(idA));
+        check(
+            Boolean.TRUE.equals(byId.get(idB).get("unlinked_key_hint"))
+                && List.of(idA).equals(asArr(byId.get(idB).get("shared_signing_key_peers"))),
+            "peer B hint: " + byId.get(idB));
+        check(
+            Boolean.FALSE.equals(byId.get(idC).get("unlinked_key_hint"))
+                && asArr(byId.get(idC).get("shared_signing_key_peers")).isEmpty(),
+            "peer C hint: " + byId.get(idC));
+      } finally {
+        TendrilNative.endpointClose(reopened);
+        TendrilNative.endpointFree(reopened);
+      }
+    } finally {
+      if (hostOpen) {
+        TendrilNative.endpointClose(host);
+        TendrilNative.endpointFree(host);
+      }
+      for (long cli : clients) {
+        TendrilNative.endpointClose(cli);
+        TendrilNative.endpointFree(cli);
+      }
     }
   }
 
@@ -3684,6 +3769,7 @@ public final class TendrilJniConformanceTest {
     verifyM2mEnrollment();
     System.out.println("JNI_M2M_OK=true");
     verifyPeersPathAndPairingCodes();
+    verifyPeersSharedSigningKeyHint();
     verifyCloseEndsWaitingAccept();
     System.out.println("JNI_PEERS_PATH_OK=true");
     verifySessionGrant(false);

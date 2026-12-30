@@ -1821,9 +1821,18 @@ impl Roster {
     /// never appear. `direction` is `"host"` when `entry.kind == "host"` and `"device"`
     /// otherwise; this reflects the stored `kind` field rather than an authenticated host-pin
     /// distinction (an inbound peer can choose `kind: "host"`). `name` and `kind` are chosen by
-    /// the peer: untrusted display text. Unconfirmed host claims are listed by
-    /// [`Self::pending_hosts_json`] instead, and group siblings pinned from a manifest are not
-    /// listed.
+    /// the peer: untrusted display text.
+    ///
+    /// `shared_signing_key_peers` lists, in sorted `peer_id` order, every other non-manifest-pinned
+    /// entry in this roster (in any state: `active`, `pending` or `revoked`) that pins the same
+    /// signing key identity with a different `static_pub`. `unlinked_key_hint` is `true` when that
+    /// list is non-empty. Entries that share the same `static_pub` are excluded because they
+    /// already share `device_id` and `fingerprint`. A shared signing key with a different static
+    /// key is a hint, not proof that two entries belong to the same device; revoking either entry
+    /// still revokes the other.
+    ///
+    /// Unconfirmed host claims are listed by [`Self::pending_hosts_json`] instead, and group
+    /// siblings pinned from a manifest are not listed.
     #[must_use]
     pub fn peers_json(&self) -> serde_json::Value {
         self.entries
@@ -1841,6 +1850,22 @@ impl Roster {
                 } else {
                     "device"
                 };
+                let shared_signing_key_peers: Vec<&str> =
+                    entry.signing_pub.as_ref().map_or_else(Vec::new, |signing| {
+                        self.entries
+                            .iter()
+                            .filter(|(other_key, other)| {
+                                other_key.as_str() != key.as_str()
+                                    && !self.is_manifest_pinned(other_key)
+                                    && other.static_pub != entry.static_pub
+                                    && other.signing_pub.as_ref().is_some_and(|other_sig| {
+                                        signing_keys_share_identity(signing, other_sig)
+                                    })
+                            })
+                            .map(|(other_key, _)| other_key.as_str())
+                            .collect()
+                    });
+                let unlinked_key_hint = !shared_signing_key_peers.is_empty();
                 serde_json::json!({
                     "peer_id": key,
                     "device_id": device_id(&entry.static_pub),
@@ -1851,6 +1876,8 @@ impl Roster {
                     "fingerprint": fingerprint_device(&entry.static_pub),
                     "min_wire_version": entry.min_wire_version,
                     "has_routes": !entry.routes.is_empty(),
+                    "unlinked_key_hint": unlinked_key_hint,
+                    "shared_signing_key_peers": shared_signing_key_peers,
                 })
             })
             .collect()
@@ -4614,6 +4641,163 @@ mod tests {
         ] {
             assert!(!rendered.contains(leaked), "leaked {leaked} in {rendered}");
         }
+    }
+
+    #[test]
+    fn peers_json_flags_shared_signing_key_with_different_static_key() {
+        use crate::crypto::{SigningKeypair, StaticKeypair};
+
+        let mut roster = Roster::new();
+        let shared_sig = SigningKeypair::from_seed([0x51u8; 32]).public_key().clone();
+        let distinct_sig = SigningKeypair::from_seed([0x52u8; 32]).public_key().clone();
+
+        // Two-way pair (same static_pub) under custom host_id and device_id.
+        let s1 = *StaticKeypair::from_scalar([0x41u8; 32]).public_bytes();
+        let d1 = device_id(&s1);
+        roster
+            .insert_pinned_host(
+                "laptop".into(),
+                "Laptop".into(),
+                s1,
+                Some(shared_sig.clone()),
+                0,
+                vec![],
+            )
+            .unwrap();
+        roster
+            .record_pending_pair(
+                s1,
+                Some(shared_sig.clone()),
+                "Laptop".into(),
+                "cli".into(),
+                "s".into(),
+            )
+            .unwrap();
+        roster.confirm_peer(&d1, Some("s")).unwrap();
+
+        // Distinct static_pub, distinct signing_pub, plus a keyless entry.
+        let s_distinct = *StaticKeypair::from_scalar([0x42u8; 32]).public_bytes();
+        let d_distinct = device_id(&s_distinct);
+        roster
+            .record_pending_pair(
+                s_distinct,
+                Some(distinct_sig),
+                "Phone".into(),
+                "ios".into(),
+                "s".into(),
+            )
+            .unwrap();
+        roster.confirm_peer(&d_distinct, Some("s")).unwrap();
+
+        let s_keyless = *StaticKeypair::from_scalar([0x43u8; 32]).public_bytes();
+        let d_keyless = device_id(&s_keyless);
+        roster
+            .record_pending_pair(s_keyless, None, "Legacy".into(), "cli".into(), "s".into())
+            .unwrap();
+
+        // Same-static two-way pair alone must NOT trigger unlinked_key_hint.
+        let initial = roster.peers_json();
+        let rows = initial.as_array().unwrap();
+        for id in [
+            "laptop",
+            d1.as_str(),
+            d_distinct.as_str(),
+            d_keyless.as_str(),
+        ] {
+            let row = rows.iter().find(|r| r["peer_id"] == id).unwrap();
+            assert_eq!(row["unlinked_key_hint"], false, "{id}: {row}");
+            assert_eq!(
+                row["shared_signing_key_peers"],
+                serde_json::json!([]),
+                "{id}: {row}"
+            );
+        }
+
+        // Manifest-pinned sibling sharing the signing key with a different static_pub is excluded.
+        let s_manifest = *StaticKeypair::from_scalar([0x44u8; 32]).public_bytes();
+        let d_manifest = device_id(&s_manifest);
+        roster
+            .record_pending_pair(
+                s_manifest,
+                Some(shared_sig.clone()),
+                "GroupMember".into(),
+                "cli".into(),
+                "s".into(),
+            )
+            .unwrap();
+        roster.confirm_peer(&d_manifest, Some("s")).unwrap();
+        roster
+            .pin_signing_hash(&d_manifest, shared_sig.sha256_hash())
+            .unwrap();
+
+        let with_manifest = roster.peers_json();
+        let rows = with_manifest.as_array().unwrap();
+        assert!(!rows.iter().any(|r| r["peer_id"] == d_manifest));
+        for id in ["laptop", d1.as_str()] {
+            let row = rows.iter().find(|r| r["peer_id"] == id).unwrap();
+            assert_eq!(row["unlinked_key_hint"], false, "{id}: {row}");
+            assert_eq!(
+                row["shared_signing_key_peers"],
+                serde_json::json!([]),
+                "{id}: {row}"
+            );
+        }
+
+        // Add a non-manifest-pinned entry with a different static_pub sharing shared_sig (Pending).
+        let s2 = *StaticKeypair::from_scalar([0x45u8; 32]).public_bytes();
+        let d2 = device_id(&s2);
+        roster
+            .record_pending_pair(
+                s2,
+                Some(shared_sig.clone()),
+                "Tablet".into(),
+                "cli".into(),
+                "s".into(),
+            )
+            .unwrap();
+
+        let split = roster.peers_json();
+        let rows = split.as_array().unwrap();
+        let row_for = |id: &str| rows.iter().find(|r| r["peer_id"] == id).unwrap();
+
+        // Two-way entries list only d2 (different static_pub), not each other or d_manifest.
+        for id in ["laptop", d1.as_str()] {
+            assert_eq!(row_for(id)["unlinked_key_hint"], true);
+            assert_eq!(
+                row_for(id)["shared_signing_key_peers"],
+                serde_json::json!([d2])
+            );
+        }
+        // d2 lists both two-way entries in sorted peer_id order.
+        let mut expected_for_d2 = vec![d1.clone(), "laptop".to_owned()];
+        expected_for_d2.sort();
+        assert_eq!(row_for(&d2)["state"], "pending");
+        assert_eq!(row_for(&d2)["unlinked_key_hint"], true);
+        assert_eq!(
+            row_for(&d2)["shared_signing_key_peers"],
+            serde_json::json!(expected_for_d2)
+        );
+        // Distinct and keyless entries stay clean.
+        assert_eq!(row_for(&d_distinct)["unlinked_key_hint"], false);
+        assert_eq!(row_for(&d_keyless)["unlinked_key_hint"], false);
+
+        // After revocation, the hint remains symmetrical across revoked entries.
+        roster.revoke_peer(&d2).unwrap();
+        let revoked = roster.peers_json();
+        let rows = revoked.as_array().unwrap();
+        let row_for = |id: &str| rows.iter().find(|r| r["peer_id"] == id).unwrap();
+        assert_eq!(row_for(&d2)["state"], "revoked");
+        assert_eq!(row_for(&d2)["unlinked_key_hint"], true);
+        assert_eq!(
+            row_for(&d2)["shared_signing_key_peers"],
+            serde_json::json!(expected_for_d2)
+        );
+        assert_eq!(row_for("laptop")["state"], "revoked");
+        assert_eq!(row_for("laptop")["unlinked_key_hint"], true);
+        assert_eq!(
+            row_for("laptop")["shared_signing_key_peers"],
+            serde_json::json!([d2])
+        );
     }
 
     #[test]
