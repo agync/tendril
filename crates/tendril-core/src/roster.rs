@@ -3359,6 +3359,30 @@ impl Roster {
         Ok(&self.entries[&id])
     }
 
+    fn crl_belongs_to_issuer(crl: &RevocationList, issuer: &EndpointIdentity) -> bool {
+        if verify_crl_signature(crl, issuer.signing_key().public_key()).is_ok() {
+            return true;
+        }
+        let mut next_signing = issuer.signing_key().public_key().clone();
+        let mut next_seq: Option<u64> = None;
+        for rec in issuer.rotation_chain().iter().rev() {
+            let Ok(verified) = verify_rotation_record(rec) else {
+                break;
+            };
+            if verified.new_signing_pub != next_signing
+                || next_seq.is_some_and(|s| verified.seq >= s)
+            {
+                break;
+            }
+            if verify_crl_signature(crl, &verified.prev_signing_pub).is_ok() {
+                return true;
+            }
+            next_signing = verified.prev_signing_pub;
+            next_seq = Some(verified.seq);
+        }
+        false
+    }
+
     fn mint_crl_update(
         &mut self,
         issuer: &EndpointIdentity,
@@ -3367,6 +3391,13 @@ impl Roster {
     ) -> Result<RevocationList, CoreError> {
         let issuer_id = issuer.host_id().to_string();
         let existing = self.crls.get(&issuer_id);
+        if let Some(existing) = existing
+            && !Self::crl_belongs_to_issuer(existing, issuer)
+        {
+            return Err(CoreError::ProtocolViolation(
+                "existing CRL slot is signed by a different key",
+            ));
+        }
         let seq = existing.map_or(1, |c| c.seq.saturating_add(1));
         let revoked_devices = existing.map_or_else(Vec::new, |c| c.revoked_devices.clone());
         let mut revoked_nonces = existing.map_or_else(Vec::new, |c| c.revoked_nonces.clone());
@@ -6616,5 +6647,82 @@ mod refusal_tests {
         assert!(json["entries"].is_object() && json["crls"].is_object());
         assert!(!json.to_string().contains("revision"));
         assert_ne!(read_again(&roster).revision(), roster.revision());
+    }
+
+    #[test]
+    fn mint_crl_update_refuses_foreign_signed_slot() {
+        use crate::crypto::{SigningKeypair, StaticKeypair};
+
+        let local = EndpointIdentity::from_keys(
+            StaticKeypair::from_scalar([0xD1; 32]),
+            SigningKeypair::from_seed([0xD2; 32]),
+        )
+        .with_host_id("studio");
+        let foreign = EndpointIdentity::from_keys(
+            StaticKeypair::from_scalar([0xD3; 32]),
+            SigningKeypair::from_seed([0xD4; 32]),
+        )
+        .with_host_id("studio");
+        let foreign_crl = crl_revoking(foreign.signing_key(), "studio", 4, &["dev_a"]);
+        let mut roster = Roster::new();
+        roster
+            .ingest_crl(
+                foreign_crl.clone(),
+                "studio",
+                foreign.signing_key().public_key(),
+            )
+            .unwrap();
+
+        let err = roster.revoke_nonce(&local, "nonce-1", NOW).unwrap_err();
+        assert_eq!(
+            err,
+            CoreError::ProtocolViolation("existing CRL slot is signed by a different key")
+        );
+        assert_eq!(roster.crl("studio"), Some(&foreign_crl));
+
+        let err = roster.resign_crl(&local, NOW).unwrap_err();
+        assert_eq!(
+            err,
+            CoreError::ProtocolViolation("existing CRL slot is signed by a different key")
+        );
+        assert_eq!(roster.crl("studio"), Some(&foreign_crl));
+    }
+
+    #[test]
+    fn mint_crl_update_allows_same_key_and_rotated_key() {
+        use crate::crypto::{SigningKeypair, StaticKeypair};
+
+        let mut issuer = EndpointIdentity::from_keys(
+            StaticKeypair::from_scalar([0xD5; 32]),
+            SigningKeypair::from_seed([0xD6; 32]),
+        )
+        .with_host_id("studio");
+        let mut roster = Roster::new();
+        let first = roster.revoke_nonce(&issuer, "nonce-1", NOW).unwrap();
+        assert_eq!(first.seq, 1);
+        assert_eq!(first.revoked_nonces, ["nonce-1"]);
+
+        let second = roster.revoke_nonce(&issuer, "nonce-2", NOW).unwrap();
+        assert_eq!(second.seq, 2);
+        assert_eq!(second.revoked_nonces, ["nonce-1", "nonce-2"]);
+
+        issuer
+            .rotate(
+                StaticKeypair::from_scalar([0xD7; 32]),
+                SigningKeypair::from_seed([0xD8; 32]),
+                NOW,
+            )
+            .unwrap();
+        issuer
+            .rotate(
+                StaticKeypair::from_scalar([0xD9; 32]),
+                SigningKeypair::from_seed([0xDA; 32]),
+                NOW,
+            )
+            .unwrap();
+        let resigned = roster.resign_crl(&issuer, NOW).unwrap().unwrap();
+        assert_eq!(resigned.seq, 3);
+        assert_eq!(resigned.revoked_nonces, ["nonce-1", "nonce-2"]);
+        verify_crl_signature(&resigned, issuer.signing_key().public_key()).unwrap();
     }
 }
