@@ -4291,3 +4291,449 @@ fn group_v2_revoke_grant_multi_root_requires_quorum() {
     let shown = run_ok(group.a.path(), &["group", "v2", "show", &group.gid]);
     assert!(shown["active_crl"].is_null(), "{shown}");
 }
+
+#[test]
+fn group_v2_remove_single_root_wire_v2_rotates_and_blocks_member() {
+    let work = TempDir::new().expect("work dir");
+    let root = TempDir::new().expect("root dir");
+    let peer = TempDir::new().expect("peer dir");
+    run_ok(root.path(), &["init"]);
+    run_ok(peer.path(), &["init"]);
+    let root_id = load_id(root.path());
+    let peer_id = load_id(peer.path());
+    let peer_dev = peer_id.device_id();
+
+    let created = run_ok(
+        root.path(),
+        &[
+            "group",
+            "v2",
+            "init-single",
+            "--name",
+            "solo-v2",
+            "--wire-v2",
+        ],
+    );
+    let gid = created["group_id"].as_str().expect("gid").to_owned();
+    let m1: GroupManifestV2 =
+        serde_json::from_value(created["manifest"].clone()).expect("m1 manifest");
+
+    // Add peer at seq=2 keeping rv_seq=1 (rendezvous key reused across additions per R11).
+    let mut add_body = m1.unsigned();
+    add_body.seq = 2;
+    add_body.genesis = None;
+    add_body.root_signing_pubs = None;
+    add_body.members.push(member_of(
+        &peer_id,
+        "peer",
+        GroupMemberMode::Mesh,
+        &gid,
+        Vec::new(),
+    ));
+    add_body
+        .members
+        .sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    let p2 = work.path().join("add.json");
+    let s2 = work.path().join("add.sig");
+    let m2_file = work.path().join("add.signed");
+    write_json(&p2, &add_body);
+    run_ok(
+        root.path(),
+        &[
+            "group",
+            "v2",
+            "prepare-sign",
+            "--proposal-file",
+            p2.to_str().unwrap(),
+            "--out",
+            s2.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        root.path(),
+        &[
+            "group",
+            "v2",
+            "assemble-manifest",
+            "--proposal-file",
+            p2.to_str().unwrap(),
+            "--share-file",
+            s2.to_str().unwrap(),
+            "--out",
+            m2_file.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        root.path(),
+        &[
+            "group",
+            "v2",
+            "ingest-manifest",
+            "--file",
+            m2_file.to_str().unwrap(),
+        ],
+    );
+
+    // Removing the root itself is refused.
+    let root_rm = run(
+        root.path(),
+        &[
+            "group",
+            "v2",
+            "remove",
+            &gid,
+            "--peer",
+            &root_id.device_id(),
+        ],
+    );
+    assert!(!root_rm.status.success());
+    let root_rm_err = String::from_utf8_lossy(&root_rm.stderr);
+    assert!(root_rm_err.contains("root"), "{root_rm_err}");
+
+    // Removing the mesh member rotates rv_seq and hashes and installs seq=3 secrets atomically.
+    let rm_out = work.path().join("removed.signed");
+    let removed = run_ok(
+        root.path(),
+        &[
+            "group",
+            "v2",
+            "remove",
+            &gid,
+            "--peer",
+            &peer_dev,
+            "--ttl-secs",
+            "86400",
+            "--out",
+            rm_out.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(removed["seq"], 3);
+    assert_eq!(removed["rv_seq"], 2);
+    assert_eq!(removed["revoked_members"], serde_json::json!([peer_dev]));
+    assert!(
+        !removed["members"]
+            .as_array()
+            .expect("members")
+            .iter()
+            .any(|m| m["device_id"] == peer_dev)
+    );
+    assert_ne!(
+        removed["rendezvous_key_hash"].as_str(),
+        m1.rendezvous_key_hash.as_deref()
+    );
+    assert_ne!(
+        removed["edge_bootstrap_hash"].as_str(),
+        m1.edge_bootstrap_hash.as_deref()
+    );
+    let wire_removed =
+        GroupManifestV2::from_wire_bytes(&std::fs::read(&rm_out).expect("read out")).expect("wire");
+    assert_eq!(wire_removed.seq, 3);
+    assert_eq!(wire_removed.rv_seq, 2);
+
+    let shown = run_ok(root.path(), &["group", "v2", "show", &gid]);
+    assert_eq!(shown["manifest"]["seq"], 3);
+    assert_eq!(shown["manifest"]["rv_seq"], 2);
+    assert_eq!(shown["rendezvous_seq"], 3);
+
+    // Sending to the removed peer fails closed.
+    let send_blocked = run(
+        root.path(),
+        &[
+            "group",
+            "v2",
+            "send",
+            &gid,
+            "--peer",
+            &peer_dev,
+            "--message",
+            "nope",
+            "--timeout",
+            "2",
+        ],
+    );
+    assert!(!send_blocked.status.success());
+
+    // Removing the same peer a second time is refused.
+    let twice = run(
+        root.path(),
+        &["group", "v2", "remove", &gid, "--peer", &peer_dev],
+    );
+    assert!(!twice.status.success());
+}
+
+#[test]
+fn group_v2_remove_single_root_wire_v1_and_multi_root_proposal_vs_refusal() {
+    let work = TempDir::new().expect("work dir");
+    // 1. Single-root wire_v1 removal keeps rv_seq == 0.
+    let solo = TempDir::new().expect("solo dir");
+    let peer = TempDir::new().expect("peer dir");
+    run_ok(solo.path(), &["init"]);
+    run_ok(peer.path(), &["init"]);
+    let peer_id = load_id(peer.path());
+    let peer_dev = peer_id.device_id();
+
+    let created = run_ok(
+        solo.path(),
+        &["group", "v2", "init-single", "--name", "solo-v1"],
+    );
+    let solo_gid = created["group_id"].as_str().expect("gid").to_owned();
+    let m1: GroupManifestV2 =
+        serde_json::from_value(created["manifest"].clone()).expect("m1 manifest");
+    let mut add_body = m1.unsigned();
+    add_body.seq = 2;
+    add_body.genesis = None;
+    add_body.root_signing_pubs = None;
+    add_body.members.push(member_of(
+        &peer_id,
+        "peer",
+        GroupMemberMode::Mesh,
+        &solo_gid,
+        Vec::new(),
+    ));
+    add_body
+        .members
+        .sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    let p2 = work.path().join("v1_add.json");
+    let s2 = work.path().join("v1_add.sig");
+    let m2_file = work.path().join("v1_add.signed");
+    write_json(&p2, &add_body);
+    run_ok(
+        solo.path(),
+        &[
+            "group",
+            "v2",
+            "prepare-sign",
+            "--proposal-file",
+            p2.to_str().unwrap(),
+            "--out",
+            s2.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        solo.path(),
+        &[
+            "group",
+            "v2",
+            "assemble-manifest",
+            "--proposal-file",
+            p2.to_str().unwrap(),
+            "--share-file",
+            s2.to_str().unwrap(),
+            "--out",
+            m2_file.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        solo.path(),
+        &[
+            "group",
+            "v2",
+            "ingest-manifest",
+            "--file",
+            m2_file.to_str().unwrap(),
+        ],
+    );
+    let removed_v1 = run_ok(
+        solo.path(),
+        &["group", "v2", "remove", &solo_gid, "--peer", &peer_dev],
+    );
+    assert_eq!(removed_v1["seq"], 3);
+    assert_eq!(removed_v1["rv_seq"], 0);
+    assert!(removed_v1.get("rendezvous_key_hash").is_none());
+    assert_eq!(removed_v1["revoked_members"], serde_json::json!([peer_dev]));
+
+    // 2. Multi-root wire_v1 emits an unsigned proposal that roots can co-sign and ingest.
+    let group = TwoRoots::new();
+    let (a, b, gid) = (group.a.path(), group.b.path(), group.gid.as_str());
+    let mut add_mr = group.opening.clone();
+    add_mr.seq = 2;
+    add_mr.genesis = None;
+    add_mr.root_signing_pubs = None;
+    add_mr.members.push(member_of(
+        &peer_id,
+        "peer",
+        GroupMemberMode::Mesh,
+        gid,
+        Vec::new(),
+    ));
+    add_mr.members.sort_by(|x, y| x.device_id.cmp(&y.device_id));
+    write_json(Path::new(&group.path("add_mr.json")), &add_mr);
+    group.sign(a, "add_mr.json", "a_add.sig");
+    group.sign(b, "add_mr.json", "b_add.sig");
+    group.finish("add_mr.json", ["a_add.sig", "b_add.sig"], "m2_mr.signed");
+
+    let rm_prop = group.path("rm_mr.json");
+    let (proposal, digest) = run_ok_with_stderr(
+        a,
+        &[
+            "group", "v2", "remove", gid, "--peer", &peer_dev, "--out", &rm_prop,
+        ],
+    );
+    assert!(proposal.get("sigs").is_none(), "{proposal}");
+    assert_eq!(proposal["seq"], 3);
+    assert_eq!(proposal["rv_seq"], 0);
+    assert_eq!(digest["seq"], 3);
+    assert_eq!(digest["rv_seq"], 0);
+    assert_eq!(proposal["revoked_members"], serde_json::json!([peer_dev]));
+    assert_eq!(
+        run_ok(a, &["group", "v2", "show", gid])["manifest"]["seq"],
+        2
+    );
+
+    group.sign(a, "rm_mr.json", "a_rm.sig");
+    group.sign(b, "rm_mr.json", "b_rm.sig");
+    group.finish("rm_mr.json", ["a_rm.sig", "b_rm.sig"], "m3_mr.signed");
+    let shown_mr = run_ok(a, &["group", "v2", "show", gid]);
+    assert_eq!(shown_mr["manifest"]["seq"], 3);
+    assert_eq!(
+        shown_mr["manifest"]["revoked_members"],
+        serde_json::json!([peer_dev])
+    );
+
+    // 3. Multi-root wire_v2 fails closed with actionable instructions.
+    let r1_dir = TempDir::new().expect("r1 dir");
+    let r2_dir = TempDir::new().expect("r2 dir");
+    run_ok(r1_dir.path(), &["init"]);
+    run_ok(r2_dir.path(), &["init"]);
+    let r1 = load_id(r1_dir.path());
+    let r2 = load_id(r2_dir.path());
+    let mut init_roots: Vec<GenesisRoot> = [&r1, &r2]
+        .into_iter()
+        .map(|id| GenesisRoot {
+            device_id: id.device_id(),
+            signing_pub_hash: b64url_encode(&id.signing_key().signing_pub_hash()),
+            votes: 1,
+        })
+        .collect();
+    init_roots.sort_by(|x, y| x.device_id.cmp(&y.device_id));
+    let anchor = GenesisAnchor {
+        v: GROUP_V2_VERSION,
+        salt: b64url_encode(&random_bytes::<16>().expect("salt")),
+        threshold: 2,
+        initial_roots: init_roots,
+        recovery_commitment: None,
+    };
+    let gh = derive_genesis_hash(&anchor).expect("gh");
+    let v2_gid = group_id_from_genesis_hash(&gh);
+    let mut roots: Vec<GroupRootV2> = [&r1, &r2]
+        .into_iter()
+        .map(|id| GroupRootV2 {
+            device_id: id.device_id(),
+            votes: 1,
+        })
+        .collect();
+    roots.sort_by(|x, y| x.device_id.cmp(&y.device_id));
+    let mut members = vec![
+        member_of(&r1, "r1", GroupMemberMode::Root, &v2_gid, Vec::new()),
+        member_of(&r2, "r2", GroupMemberMode::Root, &v2_gid, Vec::new()),
+        member_of(&peer_id, "peer", GroupMemberMode::Mesh, &v2_gid, Vec::new()),
+    ];
+    members.sort_by(|x, y| x.device_id.cmp(&y.device_id));
+    let secrets = V2GroupSecrets::generate(1).expect("secrets");
+    let edge_key =
+        derive_edge_bootstrap(secrets.group_rendezvous_key(), &gh, &v2_gid).expect("edge");
+    let now = now_unix();
+    let v2_opening = GroupManifestV2Unsigned {
+        v: GROUP_V2_VERSION,
+        group_id: v2_gid.clone(),
+        genesis_hash: b64url_encode(&gh),
+        name: "mr-v2".to_owned(),
+        seq: 1,
+        root_epoch: 1,
+        rv_seq: 1,
+        min_wire_version: 2,
+        ts: rfc3339(now),
+        expires_at: rfc3339(now + 86_400),
+        sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+        threshold: 2,
+        roots,
+        genesis: Some(anchor),
+        prev_epoch_hash: None,
+        root_signing_pubs: Some(BTreeMap::from([
+            (r1.device_id(), r1.signing_key().public_key().to_b64url()),
+            (r2.device_id(), r2.signing_key().public_key().to_b64url()),
+        ])),
+        recovery_commitment: None,
+        recovery: None,
+        rendezvous_key_hash: Some(
+            rendezvous_key_hash_b64url(&v2_gid, secrets.group_rendezvous_key()).expect("rv hash"),
+        ),
+        edge_bootstrap_hash: Some(edge_bootstrap_hash_b64url(&v2_gid, &edge_key).expect("eh")),
+        members,
+        revoked_members: Vec::new(),
+    };
+    let v2_prop = work.path().join("mr_v2.json");
+    let v2_s1 = work.path().join("mr_v2_1.sig");
+    let v2_s2 = work.path().join("mr_v2_2.sig");
+    let v2_signed = work.path().join("mr_v2.signed");
+    write_json(&v2_prop, &v2_opening);
+    for (dir, sig) in [(r1_dir.path(), &v2_s1), (r2_dir.path(), &v2_s2)] {
+        run_ok(
+            dir,
+            &[
+                "group",
+                "v2",
+                "pin-genesis",
+                "--genesis-hash",
+                &b64url_encode(&gh),
+            ],
+        );
+        run_ok(
+            dir,
+            &[
+                "group",
+                "v2",
+                "prepare-sign",
+                "--proposal-file",
+                v2_prop.to_str().unwrap(),
+                "--out",
+                sig.to_str().unwrap(),
+            ],
+        );
+    }
+    run_ok(
+        r1_dir.path(),
+        &[
+            "group",
+            "v2",
+            "assemble-manifest",
+            "--proposal-file",
+            v2_prop.to_str().unwrap(),
+            "--share-file",
+            v2_s1.to_str().unwrap(),
+            "--share-file",
+            v2_s2.to_str().unwrap(),
+            "--out",
+            v2_signed.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        r1_dir.path(),
+        &[
+            "group",
+            "v2",
+            "ingest-manifest",
+            "--file",
+            v2_signed.to_str().unwrap(),
+        ],
+    );
+
+    let refused = run(
+        r1_dir.path(),
+        &["group", "v2", "remove", &v2_gid, "--peer", &peer_dev],
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{stderr}");
+    assert!(refused.stdout.is_empty(), "{:?}", refused.stdout);
+    for expected in [
+        "prepare-sign",
+        "assemble-manifest",
+        "ingest-manifest",
+        "0x0B",
+    ] {
+        assert!(
+            stderr.contains(expected),
+            "missing {expected:?} in stderr: {stderr}"
+        );
+    }
+}

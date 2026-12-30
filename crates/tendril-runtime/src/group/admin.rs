@@ -19,10 +19,10 @@ use tendril_core::group::{
 use tendril_core::group_v2::{
     EdgeGrantSender, EpochBatch, EpochBatchOutcome, EvictedSquatV2, GROUP_V2_VERSION,
     GenesisAnchor, GenesisRoot, GrantIngestOutcome, GroupManifestV2, GroupManifestV2Unsigned,
-    GroupMemberMode, GroupMemberV2, GroupRootV2, GroupV2IngestOutcome, MAX_GROUP_V2_SEQ_JUMP,
-    MAX_MANIFEST_V2_VALIDITY_SECS, ProposalValidation, QuorumGrant, QuorumRevocationList,
-    QuorumSignature, SIG_SCHEME_HYBRID_V1, V2EdgeSecrets, VerifiedQuorumCrl,
-    assemble_quorum_manifest, derive_edge_bootstrap, derive_genesis_hash,
+    GroupMemberMode, GroupMemberV2, GroupRootV2, GroupV2IngestOutcome, MAX_GROUP_V2_REVOKED,
+    MAX_GROUP_V2_SEQ, MAX_GROUP_V2_SEQ_JUMP, MAX_MANIFEST_V2_VALIDITY_SECS, ProposalValidation,
+    QuorumGrant, QuorumRevocationList, QuorumSignature, SIG_SCHEME_HYBRID_V1, V2EdgeSecrets,
+    VerifiedQuorumCrl, assemble_quorum_manifest, derive_edge_bootstrap, derive_genesis_hash,
     edge_bootstrap_hash_b64url, group_id_from_genesis_hash, rendezvous_key_hash_b64url,
 };
 use tendril_core::identity::EndpointIdentity;
@@ -588,6 +588,43 @@ fn check_v2_member_keys_against_roster(
     Ok(())
 }
 
+/// Outcome of [`group_v2_remove_member`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupV2Removal {
+    /// The local root holds a quorum on its own: the manifest (and rotated rendezvous secrets
+    /// when `min_wire_version == 2`) is signed and stored.
+    Signed(GroupManifestV2),
+    /// Nothing is stored yet (multi-root `min_wire_version == 1`): roots sign this body with
+    /// [`group_v2_prepare_and_sign_manifest`], then it is assembled and ingested.
+    Proposal(GroupManifestV2Unsigned),
+}
+
+fn active_root_votes(
+    book: &GroupBook,
+    base: &GroupManifestV2,
+    identity: &EndpointIdentity,
+    local_id: &str,
+    action: &str,
+) -> Result<u16, CoreError> {
+    let group_id = &base.group_id;
+    let pinned_here = book
+        .pinned_root_pubs_v2(group_id)
+        .and_then(|pubs| pubs.get(local_id))
+        == Some(identity.signing_key().public_key());
+    let revoked = base.revoked_members.iter().any(|r| r == local_id)
+        || book
+            .active_crl_v2(group_id)
+            .is_some_and(|crl| crl.revoked_devices.iter().any(|r| r == local_id));
+    base.roots
+        .iter()
+        .find(|root| root.device_id == local_id)
+        .filter(|_| pinned_here && !revoked)
+        .map(|root| root.votes)
+        .ok_or_else(|| {
+            CoreError::GroupUnauthorized(format!("only an active root can {action} {group_id}"))
+        })
+}
+
 /// Renews a v2 group at the same epoch: same members and roots, a higher `seq`, and an expiry
 /// `ttl_secs` after `now_unix`. The caller must be an active root; an already expired group can
 /// be renewed.
@@ -612,23 +649,7 @@ pub fn group_v2_renew(
     // Built and recorded as signed under one lock, so the body matches the stored manifest.
     let (base, body, prepared) = store.update_group_book(|book| {
         let base = book.manifest_v2(group_id).ok_or_else(not_found)?.clone();
-        let pinned_here = book
-            .pinned_root_pubs_v2(group_id)
-            .and_then(|pubs| pubs.get(&local_id))
-            == Some(identity.signing_key().public_key());
-        let revoked = base.revoked_members.contains(&local_id)
-            || book
-                .active_crl_v2(group_id)
-                .is_some_and(|crl| crl.revoked_devices.contains(&local_id));
-        let votes = base
-            .roots
-            .iter()
-            .find(|root| root.device_id == local_id)
-            .filter(|_| pinned_here && !revoked)
-            .map(|root| root.votes)
-            .ok_or_else(|| {
-                CoreError::GroupUnauthorized(format!("only an active root can renew {group_id}"))
-            })?;
+        let votes = active_root_votes(book, &base, identity, &local_id, "renew")?;
         if book.pending_proposal_v2(group_id).is_some() {
             return Err(CoreError::GroupEquivocation(format!(
                 "a root change this root signed for {group_id} is still open and blocks renewal; \
@@ -711,6 +732,216 @@ fn commit_renewal(
             None,
             None,
         )?;
+        Ok(())
+    })
+}
+
+/// Removes and permanently revokes non-root member `peer_device_id` from a v2 group at the same
+/// root epoch, setting a fresh expiry `ttl_secs` after `now_unix`.
+///
+/// The caller must be an active root. Removing a root requires a dual-quorum root-epoch
+/// transition (`spec/groups-v2.md` R5/R9) and is refused here. Remaining members are checked
+/// against the local roster after `peer_device_id` is removed so removing a locally revoked
+/// member succeeds.
+///
+/// When this root holds a quorum on its own (`votes >= threshold`), the removal is signed and
+/// committed atomically (rotating `rv_seq`, `rendezvous_key_hash`, `edge_bootstrap_hash`, and
+/// stored `0x0B` secrets when `min_wire_version == 2`). On multi-root groups
+/// (`votes < threshold`), `min_wire_version == 1` returns an unsigned proposal, whereas
+/// `min_wire_version == 2` fails closed with [`CoreError::GroupUnauthorized`] because `rv_seq`
+/// rotation and sealed `0x0B` distribution must be coordinated across roots.
+#[allow(clippy::too_many_arguments)]
+pub fn group_v2_remove_member(
+    store: &StateStore,
+    identity: &EndpointIdentity,
+    group_id: &str,
+    peer_device_id: &str,
+    ttl_secs: u64,
+    supersede_signed: bool,
+    now_unix: u64,
+) -> Result<GroupV2Removal, RuntimeError> {
+    let expires_at = v2_expires_at(now_unix, ttl_secs)?;
+    let local_id = identity.device_id();
+    let roster = store.load_roster()?;
+    let not_found = || CoreError::GroupNotFound(group_id.to_owned());
+    // Built and recorded as signed under one lock, so the body matches the stored manifest.
+    let (base, body, rv_secrets, prepared) = store.update_group_book(|book| {
+        let base = book.manifest_v2(group_id).ok_or_else(not_found)?.clone();
+        let votes = active_root_votes(book, &base, identity, &local_id, "remove members from")?;
+        if base
+            .roots
+            .iter()
+            .any(|root| root.device_id == peer_device_id)
+        {
+            return Err(CoreError::GroupUnauthorized(format!(
+                "{peer_device_id} is a root of {group_id}; removing a root requires a root-epoch \
+                 transition (prepare-sign, assemble-manifest, ingest-manifest)"
+            ))
+            .into());
+        }
+        if base.revoked_members.iter().any(|r| r == peer_device_id) {
+            return Err(CoreError::GroupMemberRevoked(format!(
+                "{peer_device_id} is already revoked in {group_id}"
+            ))
+            .into());
+        }
+        if !base.members.iter().any(|m| m.device_id == peer_device_id) {
+            return Err(CoreError::PeerNotFound(format!(
+                "{peer_device_id} is not an active member of {group_id}"
+            ))
+            .into());
+        }
+        if base.revoked_members.len() >= MAX_GROUP_V2_REVOKED {
+            return Err(CoreError::InvalidGroupManifest(format!(
+                "too many revoked members in {group_id}: the limit is {MAX_GROUP_V2_REVOKED}, \
+                 start a new group"
+            ))
+            .into());
+        }
+        if votes < base.threshold && base.min_wire_version != 1 {
+            return Err(CoreError::GroupUnauthorized(format!(
+                "group {group_id} requires {} votes across {} roots with min_wire_version {}; \
+                 member removal requires coordinated rv_seq rotation and sealed 0x0B secret \
+                 distribution across roots. Remove the member with: group v2 prepare-sign -> \
+                 group v2 assemble-manifest -> group v2 ingest-manifest, then distribute the \
+                 rotated 0x0B secrets and run group v2 sync {group_id}",
+                base.threshold,
+                base.roots.len(),
+                base.min_wire_version
+            ))
+            .into());
+        }
+        if book.pending_proposal_v2(group_id).is_some() {
+            return Err(CoreError::GroupEquivocation(format!(
+                "a root change this root signed for {group_id} is still open and blocks member \
+                 removal; finish it first (group v2 pending-proposal prints it)"
+            ))
+            .into());
+        }
+        let next_seq = book.next_signing_seq_v2(group_id).ok_or_else(not_found)?;
+        if next_seq > MAX_GROUP_V2_SEQ {
+            return Err(CoreError::InvalidGroupManifest(format!(
+                "seq exceeds MAX_GROUP_V2_SEQ for {group_id}; start a new group"
+            ))
+            .into());
+        }
+        if next_seq - base.seq > MAX_GROUP_V2_SEQ_JUMP {
+            return Err(CoreError::InvalidGroupManifest(format!(
+                "seq jump exceeds the per-ingest bound: this root already signed too far above \
+                 the stored seq {} for another same-epoch change, so only a root change (a new \
+                 root epoch) moves {group_id} on. If that signed change can still be finished, \
+                 assemble and ingest it instead",
+                base.seq
+            ))
+            .into());
+        }
+        if let Some(seq) = book.unstored_signed_seq_v2(group_id)
+            && !supersede_signed
+        {
+            return Err(CoreError::GroupEquivocation(format!(
+                "this root recorded a signature at seq {seq} that is not stored here, and \
+                 removing a member would overtake that change. Assemble and ingest it if it can \
+                 still be finished. If it cannot, retry with --supersede-signed"
+            ))
+            .into());
+        }
+
+        let mut body = base.unsigned();
+        body.seq = next_seq;
+        body.ts = format_rfc3339_utc(now_unix);
+        body.expires_at = format_rfc3339_utc(expires_at);
+        body.genesis = None;
+        body.prev_epoch_hash = None;
+        body.root_signing_pubs = None;
+        body.recovery = None;
+        body.members.retain(|m| m.device_id != peer_device_id);
+        body.revoked_members.push(peer_device_id.to_owned());
+        body.revoked_members.sort();
+        body.revoked_members.dedup();
+
+        check_v2_members_not_revoked(&roster, &body, false)?;
+        check_v2_member_keys_against_roster(&roster, &body)?;
+
+        if votes < base.threshold {
+            body.rv_seq = 0;
+            body.rendezvous_key_hash = None;
+            body.edge_bootstrap_hash = None;
+            book.validate_manifest_proposal(&body, &local_id, &[], now_unix)?;
+            return Ok((base, body, None, None));
+        }
+
+        let rv_secrets = if base.min_wire_version == 2 {
+            let next_rv_seq = base
+                .rv_seq
+                .checked_add(1)
+                .filter(|&s| s <= MAX_GROUP_V2_SEQ)
+                .ok_or_else(|| {
+                    CoreError::InvalidGroupManifest(format!(
+                        "rv_seq exceeds MAX_GROUP_V2_SEQ for {group_id}; start a new group"
+                    ))
+                })?;
+            let genesis_hash = *book.genesis_hash_v2(group_id).ok_or_else(|| {
+                RuntimeError::Storage(format!("missing stored genesis_hash for group {group_id}"))
+            })?;
+            let secrets = V2GroupSecrets::generate(next_seq)?;
+            let edge_key =
+                derive_edge_bootstrap(secrets.group_rendezvous_key(), &genesis_hash, group_id)?;
+            body.rv_seq = next_rv_seq;
+            body.rendezvous_key_hash = Some(rendezvous_key_hash_b64url(
+                group_id,
+                secrets.group_rendezvous_key(),
+            )?);
+            body.edge_bootstrap_hash = Some(edge_bootstrap_hash_b64url(group_id, &edge_key)?);
+            Some(secrets)
+        } else {
+            body.rv_seq = 0;
+            body.rendezvous_key_hash = None;
+            body.edge_bootstrap_hash = None;
+            None
+        };
+
+        let prepared = book.prepare_manifest_share(&body, &local_id, &[], now_unix)?;
+        Ok((base, body, rv_secrets, Some(prepared)))
+    })?;
+    let Some(prepared) = prepared else {
+        return Ok(GroupV2Removal::Proposal(body));
+    };
+    let manifest = assemble_quorum_manifest(body, vec![prepared.sign(identity.signing_key())?])?;
+    commit_removal(store, identity, &base, &manifest, rv_secrets, now_unix)?;
+    Ok(GroupV2Removal::Signed(manifest))
+}
+
+/// Stores a member removal built from `base`, and its rotated secrets when
+/// `min_wire_version == 2`, unless the stored manifest has changed since.
+fn commit_removal(
+    store: &StateStore,
+    identity: &EndpointIdentity,
+    base: &GroupManifestV2,
+    manifest: &GroupManifestV2,
+    rv_secrets: Option<V2GroupSecrets>,
+    now_unix: u64,
+) -> Result<(), RuntimeError> {
+    let local_id = identity.device_id();
+    let local_static = identity.static_key().public_bytes();
+    store.update_group_book(|book| {
+        let group_id = &base.group_id;
+        if book.manifest_v2(group_id) != Some(base) {
+            return Err(CoreError::GroupEquivocation(format!(
+                "{group_id} changed while removing a member; run remove again"
+            ))
+            .into());
+        }
+        book.ingest_group_manifest_v2(manifest, &local_id, local_static, now_unix, None, None)?;
+        if let Some(secrets) = rv_secrets {
+            book.install_secrets_v2(
+                group_id,
+                &local_id,
+                &local_id,
+                local_static,
+                secrets,
+                now_unix,
+            )?;
+        }
         Ok(())
     })
 }
@@ -1307,5 +1538,500 @@ mod tests {
             live_lines[0].contains("stored_seq=4 ") && live_lines[0].contains("received_seq=5 "),
             "{live_lines:?}"
         );
+    }
+
+    fn test_identity(seed: u8) -> EndpointIdentity {
+        EndpointIdentity::from_keys(
+            StaticKeypair::from_scalar([seed; 32]),
+            SigningKeypair::from_seed([seed.wrapping_add(0x40); 32]),
+        )
+    }
+
+    fn add_mesh_member_single_root(
+        store: &StateStore,
+        root: &EndpointIdentity,
+        gid: &str,
+        member_id: &EndpointIdentity,
+        now: u64,
+    ) -> GroupManifestV2 {
+        let base = store
+            .load_group_book()
+            .unwrap()
+            .manifest_v2(gid)
+            .unwrap()
+            .clone();
+        let mut body = base.unsigned();
+        body.seq = base.seq + 1;
+        body.ts = format_rfc3339_utc(now);
+        body.expires_at = format_rfc3339_utc(now + 30 * 86_400);
+        body.genesis = None;
+        body.prev_epoch_hash = None;
+        body.root_signing_pubs = None;
+        body.recovery = None;
+        body.members.push(GroupMemberV2::new(
+            member_id.static_key().public_bytes(),
+            "member",
+            GroupMemberMode::Mesh,
+            member_id.signing_key().public_key(),
+            Vec::new(),
+            default_group_caps(gid),
+        ));
+        body.members.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+        let share = group_v2_prepare_and_sign_manifest(store, &body, root, &[], now).unwrap();
+        let manifest = assemble_quorum_manifest(body, vec![share]).unwrap();
+        group_v2_ingest_manifest(
+            store,
+            &manifest,
+            &root.device_id(),
+            root.static_key().public_bytes(),
+            now,
+            None,
+            None,
+        )
+        .unwrap();
+        manifest
+    }
+
+    struct TwoRootGroup {
+        _d1: tempfile::TempDir,
+        s1: StateStore,
+        r1: EndpointIdentity,
+        _d2: tempfile::TempDir,
+        s2: StateStore,
+        r2: EndpointIdentity,
+        mesh: EndpointIdentity,
+        gid: String,
+    }
+
+    fn make_two_root_group(min_wire_version: u8, now: u64) -> TwoRootGroup {
+        let d1 = tempfile::tempdir().unwrap();
+        let d2 = tempfile::tempdir().unwrap();
+        let s1 = StateStore::open_or_create(d1.path()).unwrap();
+        let s2 = StateStore::open_or_create(d2.path()).unwrap();
+        let r1 = test_identity(0x51);
+        let r2 = test_identity(0x52);
+        let m = test_identity(0x53);
+        let mut init_roots = vec![
+            GenesisRoot {
+                device_id: r1.device_id(),
+                signing_pub_hash: b64url_encode(&r1.signing_key().signing_pub_hash()),
+                votes: 1,
+            },
+            GenesisRoot {
+                device_id: r2.device_id(),
+                signing_pub_hash: b64url_encode(&r2.signing_key().signing_pub_hash()),
+                votes: 1,
+            },
+        ];
+        init_roots.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+        let anchor = GenesisAnchor {
+            v: GROUP_V2_VERSION,
+            salt: b64url_encode(&[0x77; 16]),
+            threshold: 2,
+            initial_roots: init_roots,
+            recovery_commitment: None,
+        };
+        let gh = derive_genesis_hash(&anchor).unwrap();
+        let gid = group_id_from_genesis_hash(&gh);
+        let mut roots = vec![
+            GroupRootV2 {
+                device_id: r1.device_id(),
+                votes: 1,
+            },
+            GroupRootV2 {
+                device_id: r2.device_id(),
+                votes: 1,
+            },
+        ];
+        roots.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+        let mut members = vec![
+            GroupMemberV2::new(
+                r1.static_key().public_bytes(),
+                "r1",
+                GroupMemberMode::Root,
+                r1.signing_key().public_key(),
+                Vec::new(),
+                default_group_caps(&gid),
+            ),
+            GroupMemberV2::new(
+                r2.static_key().public_bytes(),
+                "r2",
+                GroupMemberMode::Root,
+                r2.signing_key().public_key(),
+                Vec::new(),
+                default_group_caps(&gid),
+            ),
+            GroupMemberV2::new(
+                m.static_key().public_bytes(),
+                "mesh",
+                GroupMemberMode::Mesh,
+                m.signing_key().public_key(),
+                Vec::new(),
+                default_group_caps(&gid),
+            ),
+        ];
+        members.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+        let (rv_seq, secrets, rv_hash, edge_hash) = if min_wire_version == 2 {
+            let sec = V2GroupSecrets::generate(1).unwrap();
+            let edge = derive_edge_bootstrap(sec.group_rendezvous_key(), &gh, &gid).unwrap();
+            (
+                1,
+                Some(sec.clone()),
+                Some(rendezvous_key_hash_b64url(&gid, sec.group_rendezvous_key()).unwrap()),
+                Some(edge_bootstrap_hash_b64url(&gid, &edge).unwrap()),
+            )
+        } else {
+            (0, None, None, None)
+        };
+        let body = GroupManifestV2Unsigned {
+            v: GROUP_V2_VERSION,
+            group_id: gid.clone(),
+            genesis_hash: b64url_encode(&gh),
+            name: "council".to_owned(),
+            seq: 1,
+            root_epoch: 1,
+            rv_seq,
+            min_wire_version,
+            ts: format_rfc3339_utc(now),
+            expires_at: format_rfc3339_utc(now + 30 * 86_400),
+            sig_scheme: SIG_SCHEME_HYBRID_V1.to_owned(),
+            threshold: 2,
+            roots,
+            genesis: Some(anchor),
+            prev_epoch_hash: None,
+            root_signing_pubs: Some(BTreeMap::from([
+                (r1.device_id(), r1.signing_key().public_key().to_b64url()),
+                (r2.device_id(), r2.signing_key().public_key().to_b64url()),
+            ])),
+            recovery_commitment: None,
+            recovery: None,
+            rendezvous_key_hash: rv_hash,
+            edge_bootstrap_hash: edge_hash,
+            members,
+            revoked_members: Vec::new(),
+        };
+        for s in [&s1, &s2] {
+            group_v2_register_pinned_genesis(s, gh, None).unwrap();
+        }
+        let sh1 = group_v2_prepare_and_sign_manifest(&s1, &body, &r1, &[], now).unwrap();
+        let sh2 = group_v2_prepare_and_sign_manifest(&s2, &body, &r2, &[], now).unwrap();
+        let manifest = assemble_quorum_manifest(body, vec![sh1, sh2]).unwrap();
+        for (s, id) in [(&s1, &r1), (&s2, &r2)] {
+            group_v2_ingest_manifest(
+                s,
+                &manifest,
+                &id.device_id(),
+                id.static_key().public_bytes(),
+                now,
+                None,
+                None,
+            )
+            .unwrap();
+            if let Some(sec) = secrets.clone() {
+                group_v2_install_secrets(
+                    s,
+                    &gid,
+                    &r1.device_id(),
+                    &id.device_id(),
+                    id.static_key().public_bytes(),
+                    sec,
+                    now,
+                )
+                .unwrap();
+            }
+        }
+        TwoRootGroup {
+            _d1: d1,
+            s1,
+            r1,
+            _d2: d2,
+            s2,
+            r2,
+            mesh: m,
+            gid,
+        }
+    }
+
+    #[test]
+    fn group_v2_remove_member_single_root_wire_v2_rotates_and_commits_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open_or_create(dir.path()).unwrap();
+        let root = test_identity(0x61);
+        let peer = test_identity(0x62);
+        let peer_id = peer.device_id();
+        let now = 1_795_564_800;
+        let day = 86_400;
+
+        let init =
+            group_v2_init_single(&store, &root, "v2-team", 2, vec![], 30 * day, now).unwrap();
+        let gid = &init.group_id;
+        // Adding a member advances seq to 2 while keeping rv_seq = 1, exercising seq != rv_seq.
+        let m2 = add_mesh_member_single_root(&store, &root, gid, &peer, now);
+        assert_eq!(m2.seq, 2);
+        assert_eq!(m2.rv_seq, 1);
+
+        let GroupV2Removal::Signed(m3) =
+            group_v2_remove_member(&store, &root, gid, &peer_id, 7 * day, false, now).unwrap()
+        else {
+            panic!("single root must sign removal directly");
+        };
+        assert_eq!(m3.seq, 3);
+        assert_eq!(m3.rv_seq, 2);
+        assert!(!m3.members.iter().any(|m| m.device_id == peer_id));
+        assert_eq!(m3.revoked_members, vec![peer_id.clone()]);
+        assert_ne!(m3.rendezvous_key_hash, m2.rendezvous_key_hash);
+        assert_ne!(m3.edge_bootstrap_hash, m2.edge_bootstrap_hash);
+
+        let book = store.load_group_book().unwrap();
+        assert_eq!(book.manifest_v2(gid), Some(&m3));
+        let stored_secrets = book.secrets_v2(gid).expect("rotated secrets installed");
+        assert_eq!(stored_secrets.seq(), m3.seq);
+        assert_eq!(
+            Some(rendezvous_key_hash_b64url(gid, stored_secrets.group_rendezvous_key()).unwrap()),
+            m3.rendezvous_key_hash
+        );
+
+        // Concurrent modification before commit_removal fails and keeps current state intact.
+        let stale = commit_removal(&store, &root, &m2, &m3, None, now);
+        assert!(
+            matches!(
+                stale,
+                Err(RuntimeError::Core(CoreError::GroupEquivocation(ref why)))
+                    if why.contains("changed while")
+            ),
+            "{stale:?}"
+        );
+        assert_eq!(store.load_group_book().unwrap().manifest_v2(gid), Some(&m3));
+
+        // Secret mismatch inside commit_removal rolls back the whole transaction.
+        let peer2 = test_identity(0x63);
+        let m4 = add_mesh_member_single_root(&store, &root, gid, &peer2, now);
+        let mut bad_body = m4.unsigned();
+        bad_body.seq = 5;
+        bad_body.rv_seq = 3;
+        bad_body
+            .members
+            .retain(|m| m.device_id != peer2.device_id());
+        bad_body.revoked_members.push(peer2.device_id());
+        bad_body.revoked_members.sort();
+        let good_sec = V2GroupSecrets::generate(5).unwrap();
+        let good_edge =
+            derive_edge_bootstrap(good_sec.group_rendezvous_key(), &init.genesis_hash, gid)
+                .unwrap();
+        bad_body.rendezvous_key_hash =
+            Some(rendezvous_key_hash_b64url(gid, good_sec.group_rendezvous_key()).unwrap());
+        bad_body.edge_bootstrap_hash = Some(edge_bootstrap_hash_b64url(gid, &good_edge).unwrap());
+        let sh = group_v2_prepare_and_sign_manifest(&store, &bad_body, &root, &[], now).unwrap();
+        let m5 = assemble_quorum_manifest(bad_body, vec![sh]).unwrap();
+        let wrong_sec = V2GroupSecrets::generate(5).unwrap();
+        let err = commit_removal(&store, &root, &m4, &m5, Some(wrong_sec), now).unwrap_err();
+        assert!(matches!(
+            err,
+            RuntimeError::Core(CoreError::GroupRendezvousMismatch(_))
+        ));
+        let reloaded = store.load_group_book().unwrap();
+        assert_eq!(reloaded.manifest_v2(gid), Some(&m4));
+        assert_eq!(reloaded.secrets_v2(gid).unwrap().seq(), m4.seq);
+    }
+
+    #[test]
+    fn group_v2_remove_member_single_root_wire_v1_keeps_rv_seq_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open_or_create(dir.path()).unwrap();
+        let root = test_identity(0x64);
+        let peer = test_identity(0x65);
+        let peer_id = peer.device_id();
+        let now = 1_795_564_800;
+        let day = 86_400;
+
+        let init =
+            group_v2_init_single(&store, &root, "v1-team", 1, vec![], 30 * day, now).unwrap();
+        let gid = &init.group_id;
+        add_mesh_member_single_root(&store, &root, gid, &peer, now);
+
+        let GroupV2Removal::Signed(m3) =
+            group_v2_remove_member(&store, &root, gid, &peer_id, 7 * day, false, now).unwrap()
+        else {
+            panic!("single root must sign removal directly");
+        };
+        assert_eq!(m3.seq, 3);
+        assert_eq!(m3.rv_seq, 0);
+        assert!(m3.rendezvous_key_hash.is_none());
+        assert!(m3.edge_bootstrap_hash.is_none());
+        assert_eq!(m3.revoked_members, vec![peer_id]);
+        assert!(store.load_group_book().unwrap().secrets_v2(gid).is_none());
+    }
+
+    #[test]
+    fn group_v2_remove_member_succeeds_for_locally_revoked_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open_or_create(dir.path()).unwrap();
+        let root = test_identity(0x66);
+        let peer = test_identity(0x67);
+        let peer_id = peer.device_id();
+        let now = 1_795_564_800;
+        let day = 86_400;
+
+        store
+            .update_roster(|roster| {
+                roster.insert_pinned_host(
+                    peer_id.clone(),
+                    "peer".to_owned(),
+                    *peer.static_key().public_bytes(),
+                    Some(peer.signing_key().public_key().clone()),
+                    0,
+                    Vec::new(),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let init =
+            group_v2_init_single(&store, &root, "rev-team", 2, vec![], 30 * day, now).unwrap();
+        let gid = &init.group_id;
+        add_mesh_member_single_root(&store, &root, gid, &peer, now);
+
+        // Revoke the member in the local roster; renew refuses, but remove succeeds.
+        store
+            .update_roster(|roster| {
+                roster.revoke_peer(&peer_id)?;
+                Ok(())
+            })
+            .unwrap();
+        let renew_err = group_v2_renew(&store, &root, gid, day, false, now).unwrap_err();
+        assert!(matches!(
+            renew_err,
+            RuntimeError::Core(CoreError::GroupMemberRevoked(_))
+        ));
+
+        let GroupV2Removal::Signed(removed) =
+            group_v2_remove_member(&store, &root, gid, &peer_id, day, false, now).unwrap()
+        else {
+            panic!("single root must sign removal");
+        };
+        assert_eq!(removed.revoked_members, vec![peer_id]);
+        assert!(matches!(
+            group_v2_renew(&store, &root, gid, day, false, now).unwrap(),
+            GroupV2Renewal::Signed(_)
+        ));
+    }
+
+    #[test]
+    fn group_v2_remove_member_refuses_root_missing_revoked_and_multi_root_wire_v2() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open_or_create(dir.path()).unwrap();
+        let root = test_identity(0x68);
+        let peer = test_identity(0x69);
+        let peer_id = peer.device_id();
+        let now = 1_795_564_800;
+        let day = 86_400;
+
+        let init =
+            group_v2_init_single(&store, &root, "refuse-team", 2, vec![], 30 * day, now).unwrap();
+        let gid = &init.group_id;
+        add_mesh_member_single_root(&store, &root, gid, &peer, now);
+
+        // Removing a root fails closed.
+        let err = group_v2_remove_member(&store, &root, gid, &root.device_id(), day, false, now)
+            .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::Core(CoreError::GroupUnauthorized(ref m)) if m.contains("root")),
+            "{err:?}"
+        );
+
+        // Removing an absent peer fails with PeerNotFound.
+        let err =
+            group_v2_remove_member(&store, &root, gid, "dev_0000000000000000", day, false, now)
+                .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::Core(CoreError::PeerNotFound(_))),
+            "{err:?}"
+        );
+
+        // Remove peer once, then refusing already-revoked peer fails with GroupMemberRevoked.
+        group_v2_remove_member(&store, &root, gid, &peer_id, day, false, now).unwrap();
+        let err =
+            group_v2_remove_member(&store, &root, gid, &peer_id, day, false, now).unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::Core(CoreError::GroupMemberRevoked(_))),
+            "{err:?}"
+        );
+
+        // Multi-root wire_v2 fails closed with GroupUnauthorized without recording any guard.
+        let g2 = make_two_root_group(2, now);
+        let err = group_v2_remove_member(
+            &g2.s1,
+            &g2.r1,
+            &g2.gid,
+            &g2.mesh.device_id(),
+            day,
+            false,
+            now,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RuntimeError::Core(CoreError::GroupUnauthorized(ref why))
+                    if why.contains("prepare-sign") && why.contains("0x0B")
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            g2.s1
+                .load_group_book()
+                .unwrap()
+                .unstored_signed_seq_v2(&g2.gid),
+            None
+        );
+    }
+
+    #[test]
+    fn group_v2_remove_member_multi_root_wire_v1_returns_signable_proposal() {
+        let now = 1_795_564_800;
+        let day = 86_400;
+        let g = make_two_root_group(1, now);
+        let mesh_id = g.mesh.device_id();
+
+        let GroupV2Removal::Proposal(proposal) =
+            group_v2_remove_member(&g.s1, &g.r1, &g.gid, &mesh_id, 7 * day, false, now).unwrap()
+        else {
+            panic!("multi-root wire_v1 must return a Proposal");
+        };
+        assert_eq!(proposal.seq, 2);
+        assert_eq!(proposal.rv_seq, 0);
+        assert!(proposal.rendezvous_key_hash.is_none());
+        assert!(proposal.edge_bootstrap_hash.is_none());
+        assert!(!proposal.members.iter().any(|x| x.device_id == mesh_id));
+        assert_eq!(proposal.revoked_members, vec![mesh_id.clone()]);
+        assert_eq!(
+            g.s1.load_group_book()
+                .unwrap()
+                .manifest_v2(&g.gid)
+                .unwrap()
+                .seq,
+            1
+        );
+
+        let sh1 = group_v2_prepare_and_sign_manifest(&g.s1, &proposal, &g.r1, &[], now).unwrap();
+        let sh2 = group_v2_prepare_and_sign_manifest(&g.s2, &proposal, &g.r2, &[], now).unwrap();
+        let signed = assemble_quorum_manifest(proposal, vec![sh1, sh2]).unwrap();
+        group_v2_ingest_manifest(
+            &g.s1,
+            &signed,
+            &g.r1.device_id(),
+            g.r1.static_key().public_bytes(),
+            now,
+            None,
+            None,
+        )
+        .unwrap();
+        let tip =
+            g.s1.load_group_book()
+                .unwrap()
+                .manifest_v2(&g.gid)
+                .unwrap()
+                .clone();
+        assert_eq!(tip.seq, 2);
+        assert_eq!(tip.revoked_members, vec![mesh_id]);
     }
 }

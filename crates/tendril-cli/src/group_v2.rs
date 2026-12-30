@@ -36,13 +36,14 @@ use tendril_core::relay_auth::origin_allowed;
 use tendril_core::roster::{Roster, RosterEntry};
 use tendril_core::v2::PaddingPolicy;
 use tendril_runtime::{
-    BroadcastReport, BrokerDialer, DirectDialer, GroupPoolV2, GroupV2GrantSender, GroupV2Renewal,
-    LocalDialer, OverlayDialer, P2pDialer, P2pV2Dialer, PathStream, RelayClientAuth, RelayDialer,
-    RelayV2Dialer, RuntimeError, SessionDriver, SessionEvent, StateStore, V1GroupV2Init,
-    V2GroupV2Init, V2SessionDriver, WtDialer, group_v2_forget, group_v2_ingest_crl,
-    group_v2_ingest_epoch_batch, group_v2_ingest_local_grant, group_v2_ingest_manifest,
-    group_v2_init_single, group_v2_prepare_and_sign_manifest, group_v2_register_pinned_genesis,
-    group_v2_renew, group_v2_validate_proposal, normalize_endpoint_hint,
+    BroadcastReport, BrokerDialer, DirectDialer, GroupPoolV2, GroupV2GrantSender, GroupV2Removal,
+    GroupV2Renewal, LocalDialer, OverlayDialer, P2pDialer, P2pV2Dialer, PathStream,
+    RelayClientAuth, RelayDialer, RelayV2Dialer, RuntimeError, SessionDriver, SessionEvent,
+    StateStore, V1GroupV2Init, V2GroupV2Init, V2SessionDriver, WtDialer, group_v2_forget,
+    group_v2_ingest_crl, group_v2_ingest_epoch_batch, group_v2_ingest_local_grant,
+    group_v2_ingest_manifest, group_v2_init_single, group_v2_prepare_and_sign_manifest,
+    group_v2_register_pinned_genesis, group_v2_remove_member, group_v2_renew,
+    group_v2_validate_proposal, normalize_endpoint_hint,
 };
 use zeroize::Zeroizing;
 
@@ -97,6 +98,27 @@ pub enum GroupV2Command {
         #[arg(long)]
         out: Option<PathBuf>,
         /// Renew even though this root signed a change that is not stored yet.
+        #[arg(long)]
+        supersede_signed: bool,
+    },
+    /// Remove and permanently revoke a non-root member of a v2 quorum group.
+    ///
+    /// A root that holds a quorum signs, rotates rendezvous secrets (when `min_wire_version` is
+    /// 2), and stores the new manifest in one step. On a multi-root `min_wire_version == 1`
+    /// group, this prints an unsigned proposal for `prepare-sign` and `assemble-manifest`.
+    /// Multi-root `min_wire_version == 2` groups fail closed because `rv_seq` rotation and
+    /// `0x0B` secret distribution must be coordinated across roots.
+    Remove {
+        group_id: String,
+        #[arg(long)]
+        peer: String,
+        /// Lifetime from now in seconds, at most 90 days.
+        #[arg(long, default_value_t = DEFAULT_SINGLE_TTL_SECS)]
+        ttl_secs: u64,
+        /// Also write the signed manifest, or the proposal, to this file.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Remove even though this root signed a change that is not stored yet.
         #[arg(long)]
         supersede_signed: bool,
     },
@@ -500,19 +522,24 @@ fn print_ingest_outcome(store: &StateStore, outcome: &GroupV2IngestOutcome) {
     print_json_line(&out);
 }
 
+/// Prints a stderr warning once few places for removed devices remain in a quorum group.
+fn warn_places_left(group_id: &str, revoked_len: usize) {
+    let left = MAX_GROUP_V2_REVOKED.saturating_sub(revoked_len);
+    if left <= PLACES_WARNING {
+        eprintln!(
+            "group {group_id}: {left} of {MAX_GROUP_V2_REVOKED} places for removed devices left. \
+             A removed device keeps its place for good, and at 0 no manifest can remove another \
+             device. Way out: a new group, which works with the same identity."
+        );
+    }
+}
+
 /// Adds `revoked_places_left` to the output for a quorum group and, once few are left, says so on
 /// stderr.
 fn count_places_left(out: &mut serde_json::Value, manifest: &GroupManifestV2) {
     let left = MAX_GROUP_V2_REVOKED.saturating_sub(manifest.revoked_members.len());
     out["revoked_places_left"] = left.into();
-    if left <= PLACES_WARNING {
-        eprintln!(
-            "group {}: {left} of {MAX_GROUP_V2_REVOKED} places for removed devices left. A \
-             removed device keeps its place for good, and at 0 no manifest can remove another \
-             device. Way out: a new group, which works with the same identity.",
-            manifest.group_id
-        );
-    }
+    warn_places_left(&manifest.group_id, manifest.revoked_members.len());
 }
 
 fn local_mode_label(book: &GroupBook, group_id: &str, local_device_id: &str) -> &'static str {
@@ -626,6 +653,20 @@ pub async fn run(store: Arc<StateStore>, cmd: GroupV2Command) -> Result<(), Box<
         } => renew(
             &store,
             &group_id,
+            ttl_secs,
+            supersede_signed,
+            out.as_deref(),
+        ),
+        GroupV2Command::Remove {
+            group_id,
+            peer,
+            ttl_secs,
+            out,
+            supersede_signed,
+        } => remove(
+            &store,
+            &group_id,
+            &peer,
             ttl_secs,
             supersede_signed,
             out.as_deref(),
@@ -912,6 +953,47 @@ fn renew(
                 ),
             })
         );
+    }
+    Ok(())
+}
+
+fn remove(
+    store: &StateStore,
+    group_id: &str,
+    peer: &str,
+    ttl_secs: u64,
+    supersede_signed: bool,
+    out: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
+    let identity = load_identity(store)?;
+    let removal = group_v2_remove_member(
+        store,
+        &identity,
+        group_id,
+        peer,
+        ttl_secs,
+        supersede_signed,
+        now_unix(),
+    )?;
+    match removal {
+        GroupV2Removal::Signed(manifest) => {
+            write_bytes_if_requested(out, &manifest.to_wire_bytes()?)?;
+            warn_places_left(&manifest.group_id, manifest.revoked_members.len());
+            print_json_line(&manifest);
+        }
+        GroupV2Removal::Proposal(proposal) => {
+            write_bytes_if_requested(out, &serde_json::to_vec(&proposal)?)?;
+            print_proposal_digest_stderr(
+                &proposal_hash_hex(&manifest_v2_signed_bytes(&proposal)?),
+                &proposal.group_id,
+                proposal.root_epoch,
+                Some(proposal.seq),
+                Some(proposal.rv_seq),
+                None,
+            );
+            warn_places_left(&proposal.group_id, proposal.revoked_members.len());
+            print_json_line(&proposal);
+        }
     }
     Ok(())
 }
