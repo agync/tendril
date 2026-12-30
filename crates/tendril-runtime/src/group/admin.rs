@@ -302,7 +302,17 @@ fn root_admin_view(
     }
     let secrets = match book.secrets(group_id) {
         Some(secrets) if secrets.seq() == manifest.seq => secrets.clone(),
-        _ => V2GroupSecrets::generate(manifest.seq)?,
+        other => {
+            tracing::warn!(
+                group = %group_id,
+                manifest_seq = manifest.seq,
+                secrets_seq = ?other.map(V2GroupSecrets::seq),
+                "v1 group root has no rendezvous secrets for its stored manifest seq; \
+                 generating fresh secrets (expected after receiving a manifest without its key \
+                 or after restoring an older root state backup)"
+            );
+            V2GroupSecrets::generate(manifest.seq)?
+        }
     };
     Ok((manifest, secrets))
 }
@@ -708,8 +718,9 @@ fn commit_renewal(
 /// Parses a manifest from its strict JSON wire form and ingests it as pushed by the
 /// authenticated peer `sender_device_id`.
 ///
-/// Unknown fields and oversized input are refused by `tendril-core`; first-contact and
-/// capacity rules are those of [`ingest_pushed_manifest`].
+/// Unknown fields and oversized input are refused by `tendril-core`; first-contact,
+/// capacity rules, and the trailing v1 root warning are those of [`ingest_pushed_manifest`]
+/// (also emitted by `handle_session_group_frame` and `GroupPool`).
 pub fn group_ingest_manifest(
     store: &StateStore,
     local_device_id: &str,
@@ -1157,6 +1168,144 @@ mod tests {
             raw.get("signing_guards_v2")
                 .and_then(|v| v.get(b64url_encode(&genesis_hash)))
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn v1_root_warns_when_trailing_self_signed_manifest_or_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open_or_create(dir.path()).unwrap();
+        let root = EndpointIdentity::from_keys(
+            StaticKeypair::from_scalar([0x43; 32]),
+            SigningKeypair::from_seed([0x83; 32]),
+        );
+        let peer = EndpointIdentity::from_keys(
+            StaticKeypair::from_scalar([0x44; 32]),
+            SigningKeypair::from_seed([0x84; 32]),
+        );
+        let root_id = root.device_id();
+        let peer_id = peer.device_id();
+        store
+            .update_roster(|roster| {
+                roster.insert_pinned_host(
+                    peer_id.clone(),
+                    "peer".to_owned(),
+                    *peer.static_key().public_bytes(),
+                    Some(peer.signing_key().public_key().clone()),
+                    0,
+                    Vec::new(),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let m1 = group_create(&store, &root, "team", 2, vec![]).unwrap();
+        let gid = m1.group_id.clone();
+        let secrets1 = store
+            .load_group_book()
+            .unwrap()
+            .secrets(&gid)
+            .unwrap()
+            .clone();
+        let now = current_unix_secs();
+        let (m2, _) = renew_manifest(
+            &m1,
+            &GroupSigner::root(root.signing_key()),
+            &secrets1,
+            GroupBuildParams::new(now),
+        )
+        .unwrap();
+        let (m2_fork, _) = renew_manifest(
+            &m1,
+            &GroupSigner::root(root.signing_key()),
+            &secrets1,
+            GroupBuildParams {
+                validity_secs: 7_200,
+                ..GroupBuildParams::new(now)
+            },
+        )
+        .unwrap();
+        let m1_json = String::from_utf8(m1.to_wire_bytes().unwrap()).unwrap();
+        let m2_json = String::from_utf8(m2.to_wire_bytes().unwrap()).unwrap();
+        let m2_fork_json = String::from_utf8(m2_fork.to_wire_bytes().unwrap()).unwrap();
+
+        let same_warnings = crate::test_log::Warnings::default();
+        tracing::subscriber::with_default(same_warnings.clone(), || {
+            group_ingest_manifest(&store, &root_id, &peer_id, &m1_json).unwrap();
+        });
+        assert!(same_warnings.lines().is_empty());
+
+        let ahead_warnings = crate::test_log::Warnings::default();
+        let out = tracing::subscriber::with_default(ahead_warnings.clone(), || {
+            group_ingest_manifest(&store, &root_id, &peer_id, &m2_json).unwrap()
+        });
+        assert_eq!(out.seq, 2);
+        let ahead_lines = ahead_warnings.lines();
+        assert_eq!(ahead_lines.len(), 1, "{ahead_lines:?}");
+        assert!(
+            ahead_lines[0].contains("stored_seq=1 ") && ahead_lines[0].contains("received_seq=2 "),
+            "{ahead_lines:?}"
+        );
+
+        let fork_warnings = crate::test_log::Warnings::default();
+        let err = tracing::subscriber::with_default(fork_warnings.clone(), || {
+            group_ingest_manifest(&store, &root_id, &peer_id, &m2_fork_json).unwrap_err()
+        });
+        assert!(matches!(
+            err,
+            RuntimeError::Core(CoreError::GroupManifestFork { seq: 2 })
+        ));
+        let fork_lines = fork_warnings.lines();
+        assert_eq!(fork_lines.len(), 1, "{fork_lines:?}");
+        assert!(
+            fork_lines[0].contains("stored_seq=2 ") && fork_lines[0].contains("received_seq=2 "),
+            "{fork_lines:?}"
+        );
+
+        let stale_secrets_warnings = crate::test_log::Warnings::default();
+        let m3 = tracing::subscriber::with_default(stale_secrets_warnings.clone(), || {
+            group_renew(&store, &root, &gid, 3_600).unwrap()
+        });
+        assert_eq!(m3.seq, 3);
+        let stale_lines = stale_secrets_warnings.lines();
+        assert_eq!(stale_lines.len(), 1, "{stale_lines:?}");
+        assert!(
+            stale_lines[0].contains("manifest_seq=2 ")
+                && stale_lines[0].contains("secrets_seq=Some(1)"),
+            "{stale_lines:?}"
+        );
+
+        let clean_renew_warnings = crate::test_log::Warnings::default();
+        let m4 = tracing::subscriber::with_default(clean_renew_warnings.clone(), || {
+            group_renew(&store, &root, &gid, 3_600).unwrap()
+        });
+        assert_eq!(m4.seq, 4);
+        assert!(clean_renew_warnings.lines().is_empty());
+
+        // Live ingest_pushed_manifest path (used by handle_session_group_frame) also warns.
+        let secrets4 = store
+            .load_group_book()
+            .unwrap()
+            .secrets(&gid)
+            .unwrap()
+            .clone();
+        let (m5, _) = renew_manifest(
+            &m4,
+            &GroupSigner::root(root.signing_key()),
+            &secrets4,
+            GroupBuildParams::new(now),
+        )
+        .unwrap();
+        let live_warnings = crate::test_log::Warnings::default();
+        let out = tracing::subscriber::with_default(live_warnings.clone(), || {
+            ingest_pushed_manifest(&store, &root_id, &peer_id, &m5).unwrap()
+        });
+        assert_eq!(out.seq, 5);
+        let live_lines = live_warnings.lines();
+        assert_eq!(live_lines.len(), 1, "{live_lines:?}");
+        assert!(
+            live_lines[0].contains("stored_seq=4 ") && live_lines[0].contains("received_seq=5 "),
+            "{live_lines:?}"
         );
     }
 }

@@ -1732,7 +1732,7 @@ impl GroupPool {
     ) -> Result<GroupIngestOutcome, RuntimeError> {
         self.inner.ensure_open()?;
         self.ensure_book_watcher();
-        self.inner.apply_manifest(manifest, true).await
+        self.inner.apply_manifest("local", manifest, true).await
     }
 
     /// Waits up to `wait` for the next inbound event.
@@ -2808,6 +2808,42 @@ async fn accept_handshake_with_group_v2(
     }
 }
 
+fn warn_if_v1_root_trailing(
+    local_device_id: &str,
+    sender_device_id: &str,
+    manifest: &GroupManifest,
+    prev_seq: u64,
+    result: &Result<GroupIngestOutcome, RuntimeError>,
+) {
+    if manifest.signer_device_id != local_device_id {
+        return;
+    }
+    match result {
+        Ok(outcome) if outcome.seq > prev_seq => {
+            tracing::warn!(
+                group = %manifest.group_id,
+                sender = %sender_device_id,
+                stored_seq = prev_seq,
+                received_seq = outcome.seq,
+                "v1 group root accepted a higher-seq manifest signed by its own key; \
+                 this root may have been restored from an older backup or share state across copies"
+            );
+        }
+        Err(RuntimeError::Core(CoreError::GroupManifestFork { seq })) => {
+            tracing::warn!(
+                group = %manifest.group_id,
+                sender = %sender_device_id,
+                stored_seq = prev_seq,
+                received_seq = *seq,
+                "v1 group root rejected a conflicting manifest at the same seq signed by its own \
+                 key; this root may have been restored from an older backup or share state across \
+                 copies"
+            );
+        }
+        _ => {}
+    }
+}
+
 /// Verifies and ingests a `0x0A` manifest pushed by the authenticated peer `sender_device_id`
 /// over an ordinary session, outside any pool.
 ///
@@ -2861,12 +2897,27 @@ pub fn ingest_pushed_manifest(
             return Err(CoreError::GroupNotFound(manifest.group_id.clone()).into());
         }
         check_group_capacity(book, local_device_id, &manifest.group_id)?;
-        let outcome = match &pinned_by {
+        let prev_root_seq = book.manifest(&manifest.group_id).and_then(|prev| {
+            (book.root_device_id(&manifest.group_id).as_deref() == Some(local_device_id))
+                .then_some(prev.seq)
+        });
+        let result = match &pinned_by {
             Some(handles) => {
-                book.ingest_first_contact_manifest(manifest, now, crl.as_ref(), handles)?
+                book.ingest_first_contact_manifest(manifest, now, crl.as_ref(), handles)
             }
-            None => book.ingest_group_manifest(manifest, now, crl.as_ref())?,
-        };
+            None => book.ingest_group_manifest(manifest, now, crl.as_ref()),
+        }
+        .map_err(RuntimeError::from);
+        if let Some(prev_seq) = prev_root_seq {
+            warn_if_v1_root_trailing(
+                local_device_id,
+                sender_device_id,
+                manifest,
+                prev_seq,
+                &result,
+            );
+        }
+        let outcome = result?;
         drop_secrets_if_left(book, local_device_id, &manifest.group_id);
         Ok(outcome)
     })
@@ -4257,6 +4308,7 @@ impl Inner {
 
     async fn apply_manifest(
         &self,
+        sender_device_id: &str,
         manifest: &GroupManifest,
         pushed: bool,
     ) -> Result<GroupIngestOutcome, RuntimeError> {
@@ -4268,14 +4320,24 @@ impl Inner {
         let store = self.store.clone();
         let m = manifest.clone();
         let local_id = self.local_id.clone();
+        let sender = sender_device_id.to_owned();
         let outcome = blocking(move || {
             store.update_group_book(|book| {
                 check_group_capacity(book, &local_id, &m.group_id)?;
-                let outcome = if pushed {
+                let prev_root_seq = book.manifest(&m.group_id).and_then(|prev| {
+                    (book.root_device_id(&m.group_id).as_deref() == Some(local_id.as_str()))
+                        .then_some(prev.seq)
+                });
+                let result = if pushed {
                     book.ingest_group_manifest(&m, now, crl.as_ref())
                 } else {
                     book.ingest_gossiped_manifest(&m, now, crl.as_ref())
-                }?;
+                }
+                .map_err(RuntimeError::from);
+                if let Some(prev_seq) = prev_root_seq {
+                    warn_if_v1_root_trailing(&local_id, &sender, &m, prev_seq, &result);
+                }
+                let outcome = result?;
                 drop_secrets_if_left(book, &local_id, &m.group_id);
                 Ok(outcome)
             })
@@ -5359,7 +5421,7 @@ impl Inner {
                 !link.is_closed()
             }
             SessionEvent::GroupManifestReceived(manifest) => {
-                match self.apply_manifest(&manifest, false).await {
+                match self.apply_manifest(&link.peer_id, &manifest, false).await {
                     Ok(_)
                     | Err(RuntimeError::Core(
                         CoreError::GroupSeqRollback { .. } | CoreError::GroupNotFound(_),
