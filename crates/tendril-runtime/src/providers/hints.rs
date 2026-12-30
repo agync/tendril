@@ -206,6 +206,7 @@ impl RelayV2Gate {
             &entry.device_id,
             &entry.static_pub,
             signing.map(HybridSigningPublicKey::ed25519_bytes),
+            None,
         );
         if entry.state == PeerState::Active && !revoked {
             gate.secret = entry

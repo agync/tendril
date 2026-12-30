@@ -2405,12 +2405,39 @@ mod groups_v2_observer_tests {
         assert!(member_revoked(
             &roster,
             &old_id,
-            Some((&old_member.static_pub, &old_member.relay_pub)),
+            Some((
+                &old_member.static_pub,
+                &old_member.relay_pub,
+                &old_member.signing_pub_hash,
+            )),
         ));
         assert!(member_revoked(
             &roster,
             &new_member.device_id,
-            Some((&new_member.static_pub, &new_member.relay_pub)),
+            Some((
+                &new_member.static_pub,
+                &new_member.relay_pub,
+                &new_member.signing_pub_hash,
+            )),
+        ));
+        let disguised = GroupMember::new(
+            tendril_core::crypto::StaticKeypair::from_scalar([0x55; 32]).public_bytes(),
+            "sibling-disguised",
+            rotated.signing_key().public_key(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let foreign_relay = tendril_core::crypto::b64url_encode(
+            tendril_core::crypto::SigningKeypair::from_seed([0x7E; 32]).ed25519_public_bytes(),
+        );
+        assert!(member_revoked(
+            &roster,
+            &disguised.device_id,
+            Some((
+                &disguised.static_pub,
+                &foreign_relay,
+                &disguised.signing_pub_hash,
+            )),
         ));
         assert!(sender_ok(&roster, &old_id).is_err());
         assert!(sender_ok(&roster, &new_member.device_id).is_err());
