@@ -319,6 +319,7 @@ fn peers_lists_states_in_order_without_secrets() {
             .expect("listed");
         assert_eq!(peer["state"], state, "{peer}");
         assert_eq!(peer["device_id"], id.as_str());
+        assert_eq!(peer["direction"], "device");
         let fields: Vec<&str> = peer
             .as_object()
             .expect("object")
@@ -329,6 +330,7 @@ fn peers_lists_states_in_order_without_secrets() {
             fields,
             [
                 "device_id",
+                "direction",
                 "fingerprint",
                 "has_routes",
                 "kind",
@@ -351,6 +353,7 @@ fn peers_lists_states_in_order_without_secrets() {
     let pinned = clients[0].peers();
     assert_eq!(pinned.len(), 1, "{pinned:?}");
     assert_eq!(pinned[0]["peer_id"], "peers-host");
+    assert_eq!(pinned[0]["direction"], "host");
     assert_eq!(pinned[0]["state"], "active");
     assert_eq!(pinned[0]["has_routes"], true);
 }

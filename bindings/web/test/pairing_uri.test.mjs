@@ -1785,6 +1785,7 @@ test("live: peers, session path and path checks", async () => {
     const [row] = client.peers();
     assert.deepEqual(Object.keys(row).sort(), [
       "device_id",
+      "direction",
       "fingerprint",
       "has_routes",
       "kind",
@@ -1794,6 +1795,7 @@ test("live: peers, session path and path checks", async () => {
       "state",
     ]);
     assert.equal(row.peer_id, paired.host_id);
+    assert.equal(row.direction, "host");
     assert.equal(row.state, "active");
     assert.equal(row.has_routes, true);
     reopened = await TendrilWebClient.create({

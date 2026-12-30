@@ -101,8 +101,8 @@ func TestPeersAfterPairingRevokeAndReopen(t *testing.T) {
 
 	got := onlyPeer(t, host)
 	if got.PeerID != acc.DeviceID || got.DeviceID != acc.DeviceID || got.State != "pending" ||
-		got.Name != "go-phone" || got.Kind != "go" || got.MinWireVersion != 1 ||
-		got.Fingerprint == "" || got.HasRoutes {
+		got.Name != "go-phone" || got.Kind != "go" || got.Direction != "device" ||
+		got.MinWireVersion != 1 || got.Fingerprint == "" || got.HasRoutes {
 		t.Fatalf("unexpected pending peer: %+v", got)
 	}
 	if err := host.ConfirmPeer(acc.DeviceID, acc.SAS); err != nil {

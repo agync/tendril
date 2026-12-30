@@ -478,10 +478,12 @@ class Endpoint:
     def peers(self) -> str:
         """JSON array of the roster, ordered by `peer_id`.
 
-        Each row holds `peer_id`, `device_id`, `name`, `kind`, `state` (`pending`, `active` or
-        `revoked`), `fingerprint`, `min_wire_version` and `has_routes`. `name` and `kind` are
-        chosen by the peer: treat them as untrusted display text. A host paired without a
-        pinned key is listed by `pending_hosts`, not here, until `confirm_peer`.
+        Each row holds `peer_id`, `device_id`, `name`, `kind`, `direction` (`host` when
+        `kind == "host"`, `device` otherwise; reflects stored `kind`, not an authenticated
+        host-pin check), `state` (`pending`, `active` or `revoked`), `fingerprint`,
+        `min_wire_version` and `has_routes`. `name` and `kind` are chosen by the peer: treat them
+        as untrusted display text. A host paired without a pinned key is listed by
+        `pending_hosts`, not here, until `confirm_peer`.
         """
     def pending_hosts(self) -> str: ...
     def remove_pending_host(self, host_id: str) -> None: ...

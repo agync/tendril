@@ -257,10 +257,11 @@ export class Endpoint {
   confirmPeer(peerId: string, sas?: string | null): void;
   /**
    * Resolves to the roster as a JSON array ordered by `peer_id`. Each row holds `peer_id`,
-   * `device_id`, `name`, `kind`, `state` (`pending`, `active` or `revoked`), `fingerprint`,
-   * `min_wire_version` and `has_routes`. `name` and `kind` are chosen by the peer: treat them as
-   * untrusted display text. A host paired without a pinned key is listed by `pendingHosts`, not
-   * here, until `confirmPeer`.
+   * `device_id`, `name`, `kind`, `direction` (`host` when `kind === "host"`, `device` otherwise;
+   * reflects stored `kind`, not an authenticated host-pin check), `state` (`pending`, `active`
+   * or `revoked`), `fingerprint`, `min_wire_version` and `has_routes`. `name` and `kind` are
+   * chosen by the peer: treat them as untrusted display text. A host paired without a pinned key
+   * is listed by `pendingHosts`, not here, until `confirmPeer`.
    */
   peers(): Promise<string>;
   /**

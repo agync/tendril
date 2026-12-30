@@ -104,6 +104,12 @@ export interface Peer {
   name: string;
   /** Chosen by the peer: untrusted display text. */
   kind: string;
+  /**
+   * `"host"` when `kind === "host"`, `"device"` otherwise (reflects stored `kind`, not an
+   * authenticated host-pin check; an inbound peer can supply `kind: "host"`). Always emitted by
+   * `peers()`.
+   */
+  direction?: "host" | "device";
   state: "pending" | "active" | "revoked";
   fingerprint: string;
   min_wire_version: number;

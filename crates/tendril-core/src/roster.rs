@@ -1818,9 +1818,12 @@ impl Roster {
 
     /// The peers of this roster as the JSON array every binding lists, ordered by `peer_id`.
     /// Each row is built from a fixed set of fields, so keys, SAS, secrets, routes and grants
-    /// never appear. `name` and `kind` are chosen by the peer: untrusted display text.
-    /// Unconfirmed host claims are listed by [`Self::pending_hosts_json`] instead, and group
-    /// siblings pinned from a manifest are not listed.
+    /// never appear. `direction` is `"host"` when `entry.kind == "host"` and `"device"`
+    /// otherwise; this reflects the stored `kind` field rather than an authenticated host-pin
+    /// distinction (an inbound peer can choose `kind: "host"`). `name` and `kind` are chosen by
+    /// the peer: untrusted display text. Unconfirmed host claims are listed by
+    /// [`Self::pending_hosts_json`] instead, and group siblings pinned from a manifest are not
+    /// listed.
     #[must_use]
     pub fn peers_json(&self) -> serde_json::Value {
         self.entries
@@ -1833,11 +1836,17 @@ impl Roster {
                     PeerState::Active => "active",
                     PeerState::Revoked => "revoked",
                 };
+                let direction = if entry.kind == "host" {
+                    "host"
+                } else {
+                    "device"
+                };
                 serde_json::json!({
                     "peer_id": key,
                     "device_id": device_id(&entry.static_pub),
                     "name": entry.name,
                     "kind": entry.kind,
+                    "direction": direction,
                     "state": state,
                     "fingerprint": fingerprint_device(&entry.static_pub),
                     "min_wire_version": entry.min_wire_version,
@@ -4495,6 +4504,116 @@ mod tests {
         sibling.signing_hash_pins.insert(id.clone(), [0; 32]);
         let peers = sibling.peers_json();
         assert!(!peers.as_array().unwrap().iter().any(|p| p["peer_id"] == id));
+    }
+
+    #[test]
+    fn peers_json_reports_direction_and_never_leaks_secrets() {
+        use crate::crypto::{SigningKeypair, StaticKeypair};
+        use crate::identity::EndpointIdentity;
+
+        let mut roster = Roster::new();
+        let host_static = *StaticKeypair::from_scalar([0x31u8; 32]).public_bytes();
+        let host_signing = SigningKeypair::from_seed([0x32u8; 32]);
+        roster
+            .insert_pinned_host(
+                "studio".into(),
+                "Studio".into(),
+                host_static,
+                Some(host_signing.public_key().clone()),
+                0,
+                vec!["direct:127.0.0.1:7000".into()],
+            )
+            .unwrap();
+        roster
+            .set_routes(
+                "studio",
+                vec![OperatorEndpoint {
+                    hint: "direct:127.0.0.1:7000".into(),
+                    relay_key: None,
+                }],
+            )
+            .unwrap();
+
+        let pending_host_static = *StaticKeypair::from_scalar([0x33u8; 32]).public_bytes();
+        let pending_host_signing = SigningKeypair::from_seed([0x34u8; 32]);
+        roster
+            .record_pending_host(
+                "lab".into(),
+                "Lab".into(),
+                pending_host_static,
+                pending_host_signing.public_key().clone(),
+                0,
+                "998877".into(),
+                vec![],
+            )
+            .unwrap();
+        roster.confirm_peer("lab", Some("998877")).unwrap();
+
+        let dev_static = *StaticKeypair::from_scalar([0x35u8; 32]).public_bytes();
+        let dev_signing = SigningKeypair::from_seed([0x36u8; 32]);
+        let dev_id = device_id(&dev_static);
+        roster
+            .record_pending_pair(
+                dev_static,
+                Some(dev_signing.public_key().clone()),
+                "Phone".into(),
+                "cli".into(),
+                "112233".into(),
+            )
+            .unwrap();
+        roster.confirm_peer(&dev_id, Some("112233")).unwrap();
+        roster
+            .upgrade_peer_to_v2(&dev_id, V2PeerSecrets::new([0xAA; 32], [0xBB; 32]))
+            .unwrap();
+        let issuer = EndpointIdentity::generate().unwrap();
+        let grant = roster
+            .mint_grant(
+                &issuer,
+                &dev_id,
+                vec!["fs.read:/notes/*".into()],
+                1,
+                9999,
+                [7; 16],
+            )
+            .unwrap();
+
+        let enrolled_static = *StaticKeypair::from_scalar([0x37u8; 32]).public_bytes();
+        let enrolled_signing = SigningKeypair::from_seed([0x38u8; 32]);
+        let enrolled_id = device_id(&enrolled_static);
+        roster
+            .record_enrolled_machine(
+                enrolled_static,
+                enrolled_signing.public_key().clone(),
+                "Runner".into(),
+                "machine".into(),
+            )
+            .unwrap();
+
+        let peers = roster.peers_json();
+        let rows = peers.as_array().unwrap();
+        let row_for = |id: &str| rows.iter().find(|r| r["peer_id"] == id).unwrap();
+
+        assert_eq!(row_for("studio")["direction"], "host");
+        assert_eq!(row_for("studio")["device_id"], device_id(&host_static));
+        assert_eq!(row_for("studio")["has_routes"], true);
+        assert_eq!(row_for("lab")["direction"], "host");
+        assert_eq!(row_for(&dev_id)["direction"], "device");
+        assert_eq!(row_for(&enrolled_id)["direction"], "device");
+
+        let rendered = peers.to_string();
+        for leaked in [
+            "112233",
+            "998877",
+            "127.0.0.1:7000",
+            "fs.read:/notes/*",
+            grant.nonce.as_str(),
+            &b64url_encode(&[0xAA; 32]),
+            &b64url_encode(&[0xBB; 32]),
+            &b64url_encode(&host_static),
+            &host_signing.public_key().to_b64url(),
+        ] {
+            assert!(!rendered.contains(leaked), "leaked {leaked} in {rendered}");
+        }
     }
 
     #[test]
