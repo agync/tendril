@@ -2509,7 +2509,7 @@ async function queuedPollEof(wire, action, hostId) {
   });
   try {
     await fx.client.addTrustAnchor("poll-anchor", host.hostInfo.signing_pub);
-    const session = await host.connect(fx.client, action === "idle" ? { idleTimeoutMs: 100 } : {});
+    const session = await host.connect(fx.client, action === "idle" ? { idleTimeoutMs: 1000 } : {});
     await drainInitial(session);
     RelayStream.prototype.recv = async function (...args) {
       const res = await realRecv.apply(this, args);
@@ -2534,7 +2534,7 @@ async function queuedPollEof(wire, action, hostId) {
       closeP = session.close(1000, "app-close");
       await flushMicrotasks();
     } else if (action === "idle") {
-      await waitFor(() => session.isClosed(), "idle session close", 3000);
+      await waitFor(() => session.isClosed(), "idle session close", 4000);
     } else {
       fx.client.free();
       await flushMicrotasks();

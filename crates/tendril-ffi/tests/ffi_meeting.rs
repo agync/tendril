@@ -407,12 +407,12 @@ fn b2_paired_meeting_reports_expired_after_paired() {
     let client = Ep::new();
     let relay = Relay::meeting(host.issuer_pub());
     let opened = host
-        .open(&relay.url(), Some(&with_host(r#","ttl_secs":2"#)))
+        .open(&relay.url(), Some(&with_host(r#","ttl_secs":5"#)))
         .unwrap();
     let id = opened["meeting_id"].as_str().unwrap().to_owned();
     assert_eq!(
         opened["expires_at"].as_u64().unwrap() - opened["issued_at"].as_u64().unwrap(),
-        2
+        5
     );
     client
         .pair(
