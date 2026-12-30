@@ -226,6 +226,7 @@ class TendrilClientUnitTest {
     for (name in
       listOf(
         "groupV2InitSingle",
+        "groupV2RemoveMember",
         "groupV2ValidateProposal",
         "groupV2PrepareAndSignManifest",
         "groupV2SignGrant",
@@ -264,6 +265,7 @@ class TendrilClientUnitTest {
       listOf(
         "groupV2DeriveGenesisJson",
         "groupV2InitSingle",
+        "groupV2RemoveMember",
         "groupV2ValidateProposal",
         "groupV2PrepareAndSignManifest",
         "groupV2AssembleManifest",

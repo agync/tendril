@@ -262,6 +262,10 @@ host.configure_transports_json('{"p2p_port_mapping": false, "p2p_bind_addrs": ["
 
 The sockets a P2P endpoint opens, and which option controls each, are listed in [Sockets a P2P endpoint opens](https://github.com/agync/tendril/blob/main/docs/design/providers-and-relay-ladder.md#sockets-a-p2p-endpoint-opens).
 
+## Groups v2
+
+`Endpoint.group_v2_remove_member(group_id, peer_id, ttl_secs=2592000, supersede_signed=False)` removes and permanently revokes a non-root member from a v2 quorum group. When the local root meets quorum it signs and stores the next manifest (atomically rotating `0x0B` secrets when `min_wire_version == 2`) and returns `{"status":"signed","manifest":...}`. On multi-root `min_wire_version == 1` groups it returns `{"status":"proposal","proposal":...}` for `group_v2_prepare_and_sign_manifest` and `group_v2_assemble_manifest`. Multi-root `min_wire_version == 2` groups raise `tendril.GroupV2Error` with `code == "group_unauthorized"`.
+
 ## Links
 
 - Documentation: https://tendril.agync.dev

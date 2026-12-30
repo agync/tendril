@@ -23,12 +23,13 @@ use tendril_core::identity::EndpointIdentity;
 use tendril_runtime::redact::{redact_json_error, redact_text};
 use tendril_runtime::{
     BrokerDialer, DirectDialer, DirectListener, GroupPoolConfig, GroupPoolV2, GroupV2Event,
-    GroupV2FrameKind, GroupV2FrameOutcome, GroupV2GrantSender, LocalDialer, OverlayDialer,
-    P2pDialer, P2pOptions, PathDialer, PathListener, PowerProfile, RelayClientAuth, RelayDialer,
-    RuntimeError, SessionEvent, StateStore, group_v2_forget, group_v2_ingest_crl,
+    GroupV2FrameKind, GroupV2FrameOutcome, GroupV2GrantSender, GroupV2Removal, LocalDialer,
+    OverlayDialer, P2pDialer, P2pOptions, PathDialer, PathListener, PowerProfile, RelayClientAuth,
+    RelayDialer, RuntimeError, SessionEvent, StateStore, group_v2_forget, group_v2_ingest_crl,
     group_v2_ingest_epoch_batch, group_v2_ingest_local_grant, group_v2_ingest_manifest,
     group_v2_init_single, group_v2_install_secrets, group_v2_prepare_and_sign_manifest,
-    group_v2_register_pinned_genesis, group_v2_validate_proposal, handle_session_group_v2_frame,
+    group_v2_register_pinned_genesis, group_v2_remove_member, group_v2_validate_proposal,
+    handle_session_group_v2_frame,
 };
 use tokio::runtime::Runtime;
 use zeroize::{Zeroize, Zeroizing};
@@ -368,6 +369,37 @@ pub(crate) fn init_single(
     )
     .map_err(|e| runtime_err_v2(&e))?;
     String::from_utf8(result.manifest_wire_bytes).map_err(py_err)
+}
+
+pub(crate) fn remove_member(
+    store: &StateStore,
+    identity: &EndpointIdentity,
+    group_id: &str,
+    peer_id: &str,
+    ttl_secs: u64,
+    supersede_signed: bool,
+) -> PyResult<String> {
+    let outcome = group_v2_remove_member(
+        store,
+        identity,
+        group_id,
+        peer_id,
+        ttl_secs,
+        supersede_signed,
+        now_unix(),
+    )
+    .map_err(|e| runtime_err_v2(&e))?;
+    let envelope = match outcome {
+        GroupV2Removal::Signed(manifest) => serde_json::json!({
+            "status": "signed",
+            "manifest": manifest,
+        }),
+        GroupV2Removal::Proposal(proposal) => serde_json::json!({
+            "status": "proposal",
+            "proposal": proposal,
+        }),
+    };
+    serde_json::to_string(&envelope).map_err(py_err)
 }
 
 pub(crate) fn validate_proposal(

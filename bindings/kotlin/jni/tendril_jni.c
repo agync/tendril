@@ -2751,6 +2751,38 @@ JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_groupV2InitSingle(
   return take_out_string(env, out);
 }
 
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_groupV2RemoveMember(
+    JNIEnv *env, jclass cls, jlong ep_ptr, jstring group_id, jstring peer_id, jlong ttl_secs,
+    jboolean supersede_signed) {
+  (void)cls;
+  if (ep_ptr == 0 || group_id == NULL || peer_id == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid groupV2RemoveMember arguments");
+    return NULL;
+  }
+  if (!require_non_negative_jlong(env, ttl_secs, "ttl_secs")) {
+    return NULL;
+  }
+  char *c_gid = NULL;
+  char *c_peer = NULL;
+  char *out = NULL;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, group_id, &c_gid) && dup_opt_utf8(env, peer_id, &c_peer)) {
+    rc = tendril_group_v2_remove_member(
+        (TendrilEndpoint *)(uintptr_t)ep_ptr, c_gid, c_peer, (uint64_t)ttl_secs,
+        supersede_signed == JNI_TRUE ? 1 : 0, &out);
+  }
+  free(c_gid);
+  free(c_peer);
+  if ((*env)->ExceptionCheck(env)) {
+    return NULL;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_group_v2_error(env, rc, "tendril_group_v2_remove_member failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
 JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_groupV2ValidateProposal(
     JNIEnv *env, jclass cls, jlong ep_ptr, jstring proposal_json, jstring pre_signed_shares_json) {
   (void)cls;

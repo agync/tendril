@@ -108,6 +108,7 @@ wrap(native.Endpoint.prototype, [
   "pairV2Uri",
   "enrollInitiate",
   "groupV2InitSingle",
+  "groupV2RemoveMember",
   "groupV2ValidateProposal",
   "groupV2PrepareAndSignManifest",
   "groupV2SignGrant",

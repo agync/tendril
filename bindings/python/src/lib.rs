@@ -2406,6 +2406,33 @@ impl Endpoint {
         })
     }
 
+    #[pyo3(signature = (group_id, peer_id, ttl_secs=2592000, supersede_signed=false))]
+    fn group_v2_remove_member(
+        &self,
+        py: Python<'_>,
+        group_id: &str,
+        peer_id: &str,
+        ttl_secs: u64,
+        supersede_signed: bool,
+    ) -> PyResult<String> {
+        let store = self.group_store()?;
+        let identity = Arc::clone(&self.identity);
+        let group_id = group_id.to_owned();
+        let peer_id = peer_id.to_owned();
+        let commit = self.held_commit();
+        py.detach(move || {
+            commit()?;
+            group_v2::remove_member(
+                &store,
+                &identity,
+                &group_id,
+                &peer_id,
+                ttl_secs,
+                supersede_signed,
+            )
+        })
+    }
+
     #[pyo3(signature = (proposal_json, pre_signed_shares_json=None))]
     fn group_v2_validate_proposal(
         &self,

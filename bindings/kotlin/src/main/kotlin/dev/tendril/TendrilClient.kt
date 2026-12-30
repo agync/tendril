@@ -1155,6 +1155,16 @@ class TendrilEndpoint private constructor(handle: Long) : Closeable {
       TendrilNative.groupV2InitSingle(it, name, minWireVersion, endpointsJson, ttlSecs)
     }
 
+  fun groupV2RemoveMember(
+    groupId: String,
+    peerId: String,
+    ttlSecs: Long = 2_592_000L,
+    supersedeSigned: Boolean = false,
+  ): String =
+    withHandle {
+      TendrilNative.groupV2RemoveMember(it, groupId, peerId, ttlSecs, supersedeSigned)
+    }
+
   fun groupV2ValidateProposal(
     proposalJson: String,
     preSignedSharesJson: String? = null,

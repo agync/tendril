@@ -289,6 +289,176 @@ class GroupV2Tests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "closed"):
                 g.poll_event(10)
 
+    def test_v2_remove_member_single_root_and_multi_root(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as d1,
+            tempfile.TemporaryDirectory() as d2,
+            tempfile.TemporaryDirectory() as dm,
+        ):
+            r1 = tendril.Endpoint(d1)
+            r2 = tendril.Endpoint(d2)
+            member = tendril.Endpoint(dm)
+            try:
+                i1 = json.loads(r1.info_json())
+                i2 = json.loads(r2.info_json())
+                im = json.loads(member.info_json())
+
+                # 1. Single-root wire_v2: add mesh member at seq=2, remove at seq=3 with rv_seq 1->2.
+                m1 = json.loads(r1.group_v2_init_single("py-rm-v2", 2, [], 86400))
+                gid = m1["group_id"]
+                old_rv_hash = m1["rendezvous_key_hash"]
+                old_edge_hash = m1["edge_bootstrap_hash"]
+                m2_body = {
+                    k: v
+                    for k, v in m1.items()
+                    if k not in ("sigs", "genesis", "root_signing_pubs")
+                }
+                m2_body["seq"] = 2
+                m2_body["members"] = sorted(
+                    m1["members"]
+                    + [
+                        {
+                            "device_id": im["device_id"],
+                            "static_pub": im["static_pub"],
+                            "name": "mesh",
+                            "mode": "mesh",
+                            "signing_pub_hash": im["signing_pub_hash"],
+                            "relay_pub": im["relay_pub"],
+                            "endpoints": [],
+                            "caps": [f"group.send:{gid}", f"group.recv:{gid}"],
+                        }
+                    ],
+                    key=lambda m: m["device_id"],
+                )
+                m2_body_json = json.dumps(m2_body)
+                add_share = r1.group_v2_prepare_and_sign_manifest(m2_body_json, None)
+                m2_signed = tendril.group_v2_assemble_manifest(m2_body_json, f"[{add_share}]")
+                r1.group_v2_ingest_manifest(m2_signed)
+
+                rm_raw = r1.group_v2_remove_member(gid, im["device_id"], 3600, False)
+                assert_no_secrets(rm_raw)
+                rm = json.loads(rm_raw)
+                self.assertEqual(rm["status"], "signed")
+                self.assertEqual(rm["manifest"]["seq"], 3)
+                self.assertEqual(rm["manifest"]["rv_seq"], 2)
+                self.assertEqual(rm["manifest"]["revoked_members"], [im["device_id"]])
+                self.assertNotEqual(rm["manifest"]["rendezvous_key_hash"], old_rv_hash)
+                self.assertNotEqual(rm["manifest"]["edge_bootstrap_hash"], old_edge_hash)
+
+                for bad_gid, bad_peer, bad_ttl, code in (
+                    (gid, im["device_id"], 3600, "group_member_revoked"),
+                    (gid, i1["device_id"], 3600, "group_unauthorized"),
+                    (gid, "dev_0000000000000000", 3600, "peer_not_found"),
+                    ("grp_missing", im["device_id"], 3600, "group_not_found"),
+                    (gid, im["device_id"], 0, "invalid_group_manifest"),
+                ):
+                    with self.assertRaises(tendril.GroupV2Error) as ctx:
+                        r1.group_v2_remove_member(bad_gid, bad_peer, bad_ttl, False)
+                    self.assertEqual(ctx.exception.code, code)
+
+                # 2. Multi-root 2-of-2: wire_v1 returns signable proposal; wire_v2 fails closed.
+                def make_council(salt: bytes, wire: int) -> str:
+                    init_roots = sorted(
+                        [
+                            {
+                                "device_id": i["device_id"],
+                                "signing_pub_hash": i["signing_pub_hash"],
+                                "votes": 1,
+                            }
+                            for i in (i1, i2)
+                        ],
+                        key=lambda r: r["device_id"],
+                    )
+                    anchor = {
+                        "v": 2,
+                        "salt": b64url_encode(salt),
+                        "threshold": 2,
+                        "initial_roots": init_roots,
+                    }
+                    derived = json.loads(tendril.group_v2_derive_genesis(json.dumps(anchor)))
+                    c_gid = derived["group_id"]
+                    c_gh = derived["genesis_hash"]
+                    caps = [f"group.send:{c_gid}", f"group.recv:{c_gid}"]
+                    roots = sorted(
+                        [{"device_id": i["device_id"], "votes": 1} for i in (i1, i2)],
+                        key=lambda r: r["device_id"],
+                    )
+                    members = sorted(
+                        [
+                            {
+                                "device_id": i["device_id"],
+                                "static_pub": i["static_pub"],
+                                "name": name,
+                                "mode": mode,
+                                "signing_pub_hash": i["signing_pub_hash"],
+                                "relay_pub": i["relay_pub"],
+                                "endpoints": [],
+                                "caps": caps,
+                            }
+                            for i, name, mode in (
+                                (i1, "r1", "root"),
+                                (i2, "r2", "root"),
+                                (im, "mesh", "mesh"),
+                            )
+                        ],
+                        key=lambda m: m["device_id"],
+                    )
+                    body: dict = {
+                        "v": 2,
+                        "group_id": c_gid,
+                        "genesis_hash": c_gh,
+                        "name": f"py-rm-council-v{wire}",
+                        "seq": 1,
+                        "root_epoch": 1,
+                        "rv_seq": 0 if wire == 1 else 1,
+                        "min_wire_version": wire,
+                        "ts": rfc3339(0),
+                        "expires_at": rfc3339(86400),
+                        "sig_scheme": "hybrid-ed25519-mldsa65-v1",
+                        "threshold": 2,
+                        "roots": roots,
+                        "genesis": anchor,
+                        "root_signing_pubs": {i["device_id"]: i["signing_pub"] for i in (i1, i2)},
+                        "members": members,
+                        "revoked_members": [],
+                    }
+                    if wire == 2:
+                        body["rendezvous_key_hash"] = b64url_encode(b"\x11" * 32)
+                        body["edge_bootstrap_hash"] = b64url_encode(b"\x22" * 32)
+                    body_json = json.dumps(body)
+                    for ep in (r1, r2):
+                        ep.group_v2_register_pinned_genesis(c_gh, 0, None)
+                    s1 = r1.group_v2_prepare_and_sign_manifest(body_json, None)
+                    s2 = r2.group_v2_prepare_and_sign_manifest(body_json, None)
+                    signed = tendril.group_v2_assemble_manifest(body_json, f"[{s1},{s2}]")
+                    for ep in (r1, r2):
+                        ep.group_v2_ingest_manifest(signed)
+                    return c_gid
+
+                c1_gid = make_council(b"py-rm-council-v1", 1)
+                prop_raw = r1.group_v2_remove_member(c1_gid, im["device_id"], 3600, False)
+                assert_no_secrets(prop_raw)
+                prop_wrap = json.loads(prop_raw)
+                self.assertEqual(prop_wrap["status"], "proposal")
+                self.assertEqual(prop_wrap["proposal"]["seq"], 2)
+                self.assertEqual(prop_wrap["proposal"]["rv_seq"], 0)
+                self.assertEqual(prop_wrap["proposal"]["revoked_members"], [im["device_id"]])
+                prop_json = json.dumps(prop_wrap["proposal"])
+                ps1 = r1.group_v2_prepare_and_sign_manifest(prop_json, None)
+                ps2 = r2.group_v2_prepare_and_sign_manifest(prop_json, None)
+                m2_council = tendril.group_v2_assemble_manifest(prop_json, f"[{ps1},{ps2}]")
+                ingested = json.loads(r1.group_v2_ingest_manifest(m2_council))
+                self.assertEqual(ingested["seq"], 2)
+
+                c2_gid = make_council(b"py-rm-council-v2", 2)
+                with self.assertRaises(tendril.GroupV2Error) as ctx:
+                    r1.group_v2_remove_member(c2_gid, im["device_id"], 3600, False)
+                self.assertEqual(ctx.exception.code, "group_unauthorized")
+            finally:
+                member.close()
+                r2.close()
+                r1.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -269,6 +269,16 @@ proof that the entries belong to one device; revoking either entry still revokes
 Because `Peer` carries the `SharedSigningKeyPeers []string` slice, `Peer` values are not comparable
 with `==` or `!=` in Go; compare fields directly or use `reflect.DeepEqual`.
 
+## Groups v2
+
+`Endpoint.GroupV2RemoveMember(groupID, peerID, ttlSecs, supersedeSigned)` removes and permanently
+revokes a non-root member from a v2 quorum group. When the local root meets quorum it signs and
+stores the next manifest (atomically rotating `0x0B` secrets when `min_wire_version == 2`) and
+returns `{"status":"signed","manifest":...}`. On multi-root `min_wire_version == 1` groups it
+returns `{"status":"proposal","proposal":...}` for `GroupV2PrepareAndSignManifest` and
+`GroupV2AssembleManifest`. Multi-root `min_wire_version == 2` groups fail closed with
+`GroupV2Error.Code == "group_unauthorized"`.
+
 ## Granting
 
 In the accept loop, check, and grant if the check fails. Choose the capabilities by the peer id:
