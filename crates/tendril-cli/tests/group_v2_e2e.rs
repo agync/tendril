@@ -4062,3 +4062,232 @@ fn group_v2_push_admin_sends_no_key_the_group_replaced_while_dialing() {
     let (out, spoke_saw) = world.push_key_while(|| world.next_manifest(|_| {}));
     assert_no_key_sent(&out, &spoke_saw, "the group key changed");
 }
+
+#[test]
+fn group_v2_revoke_grant_single_root_atomic_idempotent_and_invalidates_grant() {
+    use tendril_core::error::CoreError;
+    use tendril_core::group_v2::{
+        QuorumGrant, QuorumGrantVerifierRole, QuorumRevocationList, verify_quorum_grant,
+    };
+
+    let work = TempDir::new().expect("work dir");
+    let root = TempDir::new().expect("root dir");
+    let edge = TempDir::new().expect("edge dir");
+    let other = TempDir::new().expect("other dir");
+    for dir in [root.path(), edge.path(), other.path()] {
+        run_ok(dir, &["init"]);
+    }
+    let edge_id = load_id(edge.path());
+    let edge_device_id = edge_id.device_id();
+    let other_id = load_id(other.path()).device_id();
+
+    let init = run_ok(
+        root.path(),
+        &["group", "v2", "init-single", "--name", "solo", "--wire-v2"],
+    );
+    let gid = init["group_id"].as_str().expect("gid").to_owned();
+    let gh = init["genesis_hash"].as_str().expect("gh").to_owned();
+    let now = now_unix();
+
+    // Base64url '-' (45) sorts before 'A' (65), proving both hyphen acceptance and sorting.
+    let nonce_a = b64url_encode(&[0x00; 16]);
+    let nonce_b = b64url_encode(&[0xf8; 16]);
+    assert!(nonce_b < nonce_a && nonce_b.starts_with('-'));
+
+    let crl1_u = QuorumRevocationListUnsigned {
+        v: GROUP_V2_VERSION,
+        group_id: gid.clone(),
+        genesis_hash: gh.clone(),
+        root_epoch: 1,
+        seq: 1,
+        revoked_devices: vec![other_id.clone()],
+        revoked_nonces: vec![nonce_a.clone()],
+        ts: rfc3339(now),
+    };
+    let crl1_path = work.path().join("crl1.json");
+    let crl1_sig = work.path().join("crl1.sig");
+    let crl1_signed = work.path().join("crl1.signed");
+    write_json(&crl1_path, &crl1_u);
+    run_ok(
+        root.path(),
+        &[
+            "group",
+            "v2",
+            "sign-crl",
+            "--proposal-file",
+            crl1_path.to_str().unwrap(),
+            "--out",
+            crl1_sig.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        root.path(),
+        &[
+            "group",
+            "v2",
+            "assemble-crl",
+            "--proposal-file",
+            crl1_path.to_str().unwrap(),
+            "--share-file",
+            crl1_sig.to_str().unwrap(),
+            "--out",
+            crl1_signed.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        root.path(),
+        &[
+            "group",
+            "v2",
+            "ingest-crl",
+            "--file",
+            crl1_signed.to_str().unwrap(),
+        ],
+    );
+
+    let grant_u = QuorumGrantUnsigned {
+        v: GROUP_V2_VERSION,
+        group_id: gid.clone(),
+        genesis_hash: gh,
+        root_epoch: 1,
+        subject: edge_device_id.clone(),
+        mode: GroupMemberMode::Observer,
+        subject_static_pub: b64url_encode(edge_id.static_key().public_bytes()),
+        caps: default_group_caps(&gid),
+        not_before: rfc3339(now.saturating_sub(10)),
+        not_after: rfc3339(now + 3600),
+        nonce: nonce_b.clone(),
+    };
+    let grant_path = work.path().join("grant.json");
+    let grant_sig = work.path().join("grant.sig");
+    let grant_signed = work.path().join("grant.signed");
+    write_json(&grant_path, &grant_u);
+    run_ok(
+        root.path(),
+        &[
+            "group",
+            "v2",
+            "sign-grant",
+            "--proposal-file",
+            grant_path.to_str().unwrap(),
+            "--out",
+            grant_sig.to_str().unwrap(),
+        ],
+    );
+    run_ok(
+        root.path(),
+        &[
+            "group",
+            "v2",
+            "assemble-grant",
+            "--proposal-file",
+            grant_path.to_str().unwrap(),
+            "--share-file",
+            grant_sig.to_str().unwrap(),
+            "--out",
+            grant_signed.to_str().unwrap(),
+        ],
+    );
+    let grant = QuorumGrant::from_wire_bytes(&std::fs::read(&grant_signed).unwrap()).unwrap();
+
+    let role = QuorumGrantVerifierRole::Hub {
+        authenticated_remote_device_id: &edge_device_id,
+        authenticated_remote_static_pub: edge_id.static_key().public_bytes(),
+    };
+    let store = StateStore::open_or_create(root.path()).expect("open root store");
+    let book_before = store.load_group_book().expect("load book before");
+    verify_quorum_grant(
+        &grant,
+        book_before.manifest_v2(&gid).expect("manifest"),
+        book_before.pinned_root_pubs_v2(&gid).expect("root pubs"),
+        book_before.active_crl_v2(&gid),
+        role,
+        now,
+    )
+    .expect("grant valid before revoke-grant");
+
+    let crl2_out = work.path().join("crl2.signed");
+    let revoked = run_ok(
+        root.path(),
+        &[
+            "group",
+            "v2",
+            "revoke-grant",
+            &gid,
+            &nonce_b,
+            "--out",
+            crl2_out.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(revoked["group_id"], gid);
+    assert_eq!(revoked["root_epoch"], 1);
+    assert_eq!(revoked["seq"], 2);
+    assert_eq!(revoked["revoked_nonce"], nonce_b);
+    assert_eq!(revoked["already_revoked"], false);
+    assert_eq!(revoked["revoked_devices"], serde_json::json!([other_id]));
+    assert_eq!(
+        revoked["revoked_nonces"],
+        serde_json::json!([nonce_b, nonce_a])
+    );
+
+    let crl2 = QuorumRevocationList::from_wire_bytes(&std::fs::read(&crl2_out).unwrap()).unwrap();
+    let shown = run_ok(root.path(), &["group", "v2", "show", &gid]);
+    assert_eq!(shown["active_crl"], serde_json::to_value(&crl2).unwrap());
+
+    let book_after = store.load_group_book().expect("load book after");
+    let err = verify_quorum_grant(
+        &grant,
+        book_after.manifest_v2(&gid).expect("manifest"),
+        book_after.pinned_root_pubs_v2(&gid).expect("root pubs"),
+        book_after.active_crl_v2(&gid),
+        QuorumGrantVerifierRole::Hub {
+            authenticated_remote_device_id: &edge_device_id,
+            authenticated_remote_static_pub: edge_id.static_key().public_bytes(),
+        },
+        now,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, CoreError::GroupUnauthorized(ref msg) if msg.contains("revoked")),
+        "{err:?}"
+    );
+
+    let again = run_ok(
+        root.path(),
+        &["group", "v2", "revoke-grant", &gid, &nonce_b],
+    );
+    assert_eq!(again["seq"], 2);
+    assert_eq!(again["already_revoked"], true);
+    assert_eq!(
+        again["revoked_nonces"],
+        serde_json::json!([nonce_b, nonce_a])
+    );
+
+    for bad in ["", "not-a-nonce"] {
+        let out = run(root.path(), &["group", "v2", "revoke-grant", &gid, bad]);
+        assert!(!out.status.success(), "bad nonce {bad:?} must fail");
+    }
+    let shown_after = run_ok(root.path(), &["group", "v2", "show", &gid]);
+    assert_eq!(shown_after["active_crl"]["seq"], 2);
+}
+
+#[test]
+fn group_v2_revoke_grant_multi_root_requires_quorum() {
+    let group = TwoRoots::new();
+    let nonce = b64url_encode(&[0xab; 16]);
+    let out = run(
+        group.a.path(),
+        &["group", "v2", "revoke-grant", &group.gid, &nonce],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(out.stdout.is_empty(), "{:?}", out.stdout);
+    for expected in ["quorum", "sign-crl", "assemble-crl", "ingest-crl", "sync"] {
+        assert!(
+            stderr.contains(expected),
+            "missing {expected:?} in stderr: {stderr}"
+        );
+    }
+    let shown = run_ok(group.a.path(), &["group", "v2", "show", &group.gid]);
+    assert!(shown["active_crl"].is_null(), "{shown}");
+}

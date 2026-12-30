@@ -20,7 +20,7 @@ use tendril_core::group_v2::{
     GrantReplacementAction, GroupBundleKind, GroupEdgeBootstrapFrame, GroupManifestV2,
     GroupManifestV2Unsigned, GroupMemberMode, GroupV2IngestOutcome, GroupV2IngestStatus,
     MAX_EPOCH_BATCH_LEN, MAX_GROUP_V2_BUNDLE_LEN, MAX_GROUP_V2_MANIFEST_LEN, MAX_GROUP_V2_REVOKED,
-    MAX_QUORUM_CRL_LEN, MAX_QUORUM_GRANT_LEN, QuorumGrant, QuorumGrantUnsigned,
+    MAX_GROUP_V2_SEQ, MAX_QUORUM_CRL_LEN, MAX_QUORUM_GRANT_LEN, QuorumGrant, QuorumGrantUnsigned,
     QuorumGrantVerifierRole, QuorumRevocationList, QuorumRevocationListUnsigned, QuorumSignature,
     RecoveryAnchor, V2EdgeSecrets, assemble_quorum_crl, assemble_quorum_grant,
     assemble_quorum_manifest, assemble_recovery_manifest, derive_edge_bootstrap,
@@ -240,6 +240,17 @@ pub enum GroupV2Command {
     IngestCrl {
         #[arg(long)]
         file: PathBuf,
+    },
+    /// Revoke a `QuorumGrant` nonce in a 1-of-1 group in one step.
+    ///
+    /// Multi-root groups fail with instructions to sign, assemble, and ingest a quorum CRL.
+    RevokeGrant {
+        group_id: String,
+        #[arg(allow_hyphen_values = true)]
+        nonce: String,
+        /// Also write the signed `QuorumRevocationList` to this file.
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Push v2 group artifacts (and eligible secrets) to a paired peer over an ordinary session.
     ///
@@ -721,6 +732,11 @@ pub async fn run(store: Arc<StateStore>, cmd: GroupV2Command) -> Result<(), Box<
             out,
         } => assemble_crl(&proposal_file, &share_files, out.as_deref()),
         GroupV2Command::IngestCrl { file } => ingest_crl(&store, &file),
+        GroupV2Command::RevokeGrant {
+            group_id,
+            nonce,
+            out,
+        } => revoke_grant(&store, &group_id, &nonce, out.as_deref()),
         GroupV2Command::PushAdmin {
             peer,
             manifest_file,
@@ -1438,6 +1454,131 @@ fn ingest_crl(store: &StateStore, file: &Path) -> Result<(), Box<dyn Error>> {
         "seq": stored.seq,
         "revoked_devices": stored.revoked_devices,
         "revoked_nonces": stored.revoked_nonces,
+    }));
+    Ok(())
+}
+
+fn revoke_grant(
+    store: &StateStore,
+    group_id: &str,
+    nonce: &str,
+    out: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
+    let decoded =
+        b64url_decode_array::<16>(nonce).map_err(|_| "nonce must be 16 bytes base64url")?;
+    if b64url_encode(&decoded) != nonce {
+        return Err("nonce must be canonical 16-byte base64url".into());
+    }
+    let identity = load_identity(store)?;
+    let local_id = identity.device_id();
+    let local_static_pub = *identity.static_key().public_bytes();
+    let now = now_unix();
+    let (crl, already_revoked) = store.update_group_book(|book| {
+        let manifest = book
+            .manifest_v2(group_id)
+            .ok_or_else(|| CoreError::GroupNotFound(group_id.to_owned()))?;
+        let local_genesis = book.genesis_hash_v2(group_id).ok_or_else(|| {
+            RuntimeError::Storage(format!("missing stored genesis_hash for group {group_id}"))
+        })?;
+        let is_revoked = manifest.revoked_members.iter().any(|r| r == &local_id)
+            || book
+                .active_crl_v2(group_id)
+                .is_some_and(|crl| crl.revoked_devices.iter().any(|r| r == &local_id));
+        if is_revoked {
+            return Err(CoreError::GroupUnauthorized(format!(
+                "local device {local_id} is revoked in group {group_id}"
+            ))
+            .into());
+        }
+        let in_roots = manifest.roots.iter().find(|r| r.device_id == local_id);
+        let local_member = manifest
+            .members
+            .iter()
+            .find(|m| m.device_id == local_id && m.mode == GroupMemberMode::Root);
+        let (Some(root_entry), Some(local_member)) = (in_roots, local_member) else {
+            return Err(CoreError::GroupUnauthorized(format!(
+                "local device {local_id} is not an active root of group {group_id}"
+            ))
+            .into());
+        };
+        let member_static = b64url_decode_array::<32>(&local_member.static_pub).map_err(|_| {
+            CoreError::InvalidGroupManifest(
+                "local root static_pub must be 32 bytes b64url".to_owned(),
+            )
+        })?;
+        if !ct_eq_32(&member_static, &local_static_pub) {
+            return Err(CoreError::GroupUnauthorized(format!(
+                "local root static_pub mismatch for device {local_id} in group {group_id}"
+            ))
+            .into());
+        }
+        if manifest.threshold > 1 {
+            return Err(CoreError::GroupUnauthorized(format!(
+                "group {group_id} requires {} votes across {} roots; quorum approval is \
+                 required. Revoke the grant with: group v2 sign-crl -> group v2 assemble-crl \
+                 -> group v2 ingest-crl, then run group v2 sync {group_id}",
+                manifest.threshold,
+                manifest.roots.len()
+            ))
+            .into());
+        }
+        if manifest.roots.len() > 1 || root_entry.votes < manifest.threshold {
+            return Err(CoreError::GroupUnauthorized(format!(
+                "group {group_id} has {} roots; only 1-of-1 groups can revoke a grant in one \
+                 step. Revoke the grant with: group v2 sign-crl -> group v2 assemble-crl -> \
+                 group v2 ingest-crl, then run group v2 sync {group_id}",
+                manifest.roots.len()
+            ))
+            .into());
+        }
+        let active = book.active_crl_v2(group_id);
+        if let Some(existing) = active
+            && existing.root_epoch == manifest.root_epoch
+            && existing.revoked_nonces.iter().any(|n| n.as_str() == nonce)
+        {
+            return Ok((existing.clone(), true));
+        }
+        let next_seq = match active {
+            Some(existing) if existing.root_epoch == manifest.root_epoch => existing
+                .seq
+                .checked_add(1)
+                .filter(|&s| s <= MAX_GROUP_V2_SEQ)
+                .ok_or_else(|| {
+                    CoreError::InvalidGroupManifest("CRL seq exceeds MAX_GROUP_V2_SEQ".to_owned())
+                })?,
+            _ => 1,
+        };
+        let mut revoked_devices = active.map_or_else(Vec::new, |c| c.revoked_devices.clone());
+        revoked_devices.sort();
+        revoked_devices.dedup();
+        let mut revoked_nonces = active.map_or_else(Vec::new, |c| c.revoked_nonces.clone());
+        revoked_nonces.push(nonce.to_owned());
+        revoked_nonces.sort();
+        revoked_nonces.dedup();
+        let unsigned = QuorumRevocationListUnsigned {
+            v: GROUP_V2_VERSION,
+            group_id: manifest.group_id.clone(),
+            genesis_hash: b64url_encode(local_genesis),
+            root_epoch: manifest.root_epoch,
+            seq: next_seq,
+            revoked_devices,
+            revoked_nonces,
+            ts: tendril_runtime::format_rfc3339_utc(now),
+        };
+        let share = sign_quorum_crl(&unsigned, &local_id, identity.signing_key())?;
+        let crl = assemble_quorum_crl(unsigned, vec![share])?;
+        let verified = book.ingest_quorum_crl(&crl, &local_id, now)?;
+        Ok((verified.crl().clone(), false))
+    })?;
+    write_bytes_if_requested(out, &crl.to_wire_bytes()?)?;
+    print_json_line(&serde_json::json!({
+        "group_id": crl.group_id,
+        "root_epoch": crl.root_epoch,
+        "seq": crl.seq,
+        "revoked_nonce": nonce,
+        "already_revoked": already_revoked,
+        "revoked_devices": crl.revoked_devices,
+        "revoked_nonces": crl.revoked_nonces,
     }));
     Ok(())
 }
