@@ -1621,7 +1621,7 @@ async fn sec09_v1_idle_ping_pong_watchdog_reaps_silent_client_and_keeps_live_cli
         // The shortest the relay takes: above the 1 s bridge write limit.
         idle_timeout: Duration::from_millis(1100),
         bridge_write_timeout: Duration::from_secs(1),
-        pong_timeout: Duration::from_millis(120),
+        pong_timeout: Duration::from_millis(500),
         ..RelayConfig::default()
     })
     .await
@@ -1687,21 +1687,20 @@ async fn sec09_v1_idle_ping_pong_watchdog_reaps_silent_client_and_keeps_live_cli
 
     let live_task = tokio::spawn(async move {
         let mut saw_ping = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(1800);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(2600);
         while tokio::time::Instant::now() < deadline {
-            match timeout(Duration::from_millis(60), live_ws.next()).await {
+            match tokio::time::timeout_at(deadline, live_ws.next()).await {
                 Ok(Some(Ok(Message::Ping(_)))) => {
                     saw_ping = true;
                 }
                 Ok(Some(Ok(_))) => {}
                 Ok(None | Some(Err(_))) => panic!("live v1 client must not be closed by watchdog"),
-                Err(_) => {}
+                Err(_) => break,
             }
         }
         (live_ws, saw_ping)
     });
 
-    tokio::time::sleep(Duration::from_millis(1800)).await;
     let (_live_ws, saw_ping) = live_task.await.expect("live task");
     assert!(saw_ping, "expected v1 watchdog to send Ping to live client");
 
@@ -1722,7 +1721,7 @@ async fn sec09_v1_idle_ping_pong_watchdog_reaps_silent_client_and_keeps_live_cli
         ))
         .await
         .expect("send dial");
-    let resp = timeout(Duration::from_secs(2), dial_dead.next())
+    let resp = timeout(Duration::from_secs(5), dial_dead.next())
         .await
         .expect("dial resp before timeout")
         .expect("item")

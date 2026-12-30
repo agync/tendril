@@ -1902,8 +1902,8 @@ mod tests {
         });
 
         let timings = ControlTimings {
-            idle_timeout: Duration::from_millis(300),
-            ping_delay: Some(|| Duration::from_millis(100)),
+            idle_timeout: Duration::from_millis(1200),
+            ping_delay: Some(|| Duration::from_millis(200)),
             ..ControlTimings::default()
         };
         let _listener = RelayListener::bind_with_timings(
@@ -1925,7 +1925,7 @@ mod tests {
         assert_eq!(next().await, "registered");
         assert_eq!(next().await, "pinged");
         assert!(
-            timeout(Duration::from_secs(1), next()).await.is_err(),
+            timeout(Duration::from_millis(1800), next()).await.is_err(),
             "answered pings keep the registration past its idle timeout"
         );
         silence_tx.send(true).expect("silence the mock relay");
