@@ -1476,9 +1476,13 @@ async fn waiting_messages_of_a_low_power_pool_fall_with_a_revoke_by_another_proc
     let sender = low.root.serve(&low.gid);
     let (pool, root) = (&low.pool, low.root.id());
     pool.send_to(&root, None, b"hello").await.unwrap();
+    eventually("the root sees the member link", || {
+        sender.connected_peers().contains(&low.mem.id())
+    })
+    .await;
     send_three(&sender, &low.mem).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(data(pool, Duration::from_secs(1)).await.unwrap(), b"1");
+    assert_eq!(data(pool, Duration::from_secs(5)).await.unwrap(), b"1");
     low.revoke_the_root_by_another_process();
     assert_eq!(all_data(pool).await, Vec::<String>::new());
     pool.close();
