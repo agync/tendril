@@ -235,7 +235,7 @@ try {
 
 A Wire v1 `connect` resolves before the refusal arrives. Its `pollEvent` then reports a `closed` event with `refusal: "revoked"`, and the next `sendData`, `rekey` or `close` rejects with the same error. A host sends at most one notice per peer in a short window, so a rapid retry can fail with a plain `Error`.
 
-On the host, `revokePeer(peerId)` records a notice per the refusal policy and `revokePeer(peerId, false)` revokes silently. A revoke also reaches every entry and trust anchor with the same signing key or static key, and `revokePeer` returns them as an array of `{ id, name, kind, reason }`. `setRefusalPolicy(pending, revokedNoticeTtlSecs)` sets the policy (a TTL of `0` records no notice) and `clearRefusalNotice(peerId)` drops a notice while the peer stays revoked.
+On the host, `revokePeer(peerId)` records a notice per the refusal policy and `revokePeer(peerId, false)` revokes silently. A revoke also reaches every entry and trust anchor with the same signing key or static key, and `revokePeer` returns them as an array of `{ id, name, kind, reason }`. `setRefusalPolicy(pending, revokedNoticeTtlSecs)` sets the policy (a TTL of `0` records no notice) and `clearRefusalNotice(peerId)` drops a notice while the peer stays revoked. On the initiator, `forgetHost(hostId, force?)` drops a local host pin, its secrets, routes, held grants, and pending claims; host-side entries are always refused, and a host revoked for a rotation fork throws an error with `code === "rotation_fork_detected"` unless `force` is `true`.
 
 ## Meetings
 

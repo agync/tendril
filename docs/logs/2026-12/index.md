@@ -90,3 +90,4 @@ Entries from December 2026.
 - [Update Node.js install docs to use @tendril-sdk/node on npm](31-update-node-js-install-docs-to.md)
 - [Add MCP phone approval and CRDT browser sync starter templates](31-add-mcp-phone-approval-and-crdt.md)
 - [Harden release publish retries, commit footer checks, CI timing tests, and v2 print/H3 edge cases.](31-harden-release-publish-retries-commit-footer.md)
+- [Add initiator-side forget_host across spec, core, runtime, CLI, C ABI, WASM, and bindings.](31-add-initiator-side-forget-host.md)
