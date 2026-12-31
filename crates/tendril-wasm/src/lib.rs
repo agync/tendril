@@ -10303,3 +10303,65 @@ mod meeting_tests {
         assert!(roster.inner.get(&peer.device_id()).is_some());
     }
 }
+
+/// Returns the privacy-preserving session route descriptor JSON
+/// `{"provider", "path_class": "lan"|"remote", "upgraded"}` without exposing remote addresses.
+#[wasm_bindgen]
+pub fn session_route_json(
+    provider: &str,
+    endpoint: Option<String>,
+    upgraded: bool,
+) -> Result<String, JsValue> {
+    let prov = tendril_core::policy::ProviderId::parse(provider).ok_or_else(|| {
+        to_js_err(tendril_core::error::CoreError::InvalidPairingUri(
+            "unknown session route provider".to_owned(),
+        ))
+    })?;
+    let route = tendril_core::SessionRoute::from_hint(prov, endpoint.as_deref(), upgraded);
+    serde_json::to_string(&route).map_err(to_js_err)
+}
+
+#[cfg(test)]
+mod session_route_tests {
+    use super::*;
+
+    #[test]
+    fn session_route_json_classifies_hints_and_omits_addresses() {
+        let parse = |prov, ep: Option<&str>, up| {
+            let raw = session_route_json(prov, ep.map(str::to_owned), up).unwrap();
+            assert!(
+                !raw.contains("127.0.0.1") && !raw.contains("4433") && !raw.contains("example")
+            );
+            serde_json::from_str::<serde_json::Value>(&raw).unwrap()
+        };
+        assert_eq!(
+            parse("direct", Some("wt://127.0.0.1:4433"), false),
+            serde_json::json!({"provider": "direct", "path_class": "lan", "upgraded": false})
+        );
+        assert_eq!(
+            parse("direct", Some("wt://192.168.1.5:4433"), false),
+            serde_json::json!({"provider": "direct", "path_class": "lan", "upgraded": false})
+        );
+        assert_eq!(
+            parse("direct", Some("wt://example.com:4433"), false),
+            serde_json::json!({"provider": "direct", "path_class": "remote", "upgraded": false})
+        );
+        assert_eq!(
+            parse("direct", None, false),
+            serde_json::json!({"provider": "direct", "path_class": "remote", "upgraded": false})
+        );
+        assert_eq!(
+            parse("p2p", None, true),
+            serde_json::json!({"provider": "p2p", "path_class": "remote", "upgraded": true})
+        );
+        assert_eq!(
+            parse("relay", Some("ws://127.0.0.1:4433/v1/relay"), false),
+            serde_json::json!({"provider": "relay", "path_class": "remote", "upgraded": false})
+        );
+        assert_eq!(
+            parse("broker", Some("broker+ws://127.0.0.1:4433/b"), false),
+            serde_json::json!({"provider": "broker", "path_class": "remote", "upgraded": false})
+        );
+        assert!(tendril_core::policy::ProviderId::parse("bogus").is_none());
+    }
+}

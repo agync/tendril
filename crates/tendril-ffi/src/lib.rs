@@ -2329,6 +2329,21 @@ impl SessionBackend {
         }
     }
 
+    fn route(&self) -> tendril_core::SessionRoute {
+        match self {
+            Self::V1(s) => s.route(),
+            Self::V2(s) => s.route(),
+        }
+    }
+
+    #[cfg(test)]
+    fn apply_route_cutover(&self, route: tendril_core::SessionRoute) {
+        match self {
+            Self::V1(s) => s.apply_route_cutover(route),
+            Self::V2(s) => s.apply_route_cutover(route),
+        }
+    }
+
     fn peer_device_id(&self) -> Option<String> {
         match self {
             Self::V1(s) => s.peer_device_id(),
@@ -5239,7 +5254,7 @@ pub unsafe extern "C" fn tendril_session_peer_id(
 
 /// Writes the path provider of `sess` into `out_path`: `local`, `direct`, `overlay`, `p2p`,
 /// `relay` or `broker`. More values may be added. It names the provider, not the network: `p2p`
-/// may still pass through a relay. A path upgrade opens a new session.
+/// may still pass through a relay.
 ///
 /// # Safety
 /// `sess` must be a valid session pointer and `out_path` must be non-null; free the result with
@@ -5259,6 +5274,35 @@ pub unsafe extern "C" fn tendril_session_path(
         }
         let sess = unsafe { &*sess };
         unsafe { write_out_cstring(out_path, sess.session.provider_id().as_str()) }
+    })
+}
+
+/// Writes the privacy-preserving route descriptor of `sess` into `out_json`:
+/// `{"provider", "path_class": "lan"|"remote", "upgraded"}`. Never exposes any remote address,
+/// port, hostname, endpoint URL, hint, or ICE candidate.
+///
+/// # Safety
+/// `sess` must be a valid session pointer and `out_json` must be non-null; free the result with
+/// [`tendril_string_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tendril_session_route_json(
+    sess: *const TendrilSession,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    ffi_i32(|| {
+        if !out_json.is_null() {
+            unsafe { *out_json = ptr::null_mut() };
+        }
+        if sess.is_null() || out_json.is_null() {
+            set_last_error("null session or out_json");
+            return TENDRIL_ERR_INVALID_ARG;
+        }
+        let sess = unsafe { &*sess };
+        let Ok(json) = serde_json::to_string(&sess.session.route()) else {
+            set_last_error("failed to serialize session route");
+            return TENDRIL_ERR_INTERNAL;
+        };
+        unsafe { write_out_cstring(out_json, &json) }
     })
 }
 
@@ -11477,5 +11521,145 @@ mod direct_pair_classification_tests {
         let reloaded = store.load_roster().unwrap();
         assert!(reloaded.get("ffi-fork").is_none());
         assert!(reloaded.get(&in_id).is_some());
+    }
+
+    #[test]
+    fn ffi_session_route_json_and_route_changed_event() {
+        use tendril_core::pairing::PairingPathKind;
+        use tendril_core::policy::SessionRoute;
+
+        let make_pair = |peer_ip: Option<IpAddr>| {
+            let host_id = EndpointIdentity::generate()
+                .unwrap()
+                .try_with_host_id("rt-h")
+                .unwrap();
+            let client_id = EndpointIdentity::generate().unwrap();
+            let mut host_roster = Roster::new();
+            host_roster
+                .record_pending_pair(
+                    *client_id.static_key().public_bytes(),
+                    Some(client_id.signing_key().public_key().clone()),
+                    "Client".into(),
+                    "cli".into(),
+                    "1234".into(),
+                )
+                .unwrap();
+            host_roster
+                .confirm_peer(&client_id.device_id(), Some("1234"))
+                .unwrap();
+            let mut client_roster = Roster::new();
+            client_roster
+                .insert_pinned_host(
+                    "rt-h".into(),
+                    "Host".into(),
+                    *host_id.static_key().public_bytes(),
+                    Some(host_id.signing_key().public_key().clone()),
+                    0,
+                    Vec::new(),
+                )
+                .unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let (a, b) = tokio::io::duplex(64 * 1024);
+            let now = now_unix();
+            let (c_res, s_res) = rt.block_on(async {
+                tokio::join!(
+                    SessionDriver::connect(
+                        Box::new(MockDirectStream { io: a, peer_ip }),
+                        &client_id,
+                        "rt-h",
+                        None,
+                        &mut client_roster,
+                        now,
+                    ),
+                    SessionDriver::accept(
+                        Box::new(MockDirectStream { io: b, peer_ip }),
+                        &host_id,
+                        &mut host_roster,
+                        now,
+                        None,
+                    ),
+                )
+            });
+            let local_device_id = client_id.device_id();
+            let local_static_pub = *client_id.static_key().public_bytes();
+            let c_sess = Box::into_raw(Box::new(TendrilSession {
+                rt: Arc::new(
+                    tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(1)
+                        .enable_all()
+                        .build()
+                        .unwrap(),
+                ),
+                store: None,
+                store_lock: Arc::new(AsyncMutex::new(())),
+                route_access: RosterAccess::memory(client_roster.clone()),
+                roster: Arc::new(StdMutex::new(client_roster)),
+                identity: Arc::new(client_id),
+                local_device_id,
+                local_static_pub,
+                initiator: true,
+                session: SessionBackend::V1(Arc::new(c_res.unwrap().into_concurrent())),
+                #[cfg(feature = "p2p-iroh")]
+                p2p_v2_sync: Arc::new(P2pV2RosterSync::default()),
+            }));
+            let s_sess = s_res.unwrap().into_concurrent();
+            (c_sess, s_sess)
+        };
+
+        for (ip, want_class) in [
+            (Some("127.0.0.1".parse().unwrap()), "lan"),
+            (Some("203.0.113.10".parse().unwrap()), "remote"),
+            (None, "remote"),
+        ] {
+            let (c_sess, s_sess) = make_pair(ip);
+            let mut out = ptr::null_mut();
+            let rc = unsafe { tendril_session_route_json(c_sess, &raw mut out) };
+            assert_eq!(rc, TENDRIL_OK);
+            let raw = unsafe { CStr::from_ptr(out) }.to_str().unwrap().to_owned();
+            unsafe { tendril_string_free(out) };
+            assert!(!raw.contains("127.0.0.1") && !raw.contains("203.0.113.10"));
+            let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                val,
+                serde_json::json!({
+                    "provider": "direct",
+                    "path_class": want_class,
+                    "upgraded": false,
+                })
+            );
+            s_sess.shutdown();
+            unsafe { tendril_session_free(c_sess) };
+        }
+
+        // Verify route_changed event JSON from tendril_session_poll_event.
+        let (c_sess, s_sess) = make_pair(Some("203.0.113.10".parse().unwrap()));
+        let cut = SessionRoute {
+            provider: ProviderId::P2p,
+            path_class: PairingPathKind::Remote,
+            upgraded: true,
+        };
+        unsafe { &*c_sess }.session.apply_route_cutover(cut);
+        let mut out = ptr::null_mut();
+        let rc = unsafe { tendril_session_poll_event(c_sess, 1000, &raw mut out) };
+        assert_eq!(rc, TENDRIL_OK);
+        let ev_raw = unsafe { CStr::from_ptr(out) }.to_str().unwrap().to_owned();
+        unsafe { tendril_string_free(out) };
+        let ev: serde_json::Value = serde_json::from_str(&ev_raw).unwrap();
+        assert_eq!(
+            ev,
+            serde_json::json!({
+                "event": "route_changed",
+                "route": {
+                    "provider": "p2p",
+                    "path_class": "remote",
+                    "upgraded": true,
+                },
+            })
+        );
+        s_sess.shutdown();
+        unsafe { tendril_session_free(c_sess) };
     }
 }
