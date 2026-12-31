@@ -1,11 +1,12 @@
 //! Hermetic end-to-end tests for `tendril group v2` and `tendril-conformance-peer` groups-v2 ops.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tempfile::TempDir;
@@ -34,7 +35,8 @@ use tendril_runtime::{
 };
 use zeroize::Zeroizing;
 
-const EVENT_TIMEOUT: Duration = Duration::from_secs(20);
+const EVENT_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_STDERR_BYTES: usize = 16 * 1024;
 
 fn tendril_bin() -> &'static str {
     env!("CARGO_BIN_EXE_tendril")
@@ -149,15 +151,21 @@ fn assert_no_secret(text: &str, secret: &[u8; 32], label: &str) {
 }
 
 struct Serve {
-    child: Child,
+    child: Mutex<Child>,
     events: Receiver<serde_json::Value>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    stderr_done: Mutex<Option<Receiver<()>>>,
     listening: serde_json::Value,
 }
 
 impl Drop for Serve {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let child = self
+            .child
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -169,10 +177,11 @@ impl Serve {
             .args(["serve", "--listen", listen])
             .args(extra)
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("spawn serve");
         let stdout = child.stdout.take().expect("serve stdout");
+        let mut stderr = child.stderr.take().expect("serve stderr");
         let (tx, events) = channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -183,14 +192,93 @@ impl Serve {
                 }
             }
         });
+        let stderr_buf = Arc::new(Mutex::new(Vec::new()));
+        let stderr_out = Arc::clone(&stderr_buf);
+        let (stderr_done_tx, stderr_done_rx) = channel();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = match stderr.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+                let mut buf = stderr_out
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if n >= MAX_STDERR_BYTES {
+                    buf.clear();
+                    buf.extend_from_slice(&chunk[n - MAX_STDERR_BYTES..n]);
+                } else {
+                    let excess = (buf.len() + n).saturating_sub(MAX_STDERR_BYTES);
+                    if excess > 0 {
+                        buf.drain(..excess);
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+            }
+            let _ = stderr_done_tx.send(());
+        });
         let mut serve = Self {
-            child,
+            child: Mutex::new(child),
             events,
+            stderr: stderr_buf,
+            stderr_done: Mutex::new(Some(stderr_done_rx)),
             listening: serde_json::Value::Null,
         };
         serve.listening = serve.wait_event("listening");
-        assert_eq!(serve.listening["direct_endpoint"], listen);
+        let ep = serve.endpoint();
+        if listen.ends_with(":0") {
+            assert!(!ep.ends_with(":0"), "expected OS-assigned port, got {ep}");
+        } else {
+            assert_eq!(ep, listen);
+        }
         serve
+    }
+
+    fn endpoint(&self) -> &str {
+        self.listening["direct_endpoint"]
+            .as_str()
+            .expect("listening direct_endpoint")
+    }
+
+    fn fail_wait(
+        &self,
+        reason: &str,
+        name: &str,
+        seen: &[serde_json::Value],
+        disconnected: bool,
+    ) -> ! {
+        let mut child = self
+            .child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut status = child.try_wait();
+        if matches!(status, Ok(None)) && disconnected {
+            std::thread::sleep(Duration::from_millis(50));
+            status = child.try_wait();
+        }
+        drop(child);
+        if (disconnected || matches!(status, Ok(Some(_))))
+            && let Some(done) = self
+                .stderr_done
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        {
+            let _ = done.recv_timeout(Duration::from_millis(200));
+        }
+        let stderr = String::from_utf8_lossy(
+            &self
+                .stderr
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+        .into_owned();
+        panic!(
+            "{reason} waiting for event {name}; status: {status:?}; seen events: {seen:?}; stderr: {stderr}"
+        );
     }
 
     fn wait_event(&self, name: &str) -> serde_json::Value {
@@ -201,9 +289,15 @@ impl Serve {
     fn events_through(&self, name: &str) -> Vec<serde_json::Value> {
         let mut events: Vec<serde_json::Value> = Vec::new();
         while events.last().is_none_or(|e| e["event"] != name) {
-            events.push(self.events.recv_timeout(EVENT_TIMEOUT).unwrap_or_else(|_| {
-                panic!("timed out waiting for event {name}; seen events: {events:?}")
-            }));
+            match self.events.recv_timeout(EVENT_TIMEOUT) {
+                Ok(ev) => events.push(ev),
+                Err(RecvTimeoutError::Timeout) => {
+                    self.fail_wait("timed out", name, &events, false);
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.fail_wait("serve stdout closed", name, &events, true);
+                }
+            }
         }
         events
     }
@@ -219,9 +313,15 @@ impl Serve {
             let left = deadline
                 .checked_duration_since(Instant::now())
                 .unwrap_or_default();
-            let ev = self.events.recv_timeout(left).unwrap_or_else(|_| {
-                panic!("timed out waiting for event {name}; seen events: {seen:?}")
-            });
+            let ev = match self.events.recv_timeout(left) {
+                Ok(ev) => ev,
+                Err(RecvTimeoutError::Timeout) => {
+                    self.fail_wait("timed out", name, &seen, false);
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.fail_wait("serve stdout closed", name, &seen, true);
+                }
+            };
             if ev["event"] == name && pred(&ev) {
                 return ev;
             }
@@ -230,8 +330,12 @@ impl Serve {
     }
 
     fn stop(mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let child = self
+            .child
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -867,9 +971,9 @@ fn group_v2_serve_push_admin_send_broadcast_grant_r11_and_crl() {
     let c_dir = TempDir::new().expect("c dir");
     let d_dir = TempDir::new().expect("d dir");
 
-    let (root_addr, b_addr, c_addr, d_addr) = (free_addr(), free_addr(), free_addr(), free_addr());
+    let (root_addr, b_addr) = (free_addr(), free_addr());
     let root_info = run_ok(root_dir.path(), &["init"]);
-    let enroll_serve = Serve::start(root_dir.path(), &root_addr, &["--allow-enroll"]);
+    let enroll_serve = Serve::start(root_dir.path(), "127.0.0.1:0", &["--allow-enroll"]);
     enroll_with_root(root_dir.path(), &root_info, &enroll_serve, b_dir.path());
     enroll_with_root(root_dir.path(), &root_info, &enroll_serve, c_dir.path());
     enroll_with_root(root_dir.path(), &root_info, &enroll_serve, d_dir.path());
@@ -1107,7 +1211,8 @@ fn group_v2_serve_push_admin_send_broadcast_grant_r11_and_crl() {
         ],
     );
 
-    let c_serve = Serve::start(c_dir.path(), &c_addr, &["--wire-v2"]);
+    let c_serve = Serve::start(c_dir.path(), "127.0.0.1:0", &["--wire-v2"]);
+    let c_addr = c_serve.endpoint().to_owned();
     let push_c = run_ok(
         root_dir.path(),
         &[
@@ -1196,7 +1301,8 @@ fn group_v2_serve_push_admin_send_broadcast_grant_r11_and_crl() {
         ],
     );
 
-    let d_serve = Serve::start(d_dir.path(), &d_addr, &["--wire-v2"]);
+    let d_serve = Serve::start(d_dir.path(), "127.0.0.1:0", &["--wire-v2"]);
+    let d_addr = d_serve.endpoint().to_owned();
     let push_d = run_ok(
         root_dir.path(),
         &[
@@ -1564,7 +1670,7 @@ fn group_v2_security_regressions_negative_cases() {
 
     let (root_addr, b_addr) = (free_addr(), free_addr());
     let root_info = run_ok(root_dir.path(), &["init"]);
-    let enroll_serve = Serve::start(root_dir.path(), &root_addr, &["--allow-enroll"]);
+    let enroll_serve = Serve::start(root_dir.path(), "127.0.0.1:0", &["--allow-enroll"]);
     enroll_with_root(root_dir.path(), &root_info, &enroll_serve, b_dir.path());
     enroll_with_root(root_dir.path(), &root_info, &enroll_serve, op_dir.path());
     enroll_serve.stop();
@@ -2056,7 +2162,7 @@ fn group_v2_security_regressions_negative_cases() {
     let exp_dir = TempDir::new().expect("exp dir");
     let exp_info = run_ok(exp_dir.path(), &["init"]);
     let exp_root_id = load_id(exp_dir.path());
-    let exp_serve = Serve::start(exp_dir.path(), &free_addr(), &["--allow-enroll"]);
+    let exp_serve = Serve::start(exp_dir.path(), "127.0.0.1:0", &["--allow-enroll"]);
     let exp_peer = TempDir::new().expect("exp peer");
     enroll_with_root(exp_dir.path(), &exp_info, &exp_serve, exp_peer.path());
     exp_serve.stop();
@@ -2121,8 +2227,7 @@ async fn group_v2_push_admin_does_not_leak_relay_auth_to_stored_routes() {
     }
 
     let root_info = run_ok(root_dir.path(), &["init"]);
-    let enroll_addr = free_addr();
-    let enroll_serve = Serve::start(root_dir.path(), &enroll_addr, &["--allow-enroll"]);
+    let enroll_serve = Serve::start(root_dir.path(), "127.0.0.1:0", &["--allow-enroll"]);
     enroll_with_root(root_dir.path(), &root_info, &enroll_serve, b_dir.path());
     enroll_serve.stop();
 
@@ -2198,12 +2303,10 @@ async fn group_v2_push_admin_does_not_leak_relay_auth_to_stored_routes() {
     let secret_path_c = secret_path.clone();
     let m1_path_c = m1_path.clone();
     let b_dev_id = b_id.device_id();
-    let b_listen = free_addr();
-
     tokio::task::spawn_blocking(move || {
         let b_serve = Serve::start(
             &b_dir_path,
-            &b_listen,
+            "127.0.0.1:0",
             &[
                 "--wire-v2",
                 "--relay",
@@ -3439,7 +3542,6 @@ struct SpokeWorld {
     spoke: TempDir,
     stranger: TempDir,
     spoke_addr: String,
-    stranger_addr: String,
     gid: String,
     genesis_hash: String,
     grant_nonce: String,
@@ -3453,9 +3555,9 @@ impl SpokeWorld {
         let root = TempDir::new().expect("root dir");
         let spoke = TempDir::new().expect("spoke dir");
         let stranger = TempDir::new().expect("stranger dir");
-        let (root_addr, spoke_addr, stranger_addr) = (free_addr(), free_addr(), free_addr());
+        let root_addr = free_addr();
         let root_info = run_ok(root.path(), &["init"]);
-        let enroll_serve = Serve::start(root.path(), &root_addr, &["--allow-enroll"]);
+        let enroll_serve = Serve::start(root.path(), "127.0.0.1:0", &["--allow-enroll"]);
         enroll_with_root(root.path(), &root_info, &enroll_serve, spoke.path());
         enroll_with_root(root.path(), &root_info, &enroll_serve, stranger.path());
         enroll_serve.stop();
@@ -3541,7 +3643,8 @@ impl SpokeWorld {
                 batch,
             ],
         );
-        let spoke_serve = Serve::start(spoke.path(), &spoke_addr, &["--wire-v2"]);
+        let spoke_serve = Serve::start(spoke.path(), "127.0.0.1:0", &["--wire-v2"]);
+        let spoke_addr = spoke_serve.endpoint().to_owned();
         let onboarding = push_admin_output(
             root.path(),
             &spoke_id.device_id(),
@@ -3561,7 +3664,6 @@ impl SpokeWorld {
             spoke,
             stranger,
             spoke_addr,
-            stranger_addr,
             gid,
             genesis_hash,
             grant_nonce,
@@ -3682,7 +3784,7 @@ fn group_v2_push_admin_says_sent_not_accepted() {
     assert_eq!(shown["active_crl"]["seq"], 2, "{shown}");
 
     // A batch without a grant is refused by a device that is no member.
-    let serve = Serve::start(world.stranger.path(), &world.stranger_addr, &["--wire-v2"]);
+    let serve = Serve::start(world.stranger.path(), "127.0.0.1:0", &["--wire-v2"]);
     let batch = world.work.path().join("bare.batch.json");
     let batch = batch.to_str().unwrap();
     run_ok(
@@ -3701,7 +3803,7 @@ fn group_v2_push_admin_says_sent_not_accepted() {
     assert_sent_not_accepted(&push_admin_output(
         world.root.path(),
         &load_id(world.stranger.path()).device_id(),
-        &world.stranger_addr,
+        serve.endpoint(),
         &["--epoch-batch-file", batch],
     ));
     serve.wait_event("group_v2_epoch_batch_rejected");

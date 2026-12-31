@@ -250,6 +250,7 @@ async fn an_open_without_the_peer_times_out() {
         let cfg = SessionStreamConfig::new().open_timeout(Duration::from_secs(1));
         assert_eq!(host.refused(cfg).await, "stream_open_timeout", "{wire:?}");
         assert_eq!(host.events().await, ["closed 1000 "], "{wire:?}");
+        assert_eq!(client.events().await, ["closed 1000 "], "{wire:?}");
         assert_eq!(client.refused(small()).await, "stream_reset", "{wire:?}");
     }
 }

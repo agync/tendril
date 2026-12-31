@@ -35,54 +35,53 @@ async fn open_unauth_from(
     let addr = listener.local_addr();
     let authority = addr.to_string();
 
-    timeout(WAIT * 3, async {
-        for endpoint in &endpoints {
-            let mut remaining = count;
-            while remaining > 0 {
-                // Keep each wave well under both MAX_CONCURRENT_ACCEPTS and the accept queue (32).
-                let batch = remaining.min(16);
-                let client_wave = async {
-                    let mut set = tokio::task::JoinSet::new();
-                    for _ in 0..batch {
-                        let ep = endpoint.clone();
-                        let auth = authority.clone();
-                        set.spawn(async move {
-                            let conn = ep
-                                .connect(addr, "127.0.0.1")
-                                .expect("connect")
-                                .await
-                                .expect("quic");
-                            let mut guard = WtConnGuard::new(conn);
-                            let (send, recv) = client_open_session(&mut guard, &auth, "/")
-                                .await
-                                .expect("session");
-                            (guard, send, recv)
-                        });
-                    }
-                    set.join_all().await
-                };
-                let accept_wave = async {
-                    let mut streams = Vec::with_capacity(batch);
-                    for _ in 0..batch {
-                        streams.push(listener.accept().await.expect("accept"));
-                    }
-                    streams
-                };
-                let (clients, streams) = tokio::join!(client_wave, accept_wave);
-                for ((guard, send, recv), stream) in clients.into_iter().zip(streams) {
-                    held.push(UnauthSession {
-                        _guard: guard,
-                        _send: send,
-                        _recv: recv,
-                        _stream: stream,
+    for endpoint in &endpoints {
+        let mut remaining = count;
+        while remaining > 0 {
+            // Keep each wave well under both MAX_CONCURRENT_ACCEPTS and the accept queue (32).
+            let batch = remaining.min(16);
+            let client_wave = async {
+                let mut set = tokio::task::JoinSet::new();
+                for _ in 0..batch {
+                    let ep = endpoint.clone();
+                    let auth = authority.clone();
+                    set.spawn(async move {
+                        let conn = ep
+                            .connect(addr, "127.0.0.1")
+                            .expect("connect")
+                            .await
+                            .expect("quic");
+                        let mut guard = WtConnGuard::new(conn);
+                        let (send, recv) = client_open_session(&mut guard, &auth, "/")
+                            .await
+                            .expect("session");
+                        (guard, send, recv)
                     });
                 }
-                remaining -= batch;
+                set.join_all().await
+            };
+            let accept_wave = async {
+                let mut streams = Vec::with_capacity(batch);
+                for _ in 0..batch {
+                    streams.push(listener.accept().await.expect("accept"));
+                }
+                streams
+            };
+            let (clients, streams) =
+                timeout(WAIT * 2, async { tokio::join!(client_wave, accept_wave) })
+                    .await
+                    .expect("connected in time");
+            for ((guard, send, recv), stream) in clients.into_iter().zip(streams) {
+                held.push(UnauthSession {
+                    _guard: guard,
+                    _send: send,
+                    _recv: recv,
+                    _stream: stream,
+                });
             }
+            remaining -= batch;
         }
-    })
-    .await
-    .expect("connected in time");
+    }
     (endpoints, held)
 }
 

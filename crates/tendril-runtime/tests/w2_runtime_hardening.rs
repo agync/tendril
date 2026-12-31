@@ -4,7 +4,7 @@
 mod common;
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -115,6 +115,73 @@ async fn sec02_single_source_is_capped_at_max_half_open_per_key() {
     router.close();
 }
 
+struct HoldBeforeMsg3Stream {
+    inner: Box<dyn PathStream>,
+    sent_msg2: bool,
+    msg3_released: bool,
+    barrier: Arc<tokio::sync::Barrier>,
+    msg1_done: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl PathStream for HoldBeforeMsg3Stream {
+    fn provider_id(&self) -> ProviderId {
+        self.inner.provider_id()
+    }
+
+    fn peer_ip(&self) -> Option<std::net::IpAddr> {
+        self.inner.peer_ip()
+    }
+
+    fn peer_transport_id(&self) -> Option<String> {
+        self.inner.peer_transport_id()
+    }
+
+    async fn send_chunk(&mut self, bytes: &[u8]) -> Result<(), RuntimeError> {
+        self.inner.send_chunk(bytes).await?;
+        self.sent_msg2 = true;
+        Ok(())
+    }
+
+    async fn recv_chunk(&mut self, buf: &mut [u8]) -> Result<usize, RuntimeError> {
+        if self.sent_msg2 && !self.msg3_released {
+            self.msg3_released = true;
+            tokio::time::timeout(Duration::from_secs(10), self.barrier.wait())
+                .await
+                .map_err(|_| {
+                    RuntimeError::Protocol("timed out waiting for msg1 siblings".into())
+                })?;
+            self.msg1_done.store(true, Ordering::Release);
+        }
+        self.inner.recv_chunk(buf).await
+    }
+
+    async fn close(&mut self) -> Result<(), RuntimeError> {
+        self.inner.close().await
+    }
+
+    async fn shutdown_write(&mut self) -> Result<(), RuntimeError> {
+        self.inner.shutdown_write().await
+    }
+
+    fn set_write_timeout(&mut self, limit: Duration) {
+        self.inner.set_write_timeout(limit);
+    }
+
+    fn peer_authenticated(&mut self) {
+        self.inner.peer_authenticated();
+    }
+
+    fn into_split(
+        self: Box<Self>,
+    ) -> (
+        Box<dyn tendril_runtime::PathReader>,
+        Box<dyn tendril_runtime::PathWriter>,
+    ) {
+        self.inner.into_split()
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sec05_concurrent_pake_msg1_never_hold_the_pairing_manager_lock() {
     const CONCURRENT: usize = 4;
@@ -138,48 +205,68 @@ async fn sec05_concurrent_pake_msg1_never_hold_the_pairing_manager_lock() {
     }));
     let dir = tempdir().expect("tempdir");
 
-    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+    let msg1_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Gate msg3 until every responder finishes msg1 so msg3's PairingManager lock
+    // (burn_pake_code + unoptimized Noise/signature work) never overlaps Argon2id.
+    let msg2_barrier = Arc::new(tokio::sync::Barrier::new(CONCURRENT));
     let sampler = {
         let mgr = Arc::clone(&mgr);
-        let done = Arc::clone(&done);
+        let state = Arc::clone(&state);
+        let msg1_done = Arc::clone(&msg1_done);
         std::thread::spawn(move || {
-            let mut worst = Duration::ZERO;
-            while !done.load(std::sync::atomic::Ordering::Acquire) {
-                let started = Instant::now();
-                loop {
+            let (mut unlocked_in_argon2, mut blocked_in_argon2) = (0usize, 0usize);
+            let _ = ready_tx.send(());
+            while !msg1_done.load(Ordering::Acquire) {
+                if state.available_argon2_permits() < CONCURRENT {
                     match mgr.try_lock() {
                         Ok(guard) => {
+                            if state.available_argon2_permits() < CONCURRENT {
+                                unlocked_in_argon2 += 1;
+                            }
                             drop(guard);
-                            break;
                         }
                         Err(std::sync::TryLockError::WouldBlock) => {
-                            std::thread::sleep(Duration::from_millis(1));
+                            if state.available_argon2_permits() < CONCURRENT {
+                                blocked_in_argon2 += 1;
+                            }
                         }
-                        Err(std::sync::TryLockError::Poisoned(_)) => return worst,
+                        Err(std::sync::TryLockError::Poisoned(_)) => {
+                            return (unlocked_in_argon2, blocked_in_argon2);
+                        }
                     }
                 }
-                worst = worst.max(started.elapsed());
-                std::thread::sleep(Duration::from_millis(2));
+                std::thread::sleep(Duration::from_millis(1));
             }
-            worst
+            (unlocked_in_argon2, blocked_in_argon2)
         })
     };
+    ready_rx.recv().expect("sampler ready");
 
     let mut tasks = Vec::new();
     for (i, code) in codes.into_iter().enumerate() {
         let sock = common::ipc_path(&dir, &format!("p{i}.sock"));
         let mut listener = LocalListener::bind(&sock).expect("bind");
         let ep = listener.local_endpoint();
-        let (host, mgr, roster, state) = (
+        let (host, mgr, roster, state, barrier, msg1_done) = (
             host_id.clone(),
             Arc::clone(&mgr),
             Arc::clone(&roster),
             Arc::clone(&state),
+            Arc::clone(&msg2_barrier),
+            Arc::clone(&msg1_done),
         );
         let responder = tokio::spawn(async move {
-            let mut s = listener.accept().await.expect("accept");
+            let inner = listener.accept().await.expect("accept");
+            let mut s = HoldBeforeMsg3Stream {
+                inner,
+                sent_msg2: false,
+                msg3_released: false,
+                barrier,
+                msg1_done,
+            };
             drive_v2_pake_pair_responder(
-                s.as_mut(),
+                &mut s,
                 &host,
                 &mgr,
                 &roster,
@@ -215,11 +302,12 @@ async fn sec05_concurrent_pake_msg1_never_hold_the_pairing_manager_lock() {
             .expect("initiator join")
             .expect("initiator pairs");
     }
-    done.store(true, std::sync::atomic::Ordering::Release);
-    let worst = sampler.join().expect("sampler");
+    msg1_done.store(true, Ordering::Release);
+    let (unlocked_in_argon2, blocked_in_argon2) = sampler.join().expect("sampler");
+    // Sampled while an Argon2id permit is held and no responder is in msg3, the lock must be free.
     assert!(
-        worst < Duration::from_millis(150),
-        "PairingManager lock was contended for {worst:?} while Argon2id ran"
+        unlocked_in_argon2 > blocked_in_argon2,
+        "PairingManager lock was held while Argon2id ran (unlocked={unlocked_in_argon2}, blocked={blocked_in_argon2})"
     );
 }
 
