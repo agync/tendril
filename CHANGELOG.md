@@ -6,7 +6,7 @@
 ### ⚠ BREAKING CHANGES
 
 * **core:** HostHello now requires key_proof; Wire v2 msg2 minimum envelope length rises from 4096 to 8192 bytes (buckets 4096, 8192, 16384, 32768, 63488). Single-frame rotation chains cap at 3 links on both Wire v1 and Wire v2.
-* **core:** 
+* **core:** RotationRecord JSON now requires new_sig; sign_rotation and sign_rotation_deterministic take &SigningKeypair for new_signing.
 
 ### Features
 
