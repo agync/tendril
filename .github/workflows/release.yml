@@ -833,10 +833,25 @@ jobs:
         run: |
           set -euo pipefail
           grep "  tendril-android-${VERSION}.aar$" release-assets/SHA256SUMS | (cd release-assets && sha256sum --check --status -)
-          gradle -p bindings/kotlin --no-daemon -Dorg.gradle.jvmargs="-Xmx3g" \
-            -PtendrilVersion="$VERSION" \
-            -PprebuiltAar="$(pwd)/release-assets/tendril-android-${VERSION}.aar" \
-            publishPrebuiltReleasePublicationToGitHubPackagesRepository
+          # Retry transient HTTP 429 responses from Maven Central during dependency resolution.
+          attempt=1
+          for delay in 10 30 60 ""; do
+            rc=0
+            gradle -p bindings/kotlin --no-daemon -Dorg.gradle.jvmargs="-Xmx3g" \
+              -PtendrilVersion="$VERSION" \
+              -PprebuiltAar="$(pwd)/release-assets/tendril-android-${VERSION}.aar" \
+              publishPrebuiltReleasePublicationToGitHubPackagesRepository || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              break
+            fi
+            if [ -z "$delay" ]; then
+              echo "Gradle publish failed after ${attempt} attempts (exit ${rc})" >&2
+              exit "$rc"
+            fi
+            echo "Gradle publish attempt ${attempt} failed (exit ${rc}); retrying in ${delay}s" >&2
+            sleep "$delay"
+            attempt=$((attempt + 1))
+          done
 
   publish-pypi:
     name: publish Python to PyPI (OIDC)
@@ -970,10 +985,26 @@ jobs:
         run: |
           set -euo pipefail
           grep "  tendril-android-${VERSION}.aar$" release-assets/SHA256SUMS | (cd release-assets && sha256sum --check --status -)
-          gradle -p bindings/kotlin --no-daemon -Dorg.gradle.jvmargs="-Xmx3g" \
-            -PtendrilVersion="$VERSION" \
-            -PprebuiltAar="$(pwd)/release-assets/tendril-android-${VERSION}.aar" \
-            publishPrebuiltReleasePublicationToStagingRepository
+          # Retry transient HTTP 429 responses from Maven Central during dependency resolution.
+          attempt=1
+          for delay in 10 30 60 ""; do
+            rc=0
+            rm -rf bindings/kotlin/build/staging-repo
+            gradle -p bindings/kotlin --no-daemon -Dorg.gradle.jvmargs="-Xmx3g" \
+              -PtendrilVersion="$VERSION" \
+              -PprebuiltAar="$(pwd)/release-assets/tendril-android-${VERSION}.aar" \
+              publishPrebuiltReleasePublicationToStagingRepository || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              break
+            fi
+            if [ -z "$delay" ]; then
+              echo "Gradle publish failed after ${attempt} attempts (exit ${rc})" >&2
+              exit "$rc"
+            fi
+            echo "Gradle publish attempt ${attempt} failed (exit ${rc}); retrying in ${delay}s" >&2
+            sleep "$delay"
+            attempt=$((attempt + 1))
+          done
       - name: Check and zip the bundle
         env:
           VERSION: ${{ needs.plan.outputs.version }}
