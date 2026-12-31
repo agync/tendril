@@ -1141,6 +1141,46 @@ impl GroupPoolV2 {
         ids
     }
 
+    /// Returns the active or cached edge `QuorumGrant` nonce for `device_id`, if present.
+    #[must_use]
+    pub fn edge_grant_nonce(&self, device_id: &str) -> Option<String> {
+        let slot_nonce = {
+            let st = self.inner.lock_state();
+            st.slots
+                .get(device_id)
+                .filter(|link| !link.is_closed())
+                .and_then(|link| {
+                    link.lock_meta()
+                        .session_grant
+                        .as_ref()
+                        .map(|vg| vg.grant().nonce.clone())
+                })
+        };
+        if slot_nonce.is_some() {
+            return slot_nonce;
+        }
+        self.inner
+            .edge_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .peek(&self.inner.group_id, device_id)
+            .map(|entry| entry.grant_nonce.clone())
+    }
+
+    /// Returns the local edge `QuorumGrant` nonce if stored or last active in this pool.
+    #[must_use]
+    pub fn local_grant_nonce(&self) -> Option<String> {
+        let st = self.inner.lock_state();
+        st.book
+            .local_grant_v2(&self.inner.group_id)
+            .map(|grant| grant.nonce.clone())
+            .or_else(|| {
+                st.last_local_grant
+                    .as_ref()
+                    .map(|vg| vg.grant().nonce.clone())
+            })
+    }
+
     /// Updates `mesh_routes_edges` and immediately runs Section 6.3's sweep.
     pub fn set_mesh_routes_edges(&self, enabled: bool) -> Result<(), RuntimeError> {
         self.inner.ensure_open()?;
@@ -5344,6 +5384,12 @@ impl InnerV2 {
             if let Some(pair) = maybe_migrated {
                 migrated.push(pair);
             }
+        } else if wire == 2
+            && !outcome.peer_is_inline
+            && matches!(kind, V2AdmitKind::WireV2EdgeCache { .. })
+            && let Some(ref vg) = outcome.session_grant
+        {
+            self.update_edge_cache_grant(&link, vg, now);
         } else if wire == 2
             && kind.needs_bootstrap_commit()
             && let Some(secrets) = exported
