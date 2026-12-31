@@ -131,7 +131,7 @@ wrap(native.GroupV2.prototype, [
   "pushQuorumGrant",
   "pollEvent",
 ]);
-wrapSync(native.Endpoint.prototype, ["confirmPeer"]);
+wrapSync(native.Endpoint.prototype, ["confirmPeer", "forgetHost"]);
 wrapSync(native.GroupV2.prototype, [
   "setMeshRoutesEdges",
   "verifiedMemberPinsJson",

@@ -218,6 +218,21 @@ class RefusalTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             p.host.set_refusal_policy(pending="yes")  # type: ignore[arg-type]
 
+    def test_forget_host_enforces_provenance_and_persists(self) -> None:
+        p = self.pair(True, client_dir=True)
+        with self.assertRaises(tendril.PairingError) as ctx:
+            p.host.forget_host(p.device_id, force=True)
+        self.assertEqual(ctx.exception.code, "protocol_violation")
+
+        p.client.forget_host("refusal-host")
+        with self.assertRaises(tendril.PairingError) as ctx:
+            p.client.forget_host("refusal-host")
+        self.assertEqual(ctx.exception.code, "peer_not_found")
+        self.assertEqual(
+            [row for row in json.loads(p.client.peers()) if row["peer_id"] == "refusal-host"],
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

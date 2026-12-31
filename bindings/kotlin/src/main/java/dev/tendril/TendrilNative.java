@@ -143,6 +143,8 @@ final class TendrilNative {
 
   public static native void endpointClearRefusalNotice(long ptr, String peerId);
 
+  public static native void endpointForgetHost(long ptr, String hostId, String optionsJson);
+
   public static native void endpointAddTrustAnchor(
       long ptr, String anchorId, byte[] signingPub);
 

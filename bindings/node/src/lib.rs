@@ -3193,6 +3193,27 @@ impl Endpoint {
         })
     }
 
+    /// Drops an initiator-side host pin, its secrets, routes, held grants, and pending claims.
+    /// Host-side entries are refused even when `force` is `true`; hosts revoked for a rotation
+    /// fork throw an error with code `rotation_fork_detected` unless `force` is `true`.
+    #[napi]
+    pub fn forget_host(&self, host_id: String, force: Option<bool>) -> Result<()> {
+        let force = force.unwrap_or(false);
+        let res = {
+            let store = self.store.as_ref();
+            let _guard = store.map(|_| self.store_lock.blocking_lock());
+            session_access(store, &self.roster, &self.identity).forget_host_with_secondary(
+                &host_id,
+                force,
+                Some(&self.access),
+            )
+        };
+        self.stop_unusable_p2p_v2_listeners();
+        res.map_err(|e| pairing_err(&e))?;
+        self.clear_lkg_route(&host_id);
+        Ok(())
+    }
+
     /// Revokes the keys of the unconfirmed host claims whose handshake-derived `device_id`
     /// equals `device_id`; a claimed `host_id` never matches.
     #[napi]

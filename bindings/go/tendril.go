@@ -1387,6 +1387,41 @@ func (ep *Endpoint) ClearRefusalNotice(peerID string) error {
 	})
 }
 
+// ForgetHostOptions configures ForgetHostWithOptions.
+type ForgetHostOptions struct {
+	// Force allows forgetting a host pin revoked after a verified rotation fork.
+	// Host-side peer entries are still refused even when Force is true.
+	Force bool `json:"force,omitempty"`
+}
+
+// ForgetHost drops an initiator-side host pin, its secrets, routes, held grants, and pending
+// claims. Host-side peer entries are always refused; hosts revoked for a rotation fork return
+// *PairingError with Code "rotation_fork_detected" unless forced via ForgetHostWithOptions.
+func (ep *Endpoint) ForgetHost(hostID string) error {
+	return ep.ForgetHostWithOptions(hostID, nil)
+}
+
+// ForgetHostWithOptions drops hostID like ForgetHost, passing opts to the C ABI.
+func (ep *Endpoint) ForgetHostWithOptions(hostID string, opts *ForgetHostOptions) error {
+	return ep.withHandle(func(h *C.TendrilEndpoint) error {
+		ch, err := toCStr(hostID, "hostID")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(ch))
+		var o any
+		if opts != nil {
+			o = opts
+		}
+		return withOptJSON(o, "opts", func(co *C.char) error {
+			if rc := C.tendril_endpoint_forget_host(h, ch, co); rc != C.TENDRIL_OK {
+				return pairingErr(rc)
+			}
+			return nil
+		})
+	})
+}
+
 // AddTrustAnchor registers an active hybrid signing trust anchor for autonomous M2M enrollment.
 func (ep *Endpoint) AddTrustAnchor(anchorID string, signingPub []byte) error {
 	if len(signingPub) != SigningPubLen {

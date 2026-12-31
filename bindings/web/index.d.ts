@@ -1038,6 +1038,12 @@ export class TendrilWebClient {
    */
   removePendingHost(hostId: string): Promise<void>;
   /**
+   * Drops an initiator-side host pin, its secrets, routes, held grants, and pending claims.
+   * Host-side entries are refused even when `options.force` is `true`; hosts revoked for a
+   * rotation fork reject with `code === "rotation_fork_detected"` unless `options.force` is `true`.
+   */
+  forgetHost(hostId: string, options?: { force?: boolean }): Promise<void>;
+  /**
    * The unconfirmed host claims left by unpinned pairing, oldest first. `host_id` is the
    * unauthenticated label a claim names and `device_id` the id derived from its static key in
    * the handshake.

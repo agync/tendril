@@ -245,6 +245,24 @@ struct TendrilRefusalTests {
       #expect(throws: Error.self) { try p.host.clearRefusalNotice("no-such-peer") }
       #expect(throws: Error.self) { try p.host.revokePeer(peerId: "no-such-peer", notify: true) }
     }
+    // forgetHost removes initiator host pins and refuses host-side inbound peers.
+    do {
+      let p = try makePair(wire: 2)
+      defer { p.close() }
+      do {
+        try p.host.forgetHost(p.peerId, force: true)
+        Issue.record("host-side peer must not be forgotten")
+      } catch TendrilError.pairing(let code, _) {
+        #expect(code == "protocol_violation")
+      }
+      try p.client.forgetHost(p.hostId)
+      do {
+        try p.client.forgetHost(p.hostId)
+        Issue.record("forgetting an already-forgotten host succeeded")
+      } catch TendrilError.pairing(let code, _) {
+        #expect(code == "peer_not_found")
+      }
+    }
   }
 
   /// The refusal is read on the thread of the failing call. Threads issuing other FFI calls at

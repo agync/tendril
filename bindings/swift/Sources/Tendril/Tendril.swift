@@ -1956,6 +1956,25 @@ public final class TendrilEndpoint: @unchecked Sendable {
     }
   }
 
+  /// Drops an initiator-side host pin, its secrets, routes, held grants, and pending claims.
+  /// Host-side entries are refused even when `force` is `true`; hosts revoked for a rotation
+  /// fork throw `.pairing` with code `rotation_fork_detected` unless `force` is `true`.
+  public func forgetHost(_ hostId: String, force: Bool = false) throws {
+    let options = force ? "{\"force\":true}" : nil
+    try withExpiringStateActivityIfNeeded {
+      try self.withHandle { h in
+        let rc = try withValidatedCString(hostId, name: "hostId") { cHost in
+          try withOptionalValidatedCString(options, name: "options") { cOptions in
+            tendril_endpoint_forget_host(h, cHost, cOptions)
+          }
+        }
+        guard rc == TENDRIL_OK.rawValue else {
+          throw pairingError(rc, fallback: "tendril_endpoint_forget_host failed")
+        }
+      }
+    }
+  }
+
   public func addTrustAnchor(anchorId: String, signingPub: Data) throws {
     guard signingPub.count == Int(TENDRIL_SIGNING_PUB_LEN) else {
       throw TendrilError.invalidArgument(
