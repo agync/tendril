@@ -92,3 +92,4 @@ Entries from December 2026.
 - [Harden release publish retries, commit footer checks, CI timing tests, and v2 print/H3 edge cases.](31-harden-release-publish-retries-commit-footer.md)
 - [Add initiator-side forget_host across spec, core, runtime, CLI, C ABI, WASM, and bindings.](31-add-initiator-side-forget-host.md)
 - [Expose privacy-preserving session route kind and route_changed event](31-expose-session-route-kind.md)
+- [Add optional opt-in exp parameter to pairing URIs](31-optional-pairing-uri-exp.md)
