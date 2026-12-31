@@ -82,6 +82,16 @@ impl RefusalReason {
             Self::Other(_) => "refused",
         }
     }
+
+    /// Returns the short event label for this refusal reason (`revoked`, `pending`, or `other`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Revoked => "revoked",
+            Self::Pending => "pending",
+            Self::Other(_) => "other",
+        }
+    }
 }
 
 impl fmt::Display for RefusalReason {
@@ -537,6 +547,16 @@ mod tests {
             let reason = RefusalReason::from_close_code(code).unwrap();
             assert_eq!(reason.close_code(), code);
         }
+    }
+
+    #[test]
+    fn refusal_reason_names_are_stable() {
+        assert_eq!(RefusalReason::Revoked.name(), "revoked");
+        assert_eq!(RefusalReason::Pending.name(), "pending");
+        assert_eq!(
+            RefusalReason::Other(AdmissionRefusalCode::new(4400).unwrap()).name(),
+            "other"
+        );
     }
 
     #[test]

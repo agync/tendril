@@ -43,6 +43,7 @@ use tendril_core::relay_auth::{RelayAuthRole, RelayAuthSecret, RelayTicket, orig
 use tendril_core::roster::{
     AlsoRevoked, AnchorState, PeerState, RefusalPolicy, Roster, RouteMeta, RouteSource, StoredRoute,
 };
+use tendril_core::session::SessionCloseCode;
 use tendril_core::v2::{V2PairOutcome, V2PinnedHost, canonical_relay_host};
 use tendril_runtime::announce::unix_ms;
 use tendril_runtime::driver::{AttemptError, ConnectOpts, PairPolicyOptions};
@@ -1803,7 +1804,7 @@ impl TendrilEndpoint {
 }
 
 /// Close code sent when an accepted session cannot be registered with the route announcer.
-const ROUTE_REGISTRATION_CLOSE_CODE: u16 = 1011;
+const ROUTE_REGISTRATION_CLOSE_CODE: u16 = SessionCloseCode::INTERNAL_ERROR;
 
 const GROUP_PUMP_WAIT: Duration = Duration::from_secs(3600);
 
@@ -5338,7 +5339,7 @@ pub unsafe extern "C" fn tendril_session_poll_event(
                         "refusal": sess.initiator
                             .then(|| RefusalReason::from_close_code(code))
                             .flatten()
-                            .map(refusal_name),
+                            .map(RefusalReason::name),
                     }),
                 };
                 let serialized = Zeroizing::new(val.to_string());
@@ -6792,15 +6793,6 @@ const fn revoke_error_code(err: &CoreError) -> i32 {
     match err {
         CoreError::PeerNotFound(_) => TENDRIL_ERR_NOT_FOUND,
         _ => TENDRIL_ERR_PROTOCOL,
-    }
-}
-
-/// Name of a refusal reason in the closed event: `revoked`, `pending` or `other`.
-const fn refusal_name(reason: RefusalReason) -> &'static str {
-    match reason {
-        RefusalReason::Revoked => "revoked",
-        RefusalReason::Pending => "pending",
-        RefusalReason::Other(_) => "other",
     }
 }
 

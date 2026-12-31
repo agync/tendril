@@ -38,6 +38,7 @@ use tendril_core::pairing::{
 use tendril_core::policy::ProviderId;
 use tendril_core::relay_auth::{RelayAuthRole, RelayAuthSecret, RelayTicket, origin_allowed};
 use tendril_core::roster::{AnchorState, RefusalPolicy, Roster, RouteSource, StoredRoute};
+use tendril_core::session::SessionCloseCode;
 use tendril_core::v2::{V2PairOutcome, V2PinnedHost, canonical_relay_host};
 use tendril_runtime::advertise::{AdvertiseInputs, AdvertiseMode, NetworkSnapshot, ServedListener};
 use tendril_runtime::announce::{
@@ -108,22 +109,13 @@ pyo3::create_exception!(
      code (`refused_revoked`, `refused_pending` or `refused`)."
 );
 
-/// Name of a refusal reason in a `RefusedError` and in the closed event.
-const fn refusal_name(reason: RefusalReason) -> &'static str {
-    match reason {
-        RefusalReason::Revoked => "revoked",
-        RefusalReason::Pending => "pending",
-        RefusalReason::Other(_) => "other",
-    }
-}
-
 /// A [`RefusedError`] carrying the typed `reason`, `close_code` and `code` of `reason`.
 fn refused_err(reason: RefusalReason, msg: &str) -> PyErr {
     let err = RefusedError::new_err(redact_text(msg));
     Python::attach(|py| {
         let value = err.value(py);
         // A fresh exception instance has a dict, so these attributes cannot fail to set.
-        let _ = value.setattr("reason", refusal_name(reason));
+        let _ = value.setattr("reason", reason.name());
         let _ = value.setattr("close_code", reason.close_code());
         let _ = value.setattr("code", reason.code());
     });
@@ -1831,7 +1823,10 @@ impl Endpoint {
                 let closing = Arc::new(backend);
                 py.detach(move || {
                     // The accept already failed; a close that cannot be sent changes nothing.
-                    let _ = rt.block_on(closing.send_close(1011, "route registration failed"));
+                    let _ = rt.block_on(closing.send_close(
+                        SessionCloseCode::INTERNAL_ERROR,
+                        "route registration failed",
+                    ));
                 });
                 return Err(err);
             }
@@ -4793,7 +4788,7 @@ impl Session {
                                 "refusal": initiator
                                     .then(|| RefusalReason::from_close_code(code))
                                     .flatten()
-                                    .map(refusal_name),
+                                    .map(RefusalReason::name),
                             }),
                         };
                         Ok(json.to_string())
