@@ -7102,6 +7102,7 @@ pub unsafe extern "C" fn tendril_endpoint_issue_pairing_uri(
         let issue = IssueOptions {
             requested_kind,
             sign_routes: opts.sign_routes.unwrap_or_else(|| cfg.sign_routes()),
+            include_exp: false,
         };
         if let Err((rc, msg)) = ep.start_hosting() {
             set_last_error(msg);

@@ -3873,6 +3873,7 @@ impl Endpoint {
                 IssueOptions {
                     requested_kind,
                     sign_routes,
+                    include_exp: false,
                 },
                 unix_ms(),
             )

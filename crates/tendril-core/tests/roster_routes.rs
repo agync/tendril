@@ -980,6 +980,7 @@ fn equal_sequence_announcement_never_removes_a_qr_hint() {
                 IssueOptions {
                     requested_kind: kind,
                     sign_routes: true,
+                    include_exp: false,
                 },
                 NOW,
             ) {

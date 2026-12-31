@@ -1138,3 +1138,131 @@ async fn v1_wrong_rp_fails_before_commit() {
 async fn v2_wrong_rp_fails_before_commit() {
     wrong_rp_fails_before_commit(Wire::V2).await;
 }
+
+fn signed_uri_with_exp(host: &Host, code: &str, hints: &[String], exp: u64, rq: u64) -> PairingUri {
+    let mut uri = base_uri(host, code, hints);
+    uri.expires_at = Some(exp);
+    let prefix = format!("{}&rq={rq}", uri.try_encode().expect("encode"));
+    let sig = sign_route_statement(&host.identity, &prefix);
+    PairingUri::parse(&format!("{prefix}&rs={}", b64url_encode(&sig))).expect("parse")
+}
+
+async fn expired_uri_rejected_before_dial(wire: Wire) {
+    let host = Host::new(0x2F, wire);
+    let code = host.issue();
+    let live = direct(host.serve().await);
+    let exp = now() - 120;
+    let uri = signed_uri_with_exp(&host, &code, &[live], exp, 1);
+    let (_, store) = client();
+
+    let mut opts = options(&code, Some(uri));
+    opts.now_unix = Some(exp + 61);
+    let err = pair(wire, &store, opts).await.expect_err("expired URI");
+    assert!(!err.committed, "{err}");
+    assert!(
+        matches!(err.error, RuntimeError::Core(CoreError::PairingCodeExpired)),
+        "{err}"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(host.preambles.load(Ordering::SeqCst), 0, "must not dial");
+    assert_eq!(host.claims(), 0, "no msg3");
+    assert_eq!(host.live_codes(), 1, "host code untouched");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v1_expired_uri_rejected_before_dial() {
+    expired_uri_rejected_before_dial(Wire::V1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_expired_uri_rejected_before_dial() {
+    expired_uri_rejected_before_dial(Wire::V2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v1_uri_exp_grace_window_allows_dial_and_host_ttl_is_authoritative() {
+    // At exactly exp + 60, client still dials and succeeds while the host code is live.
+    let host = Host::new(0x30, Wire::V1);
+    let code = host.issue();
+    let live = direct(host.serve().await);
+    let exp = now().saturating_sub(60);
+    let uri = signed_uri_with_exp(&host, &code, std::slice::from_ref(&live), exp, 1);
+    let (_, store) = client();
+
+    let mut opts = options(&code, Some(uri));
+    opts.now_unix = Some(exp + 60);
+    pair(Wire::V1, &store, opts)
+        .await
+        .expect("exp + 60 should still dial");
+    assert_eq!(host.preambles.load(Ordering::SeqCst), 1);
+
+    // A future URI exp never overrides an expired host-side code.
+    let host2 = Host::new(0x31, Wire::V1);
+    let dead_code = host2
+        .manager
+        .lock()
+        .unwrap()
+        .issue_code(PairingCodeKind::Remote3Group, 1)
+        .unwrap();
+    let live2 = direct(host2.serve().await);
+    let future_exp = now() + 3600;
+    let uri2 = signed_uri_with_exp(&host2, &dead_code, &[live2], future_exp, 1);
+    let (_, store2) = client();
+    let mut opts2 = options(&dead_code, Some(uri2));
+    opts2.now_unix = Some(now());
+    let me2 = Arc::new(identity(0x42));
+    let res2 = drive_pair_initiator_with_policy(me2, &store2, opts2)
+        .await
+        .expect("client dialed with future exp; host answers unauthorized");
+    assert!(
+        matches!(
+            &res2.drive.outcome,
+            PairOutcome::Rejected { error } if error == "unauthorized"
+        ),
+        "expected uniform unauthorized, got {:?}",
+        res2.drive.outcome
+    );
+    assert_eq!(host2.preambles.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn code_override_and_offline_route_recovery_ignore_expired_uri_exp() {
+    // Explicit fresh code override ignores the URI's expired exp.
+    let host = Host::new(0x32, Wire::V1);
+    let old_code = "TND-AAAA-BBBB-CCCC";
+    let fresh_code = host.issue();
+    let live = direct(host.serve().await);
+    let expired = now().saturating_sub(600);
+    let uri = signed_uri_with_exp(&host, old_code, std::slice::from_ref(&live), expired, 2);
+    let (_, store) = client();
+    let mut opts = options(&fresh_code, Some(uri.clone()));
+    opts.now_unix = Some(now());
+    pair(Wire::V1, &store, opts)
+        .await
+        .expect("fresh code override should dial");
+
+    // Offline apply_signed_route_uri ignores exp while rs still verifies over exp.
+    let mut roster = tendril_core::roster::Roster::new();
+    roster
+        .insert_pinned_host(
+            host.identity.host_id().to_owned(),
+            "Studio".into(),
+            *host.identity.static_key().public_bytes(),
+            Some(host.identity.signing_key().public_key().clone()),
+            0,
+            Vec::new(),
+        )
+        .unwrap();
+    let res = tendril_runtime::providers::hints::apply_signed_route_uri(
+        &mut roster,
+        &uri,
+        tendril_runtime::providers::hints::RouteApplyOpts {
+            policy: RoutePolicy::AllSigned,
+            replace_routes: false,
+        },
+    )
+    .expect("offline apply_signed_route_uri must ignore exp");
+    assert!(res.applied);
+    assert_eq!(res.routes.len(), 1);
+    assert_eq!(res.routes[0].hint, live);
+}
