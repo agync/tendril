@@ -4362,17 +4362,8 @@ fn closed_event_json(code: u16, reason: &str) -> serde_json::Value {
         "event": "closed",
         "code": code,
         "reason": reason,
-        "refusal": RefusalReason::from_close_code(code).map(refusal_name),
+        "refusal": RefusalReason::from_close_code(code).map(RefusalReason::name),
     })
-}
-
-/// Name of a refusal reason in the closed event.
-const fn refusal_name(reason: RefusalReason) -> &'static str {
-    match reason {
-        RefusalReason::Revoked => "revoked",
-        RefusalReason::Pending => "pending",
-        RefusalReason::Other(_) => "other",
-    }
 }
 
 fn collect_v2_writes(actions: Vec<V2SessionAction>) -> Vec<u8> {

@@ -39,6 +39,7 @@ use tendril_core::pairing::{
 use tendril_core::policy::ProviderId;
 use tendril_core::relay_auth::{RelayAuthRole, RelayAuthSecret, RelayTicket, origin_allowed};
 use tendril_core::roster::{AnchorState, RefusalPolicy, Roster, RouteSource, StoredRoute};
+use tendril_core::session::SessionCloseCode;
 use tendril_core::v2::{V2PairOutcome, V2PinnedHost, canonical_relay_host};
 use tendril_runtime::advertise::{AdvertiseInputs, AdvertiseMode, NetworkSnapshot, ServedListener};
 use tendril_runtime::announce::{
@@ -304,15 +305,6 @@ fn to_generic_err(err: impl std::fmt::Display) -> Error {
 
 fn to_invalid_arg(err: impl std::fmt::Display) -> Error {
     Error::new(Status::InvalidArg, redact_text(&err.to_string()))
-}
-
-/// Name of a refusal reason in the closed event: `revoked`, `pending` or `other`.
-const fn refusal_name(reason: RefusalReason) -> &'static str {
-    match reason {
-        RefusalReason::Revoked => "revoked",
-        RefusalReason::Pending => "pending",
-        RefusalReason::Other(_) => "other",
-    }
 }
 
 /// The failure of a session call or connect.
@@ -1989,7 +1981,12 @@ impl Endpoint {
             .and_then(|outcome| outcome);
             if let Err(err) = registered {
                 // The accept already failed; a close that cannot be sent changes nothing.
-                let _ = backend.send_close(1011, "route registration failed").await;
+                let _ = backend
+                    .send_close(
+                        SessionCloseCode::INTERNAL_ERROR,
+                        "route registration failed",
+                    )
+                    .await;
                 return Err(err);
             }
         }
@@ -4534,7 +4531,7 @@ impl Session {
                             .initiator
                             .then(|| RefusalReason::from_close_code(code))
                             .flatten()
-                            .map(refusal_name),
+                            .map(RefusalReason::name),
                     }),
                 };
                 Ok(json.to_string())
