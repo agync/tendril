@@ -2109,6 +2109,12 @@ impl WasmRoster {
             .map_err(to_js_err)
     }
 
+    /// Drops an initiator-side host pin, its secrets, routes, held grants, and pending claims.
+    #[wasm_bindgen]
+    pub fn forget_host(&mut self, host_id: &str, force: bool) -> Result<(), JsValue> {
+        self.inner.forget_host(host_id, force).map_err(to_js_err)
+    }
+
     #[wasm_bindgen]
     pub fn remove_pending_peer(&mut self, peer_id: &str) -> Result<(), JsValue> {
         self.inner.remove_pending_peer(peer_id).map_err(to_js_err)
@@ -10232,5 +10238,68 @@ mod meeting_tests {
             row_for(&id3)["shared_signing_key_peers"],
             serde_json::json!([])
         );
+    }
+
+    #[test]
+    fn wasm_roster_forget_host_enforces_provenance_and_fork_guard() {
+        const NOW: u64 = 1_795_564_800;
+        let mut roster = WasmRoster::new();
+        let host = EndpointIdentity::generate()
+            .unwrap()
+            .try_with_host_id("w-host")
+            .unwrap();
+        let peer = EndpointIdentity::generate().unwrap();
+        let next1 = EndpointIdentity::generate().unwrap();
+        let next2 = EndpointIdentity::generate().unwrap();
+        let r1 = tendril_core::identity::sign_rotation(
+            1,
+            host.signing_key(),
+            next1.signing_key(),
+            next1.static_key().public_bytes(),
+            NOW,
+        )
+        .unwrap();
+        let r2 = tendril_core::identity::sign_rotation(
+            1,
+            host.signing_key(),
+            next2.signing_key(),
+            next2.static_key().public_bytes(),
+            NOW + 1,
+        )
+        .unwrap();
+
+        roster
+            .inner
+            .insert_pinned_host(
+                "w-host".into(),
+                "Host".into(),
+                *host.static_key().public_bytes(),
+                Some(host.signing_key().public_key().clone()),
+                0,
+                Vec::new(),
+            )
+            .unwrap();
+        let _ = roster.inner.apply_verified_rotation(
+            "w-host",
+            &[r1, r2],
+            next1.static_key().public_bytes(),
+            next1.signing_key().public_key(),
+        );
+        assert!(roster.inner.forget_host("w-host", false).is_err());
+        roster.inner.forget_host("w-host", true).unwrap();
+        assert!(roster.inner.get("w-host").is_none());
+
+        roster
+            .inner
+            .record_pending_pair(
+                *peer.static_key().public_bytes(),
+                Some(peer.signing_key().public_key().clone()),
+                "Peer".into(),
+                "host".into(),
+                "sas".into(),
+            )
+            .unwrap();
+        assert!(roster.inner.forget_host(&peer.device_id(), true).is_err());
+        assert!(roster.inner.get(&peer.device_id()).is_some());
     }
 }

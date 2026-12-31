@@ -4409,6 +4409,65 @@ pub unsafe extern "C" fn tendril_endpoint_peers(
     })
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ForgetHostInput {
+    #[serde(default)]
+    force: bool,
+}
+
+/// Drops an initiator-side host pin, its secrets, routes, held grants, and pending claims.
+///
+/// `options_json` is `NULL`, `""`, or `{"force": bool}` (absent `force` defaults to `false`).
+/// Host-side entries (inbound pairing, enrollment, grant minting) are always refused even when
+/// `force` is `true`. A host revoked for a verified rotation fork fails with
+/// `rotation_fork_detected` unless `force` is `true`. Returns `TENDRIL_ERR_NOT_FOUND` for an
+/// unknown host id.
+///
+/// # Safety
+/// `ep` and `host_id` must be valid non-null pointers; `options_json` may be null or UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tendril_endpoint_forget_host(
+    ep: *mut TendrilEndpoint,
+    host_id: *const c_char,
+    options_json: *const c_char,
+) -> i32 {
+    ffi_i32(|| {
+        if ep.is_null() {
+            set_last_error("null endpoint");
+            return TENDRIL_ERR_INVALID_ARG;
+        }
+        let Ok(host_s) = (unsafe { cstr_to_str(host_id, "host_id") }) else {
+            return TENDRIL_ERR_INVALID_ARG;
+        };
+        let opts_raw = match unsafe { opt_cstr_to_str(options_json, "options_json") } {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        let opts: ForgetHostInput = match parse_options(opts_raw, "options_json") {
+            Ok(v) => v,
+            Err(msg) => {
+                set_last_error(msg);
+                return TENDRIL_ERR_INVALID_ARG;
+            }
+        };
+        let ep = unsafe { &*ep };
+        match ep.route_write(|access| access.forget_host(host_s, opts.force)) {
+            Ok(()) => {
+                ep.clear_lkg_route(host_s);
+                TENDRIL_OK
+            }
+            Err(err) => {
+                set_last_typed_error(redact_error(&err), err.code());
+                match err {
+                    RuntimeError::Io(_) | RuntimeError::Storage(_) => TENDRIL_ERR_INTERNAL,
+                    _ => runtime_error_code(&err),
+                }
+            }
+        }
+    })
+}
+
 /// Drops every unconfirmed host claim naming `host_id` and revokes nothing.
 /// Returns `TENDRIL_ERR_NOT_FOUND` when nothing is pending under that id.
 ///
@@ -11302,5 +11361,117 @@ mod direct_pair_classification_tests {
                 "v2={v2}: public direct peer should pair with Remote code"
             );
         }
+    }
+
+    #[test]
+    fn ffi_forget_host_checks_options_codes_and_fork_non_resurrection() {
+        use tendril_core::crypto::{SigningKeypair, StaticKeypair, device_id};
+        use tendril_core::identity::sign_rotation;
+
+        fn last_code() -> String {
+            let mut buf = [0u8; 64];
+            let needed = unsafe { tendril_last_error_code(buf.as_mut_ptr().cast(), buf.len()) };
+            if needed <= 1 {
+                return String::new();
+            }
+            let len = ((needed - 1) as usize).min(buf.len());
+            String::from_utf8_lossy(&buf[..len]).into_owned()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open_or_create(dir.path()).unwrap();
+        let now = now_unix();
+        let s_fork = *StaticKeypair::from_scalar([0x81; 32]).public_bytes();
+        let k_fork = SigningKeypair::from_seed([0x82; 32]);
+        let n1_s = *StaticKeypair::from_scalar([0x83; 32]).public_bytes();
+        let n1_k = SigningKeypair::from_seed([0x84; 32]);
+        let n2_s = *StaticKeypair::from_scalar([0x85; 32]).public_bytes();
+        let n2_k = SigningKeypair::from_seed([0x86; 32]);
+        let r1 = sign_rotation(1, &k_fork, &n1_k, &n1_s, now).unwrap();
+        let r2 = sign_rotation(1, &k_fork, &n2_k, &n2_s, now + 1).unwrap();
+        let s_in = *StaticKeypair::from_scalar([0x87; 32]).public_bytes();
+        let k_in = SigningKeypair::from_seed([0x88; 32]);
+        let in_id = device_id(&s_in);
+
+        let mut roster = Roster::new();
+        roster
+            .insert_pinned_host(
+                "ffi-fork".into(),
+                "Fork".into(),
+                s_fork,
+                Some(k_fork.public_key().clone()),
+                0,
+                Vec::new(),
+            )
+            .unwrap();
+        let _ = roster.apply_verified_rotation("ffi-fork", &[r1, r2], &n1_s, n1_k.public_key());
+        roster
+            .record_pending_pair(
+                s_in,
+                Some(k_in.public_key().clone()),
+                "In".into(),
+                "host".into(),
+                "1234".into(),
+            )
+            .unwrap();
+        store.save_roster(&roster).unwrap();
+
+        let host_c = CString::new("ffi-me").unwrap();
+        let dir_c = CString::new(dir.path().to_str().unwrap()).unwrap();
+        let ep = unsafe { tendril_endpoint_new(dir_c.as_ptr(), host_c.as_ptr()) };
+        assert!(!ep.is_null());
+
+        let bad_opts = CString::new(r#"{"unknown":true}"#).unwrap();
+        let fork_c = CString::new("ffi-fork").unwrap();
+        let in_c = CString::new(in_id.as_str()).unwrap();
+        let miss_c = CString::new("missing").unwrap();
+        let empty_opts = CString::new("").unwrap();
+        let false_opts = CString::new(r#"{"force":false}"#).unwrap();
+        let true_opts = CString::new(r#"{"force":true}"#).unwrap();
+        unsafe { &*ep }.record_lkg_route("ffi-fork", "ws://127.0.0.1:9999/v1/relay");
+
+        assert_eq!(
+            unsafe { tendril_endpoint_forget_host(ep, fork_c.as_ptr(), bad_opts.as_ptr()) },
+            TENDRIL_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            unsafe { tendril_endpoint_forget_host(ep, miss_c.as_ptr(), ptr::null()) },
+            TENDRIL_ERR_NOT_FOUND
+        );
+        assert_eq!(last_code(), "peer_not_found");
+        assert_eq!(
+            unsafe { tendril_endpoint_forget_host(ep, in_c.as_ptr(), true_opts.as_ptr()) },
+            TENDRIL_ERR_PROTOCOL
+        );
+        assert_eq!(last_code(), "protocol_violation");
+        assert_eq!(
+            unsafe { tendril_endpoint_forget_host(ep, fork_c.as_ptr(), ptr::null()) },
+            TENDRIL_ERR_PROTOCOL
+        );
+        assert_eq!(last_code(), "rotation_fork_detected");
+        assert_eq!(
+            unsafe { tendril_endpoint_forget_host(ep, fork_c.as_ptr(), empty_opts.as_ptr()) },
+            TENDRIL_ERR_PROTOCOL
+        );
+        assert_eq!(last_code(), "rotation_fork_detected");
+        assert_eq!(
+            unsafe { tendril_endpoint_forget_host(ep, fork_c.as_ptr(), false_opts.as_ptr()) },
+            TENDRIL_ERR_PROTOCOL
+        );
+        assert_eq!(last_code(), "rotation_fork_detected");
+        assert_eq!(
+            unsafe { tendril_endpoint_forget_host(ep, fork_c.as_ptr(), true_opts.as_ptr()) },
+            TENDRIL_OK
+        );
+        assert_eq!(unsafe { &*ep }.lkg_route("ffi-fork"), None);
+        assert_eq!(
+            unsafe { tendril_endpoint_forget_host(ep, fork_c.as_ptr(), true_opts.as_ptr()) },
+            TENDRIL_ERR_NOT_FOUND
+        );
+
+        unsafe { tendril_endpoint_free(ep) };
+        let reloaded = store.load_roster().unwrap();
+        assert!(reloaded.get("ffi-fork").is_none());
+        assert!(reloaded.get(&in_id).is_some());
     }
 }
