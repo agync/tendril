@@ -76,9 +76,15 @@ repos:
 
       - id: no-trailers
         name: reject commit message trailers
-        entry: '^([A-Za-z]+(-[A-Za-z]+)+|Refs|Fixes|Closes|Cc|Link|Change-Id): '
+        entry: '^(?!(?-i:BREAKING-CHANGE): )([A-Za-z]+(-[A-Za-z]+)+|Refs|Fixes|Closes|Cc|Link|Change-Id): '
         language: pygrep
         args: [-i]
+        stages: [commit-msg]
+
+      - id: breaking-change-inline-summary
+        name: require inline summary after BREAKING CHANGE footer
+        entry: '^BREAKING[ -]CHANGE:[ \t\r]*$'
+        language: pygrep
         stages: [commit-msg]
 
       - id: cargo-fmt
