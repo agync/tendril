@@ -408,21 +408,21 @@ The `pair` result adds `provider`, `endpoint`, `committed`, `route_check` (`veri
 
 ### WebTransport on public networks
 
-Do not open `serve --webtransport` to a public network yet. Use it on a LAN or an overlay network, and a relay or P2P route elsewhere. The library below it (`wtransport` 0.7.2) can keep a connection open past our handshake timeout when the listener has not accepted its session by then. It ends when the client goes away. This stays so until `wtransport` has a release that fixes it and Tendril uses that release.
+`serve --webtransport` runs a minimal, cancel-safe HTTP/3 WebTransport shim directly on `quinn` and `rustls`. Every unauthenticated connection is bounded by the listener's 10 s handshake timeout (before and after `CONNECT`), a 64 KiB unread receive window, and the connection limits below.
 
 | What | Limit |
 |---|---|
 | Connections whose peer is not authenticated | 256 for the listener, 48 of them for one address (IPv6: one /64) |
 | Handshakes at one time | 64 |
+| Stalled or half-open handshakes | Closed on the wire after 10 s (before or after `CONNECT`), releasing their place immediately |
 | Sender of forged source addresses | Once half of one of these limits is taken, a client has to prove its address first (QUIC `Retry`, one more round trip). Forged packets cannot take the other half. If a NAT gives the client another port during that round trip, the dial fails and the application has to dial again. A client with a link-local IPv6 source address cannot pass this, so it cannot get in while the listener is at least half full |
 | Memory for these | About 200 KiB each at most, so about 50 MiB |
 | Sessions of paired devices | Not counted. They go on when the listener is full |
 | Other listeners (TCP, P2P, relay) | Not affected. They have their own limits |
-| **Not limited:** how long a stranger can keep the places | A stranger with 2 real addresses can hold every handshake, and one with 6 every place, and so keep every new WebTransport client out until it stops or the listener is restarted. One IPv6 network larger than a /64 has that many addresses |
 
-When the listener is full, the host logs one warning. Restart the host, or connect over another transport.
+When the listener is full, the host logs one warning and refuses new unauthenticated WebTransport connections until places free up; other transports stay available.
 
-Behind a proxy or a container NAT that hides the client addresses, all clients share the 48. Neither `WtDialer` nor the web client tries again after a refusal, so the app has to.
+Behind a proxy or a container NAT that hides the client addresses, all clients share the 48 unauthenticated places. Neither `WtDialer` nor the web client tries again after a refusal, so the app has to.
 
 ### Route commands
 

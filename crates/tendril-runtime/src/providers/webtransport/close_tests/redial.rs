@@ -1,59 +1,11 @@
-//! A dial whose connection ends before its session is open, because one end misread the settings.
+//! Split-frame tolerance and fail-closed HTTP/3 framing checks for `WtListener` and `WtDialer`.
 
-use std::collections::BTreeSet;
-
-use wtransport::proto::bytes::{BufferReader, BytesReader};
-use wtransport::proto::frame::FrameKind;
-use wtransport::proto::stream::uniremote::{MaybeUpgradeH3, StreamUniRemoteQuic};
-
+use super::super::h3;
 use super::*;
-
-/// `H3_FRAME_UNEXPECTED`.
-const FRAME_UNEXPECTED: quinn::VarInt = quinn::VarInt::from_u32(261);
-
-/// A `SETTINGS` frame of the library, how much of it gets lost, and the code that the rest ends in.
-struct Split {
-    settings: [u8; 24],
-    lost: usize,
-    code: quinn::VarInt,
-}
-
-const SPLITS: [Split; 3] = [
-    // The rest has `HEADERS` without content.
-    Split {
-        settings: [
-            4, 22, 1, 0, 7, 0, 8, 1, 0x33, 1, 0xab, 0x60, 0x37, 0x42, 1, 0xc0, 0, 0, 0, 0xc6, 0x71,
-            0x70, 0x6a, 1,
-        ],
-        lost: 1,
-        code: FRAME_UNEXPECTED,
-    },
-    // The rest has `DATA` of 727 MB.
-    Split {
-        settings: [
-            4, 22, 7, 0, 0xab, 0x60, 0x37, 0x42, 1, 1, 0, 8, 1, 0x33, 1, 0xc0, 0, 0, 0, 0xc6, 0x71,
-            0x70, 0x6a, 1,
-        ],
-        lost: 1,
-        code: quinn::VarInt::from_u32(263),
-    },
-    // The rest has a frame of a reserved type, which is allowed only after the settings.
-    Split {
-        settings: [
-            4, 22, 0xc0, 0, 0, 0, 0xc6, 0x71, 0x70, 0x6a, 1, 1, 0, 0x33, 1, 7, 0, 8, 1, 0xab, 0x60,
-            0x37, 0x42, 1,
-        ],
-        lost: 6,
-        code: quinn::VarInt::from_u32(266),
-    },
-];
 
 /// A host whose connections the test serves one by one.
 fn host() -> (quinn::Endpoint, String) {
-    host_with(raw_server_config())
-}
-
-fn host_with((config, certhash): (quinn::ServerConfig, String)) -> (quinn::Endpoint, String) {
+    let (config, certhash) = raw_server_config();
     let server = quinn::Endpoint::server(config, localhost()).expect("server");
     let addr = server.local_addr().expect("addr");
     (server, format!("wt://{addr}?certhash={certhash}"))
@@ -62,23 +14,6 @@ fn host_with((config, certhash): (quinn::ServerConfig, String)) -> (quinn::Endpo
 async fn connection(server: &quinn::Endpoint) -> quinn::Connection {
     let incoming = timeout(WAIT, server.accept()).await.expect("in time");
     incoming.expect("incoming").await.expect("quic")
-}
-
-async fn request(server: &quinn::Endpoint) -> wtransport::endpoint::SessionRequest {
-    let incoming = timeout(WAIT, server.accept()).await.expect("in time");
-    let connecting = incoming.expect("incoming").accept().expect("accept");
-    let request = IncomingSessionFuture::with_quic_connecting(connecting).await;
-    request.expect("request")
-}
-
-/// Serves the next connection as a listener does, and reads `ping` from its stream.
-async fn serve(server: &quinn::Endpoint) -> (Connection, SendStream, RecvStream) {
-    let conn = request(server).await.accept().await.expect("session");
-    let (send, mut recv) = conn.accept_bi().await.expect("stream");
-    let mut buf = [0; 4];
-    recv.read_exact(&mut buf).await.expect("ping");
-    assert_eq!(&buf, b"ping");
-    (conn, send, recv)
 }
 
 async fn no_more_connections(server: &quinn::Endpoint) -> bool {
@@ -96,275 +31,301 @@ fn dial(url: String, limit: Duration) -> Dial {
 }
 
 async fn failure(dial: Dial) -> RuntimeError {
-    // Shorter than the connect timeout.
     let done = timeout(WAIT / 2, dial).await.expect("in time");
     done.expect("join").err().expect("the dial went through")
 }
 
-/// Makes the library at the other end drop what it was reading, and returns once it has. A stream of
-/// a reserved type is all that takes: the library lets go of it, which the sender is told.
-async fn interrupt(conn: &quinn::Connection) {
-    let mut stream = conn.open_uni().await.expect("open uni");
-    stream.write_all(&[0x21]).await.expect("reserved type");
-    let stopped = timeout(WAIT, stream.stopped()).await.expect("in time");
-    stopped.expect("stopped");
-}
-
-/// Sends the settings so that the other end loses the first part of them. Returns the control
-/// stream, which has to stay open.
-async fn split_settings(conn: &quinn::Connection, split: &Split) -> quinn::SendStream {
-    let (lost, rest) = split.settings.split_at(split.lost);
-    let mut control = conn.open_uni().await.expect("control");
-    let first = [&[0], lost].concat();
-    control.write_all(&first).await.expect("first part");
-    // By the end of the first one the other end has read that part, if it had not before.
-    interrupt(conn).await;
-    interrupt(conn).await;
-    control.write_all(rest).await.expect("rest");
-    control
-}
-
-/// The code with which the other end closed `conn`.
+/// The application close code with which the peer closed `conn`.
 async fn closed_with(conn: &quinn::Connection) -> quinn::VarInt {
     match timeout(WAIT / 2, conn.closed()).await.expect("stays open") {
         quinn::ConnectionError::ApplicationClosed(close) => close.error_code,
-        other => panic!("{other}"),
+        other => panic!("expected ApplicationClosed, got {other}"),
     }
 }
 
-async fn assert_carries_data(dial: Dial, server: &quinn::Endpoint) {
-    let session = async {
-        let mut stream = timeout(WAIT, dial).await.expect("in time").expect("join");
-        let stream = stream.as_mut().expect("dial");
-        stream.send_chunk(b"ping").await.expect("send");
-        // Kept until the host has read it.
-        tokio::time::sleep(WAIT).await;
-    };
-    tokio::select! {
-        () = session => panic!("the host read nothing"),
-        _ = serve(server) => {}
-    }
-}
-
-/// What the library makes of `rest` in place of a `SETTINGS` frame: the code it closes with, or
-/// `None` while it waits for more.
-fn misread(rest: &[u8]) -> Option<ErrorCode> {
-    let stream = StreamUniRemoteQuic::accept_uni().upgrade(&mut BufferReader::new(&[0]));
-    let Ok(MaybeUpgradeH3::H3(mut control)) = stream else {
-        panic!("not a control stream");
-    };
-    match control.read_frame_from_buffer(&mut BufferReader::new(rest)) {
-        Ok(None) => None,
-        Ok(Some(frame)) => {
-            assert!(!matches!(frame.kind(), FrameKind::Settings), "{rest:?}");
-            // As the library's `RemoteSettingsStream` does.
-            Some(ErrorCode::MissingSettings)
-        }
-        Err(code) => Some(code),
-    }
-}
-
-fn each_order(entries: &mut [Vec<u8>], from: usize, visit: &mut impl FnMut(&[u8])) {
-    if from == entries.len() {
-        visit(&entries.concat());
-    }
-    for next in from..entries.len() {
-        entries.swap(from, next);
-        each_order(entries, from + 1, visit);
-        entries.swap(from, next);
+async fn write_byte_by_byte(stream: &mut quinn::SendStream, bytes: &[u8]) {
+    for &b in bytes {
+        stream.write_all(&[b]).await.expect("write byte");
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
 }
 
 #[tokio::test]
-async fn no_order_of_the_settings_ends_in_another_code() {
+async fn listener_accepts_one_byte_split_settings_and_connect_on_first_connection() {
     ensure_rustls_ring_provider();
-    let (stream, _) = client_bytes().await;
-    let (head, payload) = stream[1..].split_at(2);
-    let mut reader = BufferReader::new(payload);
-    let mut entries = Vec::new();
-    while reader.capacity() > 0 {
-        let start = reader.offset();
-        reader.get_varint().expect("id");
-        reader.get_varint().expect("value");
-        entries.push(payload[start..reader.offset()].to_vec());
-    }
-    assert_eq!(entries.len(), 6);
-
-    let mut codes = BTreeSet::new();
-    each_order(&mut entries, 0, &mut |payload| {
-        let frame = [head, payload].concat();
-        // However often it is interrupted, the last time decides where it goes on.
-        for lost in 1..frame.len() {
-            codes.extend(misread(&frame[lost..]).map(|code| code.to_code().into_inner()));
-        }
-    });
-    let retried = SPLIT_FRAME_ERRORS.map(|code| code.to_code().into_inner());
-    assert_eq!(codes, BTreeSet::from(retried));
-}
-
-#[tokio::test]
-async fn a_new_dial_works_after_the_listener_misread_the_settings() {
-    ensure_rustls_ring_provider();
-    let mut listener = listener(WAIT * 2).await;
+    let mut listener = listener(WAIT).await;
     let mut client = quinn::Endpoint::client(localhost()).expect("client");
-    client.set_default_client_config(client_config(listener.certhash()).quic_config().clone());
-    for split in &SPLITS {
-        let conn = client
-            .connect(listener.local_addr(), "127.0.0.1")
-            .expect("connect")
+    client.set_default_client_config(client_config(listener.certhash()));
+
+    let conn = client
+        .connect(listener.local_addr(), "127.0.0.1")
+        .expect("connect")
+        .await
+        .expect("quic");
+
+    // Open GREASE uni stream (must be stopped with 0) and QPACK 0x02/0x03 streams (must stay open)
+    // before the control stream.
+    let mut grease = conn.open_uni().await.expect("grease");
+    grease.write_all(&[0x21]).await.expect("grease type");
+    let mut qpack_enc = conn.open_uni().await.expect("qpack enc");
+    qpack_enc.write_all(&[0x02]).await.expect("qpack enc type");
+    let mut qpack_dec = conn.open_uni().await.expect("qpack dec");
+    qpack_dec.write_all(&[0x03]).await.expect("qpack dec type");
+
+    let (settings, request) = client_bytes();
+    let mut control = conn.open_uni().await.expect("control");
+    write_byte_by_byte(&mut control, &settings).await;
+
+    let (mut connect_send, mut connect_recv) = conn.open_bi().await.expect("connect");
+    let session_id = u64::from(connect_send.id());
+    write_byte_by_byte(&mut connect_send, &request).await;
+
+    // Listener must answer 200 on the very first connection.
+    let mut resp_buf = [0u8; 64];
+    let n = timeout(WAIT, connect_recv.read(&mut resp_buf))
+        .await
+        .expect("resp in time")
+        .expect("read")
+        .expect("non-empty resp");
+    assert!(n >= 5, "expected HEADERS 200 response, got {n} bytes");
+
+    // GREASE stream was stopped with STOP_SENDING(0); QPACK streams stay alive.
+    let grease_stop = timeout(WAIT, grease.stopped())
+        .await
+        .expect("grease stopped in time")
+        .expect("stopped");
+    assert_eq!(grease_stop, Some(quinn::VarInt::from_u32(0)));
+    assert!(
+        timeout(Duration::from_millis(50), qpack_enc.stopped())
             .await
-            .expect("quic");
-        let _control = split_settings(&conn, split).await;
-        assert_eq!(closed_with(&conn).await, split.code);
-
-        let mut dialed = WtDialer::new()
-            .dial(&listener.local_endpoint())
+            .is_err(),
+        "listener stopped peer QPACK encoder stream"
+    );
+    assert!(
+        timeout(Duration::from_millis(50), qpack_dec.stopped())
             .await
-            .expect("dial");
-        let mut accepted = listener.accept().await.expect("accept");
-        dialed.send_chunk(b"ping").await.expect("send");
-        let mut buf = [0; 4];
-        assert_eq!(accepted.recv_chunk(&mut buf).await.expect("read"), 4);
-    }
+            .is_err(),
+        "listener stopped peer QPACK decoder stream"
+    );
+
+    // Open WT bidi stream with 0x41 + session_id split across writes and carry payload.
+    let (mut wt_send, _wt_recv) = conn.open_bi().await.expect("wt bi");
+    let mut hdr = Vec::new();
+    h3::encode_varint(&mut hdr, h3::WT_BIDI_SIGNAL).unwrap();
+    h3::encode_varint(&mut hdr, session_id).unwrap();
+    write_byte_by_byte(&mut wt_send, &hdr).await;
+    wt_send.write_all(b"ping").await.expect("ping");
+
+    let mut accepted = timeout(WAIT, listener.accept())
+        .await
+        .expect("accept in time")
+        .expect("accept");
+    let mut buf = [0u8; 4];
+    let got = timeout(WAIT, accepted.recv_chunk(&mut buf))
+        .await
+        .expect("recv in time")
+        .expect("recv");
+    assert_eq!(&buf[..got], b"ping");
 }
 
 #[tokio::test]
-async fn a_dial_is_tried_again_after_the_host_misread_the_settings() {
-    ensure_rustls_ring_provider();
-    for split in &SPLITS {
-        let (server, url) = host();
-        let dial = dial(url, WAIT);
-        connection(&server).await.close(split.code, b"");
-        assert_carries_data(dial, &server).await;
-    }
-}
-
-#[tokio::test]
-async fn a_dial_is_tried_again_after_it_misread_the_settings() {
-    ensure_rustls_ring_provider();
-    for split in &SPLITS {
-        let (server, url) = host();
-        let dial = dial(url, WAIT);
-        let conn = connection(&server).await;
-        let _control = split_settings(&conn, split).await;
-        assert_eq!(closed_with(&conn).await, split.code);
-        assert_carries_data(dial, &server).await;
-    }
-}
-
-#[tokio::test]
-async fn a_dial_is_tried_again_only_once() {
+async fn dialer_accepts_one_byte_split_settings_and_response_on_first_connection() {
     ensure_rustls_ring_provider();
     let (server, url) = host();
-    let dial = dial(url, WAIT);
-    for _ in 0..2 {
-        connection(&server).await.close(FRAME_UNEXPECTED, b"");
-    }
-    let err = failure(dial).await;
-    assert!(err.to_string().contains("closed by peer: 261"), "{err}");
-    assert!(no_more_connections(&server).await, "a third try");
+    let dial_task = dial(url, WAIT);
+
+    let conn = connection(&server).await;
+
+    // Server sends GREASE uni stream, QPACK streams, then 1-byte-split SETTINGS.
+    let mut grease = conn.open_uni().await.expect("grease");
+    grease.write_all(&[0x21]).await.expect("grease type");
+    let mut qpack_enc = conn.open_uni().await.expect("qpack enc");
+    qpack_enc.write_all(&[0x02]).await.expect("qpack enc type");
+    let mut qpack_dec = conn.open_uni().await.expect("qpack dec");
+    qpack_dec.write_all(&[0x03]).await.expect("qpack dec type");
+
+    let srv_settings = h3::encode_control_settings(true);
+    let mut srv_ctrl = conn.open_uni().await.expect("srv ctrl");
+    write_byte_by_byte(&mut srv_ctrl, &srv_settings).await;
+
+    // Read client control stream and CONNECT stream.
+    let mut cli_ctrl = conn.accept_uni().await.expect("cli ctrl");
+    assert_eq!(
+        h3::read_varint(&mut cli_ctrl).await.unwrap(),
+        Some(h3::UNI_CONTROL)
+    );
+    let (ft, flen) = h3::read_frame_header(&mut cli_ctrl).await.unwrap().unwrap();
+    assert_eq!(ft, h3::FRAME_SETTINGS);
+    let mut payload = vec![0u8; flen as usize];
+    cli_ctrl.read_exact(&mut payload).await.unwrap();
+    h3::parse_and_validate_settings(&payload, h3::PeerRole::Client).unwrap();
+
+    let (mut connect_send, mut connect_recv) = conn.accept_bi().await.expect("connect");
+    let session_id = u64::from(connect_send.id());
+    let (hft, hlen) = h3::read_frame_header(&mut connect_recv)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(hft, h3::FRAME_HEADERS);
+    let mut hbuf = vec![0u8; hlen as usize];
+    connect_recv.read_exact(&mut hbuf).await.unwrap();
+    let req = h3::decode_qpack_headers(&hbuf).unwrap();
+    h3::validate_connect_request(&req).unwrap();
+
+    // Send 200 HEADERS response byte-by-byte.
+    let resp = h3::encode_connect_response_frame(false).unwrap();
+    write_byte_by_byte(&mut connect_send, &resp).await;
+
+    let (_wt_send, mut wt_recv) = conn.accept_bi().await.expect("wt bi");
+    assert_eq!(
+        h3::read_varint(&mut wt_recv).await.unwrap(),
+        Some(h3::WT_BIDI_SIGNAL)
+    );
+    assert_eq!(
+        h3::read_varint(&mut wt_recv).await.unwrap(),
+        Some(session_id)
+    );
+
+    let mut dialed = timeout(WAIT, dial_task)
+        .await
+        .expect("dial in time")
+        .expect("join")
+        .expect("dial succeeded on first try");
+    dialed.send_chunk(b"ping").await.expect("send");
+    let mut got = [0u8; 4];
+    wt_recv.read_exact(&mut got).await.expect("ping");
+    assert_eq!(&got, b"ping");
+
+    assert!(
+        no_more_connections(&server).await,
+        "dialer opened a second connection"
+    );
 }
 
 #[tokio::test]
-async fn a_dial_is_not_tried_again_after_another_close() {
+async fn listener_closes_promptly_on_invalid_control_frames() {
     ensure_rustls_ring_provider();
-    // None, `H3_NO_ERROR`, `H3_FRAME_ERROR` and `H3_REQUEST_REJECTED`.
-    for code in [0u32, 256, 262, 267] {
-        let (server, url) = host();
-        let dial = dial(url, WAIT);
-        connection(&server).await.close(code.into(), b"");
-        let err = failure(dial).await.to_string();
-        assert!(err.contains(&format!("closed by peer: {code}")), "{err}");
-        assert!(no_more_connections(&server).await, "a second try");
-    }
+    let listener = listener(WAIT).await;
+    let mut client = quinn::Endpoint::client(localhost()).expect("client");
+    client.set_default_client_config(client_config(listener.certhash()));
+
+    // Non-SETTINGS first frame (DATA) -> H3_MISSING_SETTINGS (0x010a).
+    let conn = client
+        .connect(listener.local_addr(), "127.0.0.1")
+        .expect("connect")
+        .await
+        .expect("quic");
+    let mut ctrl = conn.open_uni().await.expect("ctrl");
+    ctrl.write_all(&[h3::UNI_CONTROL as u8, h3::FRAME_DATA as u8, 0x00])
+        .await
+        .expect("write");
+    assert_eq!(
+        closed_with(&conn).await,
+        quinn::VarInt::from_u32(h3::H3_MISSING_SETTINGS)
+    );
+
+    // Oversized SETTINGS payload (> 4096 B) -> H3_EXCESSIVE_LOAD (0x0107) without sending payload.
+    let conn = client
+        .connect(listener.local_addr(), "127.0.0.1")
+        .expect("connect")
+        .await
+        .expect("quic");
+    let mut ctrl = conn.open_uni().await.expect("ctrl");
+    let mut oversized = Vec::new();
+    h3::encode_varint(&mut oversized, h3::UNI_CONTROL).unwrap();
+    h3::encode_varint(&mut oversized, h3::FRAME_SETTINGS).unwrap();
+    h3::encode_varint(&mut oversized, (h3::MAX_SETTINGS_PAYLOAD + 1) as u64).unwrap();
+    ctrl.write_all(&oversized).await.expect("write");
+    assert_eq!(
+        closed_with(&conn).await,
+        quinn::VarInt::from_u32(h3::H3_EXCESSIVE_LOAD)
+    );
+
+    // Truncated SETTINGS frame closed with FIN -> H3_FRAME_ERROR (0x0106).
+    let conn = client
+        .connect(listener.local_addr(), "127.0.0.1")
+        .expect("connect")
+        .await
+        .expect("quic");
+    let mut ctrl = conn.open_uni().await.expect("ctrl");
+    ctrl.write_all(&[h3::UNI_CONTROL as u8, h3::FRAME_SETTINGS as u8, 10, 1, 0])
+        .await
+        .expect("write");
+    ctrl.finish().expect("finish");
+    assert_eq!(
+        closed_with(&conn).await,
+        quinn::VarInt::from_u32(h3::H3_FRAME_ERROR)
+    );
 }
 
 #[tokio::test]
-async fn a_refused_dial_is_not_tried_again() {
+async fn dialer_closes_promptly_without_retry_on_bad_server_or_rejection() {
     ensure_rustls_ring_provider();
+
+    // Non-SETTINGS first frame from server -> dialer closes with H3_MISSING_SETTINGS, no retry.
     let (server, url) = host();
-    let dial = dial(url, WAIT);
-    request(&server).await.not_found().await;
-    let err = failure(dial).await;
+    let dial_task = dial(url, WAIT);
+    let conn = connection(&server).await;
+    let mut ctrl = conn.open_uni().await.expect("ctrl");
+    ctrl.write_all(&[h3::UNI_CONTROL as u8, h3::FRAME_DATA as u8, 0x00])
+        .await
+        .expect("write");
+    assert_eq!(
+        closed_with(&conn).await,
+        quinn::VarInt::from_u32(h3::H3_MISSING_SETTINGS)
+    );
+    let _ = failure(dial_task).await;
+    assert!(no_more_connections(&server).await, "unexpected retry");
+
+    // 404 rejection on CONNECT -> dialer fails with "rejected", no retry.
+    let (server, url) = host();
+    let dial_task = dial(url, WAIT);
+    let conn = connection(&server).await;
+    let mut ctrl = conn.open_uni().await.expect("ctrl");
+    ctrl.write_all(&h3::encode_control_settings(true))
+        .await
+        .expect("settings");
+    let _cli_ctrl = conn.accept_uni().await.expect("cli ctrl");
+    let (mut connect_send, mut connect_recv) = conn.accept_bi().await.expect("connect");
+    let _ = h3::read_frame_header(&mut connect_recv).await;
+    let block = h3::encode_qpack_headers(&[(":status", "404")]);
+    let mut frame = Vec::new();
+    h3::encode_varint(&mut frame, h3::FRAME_HEADERS).unwrap();
+    h3::encode_varint(&mut frame, block.len() as u64).unwrap();
+    frame.extend_from_slice(&block);
+    connect_send.write_all(&frame).await.expect("404");
+    let err = failure(dial_task).await;
     assert!(err.to_string().contains("rejected"), "{err}");
-    assert!(no_more_connections(&server).await, "a second try");
-}
+    assert!(no_more_connections(&server).await, "unexpected retry");
 
-#[tokio::test]
-async fn a_dial_refused_by_a_full_listener_is_not_tried_again() {
-    ensure_rustls_ring_provider();
+    // Refused by a full listener -> no retry.
     let (server, url) = host();
-    let dial = dial(url, WAIT);
+    let dial_task = dial(url, WAIT);
     let incoming = timeout(WAIT, server.accept()).await.expect("in time");
     incoming.expect("incoming").refuse();
-    failure(dial).await;
-    assert!(no_more_connections(&server).await, "a second try");
-}
+    let _ = failure(dial_task).await;
+    assert!(no_more_connections(&server).await, "unexpected retry");
 
-#[tokio::test]
-async fn a_dial_with_a_wrong_certificate_hash_is_not_tried_again() {
-    ensure_rustls_ring_provider();
+    // Wrong certificate hash -> no retry.
     let (server, _) = host();
     let addr = server.local_addr().expect("addr");
     let wrong = b64url_encode(&[7; 32]);
-    let dial = dial(format!("wt://{addr}?certhash={wrong}"), WAIT);
+    let dial_task = dial(format!("wt://{addr}?certhash={wrong}"), WAIT);
     let incoming = timeout(WAIT, server.accept()).await.expect("in time");
     assert!(incoming.expect("incoming").await.is_err());
-    failure(dial).await;
-    assert!(no_more_connections(&server).await, "a second try");
+    let _ = failure(dial_task).await;
+    assert!(no_more_connections(&server).await, "unexpected retry");
 }
 
 #[tokio::test]
-async fn a_dial_is_not_tried_again_once_its_session_is_open() {
-    ensure_rustls_ring_provider();
-    let (mut config, certhash) = raw_server_config();
-    let mut transport = quinn::TransportConfig::default();
-    // The session takes it, so the dial waits for the stream of the caller.
-    transport.max_concurrent_bidi_streams(1u32.into());
-    config.transport_config(Arc::new(transport));
-    let (server, url) = host_with((config, certhash));
-    let dial = dial(url, WAIT);
-    let conn = request(&server).await.accept().await.expect("session");
-    // Until the dial has read the answer.
-    interrupt(conn.quic_connection()).await;
-    interrupt(conn.quic_connection()).await;
-    conn.quic_connection().close(FRAME_UNEXPECTED, b"");
-    let err = failure(dial).await;
-    assert!(err.to_string().contains("open_bi failed"), "{err}");
-    assert!(no_more_connections(&server).await, "a second try");
-}
-
-#[tokio::test]
-async fn the_new_try_stays_within_the_connect_timeout() {
-    ensure_rustls_ring_provider();
-    async fn pass(time: Duration) {
-        tokio::time::pause();
-        tokio::time::advance(time).await;
-        tokio::time::resume();
-    }
-    // More than half of the limit, twice.
-    let more_than_half = WAIT + Duration::from_secs(1);
-    let (server, url) = host();
-    let dial = dial(url, WAIT * 2);
-    let first = connection(&server).await;
-    pass(more_than_half).await;
-    first.close(FRAME_UNEXPECTED, b"");
-    // The second one is never answered.
-    let _second = connection(&server).await;
-    pass(more_than_half).await;
-    let err = failure(dial).await;
-    assert!(matches!(err, RuntimeError::Timeout(_)), "{err}");
-}
-
-#[tokio::test]
-async fn a_dial_cancelled_during_the_new_try_keeps_no_connection() {
+async fn a_cancelled_dial_keeps_no_connection() {
     ensure_rustls_ring_provider();
     let (server, url) = host();
-    let dial = dial(url, WAIT);
-    connection(&server).await.close(FRAME_UNEXPECTED, b"");
-    let second = connection(&server).await;
-    let _streams = half_headers(&second).await;
-    dial.abort();
+    let dial_task = dial(url, WAIT);
+    let conn = connection(&server).await;
+    // Dialers grant 0 peer-initiated bidi streams, so test with a half-open uni stream.
+    let _streams = half_uni_header(&conn).await;
+    dial_task.abort();
     assert!(
         closed(|| server.open_connections()).await,
         "the dialer kept a connection"
@@ -372,16 +333,29 @@ async fn a_dial_cancelled_during_the_new_try_keeps_no_connection() {
 }
 
 #[tokio::test]
-async fn the_new_try_goes_to_the_same_address_without_a_lookup() {
+async fn dial_addr_uses_pinned_address_without_dns_lookup() {
     ensure_rustls_ring_provider();
-    let (server, url) = host();
-    let addr = server.local_addr().expect("addr");
+    let mut listener = listener(WAIT).await;
+    let addr = listener.local_addr();
     // No resolver knows this name.
-    let url = url.replace("127.0.0.1", "host.invalid");
-    let dial = tokio::spawn(async move {
-        let parsed = parse_wt_url(&url).expect("url");
-        WtDialer::new().dial_addr(&parsed, addr, "host").await
-    });
-    connection(&server).await.close(FRAME_UNEXPECTED, b"");
-    assert_carries_data(dial, &server).await;
+    let url = format!(
+        "wt://host.invalid:{}?certhash={}",
+        addr.port(),
+        listener.certhash()
+    );
+    let parsed = parse_wt_url(&url).expect("url");
+    let dial_task =
+        tokio::spawn(async move { WtDialer::new().dial_addr(&parsed, addr, "host").await });
+    let mut accepted = timeout(WAIT, listener.accept())
+        .await
+        .expect("accept in time")
+        .expect("accept");
+    let mut dialed = timeout(WAIT, dial_task)
+        .await
+        .expect("dial in time")
+        .expect("join")
+        .expect("dial");
+    dialed.send_chunk(b"ping").await.expect("send");
+    let mut buf = [0u8; 4];
+    assert_eq!(accepted.recv_chunk(&mut buf).await.expect("read"), 4);
 }
