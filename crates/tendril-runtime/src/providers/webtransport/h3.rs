@@ -576,7 +576,7 @@ async fn accept_peer_settings(
                 return Err(H3Error::Protocol(code, "unexpected HTTP/3 push stream"));
             }
             _ => {
-                let _ = uni.stop(quinn::VarInt::from_u32(0));
+                let _ = uni.stop(quinn::VarInt::from_u32(H3_STREAM_CREATION_ERROR));
                 ignored_uni += 1;
                 if ignored_uni > MAX_IGNORED_UNI_STREAMS {
                     return Err(H3Error::Protocol(
@@ -1567,6 +1567,15 @@ mod tests {
         assert!(decode_qpack_headers(&[0x01, 0x00]).is_err());
         assert!(decode_qpack_headers(&[0x00, 0x01]).is_err());
         assert!(decode_qpack_headers(&[0x00, 0x80]).is_err());
+
+        // Reject :status pseudo-header appearing after a regular header.
+        assert!(matches!(
+            validate_connect_response(&[
+                ("server".to_owned(), "x".to_owned()),
+                (":status".to_owned(), "200".to_owned()),
+            ]),
+            Err(H3Error::Protocol(H3_MESSAGE_ERROR, _))
+        ));
     }
 
     #[test]
@@ -1610,6 +1619,13 @@ mod tests {
             encode_varint(&mut max_only, v).unwrap();
         }
         parse_and_validate_settings(&max_only, PeerRole::Client).expect("wt_max_sessions valid");
+
+        // Accept datagram-only SETTINGS from a client.
+        let mut datagram_only = Vec::new();
+        encode_varint(&mut datagram_only, SET_H3_DATAGRAM).unwrap();
+        encode_varint(&mut datagram_only, 1).unwrap();
+        parse_and_validate_settings(&datagram_only, PeerRole::Client)
+            .expect("client datagram-only settings valid");
 
         // Reject reserved HTTP/2 settings, duplicates, missing datagrams, and oversized payloads.
         for bad_id in [0x00u64, 0x02, 0x03, 0x04, 0x05] {
