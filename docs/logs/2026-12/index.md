@@ -87,3 +87,4 @@ Entries from December 2026.
 - [Add group v2 member removal across runtime, CLI, FFI, and native bindings](30-add-group-v2-remove.md)
 - [Require HostHello.key_proof and RotationRecord.new_sig on Wire v1 and v2 (0.8 breaking)](30-require-hosthello-key-proof-and-rotationrecord.md)
 - [Replace wtransport with minimal quinn WebTransport shim](31-replace-wtransport-with-minimal-quinn-webtransport.md)
+- [Update Node.js install docs to use @tendril-sdk/node on npm](31-update-node-js-install-docs-to.md)

@@ -515,11 +515,7 @@ if caps and not session.authorize(&quot;notes.sync&quot;):
 session.authorize(&quot;notes.sync&quot;)                   # True</code></pre>
 </div>
 <div class="code-panel" role="tabpanel" id="panel-typescript" aria-labelledby="tab-typescript" data-lang="typescript">
-<!-- x-release-please-start-version -->
-<div class="install"><code><span class="c-p" aria-hidden="true">$ </span>npm install ./tendril-node-0.8.0-&lt;platform&gt;.tar.gz</code>
-<button type="button" class="copy" data-copy="npm install ./tendril-node-0.8.0-&lt;platform&gt;.tar.gz">Copy</button>
-</div>
-<!-- x-release-please-end -->
+<div class="install"><code><span class="c-p" aria-hidden="true">$ </span>npm install @tendril-sdk/node</code><button type="button" class="copy" data-copy="npm install @tendril-sdk/node">Copy</button></div>
 <pre tabindex="0" aria-label="TypeScript example"><code>import tendril from &quot;@tendril-sdk/node&quot;;
 
 const host = new tendril.Endpoint(&quot;./laptop-state&quot;, &quot;laptop&quot;);
@@ -677,7 +673,7 @@ tendril --state-dir ./mac-mini-state mint &lt;device_id&gt; --cap backup.write
 # the NAS presents the printed grant: dial --grant '&lt;grant_json&gt;'</code></pre>
 </div>
   </div>
-  <p class="small muted code-foot">Events are polled, not called back, so nothing re-enters your event loop. In the browser, install <code>@tendril-sdk/web</code> from npm to join as a client through a relay or a broker. Prebuilt <code>tendril-node</code> tarballs and <code>tendril-ffi</code> archives for Go (Linux, macOS and Windows), plus the <code>TendrilFFI.xcframework</code> that the Swift package fetches, ship on <a href="https://github.com/agync/tendril/releases">GitHub Releases</a>; <code>dev.agync:tendril-android</code> is published on GitHub Packages Maven.</p>
+  <p class="small muted code-foot">Events are polled, not called back, so nothing re-enters your event loop. In the browser, install <code>@tendril-sdk/web</code> from npm to join as a client through a relay or a broker. Prebuilt <code>tendril-ffi</code> archives for Go and standalone <code>tendril-node</code> tarballs (Linux, macOS and Windows), plus the <code>TendrilFFI.xcframework</code> that the Swift package fetches, ship on <a href="https://github.com/agync/tendril/releases">GitHub Releases</a>; <code>dev.agync:tendril-android</code> is published on GitHub Packages Maven.</p>
 </section>
 
 <section id="trust" class="band wrap" aria-labelledby="h-trust">
