@@ -15,7 +15,7 @@ ANDROID_RUST_TARGETS := aarch64-linux-android x86_64-linux-android
 override MSG := $(value MSG)
 export MSG
 
-.PHONY: help setup build test rust/lint lint lint/staged fmt fmt/check check clean vectors/check bindings/go bindings/python bindings/node bindings/wasm bindings/wasm-p2p bindings/web bindings/jni bindings/jni-lib bindings/kotlin-jvm bindings/android bindings/check examples/python examples/python-ext examples/node examples/node-addon examples/http-fixture examples/go examples/rust examples/kotlin examples/swift examples/android examples/web examples/cross examples/pipe examples/drift examples/check relay/cloudflare docs/check docs/build docs/serve docs/log site site/serve site/check site/brand site/clean hooks/require hooks/update
+.PHONY: help setup build test rust/lint lint lint/staged fmt fmt/check check clean vectors/check bindings/go bindings/python bindings/node bindings/wasm bindings/wasm-p2p bindings/web bindings/jni bindings/jni-lib bindings/kotlin-jvm bindings/android bindings/check examples/python examples/python-ext examples/node examples/node-addon examples/http-fixture examples/go examples/rust examples/kotlin examples/swift examples/android examples/web examples/starters examples/cross examples/pipe examples/drift examples/check relay/cloudflare docs/check docs/build docs/serve docs/log site site/serve site/check site/brand site/clean hooks/require hooks/update
 
 ##@ Bootstrap
 
@@ -245,6 +245,13 @@ examples/web: bindings/wasm examples/node-addon ## Run the browser client under 
 	@ln -sfn ../../../../bindings/web examples/web/node_modules/@tendril-sdk/web
 	$(PAIR) --relay target/debug/tendril-relay uri node examples/node/host.mjs -- node examples/web/run-node.mjs
 
+examples/starters: bindings/wasm examples/node-addon ## Run the MCP approval and CRDT browser sync starters
+	cargo build -p tendril-relay --bin tendril-relay
+	@mkdir -p examples/starters/node_modules/@tendril-sdk
+	@ln -sfn ../../../../bindings/node examples/starters/node_modules/@tendril-sdk/node
+	@ln -sfn ../../../../bindings/web examples/starters/node_modules/@tendril-sdk/web
+	TENDRIL_RELAY_BIN="$(CURDIR)/target/debug/tendril-relay" node --test examples/starters/mcp-approval/test.mjs examples/starters/crdt-sync/test.mjs
+
 examples/cross: examples/python-ext ## Run Python against Go, each as host and as client
 	cargo build -p tendril-ffi --lib
 	cd examples/go && go build -o ../../target/examples-go/ ./host ./client
@@ -263,7 +270,7 @@ endif
 examples/drift: ## Check that the quick start page matches the example files
 	python3 examples/sync-docs.py --check
 
-examples/check: examples/drift examples/python examples/node examples/go examples/rust examples/kotlin examples/web examples/cross examples/pipe ## Run every sample that builds on this host
+examples/check: examples/drift examples/python examples/node examples/go examples/rust examples/kotlin examples/web examples/starters examples/cross examples/pipe ## Run every sample that builds on this host
 
 ##@ Docs
 

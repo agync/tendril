@@ -88,3 +88,4 @@ Entries from December 2026.
 - [Require HostHello.key_proof and RotationRecord.new_sig on Wire v1 and v2 (0.8 breaking)](30-require-hosthello-key-proof-and-rotationrecord.md)
 - [Replace wtransport with minimal quinn WebTransport shim](31-replace-wtransport-with-minimal-quinn-webtransport.md)
 - [Update Node.js install docs to use @tendril-sdk/node on npm](31-update-node-js-install-docs-to.md)
+- [Add MCP phone approval and CRDT browser sync starter templates](31-add-mcp-phone-approval-and-crdt.md)
