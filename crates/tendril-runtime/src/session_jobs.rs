@@ -20,6 +20,7 @@ use tendril_core::crypto::{HybridSigningPublicKey, random_bytes};
 use tendril_core::error::CoreError;
 use tendril_core::grants::{Grant, RevocationList, check_delivered_size};
 use tendril_core::identity::EndpointIdentity;
+use tendril_core::policy::SessionRoute;
 use tendril_core::refusal::RefusalMode;
 use tendril_core::roster::Roster;
 use tendril_core::routes::RouteSet;
@@ -653,11 +654,34 @@ impl<C: SessionCore> Shared<C> {
         lock(&self.pending_events).push_back(event);
     }
 
-    fn push_events(&self, events: Vec<SessionEvent>) {
+    pub(crate) fn push_events(&self, events: Vec<SessionEvent>) {
         if events.is_empty() {
             return;
         }
         lock(&self.pending_events).extend(events);
+        self.event_notify.notify_waiters();
+    }
+
+    /// Queues [`SessionEvent::RouteChanged`] unless the session is closing/closed or a
+    /// [`SessionEvent::Closed`] event is already queued.
+    pub(crate) fn push_route_changed(&self, route: SessionRoute) {
+        if !matches!(*lock(&self.close), CloseState::Open) || self.check_writable().is_err() {
+            return;
+        }
+        let core = lock(&self.core);
+        if core.is_closed() || core.close_is_pending() {
+            return;
+        }
+        let mut pending = lock(&self.pending_events);
+        if pending
+            .iter()
+            .any(|event| matches!(event, SessionEvent::Closed { .. }))
+        {
+            return;
+        }
+        pending.push_back(SessionEvent::RouteChanged(route));
+        drop(pending);
+        drop(core);
         self.event_notify.notify_waiters();
     }
 

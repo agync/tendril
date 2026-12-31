@@ -4808,6 +4808,11 @@ impl Session {
                                 "event": "path_upgrade",
                                 "upgrade": msg,
                             }),
+                            SessionEvent::RouteChanged(route) => serde_json::json!({
+                                "status": "event",
+                                "event": "route_changed",
+                                "route": route,
+                            }),
                             SessionEvent::Closed { code, reason } => serde_json::json!({
                                 "status": "event",
                                 "event": "closed",
