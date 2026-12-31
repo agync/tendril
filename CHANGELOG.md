@@ -1,5 +1,44 @@
 # Changelog
 
+## [0.8.0](https://github.com/agync/tendril/compare/v0.7.1...v0.8.0) (2026-12-31)
+
+
+### ⚠ BREAKING CHANGES
+
+* **core:** HostHello now requires key_proof; Wire v2 msg2 minimum envelope length rises from 4096 to 8192 bytes (buckets 4096, 8192, 16384, 32768, 63488). Single-frame rotation chains cap at 3 links on both Wire v1 and Wire v2.
+* **core:** 
+
+### Features
+
+* **bindings:** expose group v2 member removal ([5dea671](https://github.com/agync/tendril/commit/5dea67133462b7c8465513c1531a4b65787dd0b0))
+* **bindings:** flag entries that look alike ([f7c43cf](https://github.com/agync/tendril/commit/f7c43cf33770adf943c85ca5fc1ceeab6dade9bc))
+* **cli:** add group v2 revoke-grant command ([53677cc](https://github.com/agync/tendril/commit/53677cc620d291281982d8be1be9edab032924f0))
+* **cli:** list peers and their entries ([5c10096](https://github.com/agync/tendril/commit/5c100962a2e586ad96309c3ecc10352e91debd22))
+* **core:** require HostHello.key_proof ([2564cfa](https://github.com/agync/tendril/commit/2564cfaa86070bcb8086e9e03a8e417f7de6e0fb))
+* **core:** require RotationRecord.new_sig ([80c2ffb](https://github.com/agync/tendril/commit/80c2ffb5cb26bb0ac473fdd60b00810871887272))
+* **groups:** add v2 member removal command ([63729a0](https://github.com/agync/tendril/commit/63729a094d9eae35a326c43c51ab78656f6bade1))
+* **p2p:** make DNS fallback configurable ([5c99fdf](https://github.com/agync/tendril/commit/5c99fdfc342b7fb0a43f8473e85a2e91b526f257))
+* **runtime:** replace wtransport with quinn shim ([f1bf3fa](https://github.com/agync/tendril/commit/f1bf3fae27d7bb1e8b07b29773a8f537f134f432))
+
+
+### Bug Fixes
+
+* **cli:** catch post-shutdown reset in pipe ([bc57a34](https://github.com/agync/tendril/commit/bc57a348302bf5cedbe46012f3e3c0fa174f54b6))
+* **groups:** block signing locally revoked peers ([6fa5182](https://github.com/agync/tendril/commit/6fa518290c3fa4b278ac0870aa70764c1c87f03b))
+* **groups:** check signing_pub_hash on revocation ([a0ddd2c](https://github.com/agync/tendril/commit/a0ddd2cfde62ad8c678f3f792ae290fbd9cf4a58))
+* **groups:** confirm one-shot broadcasts arrived ([432baaf](https://github.com/agync/tendril/commit/432baafc2c0f328c357cb54473fb558d1b036815))
+* **groups:** reject mismatched v2 proposal keys ([63b9350](https://github.com/agync/tendril/commit/63b935044349a2e11f7925d3edf0b45f8aec6d62))
+* **groups:** warn when v1 root trails stored seq ([1ac5dda](https://github.com/agync/tendril/commit/1ac5dda6046ac91b5f755e365411fca7cd832b29))
+* **roster:** refuse foreign CRL slot takeover ([793582d](https://github.com/agync/tendril/commit/793582d73262f0654ee0cf020226f500ca821170))
+* **runtime:** defer wire v1 pongs until admitted ([5dc03cd](https://github.com/agync/tendril/commit/5dc03cd9ba8e1f79031f4ca61389f5fbfbd7f7e2))
+* **runtime:** keep messages read with close ([a3f2f35](https://github.com/agync/tendril/commit/a3f2f35f2733fa23fc91af2606e4d179a65bb7c7))
+* **runtime:** keep offers and errors on drop ([e6461f1](https://github.com/agync/tendril/commit/e6461f154de6056bad9be4dcba412083b16a46c9))
+
+
+### Performance Improvements
+
+* **core:** isolate ML-DSA-65 stack frames ([c3de105](https://github.com/agync/tendril/commit/c3de10578fbf2a198e60419f5377d625c0d9b397))
+
 ## [0.7.1](https://github.com/agync/tendril/compare/v0.7.0...v0.7.1) (2026-12-29)
 
 
