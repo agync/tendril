@@ -212,6 +212,11 @@ class SessionTest(PeersTestCase):
 
                 self.assertEqual(cli_sess.path, "direct")
                 self.assertEqual(host_sess.path, "direct")
+                want_route = {"provider": "direct", "path_class": "lan", "upgraded": False}
+                for sess in (cli_sess, host_sess):
+                    raw_route = sess.route_json()
+                    self.assertNotIn("127.0.0.1", raw_route)
+                    self.assertEqual(json.loads(raw_route), want_route)
 
                 allows = host_sess.authorize_path
                 self.assertTrue(allows("fs.read", "/photos/a.jpg"))

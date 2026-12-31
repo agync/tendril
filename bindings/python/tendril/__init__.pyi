@@ -115,8 +115,10 @@ class Session:
         """The path provider: `local`, `direct`, `overlay`, `p2p`, `relay` or `broker`.
 
         More values may be added. It names the provider, not the network: `p2p` may still pass
-        through a relay. A path upgrade opens a new session.
+        through a relay.
         """
+    def route_json(self) -> str:
+        """JSON `{"provider", "path_class": "lan"|"remote", "upgraded"}` with no remote address."""
     def send_data(self, payload: bytes) -> None:
         """Sends one message of at most 65,499 bytes."""
     def poll_event(self, timeout_ms: int = 5000) -> str:

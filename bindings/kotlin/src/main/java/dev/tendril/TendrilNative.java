@@ -214,6 +214,8 @@ final class TendrilNative {
 
   public static native String sessionPath(long ptr);
 
+  public static native String sessionRouteJson(long ptr);
+
   public static native boolean sessionAuthorizePath(long ptr, String action, String path);
 
   /**

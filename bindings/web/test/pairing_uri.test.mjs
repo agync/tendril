@@ -1824,6 +1824,13 @@ test("live: peers, session path and path checks", async () => {
     });
     await peerConnect;
     assert.equal(session.path, "relay");
+    assert.deepEqual(session.routeInfo, {
+      provider: "relay",
+      path_class: "remote",
+      upgraded: false,
+    });
+    assert.equal(session.routeJson().includes("127.0.0.1"), false);
+    assert.deepEqual(JSON.parse(session.routeJson()), session.routeInfo);
     assert.equal(session.authorizePath("fs.read", "/photos/a.jpg"), true);
     assert.equal(session.authorizePath("fs.read", "/photos/Summer%202026.jpg"), true);
     for (const [action, p] of [

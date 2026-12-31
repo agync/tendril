@@ -888,6 +888,8 @@ async function main() {
         await window.__wtSession.sendData('hello-from-chrome-wt');
         return {
           route: window.__wtSession.route,
+          routeInfo: window.__wtSession.routeInfo,
+          routeJson: window.__wtSession.routeJson(),
           established: window.__wtSession.isEstablished(),
           allowRead: window.__wtSession.authorize('fs.read'),
         };
@@ -898,6 +900,12 @@ async function main() {
       assert.equal(wtConnState.allowRead, true);
       assert.equal(wtConnState.route.provider, "direct");
       assert.equal(wtConnState.route.endpoint, wtInfo.endpoint);
+      assert.deepEqual(wtConnState.routeInfo, {
+        provider: "direct",
+        path_class: "lan",
+        upgraded: false,
+      });
+      assert.equal(wtConnState.routeJson.includes("127.0.0.1"), false);
 
       const wtMsg = await wtPeer.call({ op: "recv", timeout_ms: 2000 });
       assert.equal(wtMsg.data_utf8, "hello-from-chrome-wt");
@@ -1100,12 +1108,20 @@ async function main() {
         });
         return {
           route: window.__webrtcSession.route,
+          routeInfo: window.__webrtcSession.routeInfo,
+          routeJson: window.__webrtcSession.routeJson(),
           caps: window.__webrtcSession.negotiatedUpgradeCaps(),
         };
       `);
       const connRes = await webrtcPeer.recv();
       assert.equal(connRes.ok, true);
       assert.equal(preUpgradeState.route?.provider, "relay");
+      assert.deepEqual(preUpgradeState.routeInfo, {
+        provider: "relay",
+        path_class: "remote",
+        upgraded: false,
+      });
+      assert.equal(preUpgradeState.routeJson.includes("127.0.0.1"), false);
       assert.ok(
         preUpgradeState.caps.includes("webrtc/v1"),
         `expected webrtc/v1 capability, got ${JSON.stringify(preUpgradeState.caps)}`
@@ -1120,6 +1136,8 @@ async function main() {
         return {
           res,
           route: window.__webrtcSession.route,
+          routeInfo: window.__webrtcSession.routeInfo,
+          routeJson: window.__webrtcSession.routeJson(),
           allowRead: window.__webrtcSession.authorize('fs.read'),
           denyExec: window.__webrtcSession.authorize('shell.exec'),
         };
@@ -1131,11 +1149,22 @@ async function main() {
         `Chrome upgradeToWebRtc failed: ${JSON.stringify(upgradeRes)} (peer: ${JSON.stringify(acceptRes)})`
       );
       assert.equal(acceptRes.ok, true, `accept_upgraded_session failed: ${acceptRes.error}`);
+      assert.deepEqual(acceptRes.route, {
+        provider: "p2p",
+        path_class: "remote",
+        upgraded: true,
+      });
       assert.deepEqual(upgradeRes.route, {
         hint: null,
         endpoint: "webrtc://tendril/v1",
         provider: "p2p",
       });
+      assert.deepEqual(upgradeRes.routeInfo, {
+        provider: "p2p",
+        path_class: "remote",
+        upgraded: true,
+      });
+      assert.equal(upgradeRes.routeJson.includes("127.0.0.1"), false);
       assert.equal(upgradeRes.allowRead, true);
       assert.equal(upgradeRes.denyExec, false);
 
@@ -1144,7 +1173,14 @@ async function main() {
 
       await webrtcPeer.call({ op: "send", data_utf8: "webrtc-host-to-chrome" });
       const concurrentPollGot = await cdp.evalAsync(`
-        const ev = await window.__webrtcPendingPoll;
+        const rc = await window.__webrtcPendingPoll;
+        if (rc.status !== 'event' || rc.event !== 'route_changed') {
+          throw new Error('expected route_changed on cutover, got: ' + JSON.stringify(rc));
+        }
+        if (rc.route?.provider !== 'p2p' || rc.route?.path_class !== 'remote' || rc.route?.upgraded !== true) {
+          throw new Error('unexpected route_changed payload: ' + JSON.stringify(rc));
+        }
+        const ev = await window.__webrtcSession.pollEvent(15000);
         if (ev.status !== 'event' || ev.event !== 'data') {
           throw new Error('concurrent pollEvent across cutover unexpected: ' + JSON.stringify(ev));
         }
@@ -1238,6 +1274,8 @@ async function main() {
         });
         return {
           route: window.__webrtcV2Session.route,
+          routeInfo: window.__webrtcV2Session.routeInfo,
+          routeJson: window.__webrtcV2Session.routeJson(),
           allowRead: window.__webrtcV2Session.authorize('fs.read'),
           denyExec: window.__webrtcV2Session.authorize('shell.exec'),
         };
@@ -1251,11 +1289,22 @@ async function main() {
       ]);
       assert.equal(w2AcceptRes.ok, true, `v2 accept_upgraded_session failed: ${w2AcceptRes.error}`);
       assert.equal(w2AcceptRes.wire_version, 2);
+      assert.deepEqual(w2AcceptRes.route, {
+        provider: "p2p",
+        path_class: "remote",
+        upgraded: true,
+      });
       assert.deepEqual(v2AutoState.route, {
         hint: null,
         endpoint: "webrtc://tendril/v1",
         provider: "p2p",
       });
+      assert.deepEqual(v2AutoState.routeInfo, {
+        provider: "p2p",
+        path_class: "remote",
+        upgraded: true,
+      });
+      assert.equal(v2AutoState.routeJson.includes("127.0.0.1"), false);
       assert.equal(v2AutoState.allowRead, true);
       assert.equal(v2AutoState.denyExec, false);
 
@@ -1265,6 +1314,10 @@ async function main() {
         const ev1 = await window.__webrtcV2Session.pollEvent(3000);
         if (ev1.status !== 'event' || ev1.event !== 'established') {
           throw new Error('expected single initial v2 established event, got: ' + JSON.stringify(ev1));
+        }
+        const rc = await window.__webrtcV2Session.pollEvent(3000);
+        if (rc.status !== 'event' || rc.event !== 'route_changed' || rc.route?.provider !== 'p2p' || rc.route?.path_class !== 'remote' || rc.route?.upgraded !== true) {
+          throw new Error('expected v2 route_changed event after established, got: ' + JSON.stringify(rc));
         }
         const ev2 = await window.__webrtcV2Session.pollEvent(3000);
         if (ev2.status !== 'event' || ev2.event !== 'data') {

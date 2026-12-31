@@ -224,6 +224,14 @@ type EnrollInitiateResult struct {
 	RoutesReason string `json:"routes_reason"`
 }
 
+// SessionRoute is the privacy-preserving route descriptor for a live session.
+// It carries no remote IP address, port, hostname, endpoint URL, hint, or ICE candidate.
+type SessionRoute struct {
+	Provider  string `json:"provider"`
+	PathClass string `json:"path_class"`
+	Upgraded  bool   `json:"upgraded"`
+}
+
 // SessionEvent represents one polled decrypted session event from Session.PollEvent.
 type SessionEvent struct {
 	Event     string          `json:"event"`
@@ -239,6 +247,7 @@ type SessionEvent struct {
 	// dialed that the host ended with a refusal code, and empty otherwise.
 	Refusal string          `json:"refusal,omitempty"`
 	Audit   json.RawMessage `json:"audit,omitempty"`
+	Route   *SessionRoute   `json:"route,omitempty"`
 	// Endpoints with a state directory ingest ordinary-session group frames in the runtime and
 	// report "group_manifest_ingested", "group_manifest_rejected", "group_rendezvous_ingested" or
 	// "group_rendezvous_rejected" with GroupID, Seq and, on a rejection, Error. Rendezvous keys
@@ -1881,6 +1890,34 @@ func (s *Session) Path() (string, error) {
 		return nil
 	})
 	return path, err
+}
+
+// RouteJSON returns the privacy-preserving JSON route descriptor
+// {"provider", "path_class": "lan"|"remote", "upgraded"} without any remote address.
+func (s *Session) RouteJSON() (string, error) {
+	var raw string
+	err := s.withHandle(func(h *C.TendrilSession) error {
+		var out *C.char
+		if rc := C.tendril_session_route_json(h, &out); rc != C.TENDRIL_OK {
+			return ffiErr(rc)
+		}
+		raw = takeOutCStr(out)
+		return nil
+	})
+	return raw, err
+}
+
+// Route returns the decoded privacy-preserving route descriptor for this session.
+func (s *Session) Route() (SessionRoute, error) {
+	raw, err := s.RouteJSON()
+	if err != nil {
+		return SessionRoute{}, err
+	}
+	var route SessionRoute
+	if err := json.Unmarshal([]byte(raw), &route); err != nil {
+		return SessionRoute{}, err
+	}
+	return route, nil
 }
 
 // Rekey rotates outgoing session keys (0x04 REKEY).

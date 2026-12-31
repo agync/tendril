@@ -195,6 +195,12 @@ for (const wire of [1, 2]) {
     assert.equal(hostSess.authorize("x"), false);
     assert.equal(hostSess.path, "direct");
     assert.equal(cliSess.path, "direct");
+    const wantRoute = { provider: "direct", path_class: "lan", upgraded: false };
+    for (const sess of [hostSess, cliSess]) {
+      const rawRoute = sess.routeJson();
+      assert.equal(rawRoute.includes("127.0.0.1"), false);
+      assert.deepEqual(JSON.parse(rawRoute), wantRoute);
+    }
 
     assert.equal(hostSess.authorizePath("fs.read", "/photos/a.jpg"), true);
     assert.equal(hostSess.authorizePath("fs.read", "/photos/Summer%202026.jpg"), true);
