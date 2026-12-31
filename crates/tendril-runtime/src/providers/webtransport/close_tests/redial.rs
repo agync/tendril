@@ -63,8 +63,8 @@ async fn listener_accepts_one_byte_split_settings_and_connect_on_first_connectio
         .await
         .expect("quic");
 
-    // Open GREASE uni stream (must be stopped with 0) and QPACK 0x02/0x03 streams (must stay open)
-    // before the control stream.
+    // Open GREASE uni stream (must be stopped with H3_STREAM_CREATION_ERROR) and QPACK 0x02/0x03
+    // streams (must stay open) before the control stream.
     let mut grease = conn.open_uni().await.expect("grease");
     grease.write_all(&[0x21]).await.expect("grease type");
     let mut qpack_enc = conn.open_uni().await.expect("qpack enc");
@@ -89,12 +89,16 @@ async fn listener_accepts_one_byte_split_settings_and_connect_on_first_connectio
         .expect("non-empty resp");
     assert!(n >= 5, "expected HEADERS 200 response, got {n} bytes");
 
-    // GREASE stream was stopped with STOP_SENDING(0); QPACK streams stay alive.
+    // GREASE stream was stopped with STOP_SENDING(H3_STREAM_CREATION_ERROR); QPACK streams stay
+    // alive.
     let grease_stop = timeout(WAIT, grease.stopped())
         .await
         .expect("grease stopped in time")
         .expect("stopped");
-    assert_eq!(grease_stop, Some(quinn::VarInt::from_u32(0)));
+    assert_eq!(
+        grease_stop,
+        Some(quinn::VarInt::from_u32(h3::H3_STREAM_CREATION_ERROR))
+    );
     assert!(
         timeout(Duration::from_millis(50), qpack_enc.stopped())
             .await
