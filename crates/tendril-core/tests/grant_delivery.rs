@@ -1279,7 +1279,7 @@ fn a_stored_held_grant_adds_no_field_a_0_5_reader_does_not_know() {
         "pending_hosts",
         "refusal_policy",
     ];
-    const ENTRY: [&str; 17] = [
+    const ENTRY: [&str; 19] = [
         "device_id",
         "name",
         "kind",
@@ -1297,6 +1297,8 @@ fn a_stored_held_grant_adds_no_field_a_0_5_reader_does_not_know() {
         "route_meta",
         "approved_signed",
         "refusal",
+        "origin",
+        "rotation_fork_seq",
     ];
     const GRANT: [&str; 11] = [
         "v",
