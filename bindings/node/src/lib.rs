@@ -1203,6 +1203,8 @@ struct IssueUriOptions {
     kind: Option<String>,
     host_name: Option<String>,
     sign_routes: Option<bool>,
+    #[serde(alias = "includeExp")]
+    include_exp: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -3846,7 +3848,7 @@ impl Endpoint {
     }
 
     /// Issues a pairing URI from the current announced route set.
-    /// Options `{"kind": "auto"|"lan"|"remote", "host_name": str, "sign_routes": bool}`.
+    /// Options `{"kind": "auto"|"lan"|"remote", "host_name": str, "sign_routes": bool, "include_exp": bool}`.
     #[napi]
     pub async fn issue_pairing_uri(&self, options_json: Option<String>) -> Result<String> {
         let opts: IssueUriOptions = parse_options(options_json.as_deref(), "options_json")?;
@@ -3873,7 +3875,7 @@ impl Endpoint {
                 IssueOptions {
                     requested_kind,
                     sign_routes,
-                    include_exp: false,
+                    include_exp: opts.include_exp.unwrap_or(false),
                 },
                 unix_ms(),
             )
@@ -3893,6 +3895,7 @@ impl Endpoint {
             "uri_len": issued.uri_len,
             "qr_version_m": issued.qr_version_m,
             "route_seq": issued.route_seq,
+            "expires_at": issued.expires_at,
         })
         .to_string())
     }

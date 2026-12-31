@@ -423,7 +423,12 @@ class Endpoint:
     def issue_code(self, kind: str = "lan") -> str:
         """A single-use typed code, not JSON."""
     def issue_pairing_uri(self, options_json: str | None = None) -> str:
-        """JSON whose `uri` is the signed `tendril://pair` link to show as a QR code."""
+        """JSON whose `uri` is the `tendril://pair` link to show as a QR code.
+
+        Options `{"kind": "auto"|"lan"|"remote", "host_name": str, "sign_routes": bool,
+        "include_exp": bool}`. `include_exp` defaults to `False` until 1.0; output includes
+        `expires_at` (`int | None`).
+        """
     def pair_uri(
         self,
         pairing_uri: str,

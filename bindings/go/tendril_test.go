@@ -2160,6 +2160,33 @@ func TestIssueAndPairOptions(t *testing.T) {
 		t.Fatalf("save_route persisted %+v", res.RoutesPersisted)
 	}
 
+	// Default issuance omits exp; IncludeExp emits exp before rq and reports ExpiresAt.
+	if issued.ExpiresAt != nil || strings.Contains(issued.URI, "&exp=") {
+		t.Fatalf("default issue must omit exp: %+v", issued)
+	}
+	withExp, err := host.IssuePairingURI(&tendril.IssuePairingURIOptions{IncludeExp: true})
+	if err != nil {
+		t.Fatalf("include_exp issue: %v", err)
+	}
+	if withExp.ExpiresAt == nil || !strings.Contains(withExp.URI, "&exp="+strconv.FormatUint(*withExp.ExpiresAt, 10)+"&rq=") {
+		t.Fatalf("include_exp issue missing exp before rq: %+v", withExp)
+	}
+	// Expired pairing URI fails pre-dial with pairing_code_expired.
+	var staticKey [32]byte
+	staticKey[0] = 9
+	expiredURI := "tendril://pair?v=1&host=Expired&code=TND-ABCD-EFGH-JKLM&k=" +
+		base64.RawURLEncoding.EncodeToString(staticKey[:]) +
+		"&sh=" + base64.RawURLEncoding.EncodeToString(make([]byte, 32)) +
+		"&ep=direct%3A127.0.0.1%3A9&exp=1000"
+	if _, err := client.PairURI(expiredURI, "go-exp", "go", nil); err == nil {
+		t.Fatalf("expected expired URI to be rejected")
+	} else {
+		var pErr *tendril.PairingError
+		if !errors.As(err, &pErr) || pErr.Code != "pairing_code_expired" {
+			t.Fatalf("expected PairingError(pairing_code_expired), got %T %v", err, err)
+		}
+	}
+
 	issued, err = host.IssuePairingURI(nil)
 	if err != nil {
 		t.Fatalf("signed issue: %v", err)

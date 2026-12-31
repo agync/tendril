@@ -1277,7 +1277,12 @@ struct TendrilRouteTests {
     let remote = try obj(host.issuePairingUri(kind: "remote", hostName: "Studio"))
     #expect(remote["code_kind"] as? String == "remote")
     #expect((remote["uri"] as! String).contains("Studio"))
+    #expect(!(remote["uri"] as! String).contains("&exp="))
     #expect(throws: Error.self) { _ = try host.issuePairingUri(kind: "bluetooth") }
+
+    let withExp = try obj(host.issuePairingUri(includeExp: true))
+    let expVal = try #require((withExp["expires_at"] as? NSNumber)?.uint64Value)
+    #expect((withExp["uri"] as! String).contains("&exp=\(expVal)&rq="))
 
     let unsigned = try obj(host.issuePairingUri(signRoutes: false))
     let uri = unsigned["uri"] as! String

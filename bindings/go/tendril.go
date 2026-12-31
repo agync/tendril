@@ -2383,6 +2383,8 @@ type IssuePairingURIOptions struct {
 	HostName string `json:"host_name,omitempty"`
 	// SignRoutes overrides the endpoint's route signing default; nil keeps it.
 	SignRoutes *bool `json:"sign_routes,omitempty"`
+	// IncludeExp emits optional advisory exp=<unix secs> before rq (default false until 1.0).
+	IncludeExp bool `json:"include_exp,omitempty"`
 }
 
 // DroppedHint is a hint left out of the announced set or the URI, with the reason.
@@ -2400,6 +2402,8 @@ type IssuedPairingURI struct {
 	QRVersionM int           `json:"qr_version_m"`
 	// RouteSeq is nil when the URI carries no route statement.
 	RouteSeq *uint64 `json:"route_seq"`
+	// ExpiresAt is nil unless issued with IncludeExp: true.
+	ExpiresAt *uint64 `json:"expires_at"`
 }
 
 // withOptJSON marshals v and passes it as a C string, or passes nil when v is nil.

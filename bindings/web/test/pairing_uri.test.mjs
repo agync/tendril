@@ -189,7 +189,67 @@ test("parsePairingUri reports providers, rp, rq and whether the URI is signed", 
   const unsigned = parsePairingUri(buildUri(common));
   assert.equal(unsigned.route_signed, false);
   assert.equal(unsigned.route_seq, null);
+  assert.equal(unsigned.expires_at, null);
+  const withExp = parsePairingUri(
+    buildUri({ ...common, exp: 1_700_000_900, rq: 7, seedB64: host.seedB64 })
+  );
+  assert.equal(withExp.expires_at, 1_700_000_900);
+  assert.equal(withExp.route_signed, true);
   assert.throws(() => parsePairingUri("tendril://pair?v=1"), Error);
+});
+
+test("pair and pairV2 reject expired URI pre-dial with zero upgrades; applyRouteUri ignores exp", async () => {
+  await ensureWasm();
+  const host = await hostFixture("exp-web-host");
+  const counter = await upgradeCounter();
+  const client = await clientWithActiveHost(host);
+  try {
+    const exp = 1_700_000_900;
+    const uri = buildUri({
+      code: "TND-ABCD-EFGH-JKLM",
+      k: host.info.static_pub,
+      sh: host.info.signing_pub_hash,
+      rp: host.info.relay_pub,
+      ep: [counter.url],
+      exp,
+      rq: 5,
+      seedB64: host.seedB64,
+    });
+
+    for (const fn of ["pair", "pairV2"]) {
+      await assert.rejects(
+        () =>
+          client[fn]({
+            pairingUri: uri,
+            allowInsecureWs: true,
+            nowUnix: exp + 61,
+            timeoutMs: 2000,
+          }),
+        (err) => err.code === "pairing_code_expired" && err.committed === false
+      );
+    }
+    assert.equal(counter.count(), 0, "expired URI must not open any WebSocket");
+
+    // At exp + 60, client still attempts to dial (counter drops the upgrade immediately).
+    await assert.rejects(() =>
+      client.pair({
+        pairingUri: uri,
+        allowInsecureWs: true,
+        nowUnix: exp + 60,
+        timeoutMs: 1000,
+      })
+    );
+    assert.ok(counter.count() >= 1, "exp + 60 must still attempt dial");
+
+    // Expired signed URI still works for offline applyRouteUri.
+    const applied = await client.applyRouteUri(uri);
+    assert.equal(applied.applied, true);
+    assert.equal(applied.routes.length, 1);
+    assert.equal(applied.routes[0].hint, counter.url);
+  } finally {
+    client.free();
+    await counter.close();
+  }
 });
 
 test("filterWebCompatibleEndpoints keeps iroh with p2p, wss, loopback ws, in provider order", () => {

@@ -130,22 +130,39 @@ class PairingUriFlowTests(unittest.TestCase):
         issued = json.loads(self.host.issue_pairing_uri())
         self.assertEqual(
             sorted(issued),
-            ["code_kind", "dropped", "qr_version_m", "route_seq", "uri", "uri_len"],
+            ["code_kind", "dropped", "expires_at", "qr_version_m", "route_seq", "uri", "uri_len"],
         )
         self.assertEqual(issued["code_kind"], "lan")
         self.assertEqual(issued["route_seq"], 1)
+        self.assertIsNone(issued["expires_at"])
+        self.assertNotIn("&exp=", issued["uri"])
         self.assertEqual(issued["dropped"], [])
         self.assertEqual(issued["uri_len"], len(issued["uri"]))
         self.assertEqual(hints(issued["uri"]), [f"direct:{addr}"])
         self.assertIn("&rq=1&", issued["uri"])
         self.assertIn("&rs=", issued["uri"])
 
+        with_exp = json.loads(self.host.issue_pairing_uri(json.dumps({"include_exp": True})))
+        self.assertIsInstance(with_exp["expires_at"], int)
+        self.assertIn(f"&exp={with_exp['expires_at']}&rq=", with_exp["uri"])
+
         unsigned = json.loads(
             self.host.issue_pairing_uri(json.dumps({"sign_routes": False, "host_name": "named"}))
         )
         self.assertIsNone(unsigned["route_seq"])
+        self.assertIsNone(unsigned["expires_at"])
         self.assertNotIn("&rs=", unsigned["uri"])
         self.assertIn("host=named", unsigned["uri"])
+
+        expired_uri = (
+            "tendril://pair?v=1&host=Expired&code=TND-ABCD-EFGH-JKLM"
+            "&k=CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            "&sh=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            "&ep=direct%3A127.0.0.1%3A9&exp=1000"
+        )
+        with self.assertRaises(tendril.PairingError) as ctx:
+            self.cli.pair_uri(expired_uri)
+        self.assertEqual(ctx.exception.code, "pairing_code_expired")
 
         with self.assertRaises(ValueError):
             self.host.issue_pairing_uri(json.dumps({"kind": "sideways"}))

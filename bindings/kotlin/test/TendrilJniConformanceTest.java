@@ -2725,7 +2725,14 @@ public final class TendrilJniConformanceTest {
     long stateful = newEp("tendril-jni-rr-c-", null);
     try {
       TendrilNative.endpointServeDirect(host, "127.0.0.1:0");
-      String signed = asStr(issue(host, null).get("uri"));
+      Map<String, Object> defaultIssued = issue(host, null);
+      String signed = asStr(defaultIssued.get("uri"));
+      check(!signed.contains("&exp="), "default URI must omit exp: " + signed);
+      check(defaultIssued.containsKey("expires_at") && defaultIssued.get("expires_at") == null, "default expires_at null: " + defaultIssued);
+      Map<String, Object> expIssued = issue(host, "{\"include_exp\":true}");
+      String expUri = asStr(expIssued.get("uri"));
+      long expVal = seqOf(expIssued, "expires_at");
+      check(expUri.contains("&exp=" + expVal + "&rq="), "include_exp URI must place exp before rq: " + expUri);
       Map<String, Object> res = pairViaUri(host, stateful, signed, false);
       check(res.containsKey("routes_reason") && res.get("routes_reason") == null, "verified pairing routes_reason: " + res);
       String hostId = hostIdOf(host);

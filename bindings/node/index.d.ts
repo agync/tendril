@@ -469,8 +469,10 @@ export class Endpoint {
   connectWithOptions(targetHostId: string, optionsJson: string): Promise<Session>;
   /**
    * Issues a pairing URI from the announced route set. Options
-   * `{"kind": "auto" | "lan" | "remote", "host_name": string, "sign_routes": boolean}`.
-   * Resolves to JSON `{"uri", "code_kind", "dropped", "uri_len", "qr_version_m", "route_seq"}`.
+   * `{"kind": "auto" | "lan" | "remote", "host_name": string, "sign_routes": boolean,
+   * "include_exp": boolean}`. `include_exp` defaults to `false` until 1.0.
+   * Resolves to JSON
+   * `{"uri", "code_kind", "dropped", "uri_len", "qr_version_m", "route_seq", "expires_at"}`.
    */
   issuePairingUri(optionsJson?: string | null): Promise<string>;
   /**
