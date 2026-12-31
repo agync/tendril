@@ -245,7 +245,7 @@ A host that keeps roster state both in memory and in storage MUST NOT lose a rev
 ### 6.1 Format
 
 ```text
-tendril://pair?v=1&host=<url_encoded_name>&code=<code>&k=<b64url_host_static>&sh=<b64url_host_signing_hash>[&id=<url_encoded_host_id>][&seq=<u64>][&rp=<b64url_relay_key>][&ep=<csv>][&rq=<u64>&rs=<b64url_sig>]
+tendril://pair?v=1&host=<url_encoded_name>&code=<code>&k=<b64url_host_static>&sh=<b64url_host_signing_hash>[&id=<url_encoded_host_id>][&seq=<u64>][&rp=<b64url_relay_key>][&ep=<csv>][&exp=<u64>][&rq=<u64>&rs=<b64url_sig>]
 ```
 
 - `k` pins the host's valid full-order 32-byte X25519 static public key prior to `msg1` (small-subgroup points MUST be rejected).
@@ -254,9 +254,11 @@ tendril://pair?v=1&host=<url_encoded_name>&code=<code>&k=<b64url_host_static>&sh
 - `seq` optionally carries the host's current `rotation_seq` corresponding to `(k, sh)`. When `seq` is omitted on a legacy URI for an already-rotated host presenting a contiguous chain from `seq == 1` ending at `(k, sh)`, initiators MAY verify that chain and initialize the pin at `last.seq`.
 - `rp` carries the 32-byte Ed25519 key that selects the host's relay mailbox (Section 6.4). It is `43` base64url characters and MUST decode to a valid Ed25519 point.
 - `ep` carries comma-separated endpoint hints (`<provider>:<addr>`), which are dialing hints only and never grant authorization. Each hint is percent-encoded before joining.
+- `exp` optionally carries the pairing code's advisory expiry time in Unix seconds (`1..=2^53-1`, decimal, no sign, no leading zero), emitted after `ep` and before `rq` so `rs` covers it byte-for-byte.
 - `rq` and `rs` carry the host's route statement (Section 6.5). They are present together or not at all.
-- Strict URI validation: parsers MUST reject unknown query parameters (the allow-list is `v`, `host`, `code`, `k`, `sh`, `id`, `seq`, `rp`, `ep`, `rq`, `rs`), duplicate parameters, empty `host`/`code`/`id` values, ASCII control characters (`0x00..=0x1F`, `0x7F`), malformed pairing codes (expecting `TND-XXXX-XXXX` or `TND-XXXX-XXXX-XXXX`), and unsafe/unrecognized endpoint hints (`javascript:`, `file:`, `data:`, non-loopback cleartext `ws://`/`http://`, userinfo `@`, fragments, or link-local/metadata IP hints). `PairClaim` and `HostHello` display/identifier fields with control characters or empty required names MUST likewise fail closed.
-- No URI expiry parameter is defined. An opt-in `exp` parameter is proposed separately and is not part of the allow-list.
+- Strict URI validation: parsers MUST reject unknown query parameters (the allow-list is `v`, `host`, `code`, `k`, `sh`, `id`, `seq`, `rp`, `ep`, `exp`, `rq`, `rs`), duplicate parameters, empty `host`/`code`/`id` values, ASCII control characters (`0x00..=0x1F`, `0x7F`), malformed pairing codes (expecting `TND-XXXX-XXXX` or `TND-XXXX-XXXX-XXXX`), and unsafe/unrecognized endpoint hints (`javascript:`, `file:`, `data:`, non-loopback cleartext `ws://`/`http://`, userinfo `@`, fragments, or link-local/metadata IP hints). `PairClaim` and `HostHello` display/identifier fields with control characters or empty required names MUST likewise fail closed.
+- **Opt-in issuance (pre-1.0):** Because strict parsers built before `exp` reject unknown query parameters, builders MUST omit `exp` by default until 1.0 and emit it only on explicit opt-in (`include_exp: true`). When opted in, the builder sets `exp = now_unix + ttl_secs` and counts `&exp=<digits>` in the `1,024`-byte size-trim loop.
+- **Initiator pre-dial guard:** When pairing with the URI's own code and `exp` is present, if `now_unix > exp + 60` (`60 s` clock-skew grace window), the initiator MUST NOT dial any candidate and fails locally (`pairing_code_expired`, `committed: false`). The host TTL remains authoritative: responders enforce their own code TTL and continue returning uniform `"unauthorized"`.
 - A pairing URI hint, stored route or route announcement MUST NOT contain `#`. A relay hint's mailbox key travels in `rp`, never as a fragment.
 - Builders emit parameters in the order shown above, with each value in the canonical percent-encoding: unreserved bytes literal, every other byte as `%XX` with uppercase hex. Parsers MUST be handed the exact scanned string; a surface MUST NOT normalize, reorder, or re-encode a URI before parsing it, because `rs` covers its bytes (Section 6.5).
 
@@ -270,6 +272,7 @@ tendril://pair?v=1&host=<url_encoded_name>&code=<code>&k=<b64url_host_static>&sh
 | QR soft target | A builder SHOULD keep its output within `711` bytes (QR Version 21, ECC M, byte mode). It reports the URI length and QR version and never drops hints to meet the soft target. |
 | Announced set caps | The route set a host advertises (Section 6.11) holds at most `2` hints per provider and `6` in total. A URI carries the announced set after the code-kind filter (Section 6.3) and size trim, so its hints are always a subset of the announced set for its `rq`. |
 | `rp` presence | A URI that carries a `/v1/relay` hint MUST carry `rp`. A URI without one MUST NOT. A `/v2/relay` hint does not require `rp`. |
+| `exp` form | Optional decimal `uint64` in `1..=2^53-1`: no sign, no leading zero. Placed after `ep` and before `rq` when signed. |
 | `rq` form | A decimal `uint64` in `1..=2^53-1`: no sign, no leading zero. `rq` MUST be present if and only if `rs` is present, and MUST be the parameter immediately before `rs`. |
 | `rs` form | `86` base64url characters (an Ed25519 signature) and the last parameter. Nothing may follow it. |
 | Blocked hint addresses | A `direct:`, bare, `overlay://` or iroh `addr=` hint, or a URL hint's IP host, naming a link-local, unspecified or multicast address, the IPv6 cloud metadata address, a local-use NAT64 address (`64:ff9b:1::/48`) or a Teredo address (`2001::/32`) is `InvalidPairingUri`. The check first unwraps every fixed IPv4 embedding as Section 6.8 does (IPv4-mapped, IPv4-translated, IPv4-compatible except `::` and `::1`, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`). |
@@ -320,7 +323,7 @@ uri_bytes_before_rs = the URI string's bytes from the "t" of "tendril://" up to,
 rs       = Ed25519.sign(sk_ed25519, rs_input)           // 64 B, base64url without padding: 86 chars
 ```
 
-- `uri_bytes_before_rs` covers `host`, `code`, `k`, `sh`, `id`, `seq`, `rp`, `ep` and `rq`, byte for byte, in the order emitted. There is no canonicalization: any change to any of them fails verification.
+- `uri_bytes_before_rs` covers `host`, `code`, `k`, `sh`, `id`, `seq`, `rp`, `ep`, `exp` and `rq`, byte for byte, in the order emitted. There is no canonicalization: any change to any of them fails verification.
 - A parser locates `rs` by requiring the string to end with `&rs=` plus exactly `86` base64url characters, and takes everything before that as the signed prefix. `rs` elsewhere, a second `rs`, trailing bytes, or `rs` without `rq` immediately before it are `InvalidPairingUri`.
 - Domain separation: no other Tendril Ed25519 signing input starts with `tendril-pairing-routes-v1\0`, and no other domain is a prefix of it or has it as a prefix. The other domains are the relay domains (`tendril-relay-reg-v1\0`, `tendril-relay-accept-v1\0`, `tendril-relay-ticket-v1\0`, and those of `spec/relay-v2.md`) and the hybrid domains (`tendril-rot-v1\0`, `tendril-rotation-new-v1\0`, `tendril-host-key-proof-v1\0`, `tendril-grant-v1\0`, `tendril-crl-v1\0`, `tendril-group-v1\0`, `tendril-enroll-v1\0`, `tendril-pair-key-v1\0`, `tendril-route-set-v1\0`), whose Ed25519 halves are plain Ed25519 signatures over the same inputs.
 - The signature is classical Ed25519 only: a hybrid signature (`3,373` bytes) does not fit a QR code. Forging `rs` gains control over route metadata only, never session keys. The in-session route announcement (Section 6.11) is hybrid.
@@ -515,7 +518,7 @@ Policy: a client applies announcements only under `all_signed`. Under `committed
 
 #### 6.11.4 Recovery and fresh QR codes
 
-- A fresh signed URI is also a route set: hints plus `rq`, signed by the current key. A client applies it **offline** when the URI's `k` and `sh` match the pinned keys, or **in-session** as a recovery URI when the host rotated. A recovery URI's code is ignored and never sent.
+- A fresh signed URI is also a route set: hints plus `rq`, signed by the current key. A client applies it **offline** when the URI's `k` and `sh` match the pinned keys, or **in-session** as a recovery URI when the host rotated. A recovery URI's `code` and `exp` are ignored and never sent or checked for expiry (while `rs` still covers `exp` byte-for-byte).
 - `rq > route_meta.seq` (or no metadata): under `all_signed` the URI's non-IPC hints replace the `signed` routes and `route_meta = {seq: rq, issued_at: none, origin: Uri}`.
 - `rq <= route_meta.seq`: a stale or equal URI never replaces routes by itself. The hints are used for that dial only, and replace the `signed` records only with explicit approval, after which `route_meta = {seq: max(stored, rq), issued_at: none, origin: Approved}`. Under `all_signed`, `Approved` makes the client send that `seq` as `route_seq` and reject equal-sequence sets (Section 6.11.3 step 5), so the approval holds until the host publishes a strictly newer set.
 - Under `committed_only` and `none`, recovery URIs replace routes only with explicit approval. An unsigned recovery URI never changes routes.
