@@ -740,8 +740,14 @@ async fn n17_a_dropped_open_releases_the_meeting_it_started() {
     options.config.live_quota = 3;
     let host = new_host(&host_identity, &memory_roster(), options);
 
-    let dropped = tokio::time::timeout(Duration::from_millis(30), host.open()).await;
-    assert!(dropped.is_err(), "the derivation outlasts the timeout");
+    {
+        let mut open = std::pin::pin!(host.open());
+        let first = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(open.as_mut(), cx))
+        })
+        .await;
+        assert!(first.is_pending(), "the derivation outlasts the first poll");
+    }
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let again = host
         .open()
