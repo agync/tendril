@@ -208,7 +208,7 @@ A host can tell a known initiator that it is revoked or still pending, instead o
 - Listeners that serve groups never refuse (`spec/wire-v1.md` Section 5.4.3).
 - Every refusal is subject to the refusal limiter (`spec/wire-v1.md` Section 5.4.2). A denied refusal falls back to the silent behaviour.
 
-**Initiator handling.** A refusal does not change the initiator's roster or pin: the application decides. `4001` means the host blocks this device's static key permanently (Section 5.2), so a new pairing needs a new device identity. `4004` means the host has not run `pair.confirm` yet; the initiator MAY retry with backoff. An initiator-side way to forget a host, and serving `/v2/relay` mailboxes to `pending` peers, are specified separately; `revoked` peers are never served a `/v2/relay` mailbox.
+**Initiator handling.** A refusal does not change the initiator's roster or pin: the application decides. `4001` means the host blocks this device's static key permanently (Section 5.2), so a new pairing needs a new device identity. `4004` means the host has not run `pair.confirm` yet; the initiator MAY retry with backoff. Forgetting a host pin on the initiator is specified in Section 5.3; serving `/v2/relay` mailboxes to `pending` peers is specified separately, and `revoked` peers are never served a `/v2/relay` mailbox.
 
 ### 5.2 Permanent Revocation
 
@@ -226,6 +226,17 @@ A host that keeps roster state both in memory and in storage MUST NOT lose a rev
 - For the same reason a receiver MUST ignore a CRL from a host whose `host_id` is also the id of a trust anchor with another signing key. When such an anchor is added after the host's CRL was stored, the CRL stays and enrollment tokens of that anchor are refused: use another anchor id.
 - A `host_id` can also equal another peer's `device_id` or a trust anchor's id. A received CRL that revokes its own issuer MUST NOT affect that peer or anchor.
 - A stored CRL without a scope record revokes every device it lists. State written before scopes existed therefore keeps its effect, and peers it already marked `revoked` stay `revoked`.
+
+### 5.3 Forgetting a Host (Initiator Only)
+
+`forget_host(host_id, force)` lets an initiator drop its own local pin, Wire v2 secrets, stored routes, route metadata, held grants, legacy relay hints, in-memory rendezvous alternates, and any unconfirmed pending host claims naming `host_id`.
+
+- **Host-side revocation stays permanent (Section 5.2).** `forget_host` MUST refuse any entry created by inbound pairing, M2M enrollment, or grant minting (`ProtocolViolation`), even when `force` is `true`. Local provenance is tracked on the roster entry itself and never inferred from the untrusted wire `PairClaim.kind`. Synthetic `#revoked-*` tombstone keys and invalid host ids fail with `PeerNotFound`.
+- **Two-way pairings.** An entry that holds both initiator pin state and host-side peer or grant authority is refused even with `force`. When the two directions sit under distinct roster keys, forgetting the initiator's host-pin entry drops only that entry and leaves the host-side peer entry (including any revocation) untouched.
+- **Rotation forks fail closed.** An entry revoked because of a verified `RotationForkDetected` event (through `apply_verified_rotation` or `reconcile_rotation_evidence`) records the fork sequence. `forget_host(host_id, false)` MUST refuse it with `RotationForkDetected { seq }` without changing the roster. Only `forget_host(host_id, true)` drops it. Held-revocation folding MUST preserve the fork sequence so rollback paths cannot strip the guard.
+- **Legacy rosters.** Entries loaded without provenance metadata are forgettable only when `kind == "host"`, no refusal notice is stored, no grant issued by another peer to `host_id` is stored, and the entry is not `revoked` (unless a fork sequence is recorded). Manifest-pinned group siblings are always refused.
+- **Unchanged state.** Stored CRLs, CRL scopes, trust anchors, and other roster entries are never modified. Forgetting a host does not un-revoke this device on the host: re-pairing after a host revocation requires a fresh device identity.
+- **Store-backed persistence and live sessions.** When a store-backed runtime forgets a host, it folds held revocations before validating, removes the host atomically, and publishes the new roster without re-importing the forgotten host from any in-memory copy, while preserving concurrent revocations of other peers. Any open session referencing the forgotten host fails closed on its next active-peer check (`PeerNotFound`).
 
 ---
 

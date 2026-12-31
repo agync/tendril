@@ -106,3 +106,19 @@ Grant delivery is specified in `spec/wire-v1.md` Section 5.6 and `spec/grants-v1
 | `GRD-06` | A grant is replaced by a narrower one, then the earlier one is presented | It still verifies until it expires or its nonce is revoked |
 | `GRD-07` | A client presents a grant that fails its check on the host, for example one revoked there only | The session opens and the grant authorizes nothing; the host reports the rejected grant once; a new delivery works |
 | `GRD-08` | The active grant expires while the session is open | Both ends drop it and authorize nothing from it; the session carries data |
+
+---
+
+## 6. Forgetting a Host (`forget_host`)
+
+Initiator-side `forget_host` is specified in `spec/pairing-v1.md` Section 5.3. It adds no wire frame or vector. An implementation that exposes `forget_host` MUST satisfy each case below.
+
+| ID | Case | Expected |
+|---|---|---|
+| `FGT-01` | Forget an `active` initiator host pin holding v2 secrets, routes, route metadata, held grants, and relay hints | Entry is removed; stored CRLs, trust anchors, and other entries stay intact; re-pinning `host_id` with fresh keys succeeds |
+| `FGT-02` | Forget a `host_id` that exists only as unconfirmed pending host claim(s) | Claims naming `host_id` are dropped; unknown ids and synthetic `#revoked-*` keys fail `PeerNotFound` |
+| `FGT-03` | Forget a host revoked by a verified `RotationForkDetected` (including after rollback-preserving fold) | Refused with `RotationForkDetected { seq }` when `force = false` (entry unchanged); removed when `force = true` |
+| `FGT-04` | Forget an inbound peer (including one claiming `kind = "host"`), a two-way same-key entry, a host entry with minted grants, or a manifest-pinned sibling | Refused with `ProtocolViolation` even when `force = true`; entry stays intact |
+| `FGT-05` | Two-way pair stored under distinct keys (`dev_*` inbound peer and `host-*` host pin), then forget `host-*` | `host-*` is removed; `dev_*` (including any `revoked` state) stays intact |
+| `FGT-06` | Legacy entry without provenance metadata: `active` with `kind = "host"` vs `revoked` without fork sequence or carrying minted grant or refusal notice | Active host pin succeeds; revoked, granted, or noticed legacy entries fail closed |
+| `FGT-07` | Store-backed `forget_host(host_id, true)` on a forked or revoked host while peer B is concurrently revoked in memory | `host_id` does not reappear on subsequent `load`, `commit_held_revocations`, or `update`; peer B's revocation is preserved |
