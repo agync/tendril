@@ -437,7 +437,7 @@ Host-local decisions (cleartext `ws://` and `http://`) accept only `127.0.0.0/8`
 **Rules:**
 
 1. Blocked addresses are never dialed, from any source.
-2. **Path class for the code guard.** A candidate is `Lan` only if its provider is `Local` or `Direct` **and** every checked destination is Loopback or LAN. Everything else is `Remote`. The responder classifies a pairing connection by its provider in the same way.
+2. **Path class for the code guard and live session route.** A candidate is `Lan` only if its provider is `Local` or `Direct` **and** every checked destination is Loopback or LAN. Everything else is `Remote`. The responder classifies a pairing connection by its provider in the same way. Established sessions report this same `path_class` (`"lan"` or `"remote"`) alongside `provider` and `upgraded` (`spec/wire-v1.md` Section 5.3), never exposing remote addresses.
 3. Loopback is allowed for URI, stored and announced hints (same-machine pairing and tests). The only effect is one Tendril preamble plus `msg1` written to a local port.
 4. Browsers have no resolver access: they apply the syntactic checks, a scheme filter and the provider half of rule 2, and the browser's own network rules apply beyond that.
 
