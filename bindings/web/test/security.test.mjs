@@ -644,10 +644,25 @@ test("SEC-18, SEC-22, and SEC-33 live WASM client/session concurrency, persisten
     failPersist = false;
     await client.confirmPeer("sec-host", paired.sas);
     assert.equal(client.getPeer("sec-host")?.state, "active");
+    await client.forgetHost("sec-host");
+    assert.equal(client.getPeer("sec-host"), null);
+    await assert.rejects(() => client.forgetHost("sec-host"), (e) => e.code === "peer_not_found");
+    // Re-pair sec-host cleanly after forgetting it for the rest of the test.
+    const rePairCode = (await peer.call({ op: "issue_code", kind: "remote" })).code;
+    const rePairPeer = peer.call({ op: "pair" });
+    const rePaired = await client.pair({
+      relayUrl: relay.wsUrl,
+      targetPub: peerInit.relay_pub,
+      expectedHost: "127.0.0.1",
+      code: rePairCode,
+    });
+    const reHostPair = await rePairPeer;
+    await client.confirmPeer("sec-host", rePaired.sas);
+    assert.equal(client.getPeer("sec-host")?.state, "active");
 
-    await peer.call({ op: "confirm", peer_id: hostPair.device_id, sas: hostPair.sas });
+    await peer.call({ op: "confirm", peer_id: reHostPair.device_id, sas: reHostPair.sas });
     const grantObj = (
-      await peer.call({ op: "mint", peer_id: hostPair.device_id, caps: ["fs.read"] })
+      await peer.call({ op: "mint", peer_id: reHostPair.device_id, caps: ["fs.read"] })
     ).grant;
 
     // SEC-18: concurrent sendData (forced multi-chunk) + ping() serialize without interleaving.

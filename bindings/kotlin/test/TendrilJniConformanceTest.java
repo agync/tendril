@@ -3068,6 +3068,21 @@ public final class TendrilJniConformanceTest {
       TendrilNative.endpointSetRefusalPolicyJson(f.host, "{\"pending\":true,\"revoked_notice_ttl_secs\":60}");
       TendrilNative.endpointRevokePeerWithOptions(f.host, f.clientId, "{\"notify\":true}");
       check(refusedV2Connect(f) != null, "notify true refuses");
+      boolean inboundRefused = false;
+      try {
+        TendrilNative.endpointForgetHost(f.host, f.clientId, "{\"force\":true}");
+      } catch (TendrilPairingException e) {
+        inboundRefused = "protocol_violation".equals(e.getCode());
+      }
+      check(inboundRefused, "host-side inbound peer must refuse forgetHost");
+      TendrilNative.endpointForgetHost(f.client, f.hostId, null);
+      boolean missing = false;
+      try {
+        TendrilNative.endpointForgetHost(f.client, f.hostId, null);
+      } catch (TendrilPairingException e) {
+        missing = "peer_not_found".equals(e.getCode());
+      }
+      check(missing, "forgetting an already-forgotten host must fail peer_not_found");
     } finally {
       closeFixture(f);
     }

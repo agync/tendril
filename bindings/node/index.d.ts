@@ -303,6 +303,12 @@ export class Endpoint {
   /** Drops every unconfirmed host claim naming `hostId` and revokes nothing. */
   removePendingHost(hostId: string): void;
   /**
+   * Drops an initiator-side host pin, its secrets, routes, held grants, and pending claims.
+   * Host-side entries are refused even when `force` is `true`; hosts revoked for a rotation
+   * fork throw an error with code `rotation_fork_detected` unless `force` is `true`.
+   */
+  forgetHost(hostId: string, force?: boolean | null): void;
+  /**
    * Revokes the keys of the claims whose handshake-derived `deviceId` matches; a claimed
    * `host_id` never matches.
    */

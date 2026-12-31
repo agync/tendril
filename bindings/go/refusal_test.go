@@ -169,6 +169,18 @@ func TestRefusalEndpointCalls(t *testing.T) {
 			t.Fatal("clearing an unknown peer succeeded")
 		}
 	})
+	t.Run("forget host", func(t *testing.T) {
+		p := newRoutesHost(t, t.TempDir(), true)
+		if err := p.clientEp.ForgetHost(p.hostID); err != nil {
+			t.Fatalf("ForgetHost active host: %v", err)
+		}
+		if err := p.clientEp.ForgetHost(p.hostID); err == nil {
+			t.Fatal("forgetting already-forgotten host succeeded")
+		}
+		if err := p.ep.ForgetHostWithOptions(p.deviceID, &tendril.ForgetHostOptions{Force: true}); err == nil {
+			t.Fatal("host-side inbound peer must never be forgotten")
+		}
+	})
 }
 
 // A refused connect reads the message and the code on the thread of the failing call. Other

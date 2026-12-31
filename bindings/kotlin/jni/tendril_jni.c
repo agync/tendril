@@ -1520,6 +1520,29 @@ JNIEXPORT void JNICALL Java_dev_tendril_TendrilNative_endpointClearRefusalNotice
   }
 }
 
+JNIEXPORT void JNICALL Java_dev_tendril_TendrilNative_endpointForgetHost(
+    JNIEnv *env, jclass cls, jlong ptr, jstring host_id, jstring options_json) {
+  (void)cls;
+  if (ptr == 0 || host_id == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "invalid forget host arguments");
+    return;
+  }
+  char *c_host = NULL;
+  char *c_opts = NULL;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, host_id, &c_host) && dup_opt_utf8(env, options_json, &c_opts)) {
+    rc = tendril_endpoint_forget_host((TendrilEndpoint *)(uintptr_t)ptr, c_host, c_opts);
+  }
+  free(c_host);
+  free(c_opts);
+  if ((*env)->ExceptionCheck(env)) {
+    return;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_pairing_error(env, rc, "tendril_endpoint_forget_host failed");
+  }
+}
+
 JNIEXPORT void JNICALL Java_dev_tendril_TendrilNative_endpointAddTrustAnchor(
     JNIEnv *env, jclass cls, jlong ptr, jstring anchor_id, jbyteArray signing_pub) {
   (void)cls;

@@ -1517,6 +1517,23 @@ export class TendrilWebClient {
   }
 
   /**
+   * Drops an initiator-side host pin, its secrets, routes, held grants, and pending claims.
+   * Host-side entries are refused even when `options.force` is `true`; hosts revoked for a
+   * rotation fork reject with `code === "rotation_fork_detected"` unless `options.force` is `true`.
+   */
+  async forgetHost(hostId, options = {}) {
+    if (options !== undefined && options !== null && typeof options !== "object") {
+      throw codedError("error", "forgetHost options must be an object");
+    }
+    const force = options?.force ?? false;
+    if (typeof force !== "boolean") {
+      throw codedError("error", "forgetHost options.force must be a boolean");
+    }
+    await this.#mutateRoster(() => this.#roster.forget_host(hostId, force));
+    this.#lkgRoutes.delete(hostId);
+  }
+
+  /**
    * The unconfirmed host claims left by unpinned pairing, oldest first. `host_id` is the
    * unauthenticated label a claim names and `device_id` the id derived from its static key in
    * the handshake.
@@ -4732,7 +4749,7 @@ export class TendrilWebSession {
     }
   }
 
-  /** Fails when the saved client roster revokes this session's peer. Called under its lock. */
+  /** Fails when the saved client roster no longer admits this session's peer. Called under its lock. */
   _endIfRosterRevokes(roster) {
     if (this.#terminalErr || this.#persistFailedErr || this.#freed) {
       return false;
@@ -4744,10 +4761,8 @@ export class TendrilWebSession {
     } catch (err) {
       error = err;
     }
-    if (!error || error.code !== "peer_revoked") {
-      return false;
-    }
-    this.#endPeerRevoked(codedError("peer_revoked", errorText(error)));
+    const terminal = codedError(error?.code || "error", errorText(error));
+    this.#endPeerRevoked(terminal);
     return true;
   }
 
@@ -4767,12 +4782,9 @@ export class TendrilWebSession {
     } catch (err) {
       error = err;
     }
-    if (error && error.code === "peer_revoked") {
-      const terminal = codedError("peer_revoked", errorText(error));
-      this.#endPeerRevoked(terminal);
-      throw terminal;
-    }
-    throw error;
+    const terminal = codedError(error?.code || "error", errorText(error));
+    this.#endPeerRevoked(terminal);
+    throw terminal;
   }
 
   /** Ends the session at once on a roster revoke, without waiting for the send queue. */

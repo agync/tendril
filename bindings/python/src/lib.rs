@@ -3438,6 +3438,34 @@ impl Endpoint {
         })
     }
 
+    /// Drops an initiator-side host pin, its secrets, routes, held grants, and pending claims.
+    /// Host-side entries are refused even when `force` is `True`; hosts revoked for a rotation
+    /// fork raise `PairingError` with code `rotation_fork_detected` unless `force` is `True`.
+    #[pyo3(signature = (host_id, force=false))]
+    fn forget_host(&self, py: Python<'_>, host_id: &str, force: bool) -> PyResult<()> {
+        let identity = Arc::clone(&self.identity);
+        let roster_arc = Arc::clone(&self.roster);
+        let access = self.access.clone();
+        let store = self.store.clone();
+        let store_lock = Arc::clone(&self.store_lock);
+        let sync_ctx = self.v2_sync_ctx();
+        let host = host_id.to_owned();
+        py.detach(move || {
+            let res =
+                {
+                    let _guard = store.as_ref().map(|_| store_lock.blocking_lock());
+                    session_access(store.as_ref(), &roster_arc, &identity)
+                        .forget_host_with_secondary(&host, force, Some(&access))
+                };
+            sync_ctx
+                .sync
+                .stop_unusable_with(|| usable_v2_mailbox_map(&lock_roster(&roster_arc)));
+            res.map_err(|e| pairing_rt_err(&e))
+        })?;
+        self.clear_lkg_route(host_id);
+        Ok(())
+    }
+
     /// Revokes the keys of the unconfirmed host claims whose handshake-derived `device_id`
     /// equals `device_id`; a claimed `host_id` never matches.
     fn revoke_pending_host(&self, py: Python<'_>, device_id: &str) -> PyResult<()> {

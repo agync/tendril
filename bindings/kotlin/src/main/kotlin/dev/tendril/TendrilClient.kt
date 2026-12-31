@@ -791,6 +791,20 @@ class TendrilEndpoint private constructor(handle: Long) : Closeable {
   fun clearRefusalNotice(peerId: String) =
     withHandle { TendrilNative.endpointClearRefusalNotice(it, peerId) }
 
+  /**
+   * Drops an initiator-side host pin, its secrets, routes, held grants, and pending claims.
+   * Host-side entries are refused even when [force] is true; hosts revoked for a rotation fork
+   * throw `TendrilPairingException` with code `rotation_fork_detected` unless [force] is true.
+   */
+  fun forgetHost(hostId: String, force: Boolean = false) =
+    withHandle {
+      TendrilNative.endpointForgetHost(
+        it,
+        hostId,
+        if (force) """{"force":true}""" else null,
+      )
+    }
+
   fun addTrustAnchor(anchorId: String, signingPub: ByteArray) =
     withHandle { TendrilNative.endpointAddTrustAnchor(it, anchorId, signingPub) }
 

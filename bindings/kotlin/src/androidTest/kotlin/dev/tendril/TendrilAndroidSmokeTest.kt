@@ -1319,6 +1319,8 @@ class TendrilAndroidSmokeTest {
       host.setRefusalPolicy()
       host.revokePeerWithOptions(clientId, notify = true)
       assertTrue(attempt() is TendrilRefusedException)
+      val err = runCatching { host.forgetHost(clientId, force = true) }.exceptionOrNull()
+      assertTrue("host-side peer must refuse forgetHost: $err", err is TendrilPairingException && err.code == "protocol_violation")
     }
   }
 

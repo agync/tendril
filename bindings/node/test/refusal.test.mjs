@@ -260,6 +260,30 @@ test("setRefusalPolicy validates its arguments", async () => {
   }
 });
 
+test("forgetHost drops initiator pins and refuses inbound peers", async () => {
+  const clientDir = tmpDir("tendril-node-forget-client-");
+  const p = await pair(true, { clientDir });
+  try {
+    assert.throws(
+      () => p.host.forgetHost(p.deviceId, true),
+      (err) => err.code === "protocol_violation"
+    );
+    p.client.forgetHost("refusal-host");
+    assert.throws(
+      () => p.client.forgetHost("refusal-host"),
+      (err) => err.code === "peer_not_found"
+    );
+    const peers = JSON.parse(await p.client.peers());
+    assert.equal(
+      peers.some((row) => row.peer_id === "refusal-host"),
+      false
+    );
+  } finally {
+    p.close();
+    fs.rmSync(clientDir, { recursive: true, force: true });
+  }
+});
+
 test("an unrevoked peer still connects", async () => {
   const p = await pair(true);
   try {

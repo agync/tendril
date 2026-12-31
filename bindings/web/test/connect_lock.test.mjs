@@ -773,6 +773,14 @@ test("live: fork records from two candidates fail rotation_fork_detected after p
     assert.deepEqual(order, ["candidate", "winner-rotated:true", "candidate", "rejected:1"]);
     assert.equal(fx.persist.log.at(-1).entries[fx.hostId].state, "revoked");
     assert.equal(fx.client.getPeer(fx.hostId).state, "revoked");
+    await assert.rejects(
+      () => fx.client.forgetHost(fx.hostId),
+      (e) => e.code === "rotation_fork_detected"
+    );
+    assert.equal(fx.client.getPeer(fx.hostId).state, "revoked");
+    await fx.client.forgetHost(fx.hostId, { force: true });
+    assert.equal(fx.client.getPeer(fx.hostId), null);
+    assert.equal(fx.persist.log.at(-1).entries[fx.hostId], undefined);
 
     assert.deepEqual(
       err.failures.map((f) => f.hint),
@@ -1619,6 +1627,45 @@ for (const wire of [1, 2]) {
       await keeping.sendData("from-keep");
       const got = await hostKeep.peer.call({ op: "recv", timeout_ms: 2000 });
       assert.equal(got.data_utf8, "from-keep");
+    } finally {
+      fx.close();
+    }
+  });
+
+  test(`live w${wire}: forgetting a host ends its open session at once with peer_not_found`, async () => {
+    await ensureWasm();
+    const forgetId = `forget-host-${wire}`;
+    const keepId = `keep-after-forget-${wire}`;
+    const fx = await manualClient(wire, [forgetId, keepId]);
+    const [hostForget, hostKeep] = fx.hosts;
+    try {
+      const ending = await hostForget.connect(fx.client);
+      const keeping = await hostKeep.connect(fx.client);
+      await drainInitial(ending);
+      await drainInitial(keeping);
+
+      const waitingEnd = ending.pollEvent(5000);
+      const waitingKeep = keeping.pollEvent(5000);
+      await fx.client.forgetHost(forgetId);
+      assert.equal(fx.client.getPeer(forgetId), null);
+      assert.equal(ending.isClosed(), true);
+      await assert.rejects(() => waitingEnd, (err) => err.code === "peer_not_found");
+      await assert.rejects(async () => ending.pollEvent(50), (err) => err.code === "peer_not_found");
+      await assert.rejects(
+        async () => ending.sendData("after-forget"),
+        (err) => err.code === "peer_not_found"
+      );
+      await assert.rejects(async () => ending.tick(), (err) => err.code === "peer_not_found");
+
+      assert.equal(keeping.isClosed(), false);
+      await hostKeep.peer.call({ op: "send", data_utf8: "still-open" });
+      const first = await waitingKeep;
+      assert.equal(first.status, "event");
+      assert.equal(first.event, "data");
+      assert.equal(Buffer.from(first.data_b64, "base64url").toString(), "still-open");
+      await keeping.sendData("from-kept");
+      const got = await hostKeep.peer.call({ op: "recv", timeout_ms: 2000 });
+      assert.equal(got.data_utf8, "from-kept");
     } finally {
       fx.close();
     }
