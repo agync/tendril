@@ -19,7 +19,7 @@ Tendril extracts the pairing ceremony, sealed session protocol, capability grant
 | Language | Install | Needs | Guide |
 |---|---|---|---|
 | Python | `pip install tendril-sdk` | Python 3.9+ | [bindings/python](bindings/python/README.md) |
-| Node.js | `npm install ./tendril-node-<version>-<platform>.tar.gz`, from [Releases](https://github.com/agync/tendril/releases), after [verifying it](bindings/node/README.md#installation) | Node 18+ | [bindings/node](bindings/node/README.md) |
+| Node.js | `npm install @tendril-sdk/node` | Node 18+ | [bindings/node](bindings/node/README.md) |
 | Browser | `npm install @tendril-sdk/web` | A relay to reach the host | [bindings/web](bindings/web/README.md) |
 | Go | `go get github.com/agync/tendril/bindings/go@v0.8.0` | Go 1.24+, cgo, the `tendril-ffi` archive | [bindings/go](bindings/go/README.md) |
 | Rust | `cargo add tendril-core tendril-runtime` | Rust 1.91+ | [quick start](docs/usage/quick-start.md#rust) |

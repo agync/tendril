@@ -6,7 +6,7 @@ Node.js N-API v8 native addon over `tendril-core` and `tendril-runtime` for priv
 
 Prebuilt addons exist for Linux x64 and arm64 (glibc 2.34 or later), macOS arm64 and Windows x64, for Node.js 18 or later. musl distributions such as Alpine and Intel Macs are not supported.
 
-For releases that are published to npm:
+Install from npm:
 
 ```bash
 npm install @tendril-sdk/node

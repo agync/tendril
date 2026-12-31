@@ -215,23 +215,18 @@ session.close()
 
 ## Node
 
-Node 18 or later. The package is a release tarball. Verify it before you install it, with `gh`
-(after `gh auth login`) as below or with `cosign` as in `bindings/node/README.md`:
+Node 18 or later (Linux x64/arm64 with glibc 2.34+, macOS arm64, or Windows x64). Install from npm
+without `--omit=optional`, or verify and install a release tarball as shown in
+`bindings/node/README.md`:
 
-<!-- x-release-please-start-version -->
 ```bash
 cd examples/node
-v=0.8.0 p=linux-x86_64              # or linux-arm64, darwin-arm64
-curl -fsSLO https://github.com/agync/tendril/releases/download/v$v/tendril-node-$v-$p.tar.gz
-gh attestation verify tendril-node-$v-$p.tar.gz --repo agync/tendril \
-  --signer-workflow agync/tendril/.github/workflows/release.yml --source-ref refs/tags/v$v &&
-  npm install ./tendril-node-$v-$p.tar.gz
+npm install @tendril-sdk/node
 node host.mjs
 
 # second terminal, in examples/node
 node client.mjs 'tendril://pair?...'
 ```
-<!-- x-release-please-end -->
 
 `host.mjs`:
 
