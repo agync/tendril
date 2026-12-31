@@ -4271,6 +4271,13 @@ impl SessionBackend {
         }
     }
 
+    fn route(&self) -> tendril_core::SessionRoute {
+        match self {
+            Self::V1(s) => s.route(),
+            Self::V2(s) => s.route(),
+        }
+    }
+
     async fn grant(
         &self,
         access: &RosterAccess,
@@ -4424,6 +4431,14 @@ impl Session {
     #[napi(getter)]
     pub fn path(&self) -> String {
         self.session.provider_id().as_str().to_owned()
+    }
+
+    /// Privacy-preserving route descriptor JSON
+    /// `{"provider", "path_class": "lan"|"remote", "upgraded"}` with no remote address.
+    #[napi]
+    pub fn route_json(&self) -> Result<String> {
+        serde_json::to_string(&self.session.route())
+            .map_err(|e| Error::from_reason(format!("route serialization failed: {e}")))
     }
 
     /// Whether the grant of this session covers `action` on `path`.

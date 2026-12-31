@@ -323,6 +323,11 @@ struct PeersTests {
 
     #expect(try dialed.path() == "direct")
     #expect(try session.path() == "direct")
+    let expectedRoute = TendrilSessionRoute(provider: "direct", pathClass: "lan", upgraded: false)
+    #expect(try dialed.route() == expectedRoute)
+    #expect(try session.route() == expectedRoute)
+    #expect(try !dialed.routeJson().contains("127.0.0.1"))
+    #expect(try !session.routeJson().contains("127.0.0.1"))
     #expect(try session.authorizePath("fs.read", path: "/photos/a.jpg"))
     #expect(try session.authorizePath("fs.read", path: encoded))
     for (_, text) in sharedPaths {

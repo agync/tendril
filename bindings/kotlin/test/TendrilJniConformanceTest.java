@@ -1214,6 +1214,14 @@ public final class TendrilJniConformanceTest {
     try {
       check("direct".equals(TendrilNative.sessionPath(s[0])), "client path");
       check("direct".equals(TendrilNative.sessionPath(s[1])), "host path");
+      for (long sessPtr : s) {
+        String rawRoute = TendrilNative.sessionRouteJson(sessPtr);
+        check(rawRoute != null && !rawRoute.contains("127.0.0.1"), "route privacy: " + rawRoute);
+        java.util.Map<String, Object> routeObj = asObj(Json.parse(rawRoute));
+        check("direct".equals(routeObj.get("provider")), "route provider: " + rawRoute);
+        check("lan".equals(routeObj.get("path_class")), "route path_class: " + rawRoute);
+        check(Boolean.FALSE.equals(routeObj.get("upgraded")), "route upgraded: " + rawRoute);
+      }
       long hostSess = s[1];
       check(TendrilNative.sessionAuthorizePath(hostSess, "fs.read", "/photos/a.jpg"), "allowed");
       check(TendrilNative.sessionAuthorizePath(hostSess, "fs.read", encoded), "encoded " + encoded);

@@ -246,6 +246,12 @@ export interface V2PinnedHostInput {
   min_wire_version?: number | null;
 }
 
+export interface SessionRoute {
+  provider: ProviderName;
+  path_class: "lan" | "remote";
+  upgraded: boolean;
+}
+
 export interface PollEvent {
   status: "event" | "would_block" | "eof";
   event?: string;
@@ -256,6 +262,7 @@ export interface PollEvent {
   seq?: number;
   cookie?: number;
   audit?: unknown;
+  route?: SessionRoute;
   code?: number;
   reason?: string;
   /**
@@ -1224,6 +1231,13 @@ export class TendrilWebSession {
    * through a relay.
    */
   readonly path: ProviderName;
+  /**
+   * Privacy-preserving route descriptor `{ provider, path_class, upgraded }`, or null.
+   * Never exposes a remote address, port, hostname, endpoint URL, hint, or ICE candidate.
+   */
+  readonly routeInfo: SessionRoute | null;
+  /** JSON form of `routeInfo` with no remote address. */
+  routeJson(): string;
   /** What a `recoveryUri` given to `connect` did to the stored routes, or null. */
   readonly recoveryRoutes: RouteApplyResult | null;
   /** Outcome of the last host route set this session received, or null. */

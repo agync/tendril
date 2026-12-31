@@ -2754,6 +2754,26 @@ internal final class TendrilPathMonitor: @unchecked Sendable {
   }
 }
 
+/// Privacy-preserving route descriptor for a live session.
+/// Never carries any remote address, port, hostname, endpoint URL, hint, or ICE candidate.
+public struct TendrilSessionRoute: Codable, Equatable, Sendable {
+  public let provider: String
+  public let pathClass: String
+  public let upgraded: Bool
+
+  public init(provider: String, pathClass: String, upgraded: Bool) {
+    self.provider = provider
+    self.pathClass = pathClass
+    self.upgraded = upgraded
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case provider
+    case pathClass = "path_class"
+    case upgraded
+  }
+}
+
 public final class TendrilSession: @unchecked Sendable {
   private let cond = NSCondition()
   private var handle: OpaquePointer?
@@ -3014,6 +3034,25 @@ public final class TendrilSession: @unchecked Sendable {
       }
       return takeOutCString(out)
     }
+  }
+
+  /// Privacy-preserving JSON route descriptor
+  /// `{"provider", "path_class": "lan"|"remote", "upgraded"}` with no remote address.
+  public func routeJson() throws -> String {
+    try withHandle { h in
+      var out: UnsafeMutablePointer<CChar>?
+      let rc = tendril_session_route_json(h, &out)
+      guard rc == TENDRIL_OK.rawValue else {
+        throw ffiError(rc, fallback: "tendril_session_route_json failed")
+      }
+      return takeOutCString(out)
+    }
+  }
+
+  /// Decoded privacy-preserving route descriptor for this session.
+  public func route() throws -> TendrilSessionRoute {
+    let raw = try routeJson()
+    return try JSONDecoder().decode(TendrilSessionRoute.self, from: Data(raw.utf8))
   }
 
   public func rekey() throws {

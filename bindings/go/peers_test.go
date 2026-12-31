@@ -325,6 +325,14 @@ func TestSessionPathAndAuthorizePath(t *testing.T) {
 		if path, err := s.Path(); err != nil || path != "direct" {
 			t.Fatalf("Path() = %q, %v", path, err)
 		}
+		route, err := s.Route()
+		if err != nil || route != (tendril.SessionRoute{Provider: "direct", PathClass: "lan", Upgraded: false}) {
+			t.Fatalf("Route() = %+v, %v", route, err)
+		}
+		raw, err := s.RouteJSON()
+		if err != nil || strings.Contains(raw, "127.0.0.1") {
+			t.Fatalf("RouteJSON() = %q, %v", raw, err)
+		}
 	}
 	for _, c := range []struct {
 		action, path string

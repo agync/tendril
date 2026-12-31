@@ -4604,6 +4604,13 @@ impl SessionBackend {
         }
     }
 
+    fn route(&self) -> tendril_core::SessionRoute {
+        match self {
+            Self::V1(s) => s.route(),
+            Self::V2(s) => s.route(),
+        }
+    }
+
     async fn grant(
         &self,
         access: &RosterAccess,
@@ -4676,6 +4683,12 @@ impl Session {
                 .0
                 .is_ok()
         })
+    }
+
+    /// Privacy-preserving route descriptor JSON
+    /// `{"provider", "path_class": "lan"|"remote", "upgraded"}` with no remote address.
+    fn route_json(&self) -> PyResult<String> {
+        serde_json::to_string(&self.session.route()).map_err(|e| py_err(e.to_string()))
     }
 
     /// `True` for a session that carries a byte stream and no messages.

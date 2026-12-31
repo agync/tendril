@@ -1301,6 +1301,16 @@ fun closedEventRefusal(eventJson: String): TendrilRefusedException? {
   )
 }
 
+/**
+ * Privacy-preserving route descriptor for a live session.
+ * Never carries any remote address, port, hostname, endpoint URL, hint, or ICE candidate.
+ */
+data class TendrilSessionRoute(
+  val provider: String,
+  val pathClass: String,
+  val upgraded: Boolean,
+)
+
 class TendrilSession internal constructor(handle: Long) : Closeable {
   private val lock = ReentrantReadWriteLock()
   private var handleValue: Long = handle
@@ -1435,6 +1445,22 @@ class TendrilSession internal constructor(handle: Long) : Closeable {
    * and more may be added. It is not the network: `p2p` may still pass through a relay.
    */
   fun path(): String = withHandle { TendrilNative.sessionPath(it) }
+
+  /**
+   * Privacy-preserving JSON route descriptor
+   * `{"provider", "path_class": "lan"|"remote", "upgraded"}` with no remote address.
+   */
+  fun routeJson(): String = withHandle { TendrilNative.sessionRouteJson(it) }
+
+  /** Decoded privacy-preserving route descriptor for this session. */
+  fun route(): TendrilSessionRoute {
+    val obj = JSONObject(routeJson())
+    return TendrilSessionRoute(
+      provider = obj.getString("provider"),
+      pathClass = obj.getString("path_class"),
+      upgraded = obj.getBoolean("upgraded"),
+    )
+  }
 
   fun rekey() =
     withHandle { TendrilNative.sessionRekey(it) }

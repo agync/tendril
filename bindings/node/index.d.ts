@@ -117,6 +117,16 @@ export interface ClosedEvent {
 }
 
 /**
+ * Privacy-preserving route descriptor for a live session.
+ * Never carries any remote address, port, hostname, endpoint URL, hint, or ICE candidate.
+ */
+export interface SessionRoute {
+  provider: "local" | "direct" | "overlay" | "p2p" | "relay" | "broker";
+  path_class: "lan" | "remote";
+  upgraded: boolean;
+}
+
+/**
  * The error of a meeting call. `code` is the stable machine code: `pairing_code_invalid`,
  * `invalid_pairing_uri`, `meeting_not_found`, `meeting_relay_unsupported`,
  * `meeting_quota_exhausted`, `meeting_relay_full`, `meeting_relay_error`,
@@ -638,10 +648,14 @@ export class Session {
   openStream(options?: StreamOptions | null): Promise<TendrilStream>;
   /**
    * The path provider: `local`, `direct`, `overlay`, `p2p`, `relay` or `broker`; more values may
-   * be added. It names the provider, not the network: `p2p` may still pass through a relay. A
-   * path upgrade opens a new session.
+   * be added. It names the provider, not the network: `p2p` may still pass through a relay.
    */
   readonly path: string;
+  /**
+   * Privacy-preserving JSON route descriptor `{"provider", "path_class": "lan"|"remote", "upgraded"}`
+   * with no remote address, port, hostname, endpoint URL, hint, or ICE candidate.
+   */
+  routeJson(): string;
   sendData(payload: Buffer): Promise<void>;
   pollEvent(timeoutMs?: number | null): Promise<string>;
   /**

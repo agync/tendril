@@ -23,6 +23,7 @@ import initWasm, {
   pairing_sas,
   parse_pairing_uri_json,
   relay_auth_origin_allowed,
+  session_route_json,
   v2_epoch_within_skew,
   validate_meeting_relay_url,
   verify_grant_json,
@@ -3392,7 +3393,16 @@ export class TendrilWebClient {
     }
   }
 
-  async #handOff(ctx, session, stream, startedMs, initialEvents, recoveryRoutes, routeProvider = null) {
+  async #handOff(
+    ctx,
+    session,
+    stream,
+    startedMs,
+    initialEvents,
+    recoveryRoutes,
+    routeProvider = null,
+    routeEndpoint = null
+  ) {
     let releaseSession = null;
     let webSession = null;
     try {
@@ -3411,6 +3421,7 @@ export class TendrilWebClient {
           routePolicy: ctx.policy,
           recoveryRoutes: recoveryRoutes ?? null,
           routeProvider,
+          routeEndpoint,
           grantJson: ctx.grantJson ?? null,
           grantWriter: new HeldGrantWriter((json) => this.#storeHeldGrant(ctx.peer, json)),
           idleTimeoutMs: ctx.idleTimeoutMs ?? null,
@@ -3673,7 +3684,8 @@ export class TendrilWebClient {
         startedMs,
         initialEvents,
         recoveryRoutes,
-        explicitProvider
+        explicitProvider,
+        target
       );
       if (
         ctx.autoUpgradeWebRtc &&
@@ -4097,7 +4109,8 @@ export class TendrilWebClient {
         winner.startedMs,
         winner.initialEvents,
         fin.recovery,
-        winner.cand.provider
+        winner.cand.provider,
+        winner.cand.endpoint
       );
       webSession.route = {
         hint: winner.cand.hint,
@@ -4415,6 +4428,7 @@ export class TendrilWebSession {
   #routePolicy;
   #recoveryRoutes;
   #routeProvider;
+  #routeInfo;
   #dialUpgradeSession;
   #grantJson;
   #grantWriter;
@@ -4470,6 +4484,9 @@ export class TendrilWebSession {
     this.#routePolicy = rosterOps.routePolicy ?? "all_signed";
     this.#recoveryRoutes = rosterOps.recoveryRoutes ?? null;
     this.#routeProvider = rosterOps.routeProvider ?? null;
+    this.#routeInfo = this.#routeProvider
+      ? JSON.parse(session_route_json(this.#routeProvider, rosterOps.routeEndpoint ?? null, false))
+      : null;
     this.#dialUpgradeSession = rosterOps.dialUpgradeSession ?? null;
     this.#grantJson = rosterOps.grantJson ?? null;
     this.#grantWriter = rosterOps.grantWriter;
@@ -4491,6 +4508,16 @@ export class TendrilWebSession {
   /** The path provider: `direct` (WebTransport), `p2p` (also WebRTC), `relay` or `broker`. */
   get path() {
     return this.#routeProvider;
+  }
+
+  /** Privacy-preserving route descriptor `{ provider, path_class, upgraded }`, or null. */
+  get routeInfo() {
+    return this.#routeInfo ? { ...this.#routeInfo } : null;
+  }
+
+  /** Privacy-preserving JSON route descriptor with no remote address. */
+  routeJson() {
+    return JSON.stringify(this.#routeInfo);
   }
 
   /** What a recovery URI given to `connect` did to the stored routes, or null. */
@@ -5236,7 +5263,9 @@ export class TendrilWebSession {
         this.#stream = newStream;
         this.#startedMs = handoff.newStartedMs;
         this.#routeProvider = "p2p";
+        this.#routeInfo = JSON.parse(session_route_json("p2p", null, true));
         this.route = { hint: null, endpoint: "webrtc://tendril/v1", provider: "p2p" };
+        this.#queue.push({ event: "route_changed", route: { ...this.#routeInfo } });
         cutoverDone = true;
         try {
           const closeOut = this.#isV2
