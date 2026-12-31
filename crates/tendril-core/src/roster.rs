@@ -313,6 +313,35 @@ pub enum StaticResolution<'a> {
     NotFound,
 }
 
+/// Authenticated local provenance of a [`RosterEntry`]. Never populated from wire `PairClaim.kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum EntryOrigin {
+    /// Created locally by pinning or pairing with a remote host as initiator.
+    HostPin,
+    /// Created locally by accepting an inbound device pairing or enrollment as host.
+    InboundPeer,
+    /// Entry holds both initiator-side host pin state and host-side peer/grant authority.
+    Both,
+}
+
+impl EntryOrigin {
+    const fn with_host_pin(existing: Option<Self>) -> Option<Self> {
+        match existing {
+            Some(Self::InboundPeer | Self::Both) => Some(Self::Both),
+            Some(Self::HostPin) => Some(Self::HostPin),
+            None => None,
+        }
+    }
+
+    const fn with_inbound(existing: Option<Self>) -> Self {
+        match existing {
+            Some(Self::HostPin | Self::Both) => Self::Both,
+            Some(Self::InboundPeer) | None => Self::InboundPeer,
+        }
+    }
+}
+
 /// Persistent trust state for one paired peer or pinned host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RosterEntry {
@@ -356,6 +385,12 @@ pub struct RosterEntry {
     /// Refusal notice of a `Revoked` entry (`spec/pairing-v1.md` Section 5.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refusal: Option<RefusalNotice>,
+    /// Authenticated local provenance of this entry (absent on pre-0.8.1 rosters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<EntryOrigin>,
+    /// Sequence number at which a verified rotation fork revoked this entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rotation_fork_seq: Option<u64>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -388,6 +423,12 @@ impl RosterEntry {
     #[must_use]
     pub const fn refusal_notice(&self) -> Option<&RefusalNotice> {
         self.refusal.as_ref()
+    }
+
+    /// The rotation sequence at which a verified fork revoked this entry, if any.
+    #[must_use]
+    pub const fn rotation_fork_seq(&self) -> Option<u64> {
+        self.rotation_fork_seq
     }
 
     /// Confirms this entry pins a valid full-order X25519 static public key.
@@ -867,10 +908,11 @@ impl From<StoredRoster> for Roster {
             crl_scopes: stored.crl_scopes.into(),
             ..Self::default()
         };
-        // A notice belongs only to a `Revoked` entry; a stored one anywhere else is dropped.
+        // A notice and fork marker belong only to a `Revoked` entry.
         for entry in roster.entries.values_mut() {
             if entry.state != PeerState::Revoked {
                 entry.refusal = None;
+                entry.rotation_fork_seq = None;
             }
         }
         let legacy: Vec<String> = roster
@@ -889,6 +931,8 @@ impl From<StoredRoster> for Roster {
         claims.extend(stored.pending_hosts);
         for mut entry in claims {
             entry.refusal = None;
+            entry.rotation_fork_seq = None;
+            entry.origin = Some(EntryOrigin::HostPin);
             if entry.state == PeerState::Pending
                 && is_valid_host_id(&entry.device_id)
                 && is_valid_x25519_public_key(&entry.static_pub)
@@ -1496,6 +1540,7 @@ impl Roster {
                     }
                     existing.state = PeerState::Active;
                     existing.sas_required = false;
+                    existing.origin = EntryOrigin::with_host_pin(existing.origin);
                     existing.min_wire_version = existing.min_wire_version.max(claim_floor);
                     if !relay_hints.is_empty() {
                         existing.relay_hints = relay_hints;
@@ -1524,6 +1569,8 @@ impl Roster {
             route_meta: None,
             approved_signed: Vec::new(),
             refusal: None,
+            origin: Some(EntryOrigin::HostPin),
+            rotation_fork_seq: None,
         };
         self.drop_pending_host_claims(&host_id);
         self.entries.insert(host_id.clone(), entry);
@@ -1644,6 +1691,7 @@ impl Roster {
                     existing.signing_pub = Some(signing_pub);
                     existing.rotation_seq = existing.rotation_seq.max(rotation_seq);
                     existing.last_pairing_sas = Some(pairing_sas);
+                    existing.origin = EntryOrigin::with_host_pin(existing.origin);
                     if !relay_hints.is_empty() {
                         existing.relay_hints = relay_hints;
                     }
@@ -1670,6 +1718,8 @@ impl Roster {
             route_meta: None,
             approved_signed: Vec::new(),
             refusal: None,
+            origin: Some(EntryOrigin::HostPin),
+            rotation_fork_seq: None,
         });
         Ok(HostSlot::Pending(self.pending_hosts.len() - 1))
     }
@@ -1883,6 +1933,65 @@ impl Roster {
             .collect()
     }
 
+    /// Drops a local host pin and its secrets, routes, held grants, and pending claims.
+    ///
+    /// Initiator-only: entries created by inbound pairing, enrollment, or grant minting are
+    /// always refused, even with `force`. A host revoked for a verified rotation fork is refused
+    /// with [`CoreError::RotationForkDetected`] unless `force` is `true`. Stored CRLs, trust
+    /// anchors, and sibling roster entries are never modified.
+    pub fn forget_host(&mut self, host_id: &str, force: bool) -> Result<(), CoreError> {
+        if !is_valid_host_id(host_id) {
+            return Err(CoreError::PeerNotFound(host_id.to_string()));
+        }
+        let Some(entry) = self.entries.get(host_id) else {
+            if self.pending_host_claims(host_id).is_empty() {
+                return Err(CoreError::PeerNotFound(host_id.to_string()));
+            }
+            self.drop_pending_host_claims(host_id);
+            return Ok(());
+        };
+        if self.is_manifest_pinned(host_id) {
+            return Err(CoreError::ProtocolViolation(
+                "cannot forget manifest-pinned group member",
+            ));
+        }
+        let initiator_owned = match entry.origin {
+            Some(EntryOrigin::HostPin) => true,
+            Some(EntryOrigin::InboundPeer | EntryOrigin::Both) => false,
+            None => {
+                let has_minted_grant = entry.grants.iter().any(|g| {
+                    if g.subject != host_id {
+                        return false;
+                    }
+                    let root = root_link(g);
+                    !(root.issuer == host_id
+                        && entry
+                            .signing_pub
+                            .as_ref()
+                            .is_some_and(|key| verify_grant_signature(root, key).is_ok()))
+                });
+                entry.kind == "host"
+                    && entry.refusal.is_none()
+                    && !has_minted_grant
+                    && (entry.state != PeerState::Revoked || entry.rotation_fork_seq.is_some())
+            }
+        };
+        if !initiator_owned {
+            return Err(CoreError::ProtocolViolation(
+                "cannot forget host-side peer entry",
+            ));
+        }
+        if let Some(seq) = entry.rotation_fork_seq
+            && !force
+        {
+            return Err(CoreError::RotationForkDetected { seq });
+        }
+        self.entries.remove(host_id);
+        self.drop_pending_host_claims(host_id);
+        self.rendezvous_alternates.remove(host_id);
+        Ok(())
+    }
+
     /// Removes a `Pending` (unconfirmed) peer or host entry and every unconfirmed host claim
     /// naming `peer_id`, refusing to drop `Active` or `Revoked` entries. Nothing is revoked.
     pub fn remove_pending_peer(&mut self, peer_id: &str) -> Result<(), CoreError> {
@@ -1979,6 +2088,7 @@ impl Roster {
             existing.name = name;
             existing.kind = kind;
             existing.last_pairing_sas = Some(pairing_sas);
+            existing.origin = Some(EntryOrigin::with_inbound(existing.origin));
             if enrich {
                 existing.signing_pub = signing_pub;
                 existing.state = PeerState::Pending;
@@ -2007,6 +2117,8 @@ impl Roster {
             route_meta: None,
             approved_signed: Vec::new(),
             refusal: None,
+            origin: Some(EntryOrigin::InboundPeer),
+            rotation_fork_seq: None,
         };
         self.entries.insert(id.clone(), entry);
         Ok(&self.entries[&id])
@@ -2084,10 +2196,14 @@ impl Roster {
                 let mut entry = self.pending_hosts.remove(i);
                 entry.state = PeerState::Active;
                 entry.sas_required = false;
-                if let Some(replaced) = self.entries.remove(&label)
-                    && replaced.signing_pub == entry.signing_pub
-                {
-                    entry.grants = replaced.grants;
+                entry.origin = Some(EntryOrigin::HostPin);
+                if let Some(replaced) = self.entries.remove(&label) {
+                    if replaced.origin != Some(EntryOrigin::HostPin) {
+                        entry.origin = Some(EntryOrigin::Both);
+                    }
+                    if replaced.signing_pub == entry.signing_pub {
+                        entry.grants = replaced.grants;
+                    }
                 }
                 self.entries.insert(label.clone(), entry);
             }
@@ -2172,6 +2288,7 @@ impl Roster {
         copies.push(grant.clone());
         kept.extend(copies.split_off(copies.len().saturating_sub(MAX_MINTED_COPIES)));
         entry.grants = kept;
+        entry.origin = Some(EntryOrigin::with_inbound(entry.origin));
         Ok(grant)
     }
 
@@ -2276,6 +2393,21 @@ impl Roster {
         revoked_signing: Option<&HybridSigningPublicKey>,
         clear_notices: bool,
     ) {
+        self.revoke_siblings_by_keys_with_fork(
+            revoked_static,
+            revoked_signing,
+            clear_notices,
+            None,
+        );
+    }
+
+    fn revoke_siblings_by_keys_with_fork(
+        &mut self,
+        revoked_static: [u8; 32],
+        revoked_signing: Option<&HybridSigningPublicKey>,
+        clear_notices: bool,
+        fork_seq: Option<u64>,
+    ) {
         for other in self.entries.values_mut() {
             let shares_static = revoked_static != [0u8; 32] && other.static_pub == revoked_static;
             let shares_signing = revoked_signing.is_some_and(|r| {
@@ -2290,6 +2422,9 @@ impl Roster {
                 other.v2_secrets = None;
                 if clear_notices {
                     other.refusal = None;
+                }
+                if let Some(seq) = fork_seq {
+                    other.rotation_fork_seq = other.rotation_fork_seq.or(Some(seq));
                 }
             }
         }
@@ -2518,6 +2653,8 @@ impl Roster {
                 claim.refusal = None;
                 claim.last_pairing_sas = None;
                 claim.sas_required = false;
+                claim.origin = Some(EntryOrigin::InboundPeer);
+                claim.rotation_fork_seq = None;
                 self.entries.insert(key, claim);
             }
         }
@@ -2736,16 +2873,22 @@ impl Roster {
                 }
                 Ok(new_seq)
             }
-            Err(err @ CoreError::RotationForkDetected { .. }) => {
+            Err(err @ CoreError::RotationForkDetected { seq }) => {
                 let keys = self.entries.get_mut(peer_id).map(|entry| {
                     entry.refusal = None;
                     entry.state = PeerState::Revoked;
+                    entry.rotation_fork_seq = entry.rotation_fork_seq.or(Some(seq));
                     entry.grants.clear();
                     entry.v2_secrets = None;
                     (entry.static_pub, entry.signing_pub.clone())
                 });
                 if let Some((revoked_static, revoked_signing)) = keys {
-                    self.revoke_siblings_by_keys(revoked_static, revoked_signing.as_ref(), true);
+                    self.revoke_siblings_by_keys_with_fork(
+                        revoked_static,
+                        revoked_signing.as_ref(),
+                        true,
+                        Some(seq),
+                    );
                 }
                 Err(err)
             }
@@ -3367,6 +3510,7 @@ impl Roster {
             existing.state = PeerState::Active;
             existing.last_pairing_sas = None;
             existing.sas_required = false;
+            existing.origin = Some(EntryOrigin::with_inbound(existing.origin));
             self.drop_pending_host_claims(&id);
             return Ok(&self.entries[&id]);
         }
@@ -3389,6 +3533,8 @@ impl Roster {
             route_meta: None,
             approved_signed: Vec::new(),
             refusal: None,
+            origin: Some(EntryOrigin::InboundPeer),
+            rotation_fork_seq: None,
         };
         self.drop_pending_host_claims(&id);
         self.entries.insert(id.clone(), entry);
@@ -3883,8 +4029,22 @@ impl Roster {
         held: &Roster,
         local: Option<(&str, &HybridSigningPublicKey)>,
     ) -> bool {
+        self.absorb_held_revocations_except(held, local, None)
+    }
+
+    /// Like [`Self::absorb_held_revocations`], skipping any revoked entry under `skip_host` so a
+    /// concurrent `forget_host` does not resurrect the host it just removed.
+    pub fn absorb_held_revocations_except(
+        &mut self,
+        held: &Roster,
+        local: Option<(&str, &HybridSigningPublicKey)>,
+        skip_host: Option<&str>,
+    ) -> bool {
         let holds_state = !held.crls.is_empty()
-            || held.entries.values().any(|e| e.state == PeerState::Revoked)
+            || held
+                .entries
+                .iter()
+                .any(|(k, e)| e.state == PeerState::Revoked && skip_host != Some(k.as_str()))
             || held
                 .trust_anchors
                 .values()
@@ -3898,7 +4058,7 @@ impl Roster {
 
         // Entries and anchors first: a record the fold inserts or completes (a tombstone, a
         // key filled into a keyless entry) can be the issuer key a held CRL verifies against.
-        self.absorb_held_entries(held, &original);
+        self.absorb_held_entries(held, &original, skip_host);
         self.absorb_held_anchors(held);
         self.absorb_held_crls(held, local);
         self.set_absorbed_notices(held, &original);
@@ -4050,10 +4210,15 @@ impl Roster {
     /// Two passes, so the result never depends on map order: the first inserts or revokes the
     /// record under every held key, the second keeps the held keys of every record disk
     /// replaced revoked (`revoke_claim_keys`), keyed claims before keyless ones.
-    fn absorb_held_entries(&mut self, held: &Roster, original: &BTreeMap<String, RosterEntry>) {
+    fn absorb_held_entries(
+        &mut self,
+        held: &Roster,
+        original: &BTreeMap<String, RosterEntry>,
+        skip_host: Option<&str>,
+    ) {
         let mut replaced: Vec<RosterEntry> = Vec::new();
         for (key, h) in held.entries.iter() {
-            if h.state != PeerState::Revoked {
+            if h.state != PeerState::Revoked || skip_host == Some(key.as_str()) {
                 continue;
             }
             // A revoke of the user marks every entry with the static key, a list of the sender
@@ -4070,7 +4235,12 @@ impl Roster {
             }
             let Some(disk) = self.entries.get(key) else {
                 self.entries.insert(key.clone(), Self::sanitized_revoked(h));
-                self.revoke_siblings_by_keys(h.static_pub, h.signing_pub.as_ref(), true);
+                self.revoke_siblings_by_keys_with_fork(
+                    h.static_pub,
+                    h.signing_pub.as_ref(),
+                    true,
+                    h.rotation_fork_seq,
+                );
                 continue;
             };
             // A held record without a signing key is covered by any disk record of its static
@@ -4084,6 +4254,18 @@ impl Roster {
                 .is_none_or(|d| d.state != PeerState::Revoked)
             {
                 let _ = self.revoke_entry(key, None);
+            }
+            if let Some(entry) = self.entries.get_mut(key) {
+                if matches!(h.origin, Some(EntryOrigin::InboundPeer | EntryOrigin::Both))
+                    && entry.origin != Some(EntryOrigin::InboundPeer)
+                {
+                    entry.origin = Some(EntryOrigin::Both);
+                }
+                if let Some(seq) = h.rotation_fork_seq {
+                    entry.rotation_fork_seq = entry.rotation_fork_seq.or(Some(seq));
+                    let (st, sig) = (entry.static_pub, entry.signing_pub.clone());
+                    self.revoke_siblings_by_keys_with_fork(st, sig.as_ref(), true, Some(seq));
+                }
             }
             if !same_keys {
                 replaced.push(Self::sanitized_revoked(h));
@@ -4171,6 +4353,7 @@ impl Roster {
         let mut record = Self::sanitized_revoked(h);
         record.device_id.clone_from(&key);
         record.signing_pub = None;
+        record.origin = Some(EntryOrigin::InboundPeer);
         self.entries.insert(key, record);
     }
 
@@ -4390,18 +4573,25 @@ impl Roster {
             .map(|(r, _)| (*r).clone())
             .collect();
         match detect_rotation_fork(&reachable) {
-            Err(err @ CoreError::RotationForkDetected { .. }) => {
+            Err(err @ CoreError::RotationForkDetected { seq }) => {
                 let entry = self.entry_mut(peer_id)?;
                 entry.refusal = None;
                 entry.state = PeerState::Revoked;
+                entry.rotation_fork_seq = entry.rotation_fork_seq.or(Some(seq));
                 entry.grants.clear();
                 entry.v2_secrets = None;
                 let current = (entry.static_pub, entry.signing_pub.clone());
-                self.revoke_siblings_by_keys(current.0, current.1.as_ref(), true);
-                self.revoke_siblings_by_keys(
+                self.revoke_siblings_by_keys_with_fork(
+                    current.0,
+                    current.1.as_ref(),
+                    true,
+                    Some(seq),
+                );
+                self.revoke_siblings_by_keys_with_fork(
                     original.static_pub,
                     Some(&original.signing_pub),
                     true,
+                    Some(seq),
                 );
                 Err(err)
             }
@@ -6548,6 +6738,8 @@ mod refusal_tests {
             route_meta: None,
             approved_signed: Vec::new(),
             refusal: None,
+            origin: Some(EntryOrigin::InboundPeer),
+            rotation_fork_seq: None,
         }
     }
 
@@ -7033,5 +7225,502 @@ mod refusal_tests {
         assert_eq!(resigned.seq, 3);
         assert_eq!(resigned.revoked_nonces, ["nonce-1", "nonce-2"]);
         verify_crl_signature(&resigned, issuer.signing_key().public_key()).unwrap();
+    }
+
+    fn make_host_keys(static_seed: u8, sign_seed: u8) -> ([u8; 32], HybridSigningPublicKey) {
+        use crate::crypto::{SigningKeypair, StaticKeypair};
+        (
+            *StaticKeypair::from_scalar([static_seed; 32]).public_bytes(),
+            SigningKeypair::from_seed([sign_seed; 32])
+                .public_key()
+                .clone(),
+        )
+    }
+
+    fn make_signed_fork(
+        host_id: &str,
+    ) -> (
+        [u8; 32],
+        HybridSigningPublicKey,
+        RotationRecord,
+        RotationRecord,
+        [u8; 32],
+        HybridSigningPublicKey,
+    ) {
+        use crate::crypto::{SigningKeypair, StaticKeypair};
+        use crate::identity::sign_rotation;
+
+        let init_static = *StaticKeypair::from_scalar([0xE1; 32]).public_bytes();
+        let init_sign = SigningKeypair::from_seed([0xE2; 32]);
+        let next_s1 = *StaticKeypair::from_scalar([0xE3; 32]).public_bytes();
+        let next_k1 = SigningKeypair::from_seed([0xE4; 32]);
+        let next_s2 = *StaticKeypair::from_scalar([0xE5; 32]).public_bytes();
+        let next_k2 = SigningKeypair::from_seed([0xE6; 32]);
+        let r1 = sign_rotation(1, &init_sign, &next_k1, &next_s1, NOW).unwrap();
+        let r2 = sign_rotation(1, &init_sign, &next_k2, &next_s2, NOW + 1).unwrap();
+        let _ = host_id;
+        (
+            init_static,
+            init_sign.public_key().clone(),
+            r1,
+            r2,
+            next_s1,
+            next_k1.public_key().clone(),
+        )
+    }
+
+    #[test]
+    fn forget_host_drops_active_host_pin_and_keeps_crls_and_anchors() {
+        let local = EndpointIdentity::generate().unwrap();
+        let host = EndpointIdentity::generate().unwrap().with_host_id("srv-a");
+        let anchor_pub = make_host_keys(0xA1, 0xA2).1;
+        let (host_static, host_sig) = (
+            *host.static_key().public_bytes(),
+            host.signing_key().public_key().clone(),
+        );
+        let mut roster = Roster::new();
+        roster
+            .insert_pinned_host(
+                "srv-a".into(),
+                "Server A".into(),
+                host_static,
+                Some(host_sig.clone()),
+                0,
+                vec!["wss://relay.example/v1/relay".into()],
+            )
+            .unwrap();
+        roster
+            .upgrade_peer_to_v2("srv-a", V2PeerSecrets::new([0x11; 32], [0x22; 32]))
+            .unwrap();
+        let grant = sign_grant(
+            GrantUnsigned {
+                v: 1,
+                issuer: "srv-a".into(),
+                subject: local.device_id(),
+                caps: vec!["chat.send".into()],
+                not_before: format_rfc3339_utc(NOW - 60).unwrap(),
+                not_after: format_rfc3339_utc(NOW + 3600).unwrap(),
+                nonce: b64url_encode(&[0x33; 16]),
+                delegated_from: Vec::new(),
+                uses: None,
+                machine: None,
+            },
+            host.signing_key(),
+        )
+        .unwrap();
+        roster
+            .store_held_grant("srv-a", &local.device_id(), grant, NOW)
+            .unwrap();
+        roster
+            .set_routes(
+                "srv-a",
+                vec![OperatorEndpoint {
+                    hint: "wss://relay.example/v1/relay".into(),
+                    relay_key: None,
+                }],
+            )
+            .unwrap();
+        roster.add_trust_anchor("anc-1".into(), anchor_pub).unwrap();
+        roster.revoke_nonce(&host, "n-1", NOW).unwrap();
+        let rev_before = roster.revision();
+
+        roster.forget_host("srv-a", false).unwrap();
+        assert!(roster.get("srv-a").is_none());
+        assert!(roster.revision() > rev_before);
+        assert!(roster.crl("srv-a").is_some());
+        assert!(roster.trust_anchor("anc-1").is_some());
+
+        // Re-pinning the same host_id with fresh keys succeeds.
+        let (new_static, new_sig) = make_host_keys(0xB1, 0xB2);
+        roster
+            .insert_pinned_host(
+                "srv-a".into(),
+                "Server A Reborn".into(),
+                new_static,
+                Some(new_sig),
+                0,
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(roster.get("srv-a").unwrap().static_pub, new_static);
+
+        // A pure HostPin locally revoked with default notify=true (carrying a RefusalNotice)
+        // must still be forgettable.
+        roster.revoke_peer_at("srv-a", true, NOW).unwrap();
+        assert!(roster.get("srv-a").unwrap().refusal_notice().is_some());
+        roster.forget_host("srv-a", false).unwrap();
+        assert!(roster.get("srv-a").is_none());
+    }
+
+    #[test]
+    fn forget_host_drops_pending_host_claims_and_rejects_unknown_or_tombstone() {
+        let (s, sig) = make_host_keys(0xC1, 0xC2);
+        let mut roster = Roster::new();
+        roster
+            .record_pending_host(
+                "pend-h".into(),
+                "H".into(),
+                s,
+                sig,
+                0,
+                "1234".into(),
+                vec![],
+            )
+            .unwrap();
+        assert!(roster.get_or_pending_host("pend-h").is_some());
+        roster.forget_host("pend-h", false).unwrap();
+        assert!(roster.get_or_pending_host("pend-h").is_none());
+
+        assert_eq!(
+            roster.forget_host("missing", false),
+            Err(CoreError::PeerNotFound("missing".into()))
+        );
+        let tomb = Roster::static_record_key(&s);
+        assert_eq!(
+            roster.forget_host(&tomb, true),
+            Err(CoreError::PeerNotFound(tomb))
+        );
+        assert_eq!(
+            roster.forget_host("", true),
+            Err(CoreError::PeerNotFound(String::new()))
+        );
+    }
+
+    #[test]
+    fn forget_host_refuses_rotation_fork_unless_forced() {
+        let (init_s, init_k, r1, r2, next_s1, next_k1) = make_signed_fork("fork-h");
+        let mut roster = Roster::new();
+        roster
+            .insert_pinned_host(
+                "fork-h".into(),
+                "Fork".into(),
+                init_s,
+                Some(init_k.clone()),
+                0,
+                Vec::new(),
+            )
+            .unwrap();
+        let err = roster
+            .apply_verified_rotation("fork-h", &[r1.clone(), r2.clone()], &next_s1, &next_k1)
+            .unwrap_err();
+        assert_eq!(err, CoreError::RotationForkDetected { seq: 1 });
+        assert_eq!(roster.get("fork-h").unwrap().rotation_fork_seq(), Some(1));
+
+        // Fold into a pre-fork disk snapshot preserves rotation_fork_seq.
+        let mut disk = Roster::new();
+        disk.insert_pinned_host(
+            "fork-h".into(),
+            "Fork".into(),
+            init_s,
+            Some(init_k.clone()),
+            0,
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(disk.absorb_held_revocations(&roster, None));
+        assert_eq!(disk.get("fork-h").unwrap().rotation_fork_seq(), Some(1));
+        assert_eq!(
+            disk.forget_host("fork-h", false),
+            Err(CoreError::RotationForkDetected { seq: 1 })
+        );
+        assert!(disk.get("fork-h").is_some());
+
+        disk.forget_host("fork-h", true).unwrap();
+        assert!(disk.get("fork-h").is_none());
+
+        // Also cover reconcile_rotation_evidence path.
+        let mut r_rec = Roster::new();
+        r_rec
+            .insert_pinned_host(
+                "fork-r".into(),
+                "ForkR".into(),
+                init_s,
+                Some(init_k),
+                0,
+                Vec::new(),
+            )
+            .unwrap();
+        let snap = r_rec.pin_snapshot("fork-r").unwrap();
+        let err = r_rec
+            .reconcile_rotation_evidence("fork-r", &snap, &[r1, r2])
+            .unwrap_err();
+        assert_eq!(err, CoreError::RotationForkDetected { seq: 1 });
+        assert_eq!(
+            r_rec.forget_host("fork-r", false),
+            Err(CoreError::RotationForkDetected { seq: 1 })
+        );
+        r_rec.forget_host("fork-r", true).unwrap();
+        assert!(r_rec.get("fork-r").is_none());
+    }
+
+    #[test]
+    fn forget_host_refuses_inbound_peer_even_with_kind_host_or_force() {
+        let issuer = EndpointIdentity::generate().unwrap().with_host_id("local");
+        let (s1, k1) = make_host_keys(0xF1, 0xF2);
+        let id1 = device_id(&s1);
+        let mut roster = Roster::new();
+        roster
+            .record_pending_pair(s1, Some(k1), "Evil".into(), "host".into(), "sas".into())
+            .unwrap();
+        assert!(matches!(
+            roster.forget_host(&id1, true),
+            Err(CoreError::ProtocolViolation(_))
+        ));
+        roster.confirm_peer(&id1, Some("sas")).unwrap();
+        assert!(matches!(
+            roster.forget_host(&id1, true),
+            Err(CoreError::ProtocolViolation(_))
+        ));
+        roster.revoke_peer(&id1).unwrap();
+        assert!(matches!(
+            roster.forget_host(&id1, true),
+            Err(CoreError::ProtocolViolation(_))
+        ));
+
+        // Minted grant upgrades a HostPin entry to Both and blocks forget_host.
+        let (s2, k2) = make_host_keys(0xF3, 0xF4);
+        roster
+            .insert_pinned_host("host-g".into(), "HG".into(), s2, Some(k2), 0, vec![])
+            .unwrap();
+        roster
+            .mint_grant(
+                &issuer,
+                "host-g",
+                vec!["chat.send".into()],
+                NOW,
+                NOW + 60,
+                [7; 16],
+            )
+            .unwrap();
+        assert!(matches!(
+            roster.forget_host("host-g", true),
+            Err(CoreError::ProtocolViolation(_))
+        ));
+
+        // Enrolled machine is InboundPeer and refused.
+        let (s3, k3) = make_host_keys(0xF5, 0xF6);
+        let id3 = device_id(&s3);
+        roster
+            .record_enrolled_machine(s3, k3, "M".into(), "host".into())
+            .unwrap();
+        assert!(matches!(
+            roster.forget_host(&id3, true),
+            Err(CoreError::ProtocolViolation(_))
+        ));
+
+        // Manifest-pinned sibling is refused.
+        let (s4, k4) = make_host_keys(0xF7, 0xF8);
+        roster
+            .insert_pinned_host("sib".into(), "Sib".into(), s4, Some(k4.clone()), 0, vec![])
+            .unwrap();
+        roster.pin_signing_hash("sib", k4.sha256_hash()).unwrap();
+        assert!(matches!(
+            roster.forget_host("sib", true),
+            Err(CoreError::ProtocolViolation(_))
+        ));
+    }
+
+    #[test]
+    fn forget_host_two_way_distinct_keys_keeps_inbound_peer() {
+        let (s, k) = make_host_keys(0x51, 0x52);
+        let dev_id = device_id(&s);
+        let mut roster = Roster::new();
+        roster
+            .record_pending_pair(s, Some(k.clone()), "Peer".into(), "cli".into(), "s1".into())
+            .unwrap();
+        roster.confirm_peer(&dev_id, Some("s1")).unwrap();
+        roster
+            .insert_pinned_host("host-b".into(), "Host B".into(), s, Some(k), 0, vec![])
+            .unwrap();
+        roster.revoke_peer(&dev_id).unwrap();
+
+        roster.forget_host("host-b", false).unwrap();
+        assert!(roster.get("host-b").is_none());
+        assert_eq!(roster.get(&dev_id).unwrap().state, PeerState::Revoked);
+    }
+
+    #[test]
+    fn forget_host_legacy_entry_rules() {
+        let (s, k) = make_host_keys(0x61, 0x62);
+        let issuer = EndpointIdentity::generate().unwrap().with_host_id("local");
+        let legacy_active = serde_json::json!({
+            "entries": {
+                "old-host": {
+                    "device_id": "old-host",
+                    "name": "Old",
+                    "kind": "host",
+                    "static_pub": s.to_vec(),
+                    "signing_pub": k,
+                    "rotation_seq": 0,
+                    "state": "active"
+                }
+            },
+            "crls": {}
+        });
+        let mut r: Roster = serde_json::from_value(legacy_active).unwrap();
+        r.forget_host("old-host", false).unwrap();
+        assert!(r.get("old-host").is_none());
+
+        // Legacy revoked host without fork marker fails closed.
+        let legacy_revoked = serde_json::json!({
+            "entries": {
+                "old-rev": {
+                    "device_id": "old-rev",
+                    "name": "OldRev",
+                    "kind": "host",
+                    "static_pub": s.to_vec(),
+                    "signing_pub": k,
+                    "rotation_seq": 0,
+                    "state": "revoked"
+                }
+            },
+            "crls": {}
+        });
+        let mut r_rev: Roster = serde_json::from_value(legacy_revoked).unwrap();
+        assert!(matches!(
+            r_rev.forget_host("old-rev", true),
+            Err(CoreError::ProtocolViolation(_))
+        ));
+
+        // Legacy entry carrying a minted grant fails closed.
+        let minted = sign_grant(
+            GrantUnsigned {
+                v: 1,
+                issuer: issuer.host_id().to_string(),
+                subject: "old-g".into(),
+                caps: vec!["chat.send".into()],
+                not_before: format_rfc3339_utc(NOW - 60).unwrap(),
+                not_after: format_rfc3339_utc(NOW + 60).unwrap(),
+                nonce: b64url_encode(&[9; 16]),
+                delegated_from: Vec::new(),
+                uses: None,
+                machine: None,
+            },
+            issuer.signing_key(),
+        )
+        .unwrap();
+        let legacy_granted = serde_json::json!({
+            "entries": {
+                "old-g": {
+                    "device_id": "old-g",
+                    "name": "OldG",
+                    "kind": "host",
+                    "static_pub": s.to_vec(),
+                    "signing_pub": k,
+                    "rotation_seq": 0,
+                    "state": "active",
+                    "grants": [minted]
+                }
+            },
+            "crls": {}
+        });
+        let mut r_g: Roster = serde_json::from_value(legacy_granted).unwrap();
+        assert!(matches!(
+            r_g.forget_host("old-g", true),
+            Err(CoreError::ProtocolViolation(_))
+        ));
+
+        // Legacy entry carrying a refusal notice fails closed.
+        let legacy_noticed = serde_json::json!({
+            "entries": {
+                "old-n": {
+                    "device_id": "old-n",
+                    "name": "OldN",
+                    "kind": "host",
+                    "static_pub": s.to_vec(),
+                    "signing_pub": k,
+                    "rotation_seq": 0,
+                    "state": "revoked",
+                    "refusal": { "until_unix": NOW + 60 }
+                }
+            },
+            "crls": {}
+        });
+        let mut r_n: Roster = serde_json::from_value(legacy_noticed).unwrap();
+        assert!(matches!(
+            r_n.forget_host("old-n", true),
+            Err(CoreError::ProtocolViolation(_))
+        ));
+
+        // Legacy self-named entry (host_id == device_id) carrying a grant signed by the local key
+        // rather than entry.signing_pub fails closed.
+        let self_named = EndpointIdentity::generate()
+            .unwrap()
+            .with_host_id("self-id");
+        let (peer_s, peer_k) = make_host_keys(0x63, 0x64);
+        let peer_signer = SigningKeypair::from_seed([0x64; 32]);
+        let local_minted_same_id = sign_grant(
+            GrantUnsigned {
+                v: 1,
+                issuer: "self-id".into(),
+                subject: "self-id".into(),
+                caps: vec!["chat.send".into()],
+                not_before: format_rfc3339_utc(NOW - 60).unwrap(),
+                not_after: format_rfc3339_utc(NOW + 60).unwrap(),
+                nonce: b64url_encode(&[10; 16]),
+                delegated_from: Vec::new(),
+                uses: None,
+                machine: None,
+            },
+            self_named.signing_key(),
+        )
+        .unwrap();
+        let legacy_self_minted = serde_json::json!({
+            "entries": {
+                "self-id": {
+                    "device_id": "self-id",
+                    "name": "SelfMinted",
+                    "kind": "host",
+                    "static_pub": peer_s.to_vec(),
+                    "signing_pub": peer_k,
+                    "rotation_seq": 0,
+                    "state": "active",
+                    "grants": [local_minted_same_id]
+                }
+            },
+            "crls": {}
+        });
+        let mut r_sm: Roster = serde_json::from_value(legacy_self_minted).unwrap();
+        assert!(matches!(
+            r_sm.forget_host("self-id", true),
+            Err(CoreError::ProtocolViolation(_))
+        ));
+
+        // Legacy self-named entry whose grant is validly signed by entry.signing_pub is a held
+        // grant from that host, not a locally minted grant, so forgetting succeeds.
+        let host_held_same_id = sign_grant(
+            GrantUnsigned {
+                v: 1,
+                issuer: "self-id".into(),
+                subject: "self-id".into(),
+                caps: vec!["chat.send".into()],
+                not_before: format_rfc3339_utc(NOW - 60).unwrap(),
+                not_after: format_rfc3339_utc(NOW + 60).unwrap(),
+                nonce: b64url_encode(&[11; 16]),
+                delegated_from: Vec::new(),
+                uses: None,
+                machine: None,
+            },
+            &peer_signer,
+        )
+        .unwrap();
+        let legacy_self_held = serde_json::json!({
+            "entries": {
+                "self-id": {
+                    "device_id": "self-id",
+                    "name": "SelfHeld",
+                    "kind": "host",
+                    "static_pub": peer_s.to_vec(),
+                    "signing_pub": peer_k,
+                    "rotation_seq": 0,
+                    "state": "active",
+                    "grants": [host_held_same_id]
+                }
+            },
+            "crls": {}
+        });
+        let mut r_sh: Roster = serde_json::from_value(legacy_self_held).unwrap();
+        r_sh.forget_host("self-id", false).unwrap();
+        assert!(r_sh.get("self-id").is_none());
     }
 }

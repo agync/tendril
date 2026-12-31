@@ -227,11 +227,26 @@ impl RosterAccess {
 
     /// Publishes `committed`, stored under `stamp`, as the in-memory roster, after folding in
     /// what the in-memory copy learned meanwhile. Called inside the roster file lock.
-    fn publish(&self, mut committed: Roster, stamp: Option<RosterStamp>) {
+    fn publish(&self, committed: Roster, stamp: Option<RosterStamp>) {
+        self.publish_forgetting(committed, stamp, None);
+    }
+
+    /// Like [`Self::publish`], skipping any revoked entry under `skip_host` so a completed
+    /// `forget_host` does not resurrect the entry it removed, and clearing cached route status
+    /// for `skip_host`.
+    fn publish_forgetting(
+        &self,
+        mut committed: Roster,
+        stamp: Option<RosterStamp>,
+        skip_host: Option<&str>,
+    ) {
         let guard = lock(&self.roster);
-        committed.absorb_held_revocations(&guard, self.local_signer());
+        committed.absorb_held_revocations_except(&guard, self.local_signer(), skip_host);
         *lock(&self.stored.published) = Some(stamp);
         replace_roster(guard, committed);
+        if let Some(host_id) = skip_host {
+            lock(&self.route_status).remove(host_id);
+        }
     }
 
     /// A store-backed handle seeded with the store's current roster.
@@ -403,6 +418,72 @@ impl RosterAccess {
             let stamp = self.record_stamp_unlocked(store, &roster)?;
             self.publish(roster, stamp);
             Ok(changed)
+        })
+    }
+
+    /// Forgets the initiator-side host pin `host_id` atomically and publishes the updated roster
+    /// without resurrecting `host_id` from held revocations.
+    pub fn forget_host(&self, host_id: &str, force: bool) -> Result<(), RuntimeError> {
+        self.forget_host_with_secondary(host_id, force, None)
+    }
+
+    /// Like [`Self::forget_host`], also folding held revocations from and publishing to
+    /// `secondary` under the same roster file lock so dual-handle endpoints have no gap where
+    /// a background writer could resurrect `host_id`.
+    pub fn forget_host_with_secondary(
+        &self,
+        host_id: &str,
+        force: bool,
+        secondary: Option<&Self>,
+    ) -> Result<(), RuntimeError> {
+        match &self.store {
+            Some(store) => store.with_roster_lock(|store| {
+                let mut roster = store.load_roster_unlocked()?;
+                self.fold_held_into(&mut roster);
+                if let Some(sec) = secondary {
+                    sec.fold_held_into(&mut roster);
+                }
+                roster.forget_host(host_id, force)?;
+                store.save_roster_unlocked(&roster)?;
+                let stamp = self.record_stamp_unlocked(store, &roster)?;
+                if let Some(sec) = secondary {
+                    sec.record_cached_routes(stamp.clone(), roster.local_routes().cloned());
+                    sec.publish_forgetting(roster.clone(), stamp.clone(), Some(host_id));
+                }
+                self.publish_forgetting(roster, stamp, Some(host_id));
+                Ok(())
+            }),
+            None => {
+                let working = {
+                    let guard = lock(&self.roster);
+                    let mut working = guard.clone();
+                    working.forget_host(host_id, force)?;
+                    replace_roster(guard, working.clone());
+                    working
+                };
+                lock(&self.route_status).remove(host_id);
+                if let Some(sec) = secondary {
+                    if !Arc::ptr_eq(&self.roster, &sec.roster) {
+                        replace_roster(lock(&sec.roster), working);
+                    }
+                    lock(&sec.route_status).remove(host_id);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Replaces the in-memory copy with the stored roster plus held revocations, skipping
+    /// `host_id` so a secondary handle does not resurrect a host just forgotten by another.
+    pub fn reload_forgetting(&self, host_id: &str) -> Result<(), RuntimeError> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        store.with_roster_lock(|store| {
+            let roster = store.load_roster_unlocked()?;
+            let stamp = self.record_stamp_unlocked(store, &roster)?;
+            self.publish_forgetting(roster, stamp, Some(host_id));
+            Ok(())
         })
     }
 
@@ -1547,6 +1628,70 @@ mod tests {
                 .expect("update");
             assert!(changes.has_changed().expect("a sender"));
         }
+    }
+
+    #[test]
+    fn forget_host_clears_only_forgotten_route_status() {
+        use tendril_core::crypto::{SigningKeypair, StaticKeypair};
+
+        fn seed_hosts(roster: &mut Roster) {
+            for (id, seed) in [("host-a", 0x71u8), ("host-b", 0x73u8)] {
+                let s = *StaticKeypair::from_scalar([seed; 32]).public_bytes();
+                let k = SigningKeypair::from_seed([seed + 1; 32]);
+                roster
+                    .insert_pinned_host(
+                        id.into(),
+                        id.into(),
+                        s,
+                        Some(k.public_key().clone()),
+                        0,
+                        Vec::new(),
+                    )
+                    .expect("insert");
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(StateStore::open_or_create(dir.path()).expect("open"));
+        store
+            .update_roster(|roster| {
+                seed_hosts(roster);
+                Ok(())
+            })
+            .expect("seed store");
+        let primary = RosterAccess::from_store(Arc::clone(&store)).expect("primary");
+        let secondary = RosterAccess::from_store(store).expect("secondary");
+        let status = LastRouteSet {
+            outcome: "applied",
+            seq: 3,
+        };
+        primary.record_route_set("host-a", status);
+        primary.record_route_set("host-b", status);
+        secondary.record_route_set("host-a", status);
+        secondary.record_route_set("host-b", status);
+        primary
+            .forget_host_with_secondary("host-a", false, Some(&secondary))
+            .expect("store forget");
+        assert_eq!(primary.last_route_set("host-a"), None);
+        assert_eq!(primary.last_route_set("host-b"), Some(status));
+        assert_eq!(secondary.last_route_set("host-a"), None);
+        assert_eq!(secondary.last_route_set("host-b"), Some(status));
+
+        let mut mem_roster = Roster::new();
+        seed_hosts(&mut mem_roster);
+        let mem_primary = RosterAccess::memory(mem_roster.clone());
+        let mem_secondary = RosterAccess::memory(mem_roster);
+        mem_primary.record_route_set("host-a", status);
+        mem_primary.record_route_set("host-b", status);
+        mem_secondary.record_route_set("host-a", status);
+        mem_secondary.record_route_set("host-b", status);
+        mem_primary
+            .forget_host_with_secondary("host-a", false, Some(&mem_secondary))
+            .expect("memory forget");
+        assert_eq!(mem_primary.last_route_set("host-a"), None);
+        assert_eq!(mem_primary.last_route_set("host-b"), Some(status));
+        assert_eq!(mem_secondary.last_route_set("host-a"), None);
+        assert_eq!(mem_secondary.last_route_set("host-b"), Some(status));
     }
 
     #[tokio::test]
