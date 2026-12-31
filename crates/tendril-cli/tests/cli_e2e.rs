@@ -5103,3 +5103,99 @@ async fn close_of_a_revoked_client(wire_v2: bool, notify: bool, sends: bool) -> 
     assert_eq!(closed["event"], "closed", "{closed}");
     close.unwrap()
 }
+
+#[test]
+fn cli_forget_host_enforces_provenance_and_fork_guard() {
+    use tendril_core::crypto::{SigningKeypair, StaticKeypair, device_id};
+    use tendril_core::identity::sign_rotation;
+    use tendril_runtime::StateStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = StateStore::open_or_create(dir.path()).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let s_host = *StaticKeypair::from_scalar([0x71; 32]).public_bytes();
+    let k_host = SigningKeypair::from_seed([0x72; 32]);
+    let s_peer = *StaticKeypair::from_scalar([0x73; 32]).public_bytes();
+    let k_peer = SigningKeypair::from_seed([0x74; 32]);
+    let peer_id = device_id(&s_peer);
+    let s_fork = *StaticKeypair::from_scalar([0x75; 32]).public_bytes();
+    let k_fork = SigningKeypair::from_seed([0x76; 32]);
+    let n1_s = *StaticKeypair::from_scalar([0x77; 32]).public_bytes();
+    let n1_k = SigningKeypair::from_seed([0x78; 32]);
+    let n2_s = *StaticKeypair::from_scalar([0x79; 32]).public_bytes();
+    let n2_k = SigningKeypair::from_seed([0x7A; 32]);
+    let r1 = sign_rotation(1, &k_fork, &n1_k, &n1_s, now).unwrap();
+    let r2 = sign_rotation(1, &k_fork, &n2_k, &n2_s, now + 1).unwrap();
+    let s_pend = *StaticKeypair::from_scalar([0x7B; 32]).public_bytes();
+    let k_pend = SigningKeypair::from_seed([0x7C; 32]);
+
+    store
+        .update_roster(|roster| {
+            roster.insert_pinned_host(
+                "cli-host".into(),
+                "Host".into(),
+                s_host,
+                Some(k_host.public_key().clone()),
+                0,
+                Vec::new(),
+            )?;
+            roster.record_pending_host(
+                "cli-pend".into(),
+                "Pend".into(),
+                s_pend,
+                k_pend.public_key().clone(),
+                0,
+                "1234".into(),
+                Vec::new(),
+            )?;
+            roster.record_pending_pair(
+                s_peer,
+                Some(k_peer.public_key().clone()),
+                "Peer".into(),
+                "host".into(),
+                "5678".into(),
+            )?;
+            roster.insert_pinned_host(
+                "cli-fork".into(),
+                "Fork".into(),
+                s_fork,
+                Some(k_fork.public_key().clone()),
+                0,
+                Vec::new(),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let _ = store.update_roster_persisting_revocations(|roster| {
+        roster
+            .apply_verified_rotation("cli-fork", &[r1, r2], &n1_s, n1_k.public_key())
+            .map_err(Into::into)
+    });
+
+    let out = run_tendril(dir.path(), &["forget-host", "cli-host"]);
+    assert!(out.status.success(), "{out:?}");
+    let out = run_tendril(dir.path(), &["forget-host", "cli-pend"]);
+    assert!(out.status.success(), "{out:?}");
+    let out = run_tendril(dir.path(), &["forget-host", "cli-missing"]);
+    assert!(!out.status.success());
+
+    // Inbound peer refused even with --force.
+    let out = run_tendril(dir.path(), &["forget-host", &peer_id, "--force"]);
+    assert!(!out.status.success(), "inbound peer must stay");
+
+    // Forked host refused without --force, removed with --force.
+    let out = run_tendril(dir.path(), &["forget-host", "cli-fork"]);
+    assert!(!out.status.success(), "forked host requires --force");
+    let out = run_tendril(dir.path(), &["forget-host", "cli-fork", "--force"]);
+    assert!(out.status.success(), "{out:?}");
+
+    let final_roster = store.load_roster().unwrap();
+    assert!(final_roster.get("cli-host").is_none());
+    assert!(final_roster.get_or_pending_host("cli-pend").is_none());
+    assert!(final_roster.get("cli-fork").is_none());
+    assert!(final_roster.get(&peer_id).is_some());
+}

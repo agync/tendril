@@ -267,6 +267,16 @@ int32_t tendril_endpoint_peers(TendrilEndpoint *ep, char **out_json);
 int32_t tendril_endpoint_pending_hosts(TendrilEndpoint *ep, char **out_json);
 /* Drops every claim naming host_id and revokes nothing. TENDRIL_ERR_NOT_FOUND when none. */
 int32_t tendril_endpoint_remove_pending_host(TendrilEndpoint *ep, const char *host_id);
+/* Drops an initiator-side host pin, its secrets, routes, held grants, and pending claims.
+ * options_json: NULL or {"force": bool} (default false). Refuses host-side peer entries even with
+ * force=true (TENDRIL_ERR_PROTOCOL, protocol_violation). Refuses hosts revoked by a rotation fork
+ * unless force=true (TENDRIL_ERR_PROTOCOL, rotation_fork_detected). TENDRIL_ERR_NOT_FOUND if
+ * unknown. */
+int32_t tendril_endpoint_forget_host(
+    TendrilEndpoint *ep,
+    const char *host_id,
+    const char *options_json
+);
 /* Revokes the keys of the claims whose device_id matches, never a claimed host_id.
  * TENDRIL_ERR_NOT_FOUND when no claim has that device_id. */
 int32_t tendril_endpoint_revoke_pending_host(TendrilEndpoint *ep, const char *device_id);

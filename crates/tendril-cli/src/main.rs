@@ -642,6 +642,13 @@ enum Command {
     },
     /// Drop the recorded refusal notice of a peer, which stays revoked.
     ClearRefusalNotice { peer_id: String },
+    /// Forget a local initiator-side host pin, its secrets, routes, held grants, and pending claims.
+    ForgetHost {
+        host_id: String,
+        /// Allow forgetting a host pin revoked after a verified rotation fork.
+        #[arg(long)]
+        force: bool,
+    },
     /// List, remove or revoke unconfirmed host claims from unpinned pairing.
     Pending {
         #[command(subcommand)]
@@ -1644,6 +1651,24 @@ fn record_route_status(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut status = load_route_status(state_dir);
     status.insert(peer_id.to_owned(), serde_json::to_value(last)?);
+    let body = serde_json::to_vec(&status)?;
+    let tmp = state_dir.join(format!(
+        ".{ROUTE_STATUS_FILE}.tmp.{}",
+        b64url_encode(&random_bytes::<8>()?)
+    ));
+    let res = std::fs::write(&tmp, body)
+        .and_then(|()| std::fs::rename(&tmp, state_dir.join(ROUTE_STATUS_FILE)));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(res?)
+}
+
+fn clear_route_status(state_dir: &Path, peer_id: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let mut status = load_route_status(state_dir);
+    if status.remove(peer_id).is_none() {
+        return Ok(());
+    }
     let body = serde_json::to_vec(&status)?;
     let tmp = state_dir.join(format!(
         ".{ROUTE_STATUS_FILE}.tmp.{}",
@@ -4958,6 +4983,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(())
             })?;
             print_json_line(&serde_json::json!({ "cleared": peer_id }));
+        }
+        Command::ForgetHost { host_id, force } => {
+            store.update_roster(|roster| {
+                roster.forget_host(&host_id, force)?;
+                Ok(())
+            })?;
+            clear_route_status(store.dir(), &host_id)?;
+            print_json_line(&serde_json::json!({ "forgotten": host_id }));
         }
         Command::Pending { cmd } => match cmd {
             PendingCommand::List => {
