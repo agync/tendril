@@ -742,7 +742,13 @@ impl GroupPrintGuard {
             .is_ok()
     }
 
-    fn allow_v2_sender(&mut self, group_id: &str, sender: &str) -> bool {
+    fn allow_v2_sender(
+        &mut self,
+        group_id: &str,
+        sender: &str,
+        local_nonce: Option<&str>,
+        edge_nonce: Option<&str>,
+    ) -> bool {
         if self.refresh().is_err() {
             tracing::warn!(
                 group_id,
@@ -758,12 +764,32 @@ impl GroupPrintGuard {
             return false;
         };
         let crl = book.active_crl_v2(group_id);
+        let nonce_revoked = |nonce: &str| {
+            crl.is_some_and(|c| c.revoked_nonces.iter().any(|revoked| revoked == nonce))
+        };
+        let has_revoked_nonces = crl.is_some_and(|c| !c.revoked_nonces.is_empty());
         let revoked_in_group = |id: &str| {
             manifest.revoked_members.iter().any(|r| r == id)
                 || crl.is_some_and(|c| c.revoked_devices.iter().any(|r| r == id))
         };
         if revoked_in_group(&self.local_id) || revoked_in_group(sender) {
             return false;
+        }
+        let stored_local_nonce = book.local_grant_v2(group_id).map(|g| g.nonce.as_str());
+        if stored_local_nonce.is_some_and(nonce_revoked) {
+            return false;
+        }
+        if !manifest
+            .members
+            .iter()
+            .any(|m| m.device_id == self.local_id)
+        {
+            let Some(nonce) = stored_local_nonce.or(local_nonce) else {
+                return false;
+            };
+            if nonce_revoked(nonce) {
+                return false;
+            }
         }
         if let Some(member) = manifest.members.iter().find(|m| m.device_id == sender) {
             if roster_revokes_member(
@@ -786,6 +812,7 @@ impl GroupPrintGuard {
         // Senders absent from manifest.members are v2 edge (QuorumGrant) senders; grant and key
         // checks already ran in v2_pool.rs.
         !roster.revokes_device_id(sender)
+            && edge_nonce.map_or(!has_revoked_nonces, |n| !nonce_revoked(n))
     }
 }
 
@@ -881,9 +908,17 @@ fn spawn_v2_event_printer(
             if let GroupV2Event::AppData {
                 sender_device_id, ..
             } = &event
-                && !guard.allow_v2_sender(&group_id, sender_device_id)
             {
-                continue;
+                let local_nonce = pool.local_grant_nonce();
+                let edge_nonce = pool.edge_grant_nonce(sender_device_id);
+                if !guard.allow_v2_sender(
+                    &group_id,
+                    sender_device_id,
+                    local_nonce.as_deref(),
+                    edge_nonce.as_deref(),
+                ) {
+                    continue;
+                }
             }
             print_group_v2_event(&group_id, &event, redact_logs);
         }
@@ -990,7 +1025,7 @@ mod tests {
 
         let mut guard = GroupPrintGuard::new(Arc::clone(&store), root.device_id());
         assert!(guard.allow_v1_sender(&gid, &peer_id));
-        assert!(guard.allow_v2_sender(&v2.group_id, &peer_id));
+        assert!(guard.allow_v2_sender(&v2.group_id, &peer_id, None, None));
 
         store
             .update_roster(|roster| {
@@ -1000,6 +1035,128 @@ mod tests {
             .expect("revoke peer");
 
         assert!(!guard.allow_v1_sender(&gid, &peer_id));
-        assert!(!guard.allow_v2_sender(&v2.group_id, &peer_id));
+        assert!(!guard.allow_v2_sender(&v2.group_id, &peer_id, None, None));
+    }
+
+    #[test]
+    fn print_guard_drops_v2_revoked_grant_nonces() {
+        use tendril_core::crypto::b64url_encode;
+        use tendril_core::group_v2::{
+            GROUP_V2_VERSION, GroupMemberMode, QuorumGrantUnsigned, QuorumRevocationListUnsigned,
+            assemble_quorum_crl, assemble_quorum_grant, sign_quorum_crl, sign_quorum_grant,
+        };
+        use tendril_runtime::{default_group_caps, format_rfc3339_utc, group_v2_ingest_crl};
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = Arc::new(StateStore::open_or_create(dir.path()).expect("open store"));
+        let root = store.load_or_generate_identity(None).expect("root id");
+        let root_id = root.device_id();
+        let edge = EndpointIdentity::generate().expect("edge id");
+        let edge_id = edge.device_id();
+        let now = crate::now_unix();
+
+        let v2 = group_v2_init_single(
+            &store,
+            &root,
+            "team-v2",
+            1,
+            vec![],
+            DEFAULT_MANIFEST_VALIDITY_SECS,
+            now,
+        )
+        .expect("create v2 group");
+
+        let revoked_nonce = b64url_encode(&[0x11; 16]);
+        let allowed_nonce = b64url_encode(&[0x22; 16]);
+        let crl_unsigned = QuorumRevocationListUnsigned {
+            v: GROUP_V2_VERSION,
+            group_id: v2.group_id.clone(),
+            genesis_hash: v2.manifest.genesis_hash.clone(),
+            root_epoch: v2.manifest.root_epoch,
+            seq: 1,
+            revoked_devices: vec![],
+            revoked_nonces: vec![revoked_nonce.clone()],
+            ts: format_rfc3339_utc(now),
+        };
+        let crl_sig =
+            sign_quorum_crl(&crl_unsigned, &root_id, root.signing_key()).expect("sign crl");
+        let crl = assemble_quorum_crl(crl_unsigned, vec![crl_sig]).expect("assemble crl");
+
+        let grant_unsigned = QuorumGrantUnsigned {
+            v: GROUP_V2_VERSION,
+            group_id: v2.group_id.clone(),
+            genesis_hash: v2.manifest.genesis_hash.clone(),
+            root_epoch: v2.manifest.root_epoch,
+            subject: edge_id.clone(),
+            mode: GroupMemberMode::Spoke,
+            subject_static_pub: b64url_encode(edge.static_key().public_bytes()),
+            caps: default_group_caps(&v2.group_id),
+            not_before: format_rfc3339_utc(now),
+            not_after: format_rfc3339_utc(now + 3600),
+            nonce: revoked_nonce.clone(),
+        };
+        let grant_sig =
+            sign_quorum_grant(&grant_unsigned, &root_id, root.signing_key()).expect("sign grant");
+        let grant = assemble_quorum_grant(grant_unsigned, vec![grant_sig]).expect("assemble grant");
+
+        let mut raw: serde_json::Value =
+            serde_json::to_value(store.load_group_book().expect("load groups"))
+                .expect("groups json");
+
+        group_v2_ingest_crl(&store, &crl, &root_id, now).expect("ingest crl");
+        let mut guard = GroupPrintGuard::new(Arc::clone(&store), root_id.clone());
+        assert!(!guard.allow_v2_sender(&v2.group_id, &edge_id, None, Some(&revoked_nonce)));
+        assert!(guard.allow_v2_sender(&v2.group_id, &edge_id, None, Some(&allowed_nonce)));
+        assert!(!guard.allow_v2_sender(&v2.group_id, &edge_id, None, None));
+
+        // Persist a valid local_grant via StateStore so mode 0o600 is preserved.
+        let local_dir = tempfile::TempDir::new().expect("local temp dir");
+        let local_store =
+            Arc::new(StateStore::open_or_create(local_dir.path()).expect("open local store"));
+        raw["groups_v2"][v2.group_id.as_str()]["local_grant"] =
+            serde_json::to_value(&grant).expect("grant json");
+        let local_book: GroupBook = serde_json::from_value(raw.clone()).expect("local book");
+        local_store
+            .save_group_book(&local_book)
+            .expect("save local groups");
+
+        let mut local_guard = GroupPrintGuard::new(Arc::clone(&local_store), edge_id.clone());
+        assert!(local_guard.allow_v2_sender(&v2.group_id, &root_id, None, None));
+
+        // Real CRL ingestion clears local_grant to None; guard must still fail closed.
+        let ingested_dir = tempfile::TempDir::new().expect("ingested temp dir");
+        let ingested_store =
+            Arc::new(StateStore::open_or_create(ingested_dir.path()).expect("open ingested"));
+        ingested_store
+            .save_group_book(&local_book)
+            .expect("save ingested groups");
+        group_v2_ingest_crl(&ingested_store, &crl, &edge_id, now).expect("ingest edge crl");
+        assert!(
+            ingested_store
+                .load_group_book()
+                .expect("reload ingested")
+                .local_grant_v2(&v2.group_id)
+                .is_none()
+        );
+        let mut ingested_guard = GroupPrintGuard::new(Arc::clone(&ingested_store), edge_id.clone());
+        assert!(!ingested_guard.allow_v2_sender(
+            &v2.group_id,
+            &root_id,
+            Some(&revoked_nonce),
+            None
+        ));
+        assert!(!ingested_guard.allow_v2_sender(&v2.group_id, &root_id, None, None));
+        assert!(ingested_guard.allow_v2_sender(&v2.group_id, &root_id, Some(&allowed_nonce), None));
+
+        // Defensive check for a stale local_grant persisted alongside an active CRL on disk.
+        raw["groups_v2"][v2.group_id.as_str()]["active_crl"] =
+            serde_json::to_value(&crl).expect("crl json");
+        let stale_book: GroupBook = serde_json::from_value(raw).expect("stale book");
+        local_store
+            .save_group_book(&stale_book)
+            .expect("save stale groups");
+
+        let mut stale_guard = GroupPrintGuard::new(Arc::clone(&local_store), edge_id);
+        assert!(!stale_guard.allow_v2_sender(&v2.group_id, &root_id, None, None));
     }
 }
