@@ -803,7 +803,18 @@ async fn a_stream_gives_no_byte_after_an_in_band_grant_narrows_it() {
             .deliver_grant(&narrower, host.access.roster())
             .await
             .unwrap();
-        sleep(Duration::from_millis(100)).await;
+        timeout(LIMIT, async {
+            loop {
+                if matches!(
+                    client_session.next(client_access.roster()).await.unwrap(),
+                    Some(SessionEvent::GrantUpdated(_))
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
         let mut rest = [0u8; 2000];
         let read = timeout(LIMIT, at_client.read(&mut rest)).await.unwrap();
         if read.is_ok() {
