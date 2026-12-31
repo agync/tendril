@@ -26,8 +26,8 @@ use tendril_ffi::{
     tendril_session_accept, tendril_session_accept_v2, tendril_session_authorize_path,
     tendril_session_close, tendril_session_connect, tendril_session_connect_v2,
     tendril_session_connect_with_options, tendril_session_free, tendril_session_grant,
-    tendril_session_path, tendril_session_poll_event, tendril_session_send_data,
-    tendril_session_shutdown, tendril_string_free,
+    tendril_session_path, tendril_session_poll_event, tendril_session_route_json,
+    tendril_session_send_data, tendril_session_shutdown, tendril_string_free,
 };
 use tendril_relay::{RelayConfig, RelayServer};
 use tendril_runtime::{StateStore, deserialize_identity_json};
@@ -191,6 +191,18 @@ impl Sess {
         let rc = unsafe { tendril_session_path(self.0, &raw mut out) };
         assert_eq!(rc, TENDRIL_OK, "{}", last_error());
         take(out)
+    }
+
+    fn route(&self) -> Value {
+        let mut out = ptr::null_mut();
+        let rc = unsafe { tendril_session_route_json(self.0, &raw mut out) };
+        assert_eq!(rc, TENDRIL_OK, "{}", last_error());
+        let raw = take(out);
+        assert!(
+            !raw.contains("127.0.0.1") && !raw.contains("/v1/relay"),
+            "leaked addr: {raw}"
+        );
+        serde_json::from_str(&raw).expect("route json")
     }
 
     fn grant(&self, caps_json: &str, ttl_secs: u64) -> Result<Value, (i32, String)> {
@@ -535,6 +547,13 @@ fn a_direct_session_reports_its_path_and_checks_scoped_paths() {
         let (client_sess, host_sess) = connect(&host, &client, Some(&grant), None, wire);
         assert_eq!(client_sess.path(), "direct", "wire {wire}");
         assert_eq!(host_sess.path(), "direct", "wire {wire}");
+        let want_route = serde_json::json!({
+            "provider": "direct",
+            "path_class": "lan",
+            "upgraded": false,
+        });
+        assert_eq!(client_sess.route(), want_route, "wire {wire}");
+        assert_eq!(host_sess.route(), want_route, "wire {wire}");
         check_path_rules(&host_sess);
         // The dialing side answers for the grant it presented.
         assert!(client_sess.allows("fs.read", "/photos/a.jpg"));
@@ -566,6 +585,13 @@ fn a_relayed_session_reports_the_relay_path() {
     let (client_sess, host_sess) = connect(&host, &client, Some(&grant), Some(&at), 1);
     assert_eq!(client_sess.path(), "relay");
     assert_eq!(host_sess.path(), "relay");
+    let want_relay = serde_json::json!({
+        "provider": "relay",
+        "path_class": "remote",
+        "upgraded": false,
+    });
+    assert_eq!(client_sess.route(), want_relay);
+    assert_eq!(host_sess.route(), want_relay);
     check_path_rules(&host_sess);
 }
 
@@ -633,6 +659,12 @@ fn path_and_peer_calls_refuse_null_arguments() {
     assert!(out.is_null());
     assert_eq!(
         unsafe { tendril_session_path(ptr::null(), &raw mut out) },
+        TENDRIL_ERR_INVALID_ARG
+    );
+    assert!(out.is_null());
+    out = ptr::dangling_mut();
+    assert_eq!(
+        unsafe { tendril_session_route_json(ptr::null(), &raw mut out) },
         TENDRIL_ERR_INVALID_ARG
     );
     assert!(out.is_null());

@@ -530,6 +530,9 @@ int32_t tendril_session_authorize_path(
 /* out_path: "local", "direct", "overlay", "p2p", "relay" or "broker"; more may be added. It names
  * the path provider, not the network: "p2p" may still pass through a relay. */
 int32_t tendril_session_path(const TendrilSession *sess, char **out_path);
+/* out_json: {"provider", "path_class": "lan"|"remote", "upgraded"}. Never exposes remote
+ * addresses, ports, hostnames, endpoint URLs, hints, or ICE candidates. */
+int32_t tendril_session_route_json(const TendrilSession *sess, char **out_json);
 int32_t tendril_session_rekey(TendrilSession *sess);
 int32_t tendril_session_close(TendrilSession *sess, uint16_t code, const char *reason);
 
