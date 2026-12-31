@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
-use wtransport::quinn::congestion::{Controller, ControllerFactory, CubicConfig};
+use quinn::congestion::{Controller, ControllerFactory, CubicConfig};
 
 /// Connections whose peer is not authenticated. One that fills its buffers takes about 200 KiB,
 /// so all of them together stay near 50 MiB.
@@ -62,7 +62,7 @@ impl Places {
                 taken.reported_full = true;
                 tracing::warn!(
                     limit = MAX_PLACES,
-                    "webtransport listener is full of unauthenticated connections and refuses new clients; restart it or use another transport"
+                    "webtransport listener is full of unauthenticated connections and refuses new clients until places free up; wait or use another transport"
                 );
             }
             return None;
@@ -98,9 +98,9 @@ impl Places {
 
 /// The place of one connection, free again when this is dropped or released.
 ///
-/// The library gives no handle to a connection until its session is accepted, and no notice of its
-/// end. A connection owns its transport configuration until it is gone though, and that owns the
-/// congestion controller factory, so a place poses as the default factory.
+/// A QUIC connection owns its transport configuration until it drains, and that owns the
+/// congestion controller factory, so a place poses as the default factory and frees itself as
+/// soon as the connection ends (or earlier via [`Place::release`]).
 pub(super) struct Place {
     places: Arc<Places>,
     address: IpAddr,

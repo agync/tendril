@@ -1,10 +1,10 @@
 //! Direct WebTransport (HTTP/3 over QUIC) path provider (`wt://`).
 
+mod h3;
 mod places;
 
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-use std::pin::Pin;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,18 +15,11 @@ use tendril_core::policy::ProviderId;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use wtransport::config::{DnsLookupFuture, DnsResolver, IpBindConfig};
-use wtransport::endpoint::{IncomingSessionFuture, endpoint_side};
-use wtransport::error::{ConnectingError, ConnectionError};
-use wtransport::proto::error::ErrorCode;
-use wtransport::quinn;
-use wtransport::tls::Sha256Digest;
-use wtransport::tls::self_signed::time::{Duration as TimeDuration, OffsetDateTime};
-use wtransport::{
-    ClientConfig, Connection, Endpoint, Identity, RecvStream, SendStream, ServerConfig, VarInt,
-    config::QuicTransportConfig,
-};
 
+use self::h3::{
+    WtConnGuard, build_client_quic_config, build_server_quic_config, client_open_session,
+    generate_self_signed_cert, server_accept_session,
+};
 use self::places::{Place, Places};
 use super::egress::{
     DestClass, EgressAddrPolicy, SkipReason, classify_destination, resolve_checked,
@@ -44,7 +37,6 @@ const ACCEPT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONCURRENT_ACCEPTS: usize = 64;
 const IDLE_TIMEOUT_MS: u32 = 30_000;
-const IDLE_TIMEOUT: Duration = Duration::from_millis(IDLE_TIMEOUT_MS as u64);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const CLOSE_FINISH_TIMEOUT: Duration = Duration::from_millis(200);
 /// Stream data a peer can have in flight on one connection before it is authenticated.
@@ -57,8 +49,8 @@ const MAX_UNI_STREAMS: u32 = 5;
 /// Datagrams are never read, but WebTransport requires that support for them is announced.
 const DATAGRAM_RECEIVE_BUFFER: usize = u16::MAX as usize;
 
-fn listener_transport(place: Arc<Place>) -> QuicTransportConfig {
-    let mut transport = QuicTransportConfig::default();
+fn listener_transport(place: Arc<Place>) -> quinn::TransportConfig {
+    let mut transport = quinn::TransportConfig::default();
     transport
         .max_concurrent_bidi_streams(MAX_BIDI_STREAMS.into())
         .max_concurrent_uni_streams(MAX_UNI_STREAMS.into())
@@ -70,11 +62,23 @@ fn listener_transport(place: Arc<Place>) -> QuicTransportConfig {
     transport
 }
 
+fn dialer_transport() -> quinn::TransportConfig {
+    let mut transport = quinn::TransportConfig::default();
+    transport
+        .max_concurrent_bidi_streams(0u32.into())
+        .max_concurrent_uni_streams(MAX_UNI_STREAMS.into())
+        .datagram_receive_buffer_size(Some(DATAGRAM_RECEIVE_BUFFER))
+        .max_idle_timeout(Some(quinn::VarInt::from_u32(IDLE_TIMEOUT_MS).into()))
+        .keep_alive_interval(Some(KEEP_ALIVE_INTERVAL));
+    transport
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ParsedWtUrl {
     pub(crate) host: String,
     pub(crate) port: u16,
-    pub(crate) https_url: String,
+    pub(crate) authority: String,
+    pub(crate) path: String,
     pub(crate) certhash: Option<[u8; 32]>,
 }
 
@@ -170,17 +174,14 @@ pub(crate) fn parse_wt_url(raw: &str) -> Result<ParsedWtUrl, RuntimeError> {
         }
         None => return Err(invalid()),
     };
-    let path_suffix = if parsed.path() == "/" && !base_rest[authority.len()..].starts_with('/') {
-        ""
-    } else {
-        parsed.path()
-    };
-    let https_url = format!("https://{authority_host}:{port}{path_suffix}");
+    let authority = format!("{authority_host}:{port}");
+    let path = parsed.path().to_owned();
 
     Ok(ParsedWtUrl {
         host,
         port,
-        https_url,
+        authority,
+        path,
         certhash,
     })
 }
@@ -216,17 +217,14 @@ fn format_host_port(host: &str, port: u16) -> String {
 
 /// WebTransport (HTTP/3 over QUIC) listener implementing the `direct` path provider.
 ///
-/// Not for public networks until `wtransport` has a release after 0.7.2 that ends a connection
-/// whose session the listener has not accepted in time. Until then such a connection stays open
-/// for as long as its client wants.
-///
 /// The listener keeps at most 256 connections whose peer is not authenticated, 48 of them from one
 /// address (IPv6: one /64), and takes 64 of them through the handshake at a time; it refuses more.
-/// Once half of one of these is taken it asks a client to prove its address first, with a QUIC
-/// `Retry`, which costs that client one round trip. So a sender of forged source addresses cannot
-/// take the other half. A stranger with 2 real addresses can hold every handshake, and one with 6
-/// every place, and so keep every new WebTransport client out until it stops or the listener is
-/// restarted.
+/// Any connection that stalls during QUIC, HTTP/3 `SETTINGS`, `CONNECT`, or stream opening is
+/// closed on the wire when the 10 s handshake timeout fires, releasing its place immediately.
+/// Once half of one of these limits is taken it asks a client to prove its address first with a
+/// QUIC `Retry`, which costs that client one round trip so forged source addresses cannot take the
+/// other half.
+///
 /// Sessions that called [`PathStream::peer_authenticated`] do not count and go on, and other
 /// listeners are not affected. Clients behind a proxy or NAT that hides their addresses share the
 /// 48. [`WtDialer`] does not try again after a refusal, so the application has to.
@@ -259,30 +257,16 @@ impl WtListener {
     ) -> Result<Self, RuntimeError> {
         super::egress::check_bind_addr(addr)?;
         ensure_rustls_ring_provider();
-        let not_before = OffsetDateTime::now_utc() - TimeDuration::hours(1);
-        let identity = Identity::self_signed_builder()
-            .subject_alt_names(sans)
-            .not_before(not_before)
-            .validity_days(10)
-            .build()
+        let (cert, key, sha256) = generate_self_signed_cert(sans)
             .map_err(|err| RuntimeError::Protocol(format!("invalid webtransport SAN: {err}")))?;
-        let cert_hash = identity
-            .certificate_chain()
-            .as_slice()
-            .first()
-            .map(wtransport::tls::Certificate::hash)
-            .ok_or_else(|| RuntimeError::Protocol("missing self-signed certificate".into()))?;
-        let certhash = b64url_encode(cert_hash.as_ref());
+        let certhash = b64url_encode(&sha256);
 
-        let config = ServerConfig::builder()
-            .with_bind_address(addr)
-            .with_identity(identity)
-            .build();
-        let quic_config = config.quic_config().clone();
+        let quic_config = build_server_quic_config(cert, key).map_err(|err| {
+            RuntimeError::Protocol(format!("webtransport server TLS config failed: {err}"))
+        })?;
 
-        // The library's own endpoint cannot give a connection a configuration of its own.
         let endpoint = quinn::Endpoint::new(
-            config.quic_endpoint_config().clone(),
+            quinn::EndpointConfig::default(),
             Some(quic_config.clone()),
             std::net::UdpSocket::bind(addr)?,
             Arc::new(quinn::TokioRuntime),
@@ -304,7 +288,6 @@ impl WtListener {
                 if (sem.available_permits() <= MAX_CONCURRENT_ACCEPTS / 2 || places.half_taken(ip))
                     && !incoming.remote_address_validated()
                 {
-                    // Cannot fail while the address is not proven.
                     let _ = incoming.retry();
                     continue;
                 }
@@ -321,16 +304,14 @@ impl WtListener {
                     let _permit = permit;
                     let handshake_and_enqueue = async {
                         let connecting = incoming.accept_with(Arc::new(quic_config)).ok()?;
-                        let req = IncomingSessionFuture::with_quic_connecting(connecting)
-                            .await
-                            .ok()?;
-                        // Dropping a `Connection` leaves it open while a stream header is
-                        // half read, so from here on every way out closes it.
-                        let conn = WtConnGuard(req.accept().await.ok()?);
-                        let peer_ip = conn.0.remote_address().ip();
-                        let (send, recv) = conn.0.accept_bi().await.ok()?;
+                        let quic_conn = connecting.await.ok()?;
+                        // Wrap immediately so any timeout or malformed frame before or after
+                        // CONNECT closes the QUIC connection on the wire right away.
+                        let mut guard = WtConnGuard::new(quic_conn);
+                        let (send, recv) = server_accept_session(&mut guard).await.ok()?;
+                        let peer_ip = guard.conn().remote_address().ip();
                         let stream = WtPathStream::new(
-                            conn,
+                            guard,
                             send,
                             recv,
                             Some(peer_ip),
@@ -410,20 +391,7 @@ impl PathListener for WtListener {
     }
 }
 
-#[derive(Debug)]
-struct PinnedDnsResolver(SocketAddr);
-
-impl DnsResolver for PinnedDnsResolver {
-    fn resolve(&self, _host: &str) -> Pin<Box<dyn DnsLookupFuture>> {
-        let addr = self.0;
-        Box::pin(async move { Ok(Some(addr)) })
-    }
-}
-
 /// Dialer opening WebTransport bidirectional streams (`wt://`).
-///
-/// A connection that ends with HTTP/3 code 261, 263 or 266 before its session is open is tried once
-/// more, within the connect timeout.
 #[derive(Debug, Clone)]
 pub struct WtDialer {
     write_timeout: Duration,
@@ -466,58 +434,48 @@ impl WtDialer {
         addr: SocketAddr,
         endpoint_display: &str,
     ) -> Result<Box<dyn PathStream>, RuntimeError> {
-        let bind_cfg = match addr {
-            SocketAddr::V4(_) => IpBindConfig::InAddrAnyV4,
-            SocketAddr::V6(_) => IpBindConfig::InAddrAnyV6,
+        let client_config = build_client_quic_config(parsed.certhash, Arc::new(dialer_transport()))
+            .map_err(|err| {
+                RuntimeError::Protocol(format!("webtransport client TLS config failed: {err}"))
+            })?;
+        let bind_addr = match addr {
+            SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+            SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
         };
-        let builder = ClientConfig::builder().with_bind_config(bind_cfg);
-        let builder = match parsed.certhash {
-            Some(digest) => builder.with_server_certificate_hashes([Sha256Digest::new(digest)]),
-            None => builder.with_native_certs(),
-        };
-        let config = builder
-            .max_idle_timeout(Some(IDLE_TIMEOUT))
-            .map_err(|err| RuntimeError::Protocol(format!("invalid idle timeout: {err}")))?
-            .keep_alive_interval(Some(KEEP_ALIVE_INTERVAL))
-            .dns_resolver(PinnedDnsResolver(addr))
-            .build();
 
         let mut client = DialEndpoint {
-            endpoint: Endpoint::client(config)?,
+            endpoint: quinn::Endpoint::client(bind_addr)?,
             connected: false,
         };
         let connect_fut = async {
-            let mut session = client.endpoint.connect(&parsed.https_url).await;
-            // Once more, and only here: no session is open, so nothing of the caller was sent.
-            if session.as_ref().is_err_and(is_split_frame_error) {
-                tracing::debug!("webtransport settings were misread, trying again");
-                session = client.endpoint.connect(&parsed.https_url).await;
-            }
-            let conn = session.map_err(|err| {
-                RuntimeError::Protocol(format!(
-                    "webtransport dial {endpoint_display} failed: {}",
-                    redact_text(&err.to_string())
-                ))
-            })?;
-            let (send, recv) = conn
-                .open_bi()
-                .await
+            let conn = client
+                .endpoint
+                .connect_with(client_config, addr, &parsed.host)
                 .map_err(|err| {
                     RuntimeError::Protocol(format!(
-                        "webtransport open_bi failed: {}",
+                        "webtransport dial {endpoint_display} failed: {}",
                         redact_text(&err.to_string())
                     ))
                 })?
                 .await
                 .map_err(|err| {
                     RuntimeError::Protocol(format!(
-                        "webtransport bi stream failed: {}",
+                        "webtransport dial {endpoint_display} failed: {}",
                         redact_text(&err.to_string())
                     ))
                 })?;
-            let peer_ip = conn.remote_address().ip();
+            let mut guard = WtConnGuard::new(conn);
+            let (send, recv) = client_open_session(&mut guard, &parsed.authority, &parsed.path)
+                .await
+                .map_err(|err| {
+                    RuntimeError::Protocol(format!(
+                        "webtransport dial {endpoint_display} failed: {}",
+                        redact_text(&err.to_string())
+                    ))
+                })?;
+            let peer_ip = guard.conn().remote_address().ip();
             Ok::<_, RuntimeError>(WtPathStream::new(
-                WtConnGuard(conn),
+                guard,
                 send,
                 recv,
                 Some(peer_ip),
@@ -560,52 +518,17 @@ impl PathDialer for WtDialer {
     }
 }
 
-/// How a connection ends when `wtransport` 0.7.2 misreads the settings of the other end.
-///
-/// It forgets the part of a frame it has read when something else arrives before the rest, and
-/// takes the rest for new frames. Before the session is open only the `SETTINGS` frame is read like
-/// that. The library writes its settings in random order, so the rest reads as a frame that is not
-/// allowed (261), one that is too long (263) or one that has to come later (266). No order gives
-/// another code, but some leave both ends waiting until a timeout. A new connection rarely repeats it.
-const SPLIT_FRAME_ERRORS: [ErrorCode; 3] = [
-    ErrorCode::FrameUnexpected,
-    ErrorCode::ExcessiveLoad,
-    ErrorCode::MissingSettings,
-];
-
-/// Whether either end closed the connection with one of [`SPLIT_FRAME_ERRORS`].
-fn is_split_frame_error(err: &ConnectingError) -> bool {
-    SPLIT_FRAME_ERRORS.iter().any(|expected| match err {
-        ConnectingError::ConnectionError(ConnectionError::ApplicationClosed(close)) => {
-            close.code() == expected.to_code()
-        }
-        // The library gives no other view of the code of its own end.
-        ConnectingError::ConnectionError(ConnectionError::LocalH3Error(err)) => {
-            err.to_string() == expected.to_string()
-        }
-        _ => false,
-    })
-}
-
-struct WtConnGuard(Connection);
-
-impl Drop for WtConnGuard {
-    fn drop(&mut self) {
-        self.0.close(VarInt::from_u32(0), b"");
-    }
-}
-
-/// Until a dial succeeds, the library holds the only handle to its connection and dropping that
-/// does not close it. Closing the endpoint does.
+/// Closes the temporary client endpoint if a dial fails, times out, or is cancelled before
+/// returning a connected `WtPathStream`.
 struct DialEndpoint {
-    endpoint: Endpoint<endpoint_side::Client>,
+    endpoint: quinn::Endpoint,
     connected: bool,
 }
 
 impl Drop for DialEndpoint {
     fn drop(&mut self) {
         if !self.connected {
-            self.endpoint.close(VarInt::from_u32(0), b"");
+            self.endpoint.close(quinn::VarInt::from_u32(0), b"");
         }
     }
 }
@@ -613,8 +536,8 @@ impl Drop for DialEndpoint {
 /// Bidirectional `PathStream` over a single WebTransport HTTP/3 stream.
 pub struct WtPathStream {
     conn: Arc<WtConnGuard>,
-    send: SendStream,
-    recv: RecvStream,
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
     peer_ip: Option<IpAddr>,
     write_timeout: Duration,
     /// Taken on a listener until the peer is known.
@@ -624,8 +547,8 @@ pub struct WtPathStream {
 impl WtPathStream {
     fn new(
         conn: WtConnGuard,
-        send: SendStream,
-        recv: RecvStream,
+        send: quinn::SendStream,
+        recv: quinn::RecvStream,
         peer_ip: Option<IpAddr>,
         write_timeout: Duration,
         place: Option<Arc<Place>>,
@@ -642,7 +565,7 @@ impl WtPathStream {
 }
 
 async fn wt_send_chunk(
-    send: &mut SendStream,
+    send: &mut quinn::SendStream,
     write_timeout: Duration,
     bytes: &[u8],
 ) -> Result<(), RuntimeError> {
@@ -659,7 +582,10 @@ async fn wt_send_chunk(
     }
 }
 
-async fn wt_recv_chunk(recv: &mut RecvStream, buf: &mut [u8]) -> Result<usize, RuntimeError> {
+async fn wt_recv_chunk(
+    recv: &mut quinn::RecvStream,
+    buf: &mut [u8],
+) -> Result<usize, RuntimeError> {
     if buf.is_empty() {
         return Ok(0);
     }
@@ -670,18 +596,23 @@ async fn wt_recv_chunk(recv: &mut RecvStream, buf: &mut [u8]) -> Result<usize, R
     }
 }
 
-async fn wt_close_stream(send: &mut SendStream, conn: &WtConnGuard) {
-    let _ = timeout(CLOSE_FINISH_TIMEOUT, send.finish()).await;
-    conn.0.close(VarInt::from_u32(0), b"");
+async fn wt_finish_stream(send: &mut quinn::SendStream) {
+    let _ = send.finish();
+    let _ = timeout(CLOSE_FINISH_TIMEOUT, send.stopped()).await;
+}
+
+async fn wt_close_stream(send: &mut quinn::SendStream, conn: &WtConnGuard) {
+    wt_finish_stream(send).await;
+    conn.conn().close(quinn::VarInt::from_u32(0), b"");
 }
 
 struct WtReadHalf {
-    recv: RecvStream,
+    recv: quinn::RecvStream,
     _conn: Arc<WtConnGuard>,
 }
 
 struct WtWriteHalf {
-    send: SendStream,
+    send: quinn::SendStream,
     _conn: Arc<WtConnGuard>,
     write_timeout: Duration,
 }
@@ -700,7 +631,7 @@ impl PathWriter for WtWriteHalf {
     }
 
     async fn close(&mut self) -> Result<(), RuntimeError> {
-        let _ = timeout(CLOSE_FINISH_TIMEOUT, self.send.finish()).await;
+        wt_finish_stream(&mut self.send).await;
         Ok(())
     }
 
@@ -733,7 +664,7 @@ impl PathStream for WtPathStream {
     }
 
     async fn shutdown_write(&mut self) -> Result<(), RuntimeError> {
-        let _ = timeout(CLOSE_FINISH_TIMEOUT, self.send.finish()).await;
+        wt_finish_stream(&mut self.send).await;
         Ok(())
     }
 
@@ -743,10 +674,7 @@ impl PathStream for WtPathStream {
 
     fn peer_authenticated(&mut self) {
         // A dialed connection never had the small window, so there this changes nothing.
-        self.conn
-            .0
-            .quic_connection()
-            .set_receive_window(quinn::VarInt::MAX);
+        self.conn.conn().set_receive_window(quinn::VarInt::MAX);
         if let Some(place) = self.place.take() {
             place.release();
         }
@@ -885,12 +813,18 @@ mod close_tests {
 
     type Streams = Vec<(quinn::SendStream, Option<quinn::RecvStream>)>;
 
-    async fn half_headers(conn: &quinn::Connection) -> Streams {
+    async fn half_uni_header(conn: &quinn::Connection) -> Streams {
         let mut uni = conn.open_uni().await.expect("open uni");
         uni.write_all(&HALF).await.expect("half a stream type");
+        vec![(uni, None)]
+    }
+
+    async fn half_headers(conn: &quinn::Connection) -> Streams {
+        let mut streams = half_uni_header(conn).await;
         let (mut bi, recv) = conn.open_bi().await.expect("open bi");
         bi.write_all(&HALF).await.expect("half a frame type");
-        vec![(uni, None), (bi, Some(recv))]
+        streams.push((bi, Some(recv)));
+        streams
     }
 
     fn localhost() -> SocketAddr {
@@ -907,23 +841,17 @@ mod close_tests {
         .expect("bind")
     }
 
-    fn client_config(certhash: &str) -> ClientConfig {
+    fn client_config(certhash: &str) -> quinn::ClientConfig {
         let digest = b64url_decode_array::<32>(certhash).expect("certhash");
-        ClientConfig::builder()
-            .with_bind_config(IpBindConfig::InAddrAnyV4)
-            .with_server_certificate_hashes([Sha256Digest::new(digest)])
-            .keep_alive_interval(Some(KEEP_ALIVE_INTERVAL))
-            .build()
+        build_client_quic_config(Some(digest), Arc::new(dialer_transport())).expect("client config")
     }
 
     fn raw_server_config() -> (quinn::ServerConfig, String) {
-        let identity = Identity::self_signed(["127.0.0.1"]).expect("identity");
-        let certhash = b64url_encode(identity.certificate_chain().as_slice()[0].hash().as_ref());
-        let config = ServerConfig::builder()
-            .with_bind_address(localhost())
-            .with_identity(identity)
-            .build();
-        (config.quic_config().clone(), certhash)
+        let (cert, key, sha256) =
+            generate_self_signed_cert(vec!["127.0.0.1".to_owned()]).expect("cert");
+        let certhash = b64url_encode(&sha256);
+        let config = build_server_quic_config(cert, key).expect("server config");
+        (config, certhash)
     }
 
     /// A QUIC server with none of HTTP/3 behind it.
@@ -933,45 +861,12 @@ mod close_tests {
         (server.expect("server"), certhash)
     }
 
-    /// Reads `types` bytes and the frame whose length follows them, however they arrive.
-    async fn read_frame(recv: &mut quinn::RecvStream, types: usize) -> Vec<u8> {
-        let mut bytes = vec![0; types + 1];
-        let mut done = 0;
-        for _ in 0..2 {
-            let read = timeout(WAIT, recv.read_exact(&mut bytes[done..])).await;
-            read.expect("frame in time").expect("frame");
-            done = bytes.len();
-            let length = usize::from(bytes[types]);
-            assert!(length < 64, "the length takes more than one byte");
-            bytes.resize(types + 1 + length, 0);
-        }
-        bytes
-    }
-
-    /// The `SETTINGS` and `CONNECT` bytes of the library's client, to send by hand.
-    async fn client_bytes() -> (Vec<u8>, Vec<u8>) {
-        let (server, certhash) = raw_server();
-        let url = format!("https://{}", server.local_addr().expect("addr"));
-        let client = Endpoint::client(client_config(&certhash)).expect("client");
-        let dial = tokio::spawn(async move {
-            let _ = client.connect(&url).await;
-        });
-        let conn = server
-            .accept()
-            .await
-            .expect("incoming")
-            .await
-            .expect("quic");
-        let mut control = conn.accept_uni().await.expect("control");
-        // The type of the stream and of the frame.
-        let settings = read_frame(&mut control, 2).await;
-        // The client only asks once it has the server's settings, which are the same.
-        let mut own = conn.open_uni().await.expect("open uni");
-        own.write_all(&settings).await.expect("settings");
-        let (_send, mut recv) = conn.accept_bi().await.expect("connect stream");
-        let request = read_frame(&mut recv, 1).await;
-        dial.abort();
-        (settings, request)
+    /// The `SETTINGS` and `CONNECT` bytes of a WebTransport client, to send by hand.
+    fn client_bytes() -> (Vec<u8>, Vec<u8>) {
+        (
+            h3::encode_control_settings(false),
+            h3::encode_connect_request_frame("127.0.0.1:4433", "/").expect("connect"),
+        )
     }
 
     async fn closed(count: impl Fn() -> usize) -> bool {
@@ -987,13 +882,11 @@ mod close_tests {
     #[tokio::test]
     async fn a_listener_closes_a_connection_that_opens_no_session_stream() {
         ensure_rustls_ring_provider();
-        let (settings, request) = client_bytes().await;
+        let (settings, request) = client_bytes();
         let listener = listener(Duration::from_secs(3)).await;
 
-        // The library's own client would close by itself, so this one is driven by hand.
         let mut endpoint = quinn::Endpoint::client(localhost()).expect("client");
-        endpoint
-            .set_default_client_config(client_config(listener.certhash()).quic_config().clone());
+        endpoint.set_default_client_config(client_config(listener.certhash()));
         let conn = endpoint
             .connect(listener.local_addr(), "127.0.0.1")
             .expect("connect")
@@ -1037,7 +930,8 @@ mod close_tests {
             .expect("incoming")
             .await
             .expect("quic");
-        let _streams = half_headers(&conn).await;
+        // Dialers grant 0 peer-initiated bidi streams, so test with a half-open uni stream.
+        let _streams = half_uni_header(&conn).await;
         dial.await.expect("join").expect_err("nothing answers");
 
         assert!(
@@ -1049,13 +943,21 @@ mod close_tests {
     #[tokio::test]
     async fn a_dropped_session_closes_its_connection() {
         let mut listener = WtListener::bind(localhost()).await.expect("bind");
-        let endpoint = Endpoint::client(client_config(listener.certhash())).expect("client");
-        let url = format!("https://{}", listener.local_addr());
-        let conn = endpoint.connect(&url).await.expect("connect");
-        let (_first, _recv) = conn.open_bi().await.expect("open").await.expect("stream");
+        let mut endpoint = quinn::Endpoint::client(localhost()).expect("client");
+        endpoint.set_default_client_config(client_config(listener.certhash()));
+        let conn = endpoint
+            .connect(listener.local_addr(), "127.0.0.1")
+            .expect("connect")
+            .await
+            .expect("quic");
+        let mut guard = WtConnGuard::new(conn);
+        let authority = listener.local_addr().to_string();
+        let (_first, _recv) = client_open_session(&mut guard, &authority, "/")
+            .await
+            .expect("session");
         let stream = listener.accept().await.expect("accept");
         // The session stream takes the last bidirectional one.
-        let mut uni = conn.quic_connection().open_uni().await.expect("open uni");
+        let mut uni = guard.conn().open_uni().await.expect("open uni");
         uni.write_all(&HALF).await.expect("half a stream type");
         tokio::time::sleep(Duration::from_millis(100)).await;
 

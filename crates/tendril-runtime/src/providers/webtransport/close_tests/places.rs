@@ -11,75 +11,84 @@ const HANDSHAKE: Duration = Duration::from_secs(1);
 
 fn raw_client(host: u8, certhash: &str) -> quinn::Endpoint {
     let mut endpoint = quinn::Endpoint::client(([127, 0, 0, host], 0).into()).expect("client");
-    endpoint.set_default_client_config(client_config(certhash).quic_config().clone());
+    endpoint.set_default_client_config(client_config(certhash));
     endpoint
 }
 
-struct Lingering {
-    from: usize,
-    conn: quinn::Connection,
-    _streams: Streams,
+struct UnauthSession {
+    _guard: WtConnGuard,
+    _send: quinn::SendStream,
+    _recv: quinn::RecvStream,
+    _stream: Box<dyn PathStream>,
 }
 
-/// Connects and never asks for a session, with headers half sent.
-async fn linger(
-    from: usize,
-    endpoint: quinn::Endpoint,
-    to: SocketAddr,
-    settings: Vec<u8>,
-) -> Option<Lingering> {
-    let conn = endpoint.connect(to, "127.0.0.1").ok()?.await.ok()?;
-    let mut control = conn.open_uni().await.ok()?;
-    control.write_all(&settings).await.ok()?;
-    let mut streams = half_headers(&conn).await;
-    streams.push((control, None));
-    Some(Lingering {
-        from,
-        conn,
-        _streams: streams,
-    })
-}
-
-/// Leaves `count` connections from each address, past their handshake timeout.
-async fn linger_from(
+/// Opens `count` accepted but unauthenticated WebTransport sessions from each host in `hosts`.
+async fn open_unauth_from(
     hosts: std::ops::RangeInclusive<u8>,
     count: usize,
-    listener: &WtListener,
-    settings: &[u8],
-) -> Vec<Lingering> {
-    let mut held: Vec<Lingering> = Vec::new();
+    listener: &mut WtListener,
+) -> (Vec<quinn::Endpoint>, Vec<UnauthSession>) {
     let endpoints: Vec<_> = hosts
         .map(|host| raw_client(host, listener.certhash()))
         .collect();
-    timeout(WAIT * 2, async {
-        while held.len() < count * endpoints.len() {
-            for (from, endpoint) in endpoints.iter().enumerate() {
-                while let missing @ 1.. =
-                    count - held.iter().filter(|peer| peer.from == from).count()
-                {
-                    // In small waves, so that no handshake of a burst times out.
-                    let mut wave = tokio::task::JoinSet::new();
-                    for _ in 0..missing.min(MAX_CONCURRENT_ACCEPTS / 4) {
-                        let (endpoint, settings) = (endpoint.clone(), settings.to_vec());
-                        wave.spawn(linger(from, endpoint, listener.local_addr(), settings));
+    let mut held = Vec::with_capacity(count * endpoints.len());
+    let addr = listener.local_addr();
+    let authority = addr.to_string();
+
+    timeout(WAIT * 3, async {
+        for endpoint in &endpoints {
+            let mut remaining = count;
+            while remaining > 0 {
+                // Keep each wave well under both MAX_CONCURRENT_ACCEPTS and the accept queue (32).
+                let batch = remaining.min(16);
+                let client_wave = async {
+                    let mut set = tokio::task::JoinSet::new();
+                    for _ in 0..batch {
+                        let ep = endpoint.clone();
+                        let auth = authority.clone();
+                        set.spawn(async move {
+                            let conn = ep
+                                .connect(addr, "127.0.0.1")
+                                .expect("connect")
+                                .await
+                                .expect("quic");
+                            let mut guard = WtConnGuard::new(conn);
+                            let (send, recv) = client_open_session(&mut guard, &auth, "/")
+                                .await
+                                .expect("session");
+                            (guard, send, recv)
+                        });
                     }
-                    held.extend(wave.join_all().await.into_iter().flatten());
-                    tokio::time::sleep(HANDSHAKE / 4).await;
+                    set.join_all().await
+                };
+                let accept_wave = async {
+                    let mut streams = Vec::with_capacity(batch);
+                    for _ in 0..batch {
+                        streams.push(listener.accept().await.expect("accept"));
+                    }
+                    streams
+                };
+                let (clients, streams) = tokio::join!(client_wave, accept_wave);
+                for ((guard, send, recv), stream) in clients.into_iter().zip(streams) {
+                    held.push(UnauthSession {
+                        _guard: guard,
+                        _send: send,
+                        _recv: recv,
+                        _stream: stream,
+                    });
                 }
+                remaining -= batch;
             }
-            tokio::time::sleep(HANDSHAKE * 3 / 2).await;
-            // On a busy machine a header can come too late to keep its connection.
-            held.retain(|peer| peer.conn.close_reason().is_none());
         }
     })
     .await
     .expect("connected in time");
-    held
+    (endpoints, held)
 }
 
 /// Closes one after the other: a burst can overflow the listener's socket buffer, and a
 /// lost close is only noticed by the idle timeout.
-async fn leave(held: Vec<Lingering>) {
+async fn leave(held: Vec<UnauthSession>) {
     for peer in held {
         drop(peer);
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -93,29 +102,32 @@ async fn is_refused(host: u8, listener: &WtListener) -> bool {
 }
 
 struct Session {
-    _endpoint: Endpoint<endpoint_side::Client>,
-    _conn: Connection,
-    send: SendStream,
-    _recv: RecvStream,
+    _endpoint: quinn::Endpoint,
+    guard: WtConnGuard,
+    send: quinn::SendStream,
+    _recv: quinn::RecvStream,
     stream: Box<dyn PathStream>,
 }
 
 impl Session {
     async fn from(host: u8, listener: &mut WtListener) -> Self {
-        let digest = b64url_decode_array::<32>(listener.certhash()).expect("certhash");
-        let config = ClientConfig::builder()
-            .with_bind_address(([127, 0, 0, host], 0).into())
-            .with_server_certificate_hashes([Sha256Digest::new(digest)])
-            .build();
-        let endpoint = Endpoint::client(config).expect("client");
-        let url = format!("https://{}", listener.local_addr());
+        let endpoint = raw_client(host, listener.certhash());
+        let addr = listener.local_addr();
+        let authority = addr.to_string();
         timeout(WAIT, async {
-            let conn = endpoint.connect(&url).await.expect("connect");
-            let (send, recv) = conn.open_bi().await.expect("open").await.expect("stream");
+            let conn = endpoint
+                .connect(addr, "127.0.0.1")
+                .expect("connect")
+                .await
+                .expect("quic");
+            let mut guard = WtConnGuard::new(conn);
+            let (send, recv) = client_open_session(&mut guard, &authority, "/")
+                .await
+                .expect("session");
             let stream = listener.accept().await.expect("accept");
             Self {
                 _endpoint: endpoint,
-                _conn: conn,
+                guard,
                 send,
                 _recv: recv,
                 stream,
@@ -134,12 +146,69 @@ impl Session {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn half_open_headers_before_connect_are_closed_on_timeout() {
+    ensure_rustls_ring_provider();
+    let (settings, _) = client_bytes();
+    let listener = listener(HANDSHAKE).await;
+    let endpoint = raw_client(1, listener.certhash());
+
+    // Case 1: Peer sends SETTINGS then half-open uni/bidi headers before CONNECT.
+    let conn = endpoint
+        .connect(listener.local_addr(), "127.0.0.1")
+        .expect("connect")
+        .await
+        .expect("quic");
+    let mut control = conn.open_uni().await.expect("control");
+    control.write_all(&settings).await.expect("settings");
+    let _streams = half_headers(&conn).await;
+    assert_eq!(listener.endpoint.open_connections(), 1);
+    assert_eq!(listener.places.total(), 1);
+
+    assert!(
+        closed(|| listener.endpoint.open_connections()).await,
+        "listener leaked connection with half-open headers before CONNECT"
+    );
+    assert!(
+        closed(|| listener.places.total()).await,
+        "listener leaked place after handshake timeout"
+    );
+    assert!(
+        timeout(WAIT, conn.closed()).await.is_ok(),
+        "peer did not observe wire close"
+    );
+    drop((control, _streams, conn));
+
+    // Case 2: Peer sends half-open stream type before SETTINGS.
+    let conn2 = endpoint
+        .connect(listener.local_addr(), "127.0.0.1")
+        .expect("connect")
+        .await
+        .expect("quic");
+    let _streams2 = half_headers(&conn2).await;
+    assert_eq!(listener.endpoint.open_connections(), 1);
+    assert_eq!(listener.places.total(), 1);
+
+    assert!(
+        closed(|| listener.endpoint.open_connections()).await,
+        "listener leaked connection with half-open stream type before SETTINGS"
+    );
+    assert!(
+        closed(|| listener.places.total()).await,
+        "listener leaked place before SETTINGS"
+    );
+    assert!(
+        timeout(WAIT, conn2.closed()).await.is_ok(),
+        "peer did not observe wire close before SETTINGS"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_address_cannot_take_every_place() {
     ensure_rustls_ring_provider();
-    let (settings, _) = client_bytes().await;
     let mut listener = listener(HANDSHAKE).await;
-    let held = linger_from(1..=1, MAX_PLACES_PER_ADDRESS, &listener, &settings).await;
+    let (_eps, held) = open_unauth_from(1..=1, MAX_PLACES_PER_ADDRESS, &mut listener).await;
     assert_eq!(listener.endpoint.open_connections(), held.len());
+    assert_eq!(listener.places.total(), MAX_PLACES_PER_ADDRESS);
 
     assert!(is_refused(1, &listener).await, "one more was let in");
     Session::from(2, &mut listener).await.assert_alive().await;
@@ -172,7 +241,6 @@ async fn one_address_cannot_take_every_handshake() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_full_listener_keeps_its_sessions_and_recovers() {
     ensure_rustls_ring_provider();
-    let (settings, _) = client_bytes().await;
     let mut listener = listener(HANDSHAKE).await;
     let mut known = Session::from(1, &mut listener).await;
     assert_eq!(listener.places.total(), 1);
@@ -180,10 +248,13 @@ async fn a_full_listener_keeps_its_sessions_and_recovers() {
     assert_eq!(listener.places.total(), 0, "a known peer takes a place");
 
     let hosts = (MAX_PLACES / MAX_PLACES_PER_ADDRESS) as u8;
-    let mut held = linger_from(1..=hosts, MAX_PLACES_PER_ADDRESS, &listener, &settings).await;
+    let (_eps1, mut held) =
+        open_unauth_from(1..=hosts, MAX_PLACES_PER_ADDRESS, &mut listener).await;
     let rest = MAX_PLACES - held.len();
-    held.extend(linger_from(hosts + 1..=hosts + 1, rest, &listener, &settings).await);
+    let (_eps2, more) = open_unauth_from(hosts + 1..=hosts + 1, rest, &mut listener).await;
+    held.extend(more);
     assert_eq!(listener.endpoint.open_connections(), MAX_PLACES + 1);
+    assert_eq!(listener.places.total(), MAX_PLACES);
 
     assert!(is_refused(9, &listener).await, "one more was let in");
     known.assert_alive().await;
@@ -202,15 +273,12 @@ async fn a_full_listener_keeps_its_sessions_and_recovers() {
 #[tokio::test]
 async fn a_place_is_held_exactly_as_long_as_its_connection() {
     ensure_rustls_ring_provider();
-    let (settings, _) = client_bytes().await;
-    let listener = listener(HANDSHAKE).await;
-    let held = linger_from(1..=1, 1, &listener, &settings).await;
-    // Its handshake timeout has passed.
+    let listener = listener(WAIT * 2).await;
+    let (conn, _streams) = quic_peer(1, &listener).await;
     assert_eq!(listener.endpoint.open_connections(), 1);
     assert_eq!(listener.places.total(), 1);
 
-    // The library may keep handles to a closed connection for a moment.
-    held[0].conn.close(quinn::VarInt::from_u32(0), b"");
+    conn.close(quinn::VarInt::from_u32(0), b"");
     assert!(closed(|| listener.endpoint.open_connections()).await);
     assert!(closed(|| listener.places.total()).await);
 }
@@ -237,7 +305,7 @@ async fn settles(places: &Places, want: usize, what: &str) {
 #[tokio::test]
 async fn a_connection_without_a_session_frees_its_place_once() {
     ensure_rustls_ring_provider();
-    let (settings, request) = client_bytes().await;
+    let (settings, request) = client_bytes();
     let mut listener = listener(HANDSHAKE).await;
     let places = Arc::clone(&listener.places);
     // Its place would go if another one of the same address was freed twice.
@@ -294,7 +362,7 @@ async fn a_session_frees_its_place_once() {
 
     let mut known = Session::from(1, &mut listener).await;
     known.stream.peer_authenticated();
-    known._conn.close(VarInt::from_u32(0), b"");
+    known.guard.conn().close(quinn::VarInt::from_u32(0), b"");
     settles(&places, 1, "authenticated, ended by the client").await;
     drop(known);
     settles(&places, 1, "authenticated, ended by the client, dropped").await;
@@ -320,15 +388,13 @@ async fn a_client_refused_during_other_handshakes_keeps_no_place() {
 #[tokio::test]
 async fn a_dropped_listener_frees_every_place() {
     ensure_rustls_ring_provider();
-    let (settings, _) = client_bytes().await;
-    let mut listener = listener(HANDSHAKE).await;
+    let mut listener = listener(WAIT * 2).await;
     let places = Arc::clone(&listener.places);
-    let _lingering = linger_from(1..=1, 1, &listener, &settings).await;
     let unknown = Session::from(1, &mut listener).await;
     let mut known = Session::from(1, &mut listener).await;
     known.stream.peer_authenticated();
     let _handshake = quic_peer(1, &listener).await;
-    assert_eq!(places.total(), 3);
+    assert_eq!(places.total(), 2);
 
     drop(listener);
     settles(&places, 1, "only the stream that is still held").await;
