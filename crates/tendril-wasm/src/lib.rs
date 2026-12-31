@@ -810,6 +810,7 @@ fn parse_pairing_uri_value(uri: &str) -> Result<serde_json::Value, WasmError> {
     let parsed = PairingUri::parse(uri).map_err(WasmError::from)?;
     let rotation_seq = parsed.rotation_seq.map(u64_to_f64).transpose()?;
     let route_seq = parsed.route_seq().map(u64_to_f64).transpose()?;
+    let expires_at = parsed.expires_at.map(u64_to_f64).transpose()?;
     let providers = parsed
         .endpoints
         .iter()
@@ -831,7 +832,35 @@ fn parse_pairing_uri_value(uri: &str) -> Result<serde_json::Value, WasmError> {
         "relay_pub_b64": parsed.relay_pub.as_ref().map(|k| b64url_encode(k)),
         "route_seq": route_seq,
         "route_signed": parsed.is_signed(),
+        "expires_at": expires_at,
     }))
+}
+
+/// Rejects dialing with `pairing_code_expired` when `uri` carries `exp` and
+/// `effective_code` matches the URI code while `now_unix > exp + 60`.
+#[wasm_bindgen]
+pub fn check_pairing_uri_expiry(
+    uri: &str,
+    effective_code: &str,
+    now_unix: f64,
+) -> Result<(), JsValue> {
+    check_pairing_uri_expiry_inner(uri, effective_code, now_unix).map_err(to_js_err)
+}
+
+fn check_pairing_uri_expiry_inner(
+    uri: &str,
+    effective_code: &str,
+    now_unix: f64,
+) -> Result<(), WasmError> {
+    let parsed = PairingUri::parse(uri).map_err(WasmError::from)?;
+    let now_u64 = f64_to_u64(now_unix, "now_unix")?;
+    let issued = PairingCodeKind::issued_form(effective_code).map_err(WasmError::from)?;
+    if issued.as_str() == parsed.code {
+        parsed
+            .check_not_expired_for_dial(now_u64)
+            .map_err(WasmError::from)?;
+    }
+    Ok(())
 }
 
 /// Classifies a pairing code as a person typed it (any case, hyphens optional): `lan2_group` or
@@ -6537,6 +6566,7 @@ mod route_tests {
         );
         assert_eq!(v["route_seq"], json!(1.0));
         assert_eq!(v["route_signed"], json!(true));
+        assert_eq!(v["expires_at"], serde_json::Value::Null);
         assert_eq!(v["endpoints"], json!([DIRECT, RELAY_V1]));
 
         let unsigned = PairingUri::new(
@@ -6554,7 +6584,35 @@ mod route_tests {
         assert_eq!(v["route_signed"], json!(false));
         assert_eq!(v["route_seq"], serde_json::Value::Null);
         assert_eq!(v["relay_pub_b64"], serde_json::Value::Null);
+        assert_eq!(v["expires_at"], serde_json::Value::Null);
         assert_eq!(v["providers"], json!(["direct"]));
+
+        let mut with_exp = PairingUri::new(
+            "Studio",
+            "TND-ABCD-EFGH-JKLM",
+            *host.identity.static_key().public_bytes(),
+            host.identity.signing_key().signing_pub_hash(),
+            vec![DIRECT.to_owned()],
+            None,
+            None,
+        );
+        with_exp.expires_at = Some(1_700_000_900);
+        let with_exp_str = with_exp.try_encode().unwrap();
+        let v = parse_pairing_uri_value(&with_exp_str).unwrap();
+        assert_eq!(v["expires_at"], json!(1_700_000_900.0));
+
+        assert!(
+            check_pairing_uri_expiry_inner(&with_exp_str, "tndabcdefghjklm", 1_700_000_960.0)
+                .is_ok()
+        );
+        let err =
+            check_pairing_uri_expiry_inner(&with_exp_str, "TND-ABCD-EFGH-JKLM", 1_700_000_961.0)
+                .unwrap_err();
+        assert_eq!(err.code, "pairing_code_expired");
+        assert!(
+            check_pairing_uri_expiry_inner(&with_exp_str, "TND-WXYZ-2345-6789", 1_700_000_961.0)
+                .is_ok()
+        );
     }
 
     #[test]

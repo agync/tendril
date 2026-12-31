@@ -377,6 +377,9 @@ enum Command {
         /// Issue pairing URIs without `rq` and `rs` (interop tests only).
         #[arg(long)]
         no_route_signature: bool,
+        /// Include advisory `exp=<unix secs>` in issued pairing URIs (opt-in until 1.0).
+        #[arg(long)]
+        include_exp: bool,
         #[arg(long)]
         allow_enroll: bool,
         #[arg(long)]
@@ -3524,6 +3527,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             pairing_out,
             advertise_endpoints,
             no_route_signature,
+            include_exp,
             allow_enroll,
             redact_logs,
             group_mesh_routes_edges,
@@ -3840,7 +3844,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let opts = IssueOptions {
                     requested_kind: kind_arg.requested_kind(),
                     sign_routes: !no_route_signature,
-                    include_exp: false,
+                    include_exp,
                 };
                 // The announcer takes the manager itself, after its store I/O (lock order).
                 let uri =
@@ -3871,6 +3875,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     uri_len: usize,
                     qr_version_m: u8,
                     route_seq: Option<u64>,
+                    expires_at: Option<u64>,
                 }
                 let mut payload = Zeroizing::new(serde_json::to_string(&PairingOutPayload {
                     host_id: identity.host_id(),
@@ -3881,6 +3886,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     uri_len: i.uri_len,
                     qr_version_m: i.qr_version_m,
                     route_seq,
+                    expires_at: i.expires_at,
                 })?);
                 payload.push('\n');
                 if let Err(err) = write_private_token_file(out_path, &payload) {
@@ -3927,6 +3933,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "uri_len": issued.as_ref().map(|i| i.uri_len),
                 "qr_version_m": issued.as_ref().map(|i| i.qr_version_m),
                 "route_seq": route_seq,
+                "expires_at": issued.as_ref().and_then(|i| i.expires_at),
                 "allow_enroll": allow_enroll,
                 "wire_v2": wire_v2,
             });
