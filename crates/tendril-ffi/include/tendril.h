@@ -353,8 +353,9 @@ int32_t tendril_endpoint_enroll_initiate(
  * open streams stay. Each call replaces them, so a later call without accept_streams turns it off
  * again.
  */
-/* options_json_opt: NULL or {"kind": "auto"|"lan"|"remote", "host_name": str, "sign_routes": bool}.
- * out_json: {"uri", "code_kind", "dropped", "uri_len", "qr_version_m", "route_seq"}.
+/* options_json_opt: NULL or {"kind": "auto"|"lan"|"remote", "host_name": str,
+ * "sign_routes": bool, "include_exp": bool}. include_exp defaults to false until 1.0.
+ * out_json: {"uri", "code_kind", "dropped", "uri_len", "qr_version_m", "route_seq", "expires_at"}.
  * Returns TENDRIL_ERR_CLOSED after tendril_endpoint_close. */
 int32_t tendril_endpoint_issue_pairing_uri(
     TendrilEndpoint *ep,

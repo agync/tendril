@@ -5199,3 +5199,65 @@ fn cli_forget_host_enforces_provenance_and_fork_guard() {
     assert!(final_roster.get("cli-fork").is_none());
     assert!(final_roster.get(&peer_id).is_some());
 }
+
+#[test]
+fn cli_e2e_pairing_uri_include_exp_opt_in_and_expired_pair_fails_pre_dial() {
+    let (host_dir, client_dir, _) = init_pair_dirs("host-exp-default");
+    let (_serve_default, _stdout_default, default_listening) = spawn_serve(
+        host_dir.path(),
+        &["--listen", "127.0.0.1:0", "--issue-code", "lan"],
+    );
+    let default_uri = default_listening["pairing_uri"]
+        .as_str()
+        .expect("default pairing_uri");
+    assert!(!default_uri.contains("&exp="), "{default_uri}");
+    assert!(default_listening["expires_at"].is_null());
+
+    let (host_dir2, _, _) = init_pair_dirs("host-exp-optin");
+    let (_serve_optin, _stdout_optin, optin_listening) = spawn_serve(
+        host_dir2.path(),
+        &[
+            "--listen",
+            "127.0.0.1:0",
+            "--issue-code",
+            "lan",
+            "--include-exp",
+        ],
+    );
+    let optin_uri = optin_listening["pairing_uri"]
+        .as_str()
+        .expect("opt-in pairing_uri");
+    let exp = optin_listening["expires_at"]
+        .as_u64()
+        .expect("expires_at integer");
+    assert!(
+        optin_uri.contains(&format!("&exp={exp}&rq=")),
+        "{optin_uri}"
+    );
+
+    // Expired URI fails locally before any dial (nothing listens on 127.0.0.1:9).
+    let id = tendril_core::identity::EndpointIdentity::generate()
+        .unwrap()
+        .try_with_host_id("exp-cli")
+        .unwrap();
+    let mut expired = tendril_core::pairing::PairingUri::new(
+        "Expired",
+        "TND-ABCD-EFGH-JKLM",
+        *id.static_key().public_bytes(),
+        id.signing_key().signing_pub_hash(),
+        vec!["direct:127.0.0.1:9".to_owned()],
+        Some(id.host_id().to_owned()),
+        Some(0),
+    );
+    expired.expires_at = Some(1_000);
+    let expired_str = expired.try_encode().unwrap();
+    let out = run_tendril(client_dir.path(), &["pair", "--pairing-uri", &expired_str]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("\"error_code\":\"unauthorized\""),
+        "stderr={stderr}"
+    );
+    assert!(stderr.contains("pairing code expired"), "stderr={stderr}");
+    assert!(stderr.contains("\"committed\":false"), "stderr={stderr}");
+}

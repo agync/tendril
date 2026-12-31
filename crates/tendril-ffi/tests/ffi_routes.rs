@@ -2021,3 +2021,85 @@ fn low_power_stored_v2_wake_idle_timeout_and_external_monitor() {
     h2.expect_data(b"ffi-lkg");
     drop((c2, h2));
 }
+
+#[test]
+fn issue_pairing_uri_exp_is_opt_in_and_expired_uri_fails_pre_dial() {
+    let tmp = TempDir::new().unwrap();
+    let host = new_ep(Kind::StoreLess, &tmp, "host", Some("exp-host"));
+    let client = new_ep(Kind::StoreLess, &tmp, "client", None);
+    let _listen = host.serve_direct("127.0.0.1:0");
+
+    let default_issued = host.issue(None);
+    let default_uri = default_issued["uri"].as_str().unwrap();
+    assert!(!default_uri.contains("&exp="), "{default_uri}");
+    assert_eq!(default_issued["expires_at"], Value::Null);
+
+    let opt_in = host.issue(Some(&json!({ "include_exp": true })));
+    let opt_in_uri = opt_in["uri"].as_str().unwrap();
+    let exp = opt_in["expires_at"].as_u64().expect("expires_at integer");
+    assert!(
+        opt_in_uri.contains(&format!("&exp={exp}&rq=")),
+        "{opt_in_uri}"
+    );
+
+    // Construct a syntactically valid expired pairing URI (exp = 1000) and verify both v1 and v2
+    // fail pre-dial with pairing_code_expired.
+    let id = tendril_core::identity::EndpointIdentity::generate()
+        .unwrap()
+        .try_with_host_id("expired-host")
+        .unwrap();
+    let mut expired = tendril_core::pairing::PairingUri::new(
+        "Expired Host",
+        "TND-ABCD-EFGH-JKLM",
+        *id.static_key().public_bytes(),
+        id.signing_key().signing_pub_hash(),
+        vec!["direct:127.0.0.1:9".to_owned()],
+        Some(id.host_id().to_owned()),
+        Some(0),
+    );
+    expired.expires_at = Some(1_000);
+    let expired_str = expired.try_encode().unwrap();
+    let c_uri = CString::new(expired_str).unwrap();
+    let c_name = CString::new("cli").unwrap();
+    let c_kind = CString::new("ffi").unwrap();
+
+    for wire in [1u8, 2u8] {
+        let mut out = ptr::null_mut();
+        let rc = if wire == 2 {
+            unsafe {
+                tendril_endpoint_pair_v2_uri(
+                    client.raw(),
+                    c_uri.as_ptr(),
+                    c_name.as_ptr(),
+                    c_kind.as_ptr(),
+                    ptr::null(),
+                    &raw mut out,
+                )
+            }
+        } else {
+            unsafe {
+                tendril_endpoint_pair_uri(
+                    client.raw(),
+                    c_uri.as_ptr(),
+                    c_name.as_ptr(),
+                    c_kind.as_ptr(),
+                    ptr::null(),
+                    &raw mut out,
+                )
+            }
+        };
+        assert_ne!(rc, TENDRIL_OK, "wire v{wire} must reject expired URI");
+        assert!(out.is_null());
+        let mut code_buf = vec![0u8; 256];
+        unsafe {
+            tendril_ffi::tendril_last_error_code(
+                code_buf.as_mut_ptr().cast::<c_char>(),
+                code_buf.len(),
+            )
+        };
+        let code = unsafe { CStr::from_ptr(code_buf.as_ptr().cast::<c_char>()) }
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(code, "pairing_code_expired", "wire v{wire}: {}", last_err());
+    }
+}

@@ -7048,14 +7048,16 @@ struct IssueUriOptions {
     kind: Option<String>,
     host_name: Option<String>,
     sign_routes: Option<bool>,
+    include_exp: Option<bool>,
 }
 
 /// Issues a single-use pairing code inside a pairing URI built from the announced route set.
 ///
 /// `options_json_opt` is `NULL` or `{"kind": "auto"|"lan"|"remote", "host_name": str,
-/// "sign_routes": bool}`. Hints come only from the announced set (served listeners,
-/// `advertised_endpoints` and, with `advertise: auto`, enumerated LAN and overlay addresses).
-/// `*out_json` is `{"uri", "code_kind", "dropped", "uri_len", "qr_version_m", "route_seq"}`.
+/// "sign_routes": bool, "include_exp": bool}` (`include_exp` defaults to `false` until 1.0).
+/// Hints come only from the announced set (served listeners, `advertised_endpoints` and, with
+/// `advertise: auto`, enumerated LAN and overlay addresses). `*out_json` is
+/// `{"uri", "code_kind", "dropped", "uri_len", "qr_version_m", "route_seq", "expires_at"}`.
 ///
 /// # Safety
 /// `ep` and `out_json` must be valid non-null pointers; `options_json_opt` may be null.
@@ -7102,7 +7104,7 @@ pub unsafe extern "C" fn tendril_endpoint_issue_pairing_uri(
         let issue = IssueOptions {
             requested_kind,
             sign_routes: opts.sign_routes.unwrap_or_else(|| cfg.sign_routes()),
-            include_exp: false,
+            include_exp: opts.include_exp.unwrap_or(false),
         };
         if let Err((rc, msg)) = ep.start_hosting() {
             set_last_error(msg);
@@ -7124,6 +7126,7 @@ pub unsafe extern "C" fn tendril_endpoint_issue_pairing_uri(
                         "uri_len": issued.uri_len,
                         "qr_version_m": issued.qr_version_m,
                         "route_seq": issued.route_seq,
+                        "expires_at": issued.expires_at,
                     })
                     .to_string(),
                 );
