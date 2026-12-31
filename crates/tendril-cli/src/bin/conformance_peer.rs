@@ -2272,6 +2272,7 @@ async fn dispatch_cmd(state: &mut PeerState, cmd: PeerCmd) -> (serde_json::Value
                     Ok(driver) => {
                         let peer_device_id = driver.peer_device_id().to_owned();
                         let provider = format!("{:?}", driver.provider_id());
+                        let route = driver.route();
                         let negotiated_upgrade_caps = driver.negotiated_upgrade_caps().to_vec();
                         let _ = state.persist_roster();
                         state.session = Some(SessionBackend::V2(driver));
@@ -2280,6 +2281,7 @@ async fn dispatch_cmd(state: &mut PeerState, cmd: PeerCmd) -> (serde_json::Value
                                 "ok": true,
                                 "peer_device_id": peer_device_id,
                                 "provider": provider,
+                                "route": route,
                                 "wire_version": 2,
                                 "negotiated_upgrade_caps": negotiated_upgrade_caps,
                             }),
@@ -2297,6 +2299,7 @@ async fn dispatch_cmd(state: &mut PeerState, cmd: PeerCmd) -> (serde_json::Value
                     Ok(driver) => {
                         let peer_device_id = driver.peer_device_id().map(ToOwned::to_owned);
                         let provider = format!("{:?}", driver.provider_id());
+                        let route = driver.route();
                         let negotiated_upgrade_caps = driver.negotiated_upgrade_caps().to_vec();
                         let _ = state.persist_roster();
                         state.session = Some(SessionBackend::V1(driver));
@@ -2305,6 +2308,7 @@ async fn dispatch_cmd(state: &mut PeerState, cmd: PeerCmd) -> (serde_json::Value
                                 "ok": true,
                                 "peer_device_id": peer_device_id,
                                 "provider": provider,
+                                "route": route,
                                 "wire_version": 1,
                                 "negotiated_upgrade_caps": negotiated_upgrade_caps,
                             }),
@@ -2449,6 +2453,14 @@ async fn dispatch_cmd(state: &mut PeerState, cmd: PeerCmd) -> (serde_json::Value
                         "ok": true,
                         "event": "path_upgrade",
                         "msg": msg,
+                    }),
+                    false,
+                ),
+                Ok(Ok(Some(SessionEvent::RouteChanged(route)))) => (
+                    serde_json::json!({
+                        "ok": true,
+                        "event": "route_changed",
+                        "route": route,
                     }),
                     false,
                 ),

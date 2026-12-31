@@ -133,6 +133,7 @@ pub use store::{
     RosterStamp, StateStore, deserialize_identity_json, deserialize_identity_json_with_signer,
     serialize_identity_json, store_change_notifier, store_change_seq,
 };
+pub use tendril_core::SessionRoute;
 pub use v2_driver::{
     ConcurrentV2Session, DEFAULT_ARGON2_ACQUIRE_TIMEOUT, DEFAULT_ARGON2_CONCURRENCY,
     DEFAULT_INITIATOR_ARGON2_PERMITS, MeetingInitiatorFailure, MeetingInitiatorOutcome,

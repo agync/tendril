@@ -421,6 +421,22 @@ async fn v1_inband_webrtc_upgrade_and_cutover() {
     let mut server_direct = s_direct_res.expect("server v1 direct accept");
     assert_eq!(client_direct.provider_id(), ProviderId::P2p);
     assert_eq!(server_direct.provider_id(), ProviderId::P2p);
+    assert_eq!(
+        client_direct.route(),
+        tendril_runtime::SessionRoute {
+            provider: ProviderId::P2p,
+            path_class: tendril_core::pairing::PairingPathKind::Remote,
+            upgraded: true,
+        }
+    );
+    assert_eq!(
+        server_direct.route(),
+        tendril_runtime::SessionRoute {
+            provider: ProviderId::P2p,
+            path_class: tendril_core::pairing::PairingPathKind::Remote,
+            upgraded: true,
+        }
+    );
 
     let _ = client_relay.send_close(1000, "upgraded").await;
     drop(client_relay);
@@ -596,6 +612,22 @@ async fn v2_inband_webrtc_upgrade_and_cutover() {
     let mut server_direct = s_direct_res.expect("server v2 direct accept");
     assert_eq!(client_direct.provider_id(), ProviderId::P2p);
     assert_eq!(server_direct.provider_id(), ProviderId::P2p);
+    assert_eq!(
+        client_direct.route(),
+        tendril_runtime::SessionRoute {
+            provider: ProviderId::P2p,
+            path_class: tendril_core::pairing::PairingPathKind::Remote,
+            upgraded: true,
+        }
+    );
+    assert_eq!(
+        server_direct.route(),
+        tendril_runtime::SessionRoute {
+            provider: ProviderId::P2p,
+            path_class: tendril_core::pairing::PairingPathKind::Remote,
+            upgraded: true,
+        }
+    );
     assert!(server_direct.negotiated_upgrade_caps().is_empty());
 
     let _ = client_relay.send_close(1000, "upgraded").await;

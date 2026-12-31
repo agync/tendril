@@ -4,6 +4,7 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,7 +28,8 @@ use tendril_core::pairing::{
     persistable_routes,
 };
 use tendril_core::policy::{
-    CandidateEndpoint, PathPlanner, PathPolicyConfig, PlannerAction, ProviderId,
+    CandidateEndpoint, PathPlanner, PathPolicyConfig, PlannerAction, ProviderId, SessionRoute,
+    path_class_for_peer,
 };
 use tendril_core::roster::{
     PeerState, PinSnapshot, Roster, RouteSetIgnored, RouteSetOutcome, RouteSource, StoredRoute,
@@ -457,24 +459,7 @@ pub fn pairing_path_kind_for_peer(
     provider: ProviderId,
     peer_ip: Option<IpAddr>,
 ) -> PairingPathKind {
-    match provider {
-        ProviderId::Local => PairingPathKind::Lan,
-        ProviderId::Direct => {
-            if peer_ip.is_some_and(|ip| {
-                matches!(
-                    tendril_core::net::classify_destination(ip),
-                    tendril_core::net::DestClass::Loopback | tendril_core::net::DestClass::Lan
-                )
-            }) {
-                PairingPathKind::Lan
-            } else {
-                PairingPathKind::Remote
-            }
-        }
-        ProviderId::Overlay | ProviderId::P2p | ProviderId::Relay | ProviderId::Broker => {
-            PairingPathKind::Remote
-        }
-    }
+    path_class_for_peer(provider, peer_ip)
 }
 
 /// Classifies an inbound [`PathStream`] for pairing code enforcement.
@@ -530,6 +515,8 @@ pub enum SessionEvent {
     GroupEdgeBootstrapReceived(GroupEdgeBootstrapFrame),
     /// Received `0x0D PATH_UPGRADE` signaling message.
     PathUpgrade(PathUpgradeMsg),
+    /// Emitted when an in-place path upgrade changes the live session route descriptor.
+    RouteChanged(SessionRoute),
     Closed {
         code: u16,
         reason: String,
@@ -3006,6 +2993,16 @@ impl SessionDriver {
         self.stream.provider_id()
     }
 
+    /// Returns the privacy-preserving route descriptor for the active stream.
+    #[must_use]
+    pub fn route(&self) -> SessionRoute {
+        SessionRoute::from_peer(
+            self.stream.provider_id(),
+            self.stream.peer_ip(),
+            self.stream.is_upgraded(),
+        )
+    }
+
     /// Sets an opt-in application-data idle timeout for this session. Keepalives (`Ping`/`Pong`,
     /// rekey) do not extend the deadline.
     #[must_use]
@@ -3018,7 +3015,7 @@ impl SessionDriver {
     #[must_use]
     pub fn into_concurrent(mut self) -> ConcurrentSession {
         self.machine.defer_pongs();
-        let provider_id = self.stream.provider_id();
+        let route = AtomicU8::new(self.route().to_packed());
         let negotiated_upgrade_caps = self.machine.negotiated_upgrade_caps().to_vec();
         let peer_upgrade_caps = self.machine.peer_upgrade_caps().to_vec();
         let (reader, writer) = self.stream.into_split();
@@ -3037,7 +3034,7 @@ impl SessionDriver {
                 stream_permit: self.stream_permit,
             })),
             reader: Arc::new(AsyncMutex::new(ReadHalf::new(reader, self.recv_buf))),
-            provider_id,
+            route,
             _half_open: self._half_open,
             route_ingest: self.route_ingest,
             activity: self.activity,
@@ -3606,7 +3603,7 @@ impl SessionDriver {
 pub struct ConcurrentSession {
     pub(crate) shared: Arc<Shared<SessionMachine>>,
     pub(crate) reader: Arc<AsyncMutex<ReadHalf>>,
-    provider_id: ProviderId,
+    route: AtomicU8,
     _half_open: Option<HalfOpenGuard>,
     route_ingest: IngestSlot,
     activity: IdleActivity,
@@ -3756,7 +3753,26 @@ impl ConcurrentSession {
     /// Returns the provider ID backing the active stream.
     #[must_use]
     pub fn provider_id(&self) -> ProviderId {
-        self.provider_id
+        self.route().provider
+    }
+
+    /// Returns the privacy-preserving route descriptor for this session.
+    #[must_use]
+    pub fn route(&self) -> SessionRoute {
+        SessionRoute::from_packed(self.route.load(Ordering::Acquire))
+    }
+
+    /// Atomically updates the live route descriptor and wakes event pollers with
+    /// [`SessionEvent::RouteChanged`] when the route changed.
+    #[doc(hidden)]
+    pub fn apply_route_cutover(&self, route: SessionRoute) {
+        if self.shared.is_ending() {
+            return;
+        }
+        let packed = route.to_packed();
+        if self.route.swap(packed, Ordering::AcqRel) != packed {
+            self.shared.push_route_changed(route);
+        }
     }
 
     /// Sends encrypted `0x01 DATA` concurrently with inbound polling.

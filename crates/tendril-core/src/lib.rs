@@ -42,6 +42,7 @@ pub use pairing::{
     DEFAULT_ENROLLMENT_TTL_SECS, ENROLL_PROOF_DOMAIN, EnrollmentPolicy, MAX_ENROLLMENT_TTL_SECS,
     MAX_LIVE_PAIRING_CODES, PAIR_KEY_PROOF_DOMAIN,
 };
+pub use policy::{SessionRoute, path_class_for_hint, path_class_for_peer};
 pub use refusal::{
     MAX_REFUSAL_LIMITER_PEERS, MAX_REFUSAL_REPLAY_ENTRIES, REFUSAL_LIMIT_WINDOW_SECS,
     RefusalLimiter, RefusalMode, RefusalReplayCache,

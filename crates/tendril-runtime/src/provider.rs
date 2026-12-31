@@ -84,6 +84,11 @@ pub trait PathStream: Send + Sync {
     /// Returns the remote peer IP address when backed by an IP socket.
     fn peer_ip(&self) -> Option<IpAddr>;
 
+    /// Returns `true` when this stream originated from an in-band path upgrade cutover.
+    fn is_upgraded(&self) -> bool {
+        false
+    }
+
     /// Returns a cryptographic transport peer identifier when available (for pre-auth rate limiting only).
     fn peer_transport_id(&self) -> Option<String> {
         None
@@ -393,6 +398,10 @@ impl PathStream for PrefixedPathStream {
 
     fn peer_ip(&self) -> Option<IpAddr> {
         self.inner.peer_ip()
+    }
+
+    fn is_upgraded(&self) -> bool {
+        self.inner.is_upgraded()
     }
 
     fn peer_transport_id(&self) -> Option<String> {

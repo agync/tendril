@@ -515,6 +515,10 @@ impl PathStream for RelayStream {
         self.inner.peer_ip()
     }
 
+    fn is_upgraded(&self) -> bool {
+        self.inner.is_upgraded()
+    }
+
     fn peer_transport_id(&self) -> Option<String> {
         self.limiter_key.as_deref().map(str::to_owned)
     }

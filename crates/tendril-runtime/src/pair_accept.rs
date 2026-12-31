@@ -111,6 +111,10 @@ impl PathStream for PairStream {
         self.inner.peer_ip()
     }
 
+    fn is_upgraded(&self) -> bool {
+        self.inner.is_upgraded()
+    }
+
     fn peer_transport_id(&self) -> Option<String> {
         self.inner.peer_transport_id()
     }

@@ -1081,6 +1081,10 @@ impl PathStream for WebRtcStream {
         self.peer_ip
     }
 
+    fn is_upgraded(&self) -> bool {
+        true
+    }
+
     async fn send_chunk(&mut self, bytes: &[u8]) -> Result<(), RuntimeError> {
         self.send_bytes(bytes).await
     }

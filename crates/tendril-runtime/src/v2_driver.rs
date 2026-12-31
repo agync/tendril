@@ -1,7 +1,7 @@
 //! Async Wire v2 (`0x02`) handshake, PAKE pairing, padded session, and `WakeProvider` drivers.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,9 @@ use tendril_core::pairing::{
     PairRouteBinding, PairingManager, PairingPathKind, RouteCheck, RoutePolicy,
     VerifiedRouteStatement,
 };
-use tendril_core::policy::{CandidateEndpoint, PathPlanner, PathPolicyConfig, ProviderId};
+use tendril_core::policy::{
+    CandidateEndpoint, PathPlanner, PathPolicyConfig, ProviderId, SessionRoute,
+};
 use tendril_core::roster::{PeerState, Roster, RosterEntry, V2PeerSecrets};
 use tendril_core::routes::RouteSet;
 use tendril_core::session::{
@@ -4604,6 +4606,16 @@ impl V2SessionDriver {
         self.stream.provider_id()
     }
 
+    /// Returns the privacy-preserving route descriptor for the active stream.
+    #[must_use]
+    pub fn route(&self) -> SessionRoute {
+        SessionRoute::from_peer(
+            self.stream.provider_id(),
+            self.stream.peer_ip(),
+            self.stream.is_upgraded(),
+        )
+    }
+
     /// Returns the path-upgrade capabilities negotiated with the peer.
     #[must_use]
     pub fn negotiated_upgrade_caps(&self) -> &[String] {
@@ -5038,7 +5050,7 @@ impl V2SessionDriver {
     /// Converts this established [`V2SessionDriver`] into a full-duplex [`ConcurrentV2Session`].
     #[must_use]
     pub fn into_concurrent(self) -> ConcurrentV2Session {
-        let provider_id = self.stream.provider_id();
+        let route = AtomicU8::new(self.route().to_packed());
         let peer_device_id = self.core.peer_device_id().to_owned();
         let negotiated_upgrade_caps = self.core.negotiated_upgrade_caps.clone();
         let peer_upgrade_caps = self.core.peer_upgrade_caps.clone();
@@ -5061,7 +5073,7 @@ impl V2SessionDriver {
                 reader,
                 vec![0u8; MAX_OUTER_FRAME_LEN],
             ))),
-            provider_id,
+            route,
             peer_device_id,
             peer_groups: self.peer_groups,
             exported_secrets: self.exported_secrets,
@@ -5145,7 +5157,7 @@ enum V2AcceptBackend<'a> {
 pub struct ConcurrentV2Session {
     pub(crate) shared: Arc<Shared<V2TransportCore>>,
     pub(crate) reader: Arc<AsyncMutex<ReadHalf>>,
-    provider_id: ProviderId,
+    route: AtomicU8,
     peer_device_id: String,
     peer_groups: Option<Vec<GroupSeq>>,
     exported_secrets: Option<V2PeerSecrets>,
@@ -5301,7 +5313,26 @@ impl ConcurrentV2Session {
     /// Returns the provider ID backing the active stream.
     #[must_use]
     pub fn provider_id(&self) -> ProviderId {
-        self.provider_id
+        self.route().provider
+    }
+
+    /// Returns the privacy-preserving route descriptor for this session.
+    #[must_use]
+    pub fn route(&self) -> SessionRoute {
+        SessionRoute::from_packed(self.route.load(Ordering::Acquire))
+    }
+
+    /// Atomically updates the live route descriptor and wakes event pollers with
+    /// [`SessionEvent::RouteChanged`] when the route changed.
+    #[doc(hidden)]
+    pub fn apply_route_cutover(&self, route: SessionRoute) {
+        if self.shared.is_ending() {
+            return;
+        }
+        let packed = route.to_packed();
+        if self.route.swap(packed, Ordering::AcqRel) != packed {
+            self.shared.push_route_changed(route);
+        }
     }
 
     /// Returns the active [`PaddingPolicy`] governing this session.

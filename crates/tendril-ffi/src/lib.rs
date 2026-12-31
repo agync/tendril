@@ -5391,6 +5391,10 @@ pub unsafe extern "C" fn tendril_session_poll_event(
                         "event": "path_upgrade",
                         "upgrade": msg,
                     }),
+                    SessionEvent::RouteChanged(route) => serde_json::json!({
+                        "event": "route_changed",
+                        "route": route,
+                    }),
                     SessionEvent::Closed { code, reason } => serde_json::json!({
                         "event": "closed",
                         "code": code,

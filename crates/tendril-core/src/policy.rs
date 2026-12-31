@@ -3,10 +3,15 @@
 use core::net::{IpAddr, SocketAddr};
 use std::collections::{BTreeSet, VecDeque};
 
+use serde::{Deserialize, Serialize};
+
+use crate::net::{DestClass, classify_destination};
+use crate::pairing::{PairingPathKind, is_remote_for_lan_code};
 use crate::roster::RouteSource;
 
 /// Transport rung identifier ordered from lowest latency/trust-dependency to fallback.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ProviderId {
     Local = 0,
     Direct = 1,
@@ -33,6 +38,134 @@ impl ProviderId {
             Self::P2p => "p2p",
             Self::Relay => "relay",
             Self::Broker => "broker",
+        }
+    }
+
+    /// Parses the stable lowercase provider name reported by bindings.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "local" => Some(Self::Local),
+            "direct" => Some(Self::Direct),
+            "overlay" => Some(Self::Overlay),
+            "p2p" => Some(Self::P2p),
+            "relay" => Some(Self::Relay),
+            "broker" => Some(Self::Broker),
+            _ => None,
+        }
+    }
+
+    /// Restores a provider from its 3-bit packed representation.
+    const fn from_u8(raw: u8) -> Self {
+        match raw & 0x07 {
+            0 => Self::Local,
+            1 => Self::Direct,
+            2 => Self::Overlay,
+            3 => Self::P2p,
+            4 => Self::Relay,
+            _ => Self::Broker,
+        }
+    }
+}
+
+/// Classifies an established transport peer as `Lan` or `Remote` per `spec/pairing-v1.md`
+/// Section 6.8 rule 2: `Local`, or `Direct` from a `Loopback` or `Lan` IP, is `Lan`; every other
+/// provider and every public, overlay, blocked, or unknown (`None`) direct peer is `Remote`.
+#[must_use]
+pub fn path_class_for_peer(provider: ProviderId, peer_ip: Option<IpAddr>) -> PairingPathKind {
+    match provider {
+        ProviderId::Local => PairingPathKind::Lan,
+        ProviderId::Direct => {
+            if peer_ip.is_some_and(|ip| {
+                matches!(
+                    classify_destination(ip),
+                    DestClass::Loopback | DestClass::Lan
+                )
+            }) {
+                PairingPathKind::Lan
+            } else {
+                PairingPathKind::Remote
+            }
+        }
+        ProviderId::Overlay | ProviderId::P2p | ProviderId::Relay | ProviderId::Broker => {
+            PairingPathKind::Remote
+        }
+    }
+}
+
+/// Classifies an endpoint hint string (for surfaces without socket peer IPs, such as browsers)
+/// per `spec/pairing-v1.md` Sections 6.3 and 6.8 rule 4.
+#[must_use]
+pub fn path_class_for_hint(provider: ProviderId, hint: Option<&str>) -> PairingPathKind {
+    match provider {
+        ProviderId::Local => PairingPathKind::Lan,
+        ProviderId::Direct => {
+            if hint.is_some_and(|h| {
+                crate::pairing::classify_endpoint_hint(h) == Ok(ProviderId::Direct)
+                    && !is_remote_for_lan_code(h)
+            }) {
+                PairingPathKind::Lan
+            } else {
+                PairingPathKind::Remote
+            }
+        }
+        ProviderId::Overlay | ProviderId::P2p | ProviderId::Relay | ProviderId::Broker => {
+            PairingPathKind::Remote
+        }
+    }
+}
+
+/// Privacy-preserving route descriptor for a live session (`spec/wire-v1.md` Section 5.3).
+/// Carries no remote address, port, hostname, endpoint URL, hint, or ICE candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRoute {
+    pub provider: ProviderId,
+    pub path_class: PairingPathKind,
+    pub upgraded: bool,
+}
+
+impl SessionRoute {
+    /// Builds a session route descriptor from a socket-backed transport peer.
+    #[must_use]
+    pub fn from_peer(provider: ProviderId, peer_ip: Option<IpAddr>, upgraded: bool) -> Self {
+        Self {
+            provider,
+            path_class: path_class_for_peer(provider, peer_ip),
+            upgraded,
+        }
+    }
+
+    /// Builds a session route descriptor from a dial hint when peer IP is unavailable.
+    #[must_use]
+    pub fn from_hint(provider: ProviderId, hint: Option<&str>, upgraded: bool) -> Self {
+        Self {
+            provider,
+            path_class: path_class_for_hint(provider, hint),
+            upgraded,
+        }
+    }
+
+    /// Packs `(provider, path_class, upgraded)` into 5 bits for lock-free atomic storage.
+    #[must_use]
+    pub const fn to_packed(self) -> u8 {
+        let cls = match self.path_class {
+            PairingPathKind::Lan => 0,
+            PairingPathKind::Remote => 1,
+        };
+        (self.provider as u8) | (cls << 3) | ((self.upgraded as u8) << 4)
+    }
+
+    /// Unpacks a value produced by [`Self::to_packed`].
+    #[must_use]
+    pub const fn from_packed(raw: u8) -> Self {
+        Self {
+            provider: ProviderId::from_u8(raw),
+            path_class: if (raw & 0x08) == 0 {
+                PairingPathKind::Lan
+            } else {
+                PairingPathKind::Remote
+            },
+            upgraded: (raw & 0x10) != 0,
         }
     }
 }
@@ -924,5 +1057,126 @@ mod tests {
             CandidateEndpoint::new(11, ProviderId::P2p, "iroh://v2?relay=https://relay.example"),
         ];
         assert_eq!(ids_sorted(unattributed), vec![11, 10]);
+    }
+
+    #[test]
+    fn session_route_classifies_peers_and_hints_without_address_fields() {
+        let lan_ips = [
+            "127.0.0.1".parse().unwrap(),
+            "::1".parse().unwrap(),
+            "10.0.0.5".parse().unwrap(),
+            "192.168.1.10".parse().unwrap(),
+            "fd12::1".parse().unwrap(),
+            "::ffff:192.168.1.10".parse().unwrap(),
+        ];
+        for ip in lan_ips {
+            let route = SessionRoute::from_peer(ProviderId::Direct, Some(ip), false);
+            assert_eq!(route.path_class, PairingPathKind::Lan, "ip={ip}");
+            let local = SessionRoute::from_peer(ProviderId::Local, Some(ip), false);
+            assert_eq!(local.path_class, PairingPathKind::Lan);
+        }
+
+        let remote_ips = [
+            "100.64.0.1".parse().unwrap(),
+            "198.51.100.10".parse().unwrap(),
+            "2001:db8::1".parse().unwrap(),
+            "64:ff9b::c633:640a".parse().unwrap(),
+        ];
+        for ip in remote_ips {
+            let route = SessionRoute::from_peer(ProviderId::Direct, Some(ip), false);
+            assert_eq!(route.path_class, PairingPathKind::Remote, "ip={ip}");
+        }
+        assert_eq!(
+            SessionRoute::from_peer(ProviderId::Direct, None, false).path_class,
+            PairingPathKind::Remote
+        );
+        for prov in [
+            ProviderId::Overlay,
+            ProviderId::P2p,
+            ProviderId::Relay,
+            ProviderId::Broker,
+        ] {
+            assert_eq!(
+                SessionRoute::from_peer(prov, Some("127.0.0.1".parse().unwrap()), false).path_class,
+                PairingPathKind::Remote,
+                "prov={prov:?}"
+            );
+        }
+
+        assert_eq!(
+            SessionRoute::from_hint(ProviderId::Direct, Some("wt://127.0.0.1:4433"), false)
+                .path_class,
+            PairingPathKind::Lan
+        );
+        assert_eq!(
+            SessionRoute::from_hint(ProviderId::Direct, Some("wt://192.168.1.5:4433"), false)
+                .path_class,
+            PairingPathKind::Lan
+        );
+        assert_eq!(
+            SessionRoute::from_hint(ProviderId::Direct, Some("direct:10.0.0.1:7000"), false)
+                .path_class,
+            PairingPathKind::Lan
+        );
+        assert_eq!(
+            SessionRoute::from_hint(ProviderId::Direct, Some("wt://localhost:4433"), false)
+                .path_class,
+            PairingPathKind::Remote
+        );
+        assert_eq!(
+            SessionRoute::from_hint(ProviderId::Direct, Some("wt://example.com:4433"), false)
+                .path_class,
+            PairingPathKind::Remote
+        );
+        assert_eq!(
+            SessionRoute::from_hint(ProviderId::Direct, None, false).path_class,
+            PairingPathKind::Remote
+        );
+        for non_lan in [
+            "local:/tmp/s",
+            "wt://[fd00:ec2::254]:4433",
+            "wt://127.0.0.1:0",
+        ] {
+            assert_eq!(
+                SessionRoute::from_hint(ProviderId::Direct, Some(non_lan), false).path_class,
+                PairingPathKind::Remote,
+                "hint={non_lan}"
+            );
+        }
+
+        let route = SessionRoute::from_peer(ProviderId::P2p, None, true);
+        let json: serde_json::Value = serde_json::to_value(route).unwrap();
+        let keys: Vec<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, vec!["path_class", "provider", "upgraded"]);
+        assert_eq!(json["provider"], "p2p");
+        assert_eq!(json["path_class"], "remote");
+        assert_eq!(json["upgraded"], true);
+
+        for prov in [
+            ProviderId::Local,
+            ProviderId::Direct,
+            ProviderId::Overlay,
+            ProviderId::P2p,
+            ProviderId::Relay,
+            ProviderId::Broker,
+        ] {
+            assert_eq!(ProviderId::parse(prov.as_str()), Some(prov));
+            for cls in [PairingPathKind::Lan, PairingPathKind::Remote] {
+                for upgraded in [false, true] {
+                    let sr = SessionRoute {
+                        provider: prov,
+                        path_class: cls,
+                        upgraded,
+                    };
+                    assert_eq!(SessionRoute::from_packed(sr.to_packed()), sr);
+                }
+            }
+        }
+        assert_eq!(ProviderId::parse("unknown"), None);
     }
 }

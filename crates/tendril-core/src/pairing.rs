@@ -96,10 +96,22 @@ pub enum PairingCodeKind {
 }
 
 /// Transport context classification for a pairing claim.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PairingPathKind {
     Lan,
     Remote,
+}
+
+impl PairingPathKind {
+    /// The stable lowercase name reported in session route descriptors.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lan => "lan",
+            Self::Remote => "remote",
+        }
+    }
 }
 
 /// Policy configuration for [`PairingManager`].
@@ -778,10 +790,10 @@ fn unmapped(ip: IpAddr) -> IpAddr {
 }
 
 fn is_lan_or_loopback_ip(ip: IpAddr) -> bool {
-    match unmapped(ip) {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
-        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
-    }
+    matches!(
+        crate::net::classify_destination(ip),
+        crate::net::DestClass::Loopback | crate::net::DestClass::Lan
+    )
 }
 
 /// Returns `true` for a `direct:` or `wt://` IP literal in the Loopback or LAN class.
@@ -796,7 +808,7 @@ fn is_lan_direct_literal(ep: &str) -> bool {
 
 /// Hints a `Lan2Group` code may never be paired with: every hint but IPC and a `direct:` or bare
 /// loopback or LAN IP literal.
-fn is_remote_for_lan_code(ep: &str) -> bool {
+pub(crate) fn is_remote_for_lan_code(ep: &str) -> bool {
     match provider_of_valid_hint(ep) {
         ProviderId::Local => false,
         ProviderId::Direct => {
