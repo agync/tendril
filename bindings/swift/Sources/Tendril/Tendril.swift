@@ -2130,14 +2130,18 @@ public final class TendrilEndpoint: @unchecked Sendable {
   /// Issues a single-use pairing URI built from the announced route set. Hints come only from
   /// the announced set (served listeners, `advertisedEndpoints` and, with `advertise: auto`,
   /// enumerated addresses). Returns `{"uri", "code_kind", "dropped", "uri_len", "qr_version_m",
-  /// "route_seq"}` as JSON.
+  /// "route_seq", "expires_at"}` as JSON. `includeExp` defaults to `false` until 1.0.
   public func issuePairingUri(
     kind: String? = nil,
     hostName: String? = nil,
-    signRoutes: Bool? = nil
+    signRoutes: Bool? = nil,
+    includeExp: Bool? = nil
   ) throws -> String {
     let options = try transportOptionsJSON([
-      "kind": kind, "host_name": hostName, "sign_routes": signRoutes,
+      "kind": kind,
+      "host_name": hostName,
+      "sign_routes": signRoutes,
+      "include_exp": includeExp,
     ])
     return try withExpiringStateActivityIfNeeded {
       try self.withHandle { h in

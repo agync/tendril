@@ -46,6 +46,7 @@ export function buildUri({
   seq = null,
   rp = null,
   ep = [],
+  exp = null,
   rq = null,
   seedB64 = null,
 }) {
@@ -54,6 +55,7 @@ export function buildUri({
   if (seq !== null) out += `&seq=${seq}`;
   if (rp) out += `&rp=${rp}`;
   if (ep.length > 0) out += `&ep=${ep.map(pct).join(",")}`;
+  if (exp !== null) out += `&exp=${exp}`;
   if (rq !== null) {
     out += `&rq=${rq}`;
     const sig = crypto.sign(

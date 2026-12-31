@@ -143,6 +143,7 @@ test("issuePairingUri reports the announced set", async () => {
   assert.deepEqual(Object.keys(issued).sort(), [
     "code_kind",
     "dropped",
+    "expires_at",
     "qr_version_m",
     "route_seq",
     "uri",
@@ -150,11 +151,25 @@ test("issuePairingUri reports the announced set", async () => {
   ]);
   assert.equal(issued.code_kind, "lan");
   assert.equal(issued.route_seq, 1);
+  assert.equal(issued.expires_at, null);
+  assert.doesNotMatch(issued.uri, /&exp=/);
   assert.deepEqual(issued.dropped, []);
   assert.equal(issued.uri_len, issued.uri.length);
   assert.deepEqual(hints(issued.uri), [`direct:${addr}`]);
   assert.match(issued.uri, /&rq=1&/);
   assert.match(issued.uri, /&rs=/);
+
+  const withExp = await issue(host, { include_exp: true });
+  assert.equal(typeof withExp.expires_at, "number");
+  assert.match(withExp.uri, new RegExp(`&exp=${withExp.expires_at}&rq=`));
+
+  const expiredUri =
+    "tendril://pair?v=1&host=Expired&code=TND-ABCD-EFGH-JKLM" +
+    "&k=CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" +
+    "&sh=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" +
+    "&ep=direct%3A127.0.0.1%3A9&exp=1000";
+  const [, cli] = newPair();
+  await assert.rejects(cli.pairUri(expiredUri), { code: "pairing_code_expired" });
 
   const unsigned = await issue(host, { sign_routes: false, host_name: "named" });
   assert.equal(unsigned.route_seq, null);

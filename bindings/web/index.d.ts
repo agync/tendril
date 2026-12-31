@@ -22,6 +22,8 @@ export interface ParsedPairingUri {
   route_seq?: number | null;
   /** Whether the URI carries a route statement (`rs`); verified only against the host key. */
   route_signed: boolean;
+  /** `exp`: advisory pairing code expiry time in Unix seconds, if present. */
+  expires_at?: number | null;
 }
 
 export type ProviderName = "local" | "direct" | "overlay" | "p2p" | "relay" | "broker";
@@ -1154,6 +1156,8 @@ export class TendrilWebClient {
       PairingPolicyOptions & {
         code?: string;
         pairingUri?: string | null;
+        /** Optional Unix-seconds clock override for checking advisory pairing URI `exp`. */
+        nowUnix?: number | null;
         /**
          * The host's keys. A `pairingUri` that disagrees is refused with `invalid_pairing_uri`.
          * `min_wire_version` applies to `pairV2` only.
@@ -1181,6 +1185,8 @@ export class TendrilWebClient {
       PairingPolicyOptions & {
         code?: string | Uint8Array;
         pairingUri?: string | null;
+        /** Optional Unix-seconds clock override for checking advisory pairing URI `exp`. */
+        nowUnix?: number | null;
         /** The host's keys. A `pairingUri` that disagrees is refused with `invalid_pairing_uri`. */
         pinnedHost?: string | V2PinnedHostInput | null;
         deviceName?: string;

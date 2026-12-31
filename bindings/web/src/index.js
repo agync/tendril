@@ -9,6 +9,7 @@ import initWasm, {
   WasmV2PakePairInitiator,
   WasmV2SessionInitiator,
   canonical_relay_host,
+  check_pairing_uri_expiry,
   classify_pairing_code,
   compute_code_mac,
   compute_code_mac_bytes,
@@ -2348,6 +2349,7 @@ export class TendrilWebClient {
       timeoutMs = 15000,
       routePolicy = "allSigned",
       saveRoute = false,
+      nowUnix = null,
     } = opts;
     const label = wire === 2 ? "v2 pairing" : "pairing";
     const secretMaster = copySecret(relayAuthSecret);
@@ -2380,6 +2382,17 @@ export class TendrilWebClient {
         codeBytes = encoder.encode(codeStr);
       }
       const codeKind = classifyPairingCode(codeStr);
+      if (pairingUri) {
+        try {
+          check_pairing_uri_expiry(
+            pairingUri,
+            codeStr,
+            nowUnix ?? Math.floor(Date.now() / 1000)
+          );
+        } catch (err) {
+          throw attemptError(err);
+        }
+      }
 
       // An operator relay `URL#key` dials the URL with the key as the mailbox; `/v2/relay` is
       // never a pairing route.

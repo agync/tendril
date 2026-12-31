@@ -906,15 +906,23 @@ class TendrilEndpoint private constructor(handle: Long) : Closeable {
 
   /**
    * Issues a signed pairing URI from the announced route set and returns
-   * `{uri, code_kind, dropped, uri_len, qr_version_m, route_seq}`. [kind] is `auto`, `lan` or
-   * `remote`. Add hints through [configureRoutes] `advertisedEndpoints`.
+   * `{uri, code_kind, dropped, uri_len, qr_version_m, route_seq, expires_at}`. [kind] is `auto`,
+   * `lan` or `remote`. [includeExp] defaults to `false` until 1.0. Add hints through
+   * [configureRoutes] `advertisedEndpoints`.
    */
   fun issuePairingUri(
     kind: String? = null,
     hostName: String? = null,
     signRoutes: Boolean? = null,
+    includeExp: Boolean? = null,
   ): String {
-    val options = optionsJson("kind" to kind, "host_name" to hostName, "sign_routes" to signRoutes)
+    val options =
+      optionsJson(
+        "kind" to kind,
+        "host_name" to hostName,
+        "sign_routes" to signRoutes,
+        "include_exp" to includeExp,
+      )
     return withHandle { TendrilNative.endpointIssuePairingUri(it, options) }
   }
 
