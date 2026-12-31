@@ -4870,6 +4870,8 @@ pub struct PairPolicyOptions {
     pub policy_config: PathPolicyConfig,
     /// Per-candidate handshake budget from dial to `PairResponse` (Wire v1).
     pub handshake_timeout: Duration,
+    /// Optional clock override (Unix seconds) for checking advisory pairing URI `exp`.
+    pub now_unix: Option<u64>,
 }
 
 impl std::fmt::Debug for PairPolicyOptions {
@@ -4907,6 +4909,7 @@ impl PairPolicyOptions {
             resolver: None,
             policy_config: PathPolicyConfig::default(),
             handshake_timeout: DEFAULT_PRE_AUTH_TIMEOUT,
+            now_unix: None,
         }
     }
 }
@@ -4948,6 +4951,12 @@ pub(crate) async fn plan_pairing(
     opts.persist.validate()?;
     let code = PairingCodeKind::issued_form(&opts.code)?;
     let kind = PairingCodeKind::from_code(&code)?;
+    if let Some(uri) = &opts.uri
+        && code.as_str() == uri.code
+    {
+        let now_unix = opts.now_unix.unwrap_or_else(current_unix_secs);
+        uri.check_not_expired_for_dial(now_unix)?;
+    }
     let operator = opts
         .operator_endpoint
         .as_deref()

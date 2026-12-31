@@ -3840,6 +3840,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let opts = IssueOptions {
                     requested_kind: kind_arg.requested_kind(),
                     sign_routes: !no_route_signature,
+                    include_exp: false,
                 };
                 // The announcer takes the manager itself, after its store I/O (lock order).
                 let uri =

@@ -1061,6 +1061,7 @@ fn builder_selects_kind_and_issues_a_subset_of_the_announced_set() {
                     IssueOptions {
                         requested_kind: kind,
                         sign_routes: true,
+                        include_exp: false,
                     },
                     NOW_UNIX,
                 )
@@ -1125,6 +1126,7 @@ fn builder_selects_kind_and_issues_a_subset_of_the_announced_set() {
             IssueOptions {
                 requested_kind: None,
                 sign_routes: false,
+                include_exp: false,
             },
             NOW_UNIX,
         )
@@ -1148,6 +1150,7 @@ fn builder_size_trim_counts_signature_bytes() {
             IssueOptions {
                 requested_kind: None,
                 sign_routes,
+                include_exp: false,
             },
             NOW_UNIX,
         );
@@ -2173,4 +2176,190 @@ fn iroh_v2_hints_validate_reject_addr_and_never_commit() {
         },
     );
     assert_eq!(plan.committed, None);
+}
+
+#[test]
+fn pairing_uri_exp_round_trips_validates_and_is_covered_by_rs() {
+    use tendril_core::pairing::{MAX_PAIRING_URI_EXP, PAIRING_URI_EXP_GRACE_SECS};
+
+    let id = identity(0xD1);
+    let set = owned(&[
+        "direct:192.168.1.9:9100",
+        "wss://relay.example.com/v1/relay",
+    ]);
+    let announced = published(5, &set);
+    let mut mgr = PairingManager::new(PairingConfig::default());
+
+    let default_uri = mgr
+        .issue_pairing_uri(&id, "Studio", &announced, IssueOptions::default(), NOW_UNIX)
+        .unwrap();
+    assert_eq!(default_uri.expires_at, None);
+    assert_eq!(default_uri.parsed.expires_at, None);
+    assert!(!default_uri.uri.contains("&exp="));
+
+    let opt_in = mgr
+        .issue_pairing_uri(
+            &id,
+            "Studio",
+            &announced,
+            IssueOptions {
+                include_exp: true,
+                ..IssueOptions::default()
+            },
+            NOW_UNIX,
+        )
+        .unwrap();
+    let expected_exp = NOW_UNIX + PairingConfig::default().ttl_secs;
+    assert_eq!(opt_in.expires_at, Some(expected_exp));
+    assert_eq!(opt_in.parsed.expires_at, Some(expected_exp));
+    let exp_pos = opt_in
+        .uri
+        .find(&format!("&exp={expected_exp}&rq=5&rs="))
+        .unwrap();
+    let ep_pos = opt_in.uri.find("&ep=").unwrap();
+    assert!(ep_pos < exp_pos);
+
+    let parsed = PairingUri::parse(&opt_in.uri).unwrap();
+    assert_eq!(parsed.expires_at, Some(expected_exp));
+    assert_eq!(parsed.try_encode().unwrap(), opt_in.uri);
+    let RouteCheck::Verified(stmt) = parsed.verify_route_statement(id.signing_key().public_key())
+    else {
+        panic!("expected verified route statement");
+    };
+    assert_eq!(stmt.expires_at(), Some(expected_exp));
+
+    // Mutating parsed expires_at breaks both try_encode and verify_route_statement.
+    let mut mutated = parsed.clone();
+    mutated.expires_at = Some(expected_exp + 1);
+    assert!(mutated.try_encode().is_err());
+    assert_eq!(
+        mutated.verify_route_statement(id.signing_key().public_key()),
+        RouteCheck::Invalid
+    );
+
+    // Tampering, stripping, or adding exp in raw signed bytes fails rs verification.
+    let tampered = opt_in.uri.replacen(
+        &format!("&exp={expected_exp}"),
+        &format!("&exp={}", expected_exp + 1),
+        1,
+    );
+    assert_eq!(
+        PairingUri::parse(&tampered)
+            .unwrap()
+            .verify_route_statement(id.signing_key().public_key()),
+        RouteCheck::Invalid
+    );
+    let stripped = opt_in.uri.replacen(&format!("&exp={expected_exp}"), "", 1);
+    assert_eq!(
+        PairingUri::parse(&stripped)
+            .unwrap()
+            .verify_route_statement(id.signing_key().public_key()),
+        RouteCheck::Invalid
+    );
+    let added = default_uri
+        .uri
+        .replacen("&rq=5&rs=", &format!("&exp={expected_exp}&rq=5&rs="), 1);
+    assert_eq!(
+        PairingUri::parse(&added)
+            .unwrap()
+            .verify_route_statement(id.signing_key().public_key()),
+        RouteCheck::Invalid
+    );
+
+    // Unsigned URI with exp round-trips cleanly.
+    let mut unsigned = PairingUri::new(
+        "Studio",
+        "TND-ABCD-EFGH-JKLM",
+        *id.static_key().public_bytes(),
+        id.signing_key().signing_pub_hash(),
+        vec!["direct:192.168.1.9:9100".to_owned()],
+        Some(id.host_id().to_owned()),
+        Some(0),
+    );
+    unsigned.expires_at = Some(expected_exp);
+    let enc = unsigned.try_encode().unwrap();
+    assert!(enc.ends_with(&format!("&exp={expected_exp}")));
+    assert_eq!(
+        PairingUri::parse(&enc).unwrap().expires_at,
+        Some(expected_exp)
+    );
+
+    // Grace-window boundary: exp + 60 allowed, exp + 61 refused.
+    assert!(!parsed.is_expired_for_dial(expected_exp + PAIRING_URI_EXP_GRACE_SECS));
+    assert_eq!(
+        parsed.check_not_expired_for_dial(expected_exp + PAIRING_URI_EXP_GRACE_SECS),
+        Ok(())
+    );
+    assert!(parsed.is_expired_for_dial(expected_exp + PAIRING_URI_EXP_GRACE_SECS + 1));
+    assert_eq!(
+        parsed.check_not_expired_for_dial(expected_exp + PAIRING_URI_EXP_GRACE_SECS + 1),
+        Err(CoreError::PairingCodeExpired)
+    );
+
+    // Strict exp syntax and placement checks.
+    let base = default_uri.uri.split("&rq=").next().unwrap();
+    let max_ok = format!("{base}&exp={MAX_PAIRING_URI_EXP}");
+    assert_eq!(
+        PairingUri::parse(&max_ok).unwrap().expires_at,
+        Some(MAX_PAIRING_URI_EXP)
+    );
+    for bad in [
+        format!("{base}&exp=0"),
+        format!("{base}&exp=0123"),
+        format!("{base}&exp=+123"),
+        format!("{base}&exp=-1"),
+        format!("{base}&exp=abc"),
+        format!("{base}&exp={}", MAX_PAIRING_URI_EXP + 1),
+        format!("{base}&exp={expected_exp}&exp={expected_exp}"),
+        opt_in
+            .uri
+            .replacen(&format!("&exp={expected_exp}"), "", 1)
+            .replacen("&rs=", &format!("&exp={expected_exp}&rs="), 1),
+        format!("{}&exp={expected_exp}", opt_in.uri),
+    ] {
+        assert!(is_invalid_uri(PairingUri::parse(&bad)), "must reject {bad}");
+    }
+
+    // Builder size trim counts &exp=<digits> bytes under MAX_PAIRING_URI_LEN.
+    let full_set = owned(&SIX);
+    let full_ann = published(6, &full_set);
+    let mut m_no_exp = PairingManager::new(PairingConfig::default());
+    let no_exp = m_no_exp
+        .issue_pairing_uri(&id, "Studio", &full_ann, IssueOptions::default(), NOW_UNIX)
+        .unwrap();
+    let pad = MAX_PAIRING_URI_LEN - no_exp.uri_len;
+    let long_host = "S".repeat("Studio".len() + pad);
+    let mut m_exact = PairingManager::new(PairingConfig::default());
+    let exact = m_exact
+        .issue_pairing_uri(
+            &id,
+            &long_host,
+            &full_ann,
+            IssueOptions::default(),
+            NOW_UNIX,
+        )
+        .unwrap();
+    assert_eq!(exact.uri_len, MAX_PAIRING_URI_LEN);
+    assert!(exact.dropped.is_empty());
+    let mut m_with_exp = PairingManager::new(PairingConfig::default());
+    let trimmed = m_with_exp
+        .issue_pairing_uri(
+            &id,
+            &long_host,
+            &full_ann,
+            IssueOptions {
+                include_exp: true,
+                ..IssueOptions::default()
+            },
+            NOW_UNIX,
+        )
+        .unwrap();
+    assert!(trimmed.uri_len <= MAX_PAIRING_URI_LEN);
+    assert!(!trimmed.dropped.is_empty());
+    assert!(
+        trimmed
+            .dropped
+            .iter()
+            .all(|d| d.reason == DropReason::SizeCap)
+    );
 }

@@ -585,6 +585,12 @@ pub const PAIRING_URI_QR_SOFT_LEN: usize = 711;
 /// Maximum hints per provider in an announced route set.
 pub const MAX_ANNOUNCED_HINTS_PER_PROVIDER: usize = 2;
 
+/// Clock-skew grace window added to a pairing URI's advisory `exp` before refusing to dial.
+pub const PAIRING_URI_EXP_GRACE_SECS: u64 = 60;
+
+/// Maximum Unix-seconds value permitted in a pairing URI's `exp` parameter (`2^53 - 1`).
+pub const MAX_PAIRING_URI_EXP: u64 = MAX_ROUTE_SEQ;
+
 /// 26-byte domain prefix of the Ed25519 pairing URI route statement `rs`.
 pub const PAIRING_ROUTES_DOMAIN: &[u8] = b"tendril-pairing-routes-v1\0";
 
@@ -824,6 +830,19 @@ pub(crate) fn is_remote_for_lan_code(ep: &str) -> bool {
     }
 }
 
+/// Parses a decimal `exp` Unix timestamp: no sign, no leading zero, `1..=2^53-1`.
+fn parse_uri_exp(raw: &str) -> Result<u64, CoreError> {
+    let err = || CoreError::InvalidPairingUri("invalid exp parameter".into());
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) || raw.starts_with('0') {
+        return Err(err());
+    }
+    let exp = raw.parse::<u64>().map_err(|_| err())?;
+    if exp > MAX_PAIRING_URI_EXP {
+        return Err(err());
+    }
+    Ok(exp)
+}
+
 /// Parses a decimal `rq` route sequence: no sign, no leading zero, `1..=2^53-1`.
 fn parse_route_seq(raw: &str) -> Result<u64, CoreError> {
     let err = || CoreError::InvalidPairingUri("invalid rq parameter".into());
@@ -909,6 +928,8 @@ pub struct PairingUri {
     pub rotation_seq: Option<u64>,
     /// Ed25519 relay mailbox key (`rp`), required iff a non-`/v2/relay` relay hint is present.
     pub relay_pub: Option<[u8; 32]>,
+    /// Advisory pairing code expiry time in Unix seconds (`exp`), emitted only on opt-in.
+    pub expires_at: Option<u64>,
     route_seq: Option<u64>,
     route_sig: Option<[u8; 64]>,
     signed_prefix: Option<String>,
@@ -925,6 +946,7 @@ impl fmt::Debug for PairingUri {
             .field("host_id", &self.host_id)
             .field("rotation_seq", &self.rotation_seq)
             .field("relay_pub", &self.relay_pub)
+            .field("expires_at", &self.expires_at)
             .field("route_seq", &self.route_seq)
             .field("signed", &self.route_sig.is_some())
             .finish_non_exhaustive()
@@ -932,7 +954,7 @@ impl fmt::Debug for PairingUri {
 }
 
 impl PairingUri {
-    /// Builds an unsigned pairing URI value without `rp`.
+    /// Builds an unsigned pairing URI value without `rp` or `exp`.
     #[must_use]
     pub fn new(
         host_name: impl Into<String>,
@@ -952,6 +974,7 @@ impl PairingUri {
             host_id,
             rotation_seq,
             relay_pub: None,
+            expires_at: None,
             route_seq: None,
             route_sig: None,
             signed_prefix: None,
@@ -989,6 +1012,23 @@ impl PairingUri {
     #[must_use]
     pub const fn is_signed(&self) -> bool {
         self.signed_prefix.is_some()
+    }
+
+    /// Returns `true` when `exp` is present and `now_unix` exceeds `exp + 60 s`.
+    #[must_use]
+    pub const fn is_expired_for_dial(&self, now_unix: u64) -> bool {
+        match self.expires_at {
+            Some(exp) => now_unix > exp.saturating_add(PAIRING_URI_EXP_GRACE_SECS),
+            None => false,
+        }
+    }
+
+    /// Refuses dialing with [`CoreError::PairingCodeExpired`] when `now_unix > exp + 60 s`.
+    pub const fn check_not_expired_for_dial(&self, now_unix: u64) -> Result<(), CoreError> {
+        if self.is_expired_for_dial(now_unix) {
+            return Err(CoreError::PairingCodeExpired);
+        }
+        Ok(())
     }
 
     /// Encodes this pairing payload without checks.
@@ -1034,10 +1074,11 @@ impl PairingUri {
             && self.host_id == other.host_id
             && self.rotation_seq == other.rotation_seq
             && self.relay_pub == other.relay_pub
+            && self.expires_at == other.expires_at
     }
 
     /// Canonical field encoding in emission order: `host`, `code`, `k`, `sh`, `id`, `seq`, `rp`,
-    /// `ep`.
+    /// `ep`, `exp`.
     fn encode_fields(&self) -> String {
         let mut out = format!(
             "tendril://pair?v=1&host={}&code={}&k={}&sh={}",
@@ -1068,6 +1109,9 @@ impl PairingUri {
                 .join(",");
             out.push_str("&ep=");
             out.push_str(&joined);
+        }
+        if let Some(exp) = self.expires_at {
+            out.push_str(&format!("&exp={exp}"));
         }
         out
     }
@@ -1117,6 +1161,11 @@ impl PairingUri {
                 "rp must be present exactly when a /v1/relay hint is present".into(),
             ));
         }
+        if let Some(exp) = self.expires_at
+            && !(1..=MAX_PAIRING_URI_EXP).contains(&exp)
+        {
+            return Err(CoreError::InvalidPairingUri("invalid exp parameter".into()));
+        }
         if kind == PairingCodeKind::Lan2Group
             && self.endpoints.iter().any(|e| is_remote_for_lan_code(e))
         {
@@ -1157,7 +1206,7 @@ impl PairingUri {
                 .ok_or_else(|| CoreError::InvalidPairingUri("malformed query pair".into()))?;
             if !matches!(
                 k,
-                "v" | "host" | "code" | "k" | "sh" | "id" | "seq" | "rp" | "ep" | "rq"
+                "v" | "host" | "code" | "k" | "sh" | "id" | "seq" | "rp" | "ep" | "exp" | "rq"
             ) {
                 return Err(CoreError::InvalidPairingUri(
                     "unknown query parameter".into(),
@@ -1262,6 +1311,11 @@ impl PairingUri {
             }
         };
 
+        let expires_at = match params.get("exp").copied() {
+            None => None,
+            Some(exp_raw) => Some(parse_uri_exp(exp_raw)?),
+        };
+
         let mut uri = Self::new(
             host_name,
             code,
@@ -1272,6 +1326,7 @@ impl PairingUri {
             rotation_seq,
         );
         uri.relay_pub = relay_pub;
+        uri.expires_at = expires_at;
         uri.validate()?;
         Ok((uri, route_seq))
     }
@@ -1330,6 +1385,7 @@ impl PairingUri {
             rotation_seq: signed.rotation_seq,
             relay_pub: signed.relay_pub,
             hints: signed.endpoints,
+            expires_at: signed.expires_at,
             route_seq,
         })
     }
@@ -1360,6 +1416,7 @@ pub struct VerifiedRouteStatement {
     rotation_seq: Option<u64>,
     relay_pub: Option<[u8; 32]>,
     hints: Vec<String>,
+    expires_at: Option<u64>,
     route_seq: u64,
 }
 
@@ -1406,6 +1463,12 @@ impl VerifiedRouteStatement {
         &self.hints
     }
 
+    /// Signed advisory expiry timestamp `exp` in Unix seconds, if present.
+    #[must_use]
+    pub const fn expires_at(&self) -> Option<u64> {
+        self.expires_at
+    }
+
     /// Signed route sequence `rq`.
     #[must_use]
     pub const fn route_seq(&self) -> u64 {
@@ -1420,6 +1483,7 @@ impl fmt::Debug for VerifiedRouteStatement {
             .field("host_id", &self.host_id)
             .field("rotation_seq", &self.rotation_seq)
             .field("hints", &self.hints)
+            .field("expires_at", &self.expires_at)
             .field("route_seq", &self.route_seq)
             .finish_non_exhaustive()
     }
@@ -1435,6 +1499,7 @@ pub enum UnsignedReason {
 }
 
 /// Result of checking a pairing URI route statement.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteCheck {
     Verified(VerifiedRouteStatement),
@@ -1981,6 +2046,8 @@ pub struct IssueOptions {
     pub requested_kind: Option<PairingCodeKind>,
     /// Append `rq` and the route statement `rs` (default `true`).
     pub sign_routes: bool,
+    /// Emit optional advisory `exp=<unix secs>` before `rq` (default `false` until 1.0).
+    pub include_exp: bool,
 }
 
 impl Default for IssueOptions {
@@ -1988,6 +2055,7 @@ impl Default for IssueOptions {
         Self {
             requested_kind: None,
             sign_routes: true,
+            include_exp: false,
         }
     }
 }
@@ -2003,6 +2071,7 @@ pub struct IssuedPairingUri {
     /// Smallest QR version (ECC M, byte mode) that holds `uri`.
     pub qr_version_m: u8,
     pub route_seq: Option<u64>,
+    pub expires_at: Option<u64>,
 }
 
 impl fmt::Debug for IssuedPairingUri {
@@ -2014,6 +2083,7 @@ impl fmt::Debug for IssuedPairingUri {
             .field("uri_len", &self.uri_len)
             .field("qr_version_m", &self.qr_version_m)
             .field("route_seq", &self.route_seq)
+            .field("expires_at", &self.expires_at)
             .finish_non_exhaustive()
     }
 }
@@ -2301,6 +2371,14 @@ impl PairingManager {
                 "route sequence out of range".into(),
             ));
         }
+        let expires_at = opts
+            .include_exp
+            .then(|| now_unix.saturating_add(self.config.ttl_secs));
+        if let Some(exp) = expires_at
+            && !(1..=MAX_PAIRING_URI_EXP).contains(&exp)
+        {
+            return Err(CoreError::InvalidPairingUri("invalid exp parameter".into()));
+        }
         let mut dropped = Vec::new();
         let mut seen = BTreeSet::new();
         let mut hints: Vec<String> = Vec::new();
@@ -2349,6 +2427,7 @@ impl PairingManager {
                 Some(identity.rotation_seq()),
             );
             uri.relay_pub = hints.iter().any(|h| needs_relay_pub(h)).then_some(ed_pub);
+            uri.expires_at = expires_at;
             uri
         };
         let signed_extra = if opts.sign_routes {
@@ -2398,6 +2477,7 @@ impl PairingManager {
                 code_kind: kind,
                 dropped: dropped.clone(),
                 route_seq,
+                expires_at,
             })
         };
         let result = finish();
