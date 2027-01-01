@@ -47,6 +47,24 @@ pub const DEFAULT_ENROLLMENT_TTL_SECS: u64 = 900;
 /// Hard upper bound on M2M enrollment token lifetime (`24` hours).
 pub const MAX_ENROLLMENT_TTL_SECS: u64 = 86_400;
 
+/// Base backoff steps (milliseconds) used when awaiting host confirmation after `refused_pending`.
+pub const HOST_CONFIRM_BACKOFF_MS: [u64; 4] = [2_000, 5_000, 10_000, 30_000];
+
+/// Returns the jittered delay in milliseconds for retry `attempt` (`0`-indexed) of
+/// `await_host_confirmation`, uniformly sampled in `[0.75 * base, base]` using `rand_u32`.
+#[must_use]
+pub const fn host_confirm_delay_ms(attempt: usize, rand_u32: u32) -> u64 {
+    let idx = if attempt < HOST_CONFIRM_BACKOFF_MS.len() {
+        attempt
+    } else {
+        HOST_CONFIRM_BACKOFF_MS.len() - 1
+    };
+    let base = HOST_CONFIRM_BACKOFF_MS[idx];
+    let min = (base * 3) / 4;
+    let span = base - min;
+    min + (rand_u32 as u64) % (span + 1)
+}
+
 /// 18-byte domain prefix prepended to channel-binding M2M enrollment proofs.
 pub const ENROLL_PROOF_DOMAIN: &[u8] = b"tendril-enroll-v1\0";
 
@@ -4860,12 +4878,13 @@ impl PairingResponder {
                 };
 
                 let sas = pairing_sas(&post_msg2_hash);
-                let peer_id = match roster.record_pending_pair(
+                let peer_id = match roster.record_pending_pair_at(
                     peer_static,
                     claimed_key,
                     claim.name.clone(),
                     claim.kind.clone(),
                     sas.clone(),
+                    now_unix,
                 ) {
                     Ok(entry) => entry.device_id.clone(),
                     Err(err) => {
@@ -6057,5 +6076,73 @@ mod tests {
             roster.lookup_active_signing_key(&dev.device_id()),
             Some(dev.signing_key().public_key().clone())
         );
+    }
+
+    #[test]
+    fn host_confirm_delay_ms_bounds_cap_and_determinism() {
+        let cases = [
+            (0usize, 1_500u64, 2_000u64),
+            (1, 3_750, 5_000),
+            (2, 7_500, 10_000),
+            (3, 22_500, 30_000),
+            (4, 22_500, 30_000),
+            (99, 22_500, 30_000),
+        ];
+        for (attempt, min, max) in cases {
+            assert_eq!(host_confirm_delay_ms(attempt, 0), min);
+            assert_eq!(
+                host_confirm_delay_ms(attempt, u32::try_from(max - min).unwrap()),
+                max
+            );
+            for r in [0u32, 1, 777, 12_345, u32::MAX] {
+                let d = host_confirm_delay_ms(attempt, r);
+                assert!(
+                    (min..=max).contains(&d),
+                    "attempt={attempt} r={r} d={d} not in [{min}, {max}]"
+                );
+                assert_eq!(d, host_confirm_delay_ms(attempt, r));
+            }
+        }
+    }
+
+    #[test]
+    fn v1_pair_responder_records_paired_at() {
+        let host = EndpointIdentity::generate().unwrap();
+        let dev = EndpointIdentity::generate().unwrap();
+        let mut mgr = PairingManager::new(PairingConfig::default());
+        let now = 1_700_000_123;
+        let code = mgr.issue_code(PairingCodeKind::Lan2Group, now).unwrap();
+        let mut roster = Roster::new();
+        let mut init = PairingInitiator::new(&dev, "Dev", "cli", &code, None, None).unwrap();
+        let mut resp = PairingResponder::new(&host, PairingPathKind::Lan, None).unwrap();
+        let m1 = init
+            .start()
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a {
+                PairAction::WriteBytes(b) => Some(b),
+                _ => None,
+            })
+            .unwrap();
+        let m2 = resp
+            .feed_bytes(&m1, now, &mut mgr, &mut roster)
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a {
+                PairAction::WriteBytes(b) => Some(b),
+                _ => None,
+            })
+            .unwrap();
+        let m3 = init
+            .feed_bytes(&m2)
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a {
+                PairAction::WriteBytes(b) => Some(b),
+                _ => None,
+            })
+            .unwrap();
+        resp.feed_bytes(&m3, now, &mut mgr, &mut roster).unwrap();
+        assert_eq!(roster.get(&dev.device_id()).unwrap().paired_at, Some(now));
     }
 }

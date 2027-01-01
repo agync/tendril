@@ -540,6 +540,13 @@ impl InboundRouter {
         (self.v2_pair_queue.clone(), self.v2_session_queue.clone())
     }
 
+    /// Subscribes to the router shutdown signal so callers waiting on retries exit promptly when
+    /// the endpoint closes.
+    #[must_use]
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
     /// Aborts all spawned listeners and closes inbound queues so blocked waiters wake immediately.
     pub fn close(&self) {
         let _ = self.shutdown_tx.send(true);

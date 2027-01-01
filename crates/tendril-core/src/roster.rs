@@ -391,6 +391,10 @@ pub struct RosterEntry {
     /// Sequence number at which a verified rotation fork revoked this entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rotation_fork_seq: Option<u64>,
+    /// Unix seconds when this inbound pairing entry was recorded as `Pending` (absent on legacy
+    /// rosters or entries created without a clock).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_at: Option<u64>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1571,6 +1575,7 @@ impl Roster {
             refusal: None,
             origin: Some(EntryOrigin::HostPin),
             rotation_fork_seq: None,
+            paired_at: None,
         };
         self.drop_pending_host_claims(&host_id);
         self.entries.insert(host_id.clone(), entry);
@@ -1720,6 +1725,7 @@ impl Roster {
             refusal: None,
             origin: Some(EntryOrigin::HostPin),
             rotation_fork_seq: None,
+            paired_at: None,
         });
         Ok(HostSlot::Pending(self.pending_hosts.len() - 1))
     }
@@ -2027,13 +2033,44 @@ impl Roster {
         kind: String,
         pairing_sas: String,
     ) -> Result<&RosterEntry, CoreError> {
-        self.record_pending_pair_with(static_pub, signing_pub, name, kind, pairing_sas, false)
+        self.record_pending_pair_with_at(
+            static_pub,
+            signing_pub,
+            name,
+            kind,
+            pairing_sas,
+            false,
+            None,
+        )
+    }
+
+    /// [`Self::record_pending_pair`] recording `paired_at = Some(now_unix)` for pending `/v2/relay`
+    /// age checks (`spec/pairing-v1.md` Section 5.1).
+    pub fn record_pending_pair_at(
+        &mut self,
+        static_pub: [u8; 32],
+        signing_pub: Option<HybridSigningPublicKey>,
+        name: String,
+        kind: String,
+        pairing_sas: String,
+        now_unix: u64,
+    ) -> Result<&RosterEntry, CoreError> {
+        self.record_pending_pair_with_at(
+            static_pub,
+            signing_pub,
+            name,
+            kind,
+            pairing_sas,
+            false,
+            Some(now_unix),
+        )
     }
 
     /// [`Self::record_pending_pair`] with `requiring_sas`: a meeting pairing. An entry that is
     /// `Pending` when the call returns carries `sas_required`; one that stays `Active` is never
     /// flagged.
-    pub(crate) fn record_pending_pair_with(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_pending_pair_with_at(
         &mut self,
         static_pub: [u8; 32],
         signing_pub: Option<HybridSigningPublicKey>,
@@ -2041,6 +2078,7 @@ impl Roster {
         kind: String,
         pairing_sas: String,
         requiring_sas: bool,
+        paired_at: Option<u64>,
     ) -> Result<&RosterEntry, CoreError> {
         if !is_valid_x25519_public_key(&static_pub) {
             return Err(CoreError::IncompletePin(
@@ -2095,6 +2133,7 @@ impl Roster {
             }
             if existing.state == PeerState::Pending {
                 existing.sas_required |= requiring_sas;
+                existing.paired_at = paired_at;
             }
             return Ok(&self.entries[&id]);
         }
@@ -2119,6 +2158,7 @@ impl Roster {
             refusal: None,
             origin: Some(EntryOrigin::InboundPeer),
             rotation_fork_seq: None,
+            paired_at,
         };
         self.entries.insert(id.clone(), entry);
         Ok(&self.entries[&id])
@@ -3535,6 +3575,7 @@ impl Roster {
             refusal: None,
             origin: Some(EntryOrigin::InboundPeer),
             rotation_fork_seq: None,
+            paired_at: None,
         };
         self.drop_pending_host_claims(&id);
         self.entries.insert(id.clone(), entry);
@@ -6740,6 +6781,7 @@ mod refusal_tests {
             refusal: None,
             origin: Some(EntryOrigin::InboundPeer),
             rotation_fork_seq: None,
+            paired_at: None,
         }
     }
 
@@ -7722,5 +7764,74 @@ mod refusal_tests {
         let mut r_sh: Roster = serde_json::from_value(legacy_self_held).unwrap();
         r_sh.forget_host("self-id", false).unwrap();
         assert!(r_sh.get("self-id").is_none());
+    }
+
+    #[test]
+    fn paired_at_serde_default_refresh_and_confirm_preserve() {
+        let legacy_static = [0x21u8; 32];
+        let legacy_id = device_id(&legacy_static);
+        let legacy_json = serde_json::json!({
+            "entries": {
+                legacy_id.clone(): {
+                    "device_id": legacy_id,
+                    "name": "Legacy",
+                    "kind": "cli",
+                    "static_pub": legacy_static,
+                    "rotation_seq": 0,
+                    "state": "pending"
+                }
+            },
+            "crls": {}
+        });
+        let legacy: Roster = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy.get(&legacy_id).unwrap().paired_at, None);
+        assert!(
+            !serde_json::to_string(&legacy)
+                .unwrap()
+                .contains("paired_at")
+        );
+
+        let mut roster = Roster::new();
+        let st = *crate::crypto::StaticKeypair::from_scalar([0x31; 32]).public_bytes();
+        let id = roster
+            .record_pending_pair_at(st, None, "P".into(), "cli".into(), "SAS1".into(), 1_000)
+            .unwrap()
+            .device_id
+            .clone();
+        assert_eq!(roster.get(&id).unwrap().paired_at, Some(1_000));
+
+        // Re-pairing while pending refreshes paired_at.
+        roster
+            .record_pending_pair_at(st, None, "P".into(), "cli".into(), "SAS2".into(), 1_500)
+            .unwrap();
+        assert_eq!(roster.get(&id).unwrap().paired_at, Some(1_500));
+
+        // Confirming preserves paired_at across serde round-trips.
+        roster.confirm_peer(&id, Some("SAS2")).unwrap();
+        assert_eq!(roster.get(&id).unwrap().paired_at, Some(1_500));
+        let round: Roster = serde_json::from_str(&serde_json::to_string(&roster).unwrap()).unwrap();
+        assert_eq!(round.get(&id).unwrap().paired_at, Some(1_500));
+
+        // Re-pairing an already-active entry without enriching keeps its original paired_at.
+        roster
+            .record_pending_pair_at(st, None, "P".into(), "cli".into(), "SAS3".into(), 2_000)
+            .unwrap();
+        assert_eq!(roster.get(&id).unwrap().paired_at, Some(1_500));
+        assert_eq!(roster.get(&id).unwrap().state, PeerState::Active);
+
+        // Enriching a keyless Active entry with a signing key moves it to Pending and refreshes.
+        let sk = crate::crypto::SigningKeypair::from_seed([0x32; 32]);
+        roster
+            .record_pending_pair_at(
+                st,
+                Some(sk.public_key().clone()),
+                "P".into(),
+                "cli".into(),
+                "SAS4".into(),
+                2_500,
+            )
+            .unwrap();
+        assert_eq!(roster.get(&id).unwrap().state, PeerState::Pending);
+        assert_eq!(roster.get(&id).unwrap().paired_at, Some(2_500));
     }
 }

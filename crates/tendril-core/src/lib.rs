@@ -39,8 +39,8 @@ pub use identity::{
     sign_host_key_proof_deterministic, verify_host_key_proof,
 };
 pub use pairing::{
-    DEFAULT_ENROLLMENT_TTL_SECS, ENROLL_PROOF_DOMAIN, EnrollmentPolicy, MAX_ENROLLMENT_TTL_SECS,
-    MAX_LIVE_PAIRING_CODES, PAIR_KEY_PROOF_DOMAIN,
+    DEFAULT_ENROLLMENT_TTL_SECS, ENROLL_PROOF_DOMAIN, EnrollmentPolicy, HOST_CONFIRM_BACKOFF_MS,
+    MAX_ENROLLMENT_TTL_SECS, MAX_LIVE_PAIRING_CODES, PAIR_KEY_PROOF_DOMAIN, host_confirm_delay_ms,
 };
 pub use policy::{SessionRoute, path_class_for_hint, path_class_for_peer};
 pub use refusal::{

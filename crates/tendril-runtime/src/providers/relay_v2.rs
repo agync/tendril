@@ -127,7 +127,7 @@ async fn send_v2_control_msg(
     }
 }
 
-fn extract_expected_host(
+pub(super) fn extract_expected_host(
     parsed_url: &url::Url,
     expected_host: Option<&str>,
 ) -> Result<String, RuntimeError> {
@@ -1825,10 +1825,20 @@ impl PathDialer for RelayV2Dialer {
     }
 }
 
-/// Returns `true` when `entry` is active and not revoked by any stored CRL.
+/// Returns `true` when `entry` is active and not revoked by any stored CRL, sibling entry, or
+/// trust anchor.
 #[must_use]
 pub fn is_usable_v2_entry(roster: &Roster, entry: &RosterEntry) -> bool {
-    entry.state == PeerState::Active && !roster.crl_revokes_entry(entry)
+    entry.state == PeerState::Active
+        && !roster.revokes_device(
+            &entry.device_id,
+            &entry.static_pub,
+            entry
+                .signing_pub
+                .as_ref()
+                .map(tendril_core::crypto::HybridSigningPublicKey::ed25519_bytes),
+            None,
+        )
 }
 
 /// Collects `(peer_id, mailbox_secret)` pairs for every active, non-CRL-revoked peer with v2 secrets.
