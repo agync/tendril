@@ -574,6 +574,22 @@ class Endpoint:
     ) -> Session:
         """`connect` with every option in one JSON object. The keys `skip_held_grant` and
         `stream` in it are the same as the keywords."""
+    def await_host_confirmation(
+        self,
+        target_host_id: str,
+        timeout_ms: int,
+        options_json: str | None = None,
+        *,
+        skip_held_grant: bool = False,
+        stream: bool = False,
+    ) -> Session:
+        """Wait up to `timeout_ms` for host confirmation (`refused_pending`) on Wire v2.
+
+        `options_json` defaults `wire` to `2`; `wire != 2` or `timeout_ms == 0` raises
+        `ValueError`. Retries `refused_pending`, uncommitted wakeable misses, and
+        `host_key_unverified` within the `11 s` decoy window; exits promptly on close,
+        non-pending refusals, security/local errors, or deadline.
+        """
     def accept_session(self, timeout_ms: int = 5000) -> Session:
         """The next peer whose handshake finishes.
 

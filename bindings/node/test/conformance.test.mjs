@@ -1318,3 +1318,123 @@ test("Node serveP2pV2 succeeds with zero peers and p2pEphemeral rotates Endpoint
     cliEp.close();
   }
 });
+
+test("serveRelayV2 0-peer startup and awaitHostConfirmation wait through pending", async () => {
+  ensureRelayBin();
+  const relayChild = spawn(
+    RELAY_BIN,
+    ["--listen", "127.0.0.1:0", "--host", "127.0.0.1"],
+    { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, RUST_LOG: "info" } }
+  );
+  let hostEp = null;
+  let cliEp = null;
+  try {
+    const v2Url = await new Promise((resolve, reject) => {
+      let acc = "";
+      const timer = setTimeout(() => {
+        relayChild.kill();
+        reject(new Error(`tendril-relay startup timed out: ${acc}`));
+      }, 10000);
+      const onData = (chunk) => {
+        acc += stripAnsi(chunk.toString("utf8"));
+        const m = acc.match(/ws:\/\/127\.0\.0\.1:(\d+)\/v1\/relay/);
+        if (m) {
+          clearTimeout(timer);
+          resolve(`ws://127.0.0.1:${m[1]}/v2/relay`);
+        }
+      };
+      relayChild.stdout.on("data", onData);
+      relayChild.stderr.on("data", onData);
+      relayChild.on("exit", (code) => {
+        clearTimeout(timer);
+        reject(new Error(`tendril-relay exited early (${code}): ${acc}`));
+      });
+    });
+    hostEp = new tendril.Endpoint(null, "node-await-host");
+    cliEp = new tendril.Endpoint(null, "node-await-cli");
+    const gotEp = await hostEp.serveRelayV2(v2Url, "127.0.0.1", null);
+    assert.ok(!gotEp.includes("#"), `expected base URL without fragment, got ${gotEp}`);
+
+    const directAddr = await hostEp.serveDirect("127.0.0.1:0");
+    const code = hostEp.issueCode("lan");
+    const [accRaw, pairRaw] = await Promise.all([
+      hostEp.pairV2Accept(10000),
+      cliEp.pairV2Initiate(directAddr, code, null, "node-await-cli", "node", null),
+    ]);
+    const acc = JSON.parse(accRaw);
+    const pairRes = JSON.parse(pairRaw);
+    cliEp.confirmPeer("node-await-host", pairRes.sas);
+
+    await assert.rejects(() => cliEp.awaitHostConfirmation("node-await-host", 0, null));
+    await assert.rejects(() =>
+      cliEp.awaitHostConfirmation("node-await-host", 5000, JSON.stringify({ wire: 1 }))
+    );
+
+    const acceptLoop = (async () => {
+      const deadline = Date.now() + 15000;
+      while (Date.now() < deadline) {
+        try {
+          return await hostEp.acceptV2(2500);
+        } catch {}
+      }
+      throw new Error("host did not accept awaited session");
+    })();
+    const confirmTimer = setTimeout(() => {
+      hostEp.confirmPeer(acc.device_id, acc.sas);
+    }, 400);
+    const cliSess = await cliEp.awaitHostConfirmation(
+      "node-await-host",
+      15000,
+      JSON.stringify({ wire: 2, endpoint: v2Url, relay_host: "127.0.0.1" })
+    );
+    clearTimeout(confirmTimer);
+    const hostSess = await acceptLoop;
+    try {
+      assert.equal(cliSess.peerId, "node-await-host");
+    } finally {
+      await cliSess.close();
+      await hostSess.close();
+    }
+
+    // Revoked peer fails awaitHostConfirmation immediately with typed refusal error.
+    // Use a fresh host/client pair so the earlier 4004 pending notice is not inside the 10 s
+    // refusal rate-limit window.
+    const revHost = new tendril.Endpoint(null, "node-await-rev-host");
+    const revCli = new tendril.Endpoint(null, "node-await-rev-cli");
+    try {
+      const revDirect = await revHost.serveDirect("127.0.0.1:0");
+      const revCode = revHost.issueCode("lan");
+      const [revAccRaw, revPairRaw] = await Promise.all([
+        revHost.pairV2Accept(10000),
+        revCli.pairV2Initiate(revDirect, revCode, null, "node-await-rev-cli", "node", null),
+      ]);
+      const revAcc = JSON.parse(revAccRaw);
+      const revPair = JSON.parse(revPairRaw);
+      revHost.confirmPeer(revAcc.device_id, revAcc.sas);
+      revCli.confirmPeer("node-await-rev-host", revPair.sas);
+      revHost.revokePeer(revAcc.device_id, true);
+      const revAccept = revHost.acceptV2(5000).catch(() => null);
+      await assert.rejects(
+        () =>
+          revCli.awaitHostConfirmation(
+            "node-await-rev-host",
+            10000,
+            JSON.stringify({ wire: 2, endpoint: revDirect })
+          ),
+        (err) =>
+          tendril.isRefusedError(err) &&
+          err.code === "refused_revoked" &&
+          err.closeCode === 4001
+      );
+      const revSess = await revAccept;
+      if (revSess) await revSess.close();
+    } finally {
+      revHost.close();
+      revCli.close();
+    }
+  } finally {
+    if (hostEp) hostEp.close();
+    if (cliEp) cliEp.close();
+    relayChild.kill();
+  }
+});

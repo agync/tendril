@@ -1565,6 +1565,9 @@ public final class TendrilEndpoint: @unchecked Sendable {
     }
   }
 
+  /// Registers blinded `/v2/relay` epoch mailboxes for `peerIdOpt` (active, non-CRL-revoked
+  /// peers only), or starts the dynamic roster supervisor for eligible `Active` and `Pending`
+  /// peers when `nil` (0-peer startup succeeds after validating `relayUrl` and `expectedHost`).
   public func serveRelayV2(
     relayUrl: String,
     expectedHost: String? = nil,
@@ -2319,6 +2322,65 @@ public final class TendrilEndpoint: @unchecked Sendable {
             TENDRIL_ERR_INTERNAL.rawValue, fallback: "tendril_session_connect_with_options failed")
           // Reading the message left the code in place.
           throw TendrilCodedFailure(code: lastFfiErrorCode(), error: error)
+        }
+        return TendrilSession(
+          handle: raw,
+          hasSealedStore: self.hasSealedStore,
+          isExtensionProfile: self.isExtensionProfile
+        )
+      }
+    }
+  }
+
+  /// Waits up to `timeoutMs` for host confirmation (`refused_pending`) on Wire v2. Retries
+  /// `refused_pending`, uncommitted wakeable misses, and `host_key_unverified` within the `11 s`
+  /// decoy window; stops immediately on non-pending refusals, security/local errors, close, or
+  /// deadline.
+  public func awaitHostConfirmation(
+    targetHostId: String,
+    timeoutMs: UInt64,
+    grantJson: String? = nil,
+    endpoint: String? = nil,
+    recoveryUri: String? = nil,
+    replaceRoutes: Bool? = nil,
+    routePolicy: String? = nil,
+    relayHost: String? = nil,
+    idleTimeoutMs: UInt64? = nil,
+    skipHeldGrant: Bool = false,
+    stream: Bool = false
+  ) throws -> TendrilSession {
+    guard timeoutMs > 0 else {
+      throw TendrilError.invalidArgument("timeoutMs must be >= 1")
+    }
+    var fields: [String: Any?] = [
+      "wire": 2, "endpoint": endpoint, "recovery_uri": recoveryUri,
+      "replace_routes": replaceRoutes, "route_policy": routePolicy, "relay_host": relayHost,
+      "idle_timeout_ms": idleTimeoutMs,
+    ]
+    if let grantJson {
+      guard let obj = try? JSONSerialization.jsonObject(with: Data(grantJson.utf8)) else {
+        throw TendrilError.invalidArgument("grantJson is not valid JSON")
+      }
+      fields["grant"] = obj
+    }
+    if skipHeldGrant {
+      fields["skip_held_grant"] = true
+    }
+    if stream {
+      fields["stream"] = true
+    }
+    let options = try transportOptionsJSON(fields)
+    return try withExpiringStateActivityIfNeeded(allowExpireClose: true) {
+      try self.withHandle { h in
+        let raw = try withValidatedCString(targetHostId, name: "targetHostId") { cTarget in
+          try withOptionalValidatedCString(options, name: "options") { cOpts in
+            tendril_session_await_host_confirmation(h, cTarget, timeoutMs, cOpts)
+          }
+        }
+        guard let raw else {
+          throw ffiError(
+            TENDRIL_ERR_INTERNAL.rawValue,
+            fallback: "tendril_session_await_host_confirmation failed")
         }
         return TendrilSession(
           handle: raw,

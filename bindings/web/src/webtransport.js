@@ -471,12 +471,16 @@ export class WtStream {
       throw new RangeError(`webtransport frame exceeds ${MAX_WT_FRAME_LEN} bytes`);
     }
     if (this.#closed) {
-      throw new Error("webtransport stream is closed");
+      const err = new Error("webtransport stream is closed");
+      err.code = "closed";
+      throw err;
     }
     const copy = new Uint8Array(bytes);
     const job = this.#writeChain.then(() => {
       if (this.#closed) {
-        throw new Error("webtransport stream is closed");
+        const err = new Error("webtransport stream is closed");
+        err.code = "closed";
+        throw err;
       }
       return this.#writer.write(copy);
     });
@@ -660,7 +664,9 @@ export async function dialWtStream(endpointOrOpts, maybeOpts = {}) {
       timer = setTimeout(() => {
         if (!settled) {
           abortClose();
-          reject(new Error(`webtransport dial timed out (${redactHint(endpoint)})`));
+          const err = new Error(`webtransport dial timed out (${redactHint(endpoint)})`);
+          err.code = "timeout";
+          reject(err);
         }
       }, timeoutMs);
     });

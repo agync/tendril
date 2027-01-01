@@ -1459,6 +1459,99 @@ class TendrilPythonTests(unittest.TestCase):
             host_ep.close()
             cli_ep.close()
 
+    def test_serve_relay_v2_zero_peer_and_await_host_confirmation(self) -> None:
+        if not RELAY_BIN.exists():
+            subprocess.run(
+                ["cargo", "build", "-p", "tendril-relay", "--bin", "tendril-relay"],
+                cwd=str(ROOT),
+                check=True,
+            )
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        relay_proc = subprocess.Popen(
+            [str(RELAY_BIN), "--listen", f"127.0.0.1:{port}", "--host", "127.0.0.1"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        host_ep = tendril.Endpoint(None, "py-await-host")
+        cli_ep = tendril.Endpoint(None, "py-await-cli")
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                        break
+                except OSError:
+                    time.sleep(0.05)
+            v2_url = f"ws://127.0.0.1:{port}/v2/relay"
+            got_ep = host_ep.serve_relay_v2(v2_url, "127.0.0.1", None)
+            self.assertNotIn("#", got_ep)
+
+            direct_addr = host_ep.serve_direct("127.0.0.1:0")
+            code = host_ep.issue_code("lan")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                f_acc = pool.submit(host_ep.pair_v2_accept, 10000)
+                f_cli = pool.submit(
+                    cli_ep.pair_v2_initiate,
+                    direct_addr,
+                    code,
+                    None,
+                    "py-await-cli",
+                    "python",
+                )
+                acc = json.loads(f_acc.result(timeout=10))
+                pair_res = json.loads(f_cli.result(timeout=10))
+
+            cli_ep.confirm_peer("py-await-host", pair_res["sas"])
+
+            with self.assertRaises(ValueError):
+                cli_ep.await_host_confirmation("py-await-host", 0)
+            with self.assertRaises(ValueError):
+                cli_ep.await_host_confirmation(
+                    "py-await-host", 5000, json.dumps({"wire": 1})
+                )
+
+            def accept_loop() -> tendril.Session:
+                acc_deadline = time.monotonic() + 15.0
+                while time.monotonic() < acc_deadline:
+                    try:
+                        return host_ep.accept_v2(2500)
+                    except RuntimeError:
+                        continue
+                raise TimeoutError("host did not accept awaited session")
+
+            def delayed_confirm() -> None:
+                time.sleep(0.4)
+                host_ep.confirm_peer(acc["device_id"], acc["sas"])
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                f_host = pool.submit(accept_loop)
+                f_conf = pool.submit(delayed_confirm)
+                cli_sess = cli_ep.await_host_confirmation(
+                    "py-await-host",
+                    15000,
+                    json.dumps(
+                        {
+                            "wire": 2,
+                            "endpoint": v2_url,
+                            "relay_host": "127.0.0.1",
+                        }
+                    ),
+                )
+                f_conf.result(timeout=5)
+                host_sess = f_host.result(timeout=15)
+            try:
+                self.assertEqual(cli_sess.peer_id, "py-await-host")
+            finally:
+                cli_sess.close()
+                host_sess.close()
+        finally:
+            host_ep.close()
+            cli_ep.close()
+            relay_proc.terminate()
+            relay_proc.wait(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

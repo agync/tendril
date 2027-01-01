@@ -905,6 +905,45 @@ class TendrilEndpoint private constructor(handle: Long) : Closeable {
   }
 
   /**
+   * Waits up to [timeoutMs] for host confirmation (`refused_pending`) on Wire v2. Retries
+   * `refused_pending`, uncommitted wakeable misses, and `host_key_unverified` within the `11 s`
+   * decoy window; stops immediately on non-pending refusals, security/local errors, close, or
+   * deadline.
+   */
+  fun awaitHostConfirmation(
+    targetHostId: String,
+    timeoutMs: Long,
+    grantJson: String? = null,
+    endpoint: String? = null,
+    recoveryUri: String? = null,
+    replaceRoutes: Boolean? = null,
+    routePolicy: RoutePolicy? = null,
+    relayHost: String? = null,
+    idleTimeoutMs: Long? = null,
+    skipHeldGrant: Boolean = false,
+    stream: Boolean = false,
+  ): TendrilSession {
+    val options =
+      optionsJson(
+        "wire" to 2,
+        "grant" to grantOption(grantJson),
+        "endpoint" to endpoint,
+        "recovery_uri" to recoveryUri,
+        "replace_routes" to replaceRoutes,
+        "route_policy" to routePolicy?.wire,
+        "relay_host" to relayHost,
+        "idle_timeout_ms" to idleTimeoutMs,
+        "skip_held_grant" to skipHeldGrant.takeIf { it },
+        "stream" to stream.takeIf { it },
+      )
+    return withHandle {
+      TendrilSession(
+        TendrilNative.sessionAwaitHostConfirmation(it, targetHostId, timeoutMs, options)
+      )
+    }
+  }
+
+  /**
    * Issues a signed pairing URI from the announced route set and returns
    * `{uri, code_kind, dropped, uri_len, qr_version_m, route_seq, expires_at}`. [kind] is `auto`,
    * `lan` or `remote`. [includeExp] defaults to `false` until 1.0. Add hints through

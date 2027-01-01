@@ -132,6 +132,7 @@ class TendrilClientUnitTest {
         "pairV2Accept",
         "connectV2",
         "acceptV2",
+        "awaitHostConfirmation",
       )
     for (name in expectedEp) {
       assertTrue("missing TendrilEndpoint.$name", epMethods.contains(name))
@@ -147,6 +148,7 @@ class TendrilClientUnitTest {
         "endpointPairV2Accept",
         "sessionConnectV2",
         "sessionAcceptV2",
+        "sessionAwaitHostConfirmation",
       )
     for (name in expectedNative) {
       assertTrue("missing TendrilNative.$name", nativeMethods.contains(name))

@@ -2920,3 +2920,91 @@ func TestLowPowerRouteConfigIdleTimeoutAndExternalMonitor(t *testing.T) {
 	}
 	t.Fatal("expected idle_timeout_ms session to close on idle")
 }
+
+func TestServeRelayV2ZeroPeerAndAwaitHostConfirmation(t *testing.T) {
+	_, v2URL := spawnRelay(t, nil)
+	host, err := tendril.NewEndpoint("", "go-await-host")
+	if err != nil {
+		t.Fatalf("NewEndpoint host: %v", err)
+	}
+	defer host.Close()
+	client, err := tendril.NewEndpoint("", "go-await-cli")
+	if err != nil {
+		t.Fatalf("NewEndpoint client: %v", err)
+	}
+	defer client.Close()
+
+	// 0-peer ServeRelayV2 returns canonical base URL with no fragment.
+	gotEP, err := host.ServeRelayV2(v2URL, "127.0.0.1", "")
+	if err != nil {
+		t.Fatalf("0-peer ServeRelayV2: %v", err)
+	}
+	if strings.Contains(gotEP, "#") {
+		t.Fatalf("expected canonical base URL without fragment, got %q", gotEP)
+	}
+
+	// Pair over direct with Wire v2; host remains Pending.
+	direct, err := host.ServeDirect("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ServeDirect: %v", err)
+	}
+	code, err := host.IssueCode("lan")
+	if err != nil {
+		t.Fatalf("IssueCode: %v", err)
+	}
+	type pairOut struct {
+		r   tendril.PairAcceptResult
+		err error
+	}
+	accCh := make(chan pairOut, 1)
+	go func() {
+		r, e := host.PairV2Accept(10000)
+		accCh <- pairOut{r, e}
+	}()
+	initRes, err := client.PairV2Initiate(direct, "", code, "go-await-cli", "go", "")
+	if err != nil {
+		t.Fatalf("PairV2Initiate: %v", err)
+	}
+	acc := <-accCh
+	if acc.err != nil {
+		t.Fatalf("PairV2Accept: %v", acc.err)
+	}
+	if err := client.ConfirmPeer(initRes.HostID, initRes.SAS); err != nil {
+		t.Fatalf("client ConfirmPeer: %v", err)
+	}
+
+	// Validate invalid timeout and wire != 2.
+	if _, err := client.AwaitHostConfirmation("go-await-host", 0, nil); err == nil {
+		t.Fatal("expected error for timeout <= 0")
+	}
+	if _, err := client.AwaitHostConfirmation("go-await-host", 5*time.Second, &tendril.ConnectOptions{Wire: 1}); err == nil {
+		t.Fatal("expected error for wire != 2")
+	}
+
+	// Host confirms after 400ms while client awaits confirmation over /v2/relay.
+	accSessCh := make(chan *tendril.Session, 1)
+	go func() {
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			s, e := host.AcceptV2(2500)
+			if e == nil {
+				accSessCh <- s
+				return
+			}
+		}
+	}()
+	go func() {
+		time.Sleep(400 * time.Millisecond)
+		_ = host.ConfirmPeer(acc.r.DeviceID, acc.r.SAS)
+	}()
+	cliSess, err := client.AwaitHostConfirmation("go-await-host", 15*time.Second, &tendril.ConnectOptions{
+		Endpoint:  v2URL,
+		RelayHost: "127.0.0.1",
+	})
+	if err != nil {
+		t.Fatalf("AwaitHostConfirmation: %v", err)
+	}
+	defer cliSess.Close()
+	hostSess := <-accSessCh
+	defer hostSess.Close()
+}

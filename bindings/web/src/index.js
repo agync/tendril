@@ -10,6 +10,7 @@ import initWasm, {
   WasmV2SessionInitiator,
   canonical_relay_host,
   check_pairing_uri_expiry,
+  host_confirm_delay_ms,
   classify_pairing_code,
   compute_code_mac,
   compute_code_mac_bytes,
@@ -285,7 +286,7 @@ function meetingBudgetMs(deadlineMs, label) {
 function remainingBudgetMs(deadlineMs, label) {
   const remaining = Math.ceil(deadlineMs - performance.now());
   if (remaining <= 0) {
-    throw new Error(label);
+    throw codedError("timeout", label);
   }
   return remaining;
 }
@@ -605,11 +606,18 @@ function mostSevere(errors) {
   return best;
 }
 
-function attemptError(err, { committed = false, skipped = [], failures = [] } = {}) {
+function attemptError(err, { committed = false, skipped = [], failures = [], failureCodes = null } = {}) {
   const out = toError(err);
   out.committed = committed;
   out.skipped = skipped;
   out.failures = failures;
+  if (Array.isArray(failureCodes)) {
+    Object.defineProperty(out, "_failureCodes", {
+      value: failureCodes,
+      enumerable: false,
+      configurable: true,
+    });
+  }
   return out;
 }
 
@@ -3101,6 +3109,170 @@ export class TendrilWebClient {
     return this.#withHold(() => this.#connectWithPolicy(2, options));
   }
 
+  async awaitHostConfirmation(options = {}) {
+    const {
+      timeoutMs = 60000,
+      signal = null,
+      nowMs = () => Date.now(),
+      ...connectOpts
+    } = options;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      throw new RangeError("timeoutMs must be a positive finite number");
+    }
+    if (signal?.aborted) {
+      const err = new Error("awaitHostConfirmation aborted");
+      err.code = "closed";
+      throw err;
+    }
+    const loopStartMs = nowMs();
+    const deadlineMs = loopStartMs + timeoutMs;
+    const decoyWindowMs = 11000;
+    let lastPendingAtMs = null;
+    let lastErr = null;
+    let attempt = 0;
+
+    const isNonPendingCode = (code) => code === "refused_revoked" || code === "refused";
+    const wakeableCodes = new Set(["io", "timeout", "closed", "transport_closed", "relay_offline"]);
+
+    const hasNonPendingRefusal = (err) => {
+      if (isNonPendingCode(err?.code)) return true;
+      if (Array.isArray(err?._failureCodes) && err._failureCodes.some(isNonPendingCode)) {
+        return true;
+      }
+      if (Array.isArray(err?.failures)) {
+        return err.failures.some((f) => isNonPendingCode(f?.code));
+      }
+      return false;
+    };
+
+    const isWakeableMiss = (err) => {
+      if (isFatalUpgradeError(err)) return false;
+      if (!wakeableCodes.has(err?.code)) return false;
+      if (Array.isArray(err?._failureCodes) && err._failureCodes.length > 0) {
+        return err._failureCodes.every((code) => wakeableCodes.has(code));
+      }
+      if (Array.isArray(err?.failures) && err.failures.length > 0) {
+        return err.failures.every((f) => wakeableCodes.has(f?.code));
+      }
+      return true;
+    };
+
+    const sleepWithSignal = (ms) =>
+      new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+          const err = new Error("awaitHostConfirmation aborted");
+          err.code = "closed";
+          reject(err);
+          return;
+        }
+        const onAbort = () => {
+          clearTimeout(timer);
+          const err = new Error("awaitHostConfirmation aborted");
+          err.code = "closed";
+          reject(err);
+        };
+        const timer = setTimeout(() => {
+          if (signal) signal.removeEventListener("abort", onAbort);
+          resolve();
+        }, ms);
+        if (signal) signal.addEventListener("abort", onAbort, { once: true });
+      });
+
+    while (true) {
+      if (signal?.aborted) {
+        const err = new Error("awaitHostConfirmation aborted");
+        err.code = "closed";
+        throw err;
+      }
+      const now = nowMs();
+      if (now >= deadlineMs) {
+        if (lastErr) throw lastErr;
+        const err = new Error("host confirmation deadline exceeded");
+        err.code = "timeout";
+        throw err;
+      }
+      try {
+        const attemptPromise = this.connectV2({
+          ...connectOpts,
+          signal,
+          timeoutMs: Math.max(1, Math.min(connectOpts.timeoutMs ?? 15000, deadlineMs - now)),
+        });
+        if (!signal) {
+          return await attemptPromise;
+        }
+        return await new Promise((resolve, reject) => {
+          let settled = false;
+          const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            const abortErr = new Error("awaitHostConfirmation aborted");
+            abortErr.code = "closed";
+            reject(abortErr);
+          };
+          if (signal.aborted) {
+            onAbort();
+          } else {
+            signal.addEventListener("abort", onAbort, { once: true });
+          }
+          attemptPromise.then(
+            (sess) => {
+              signal.removeEventListener("abort", onAbort);
+              if (settled || signal.aborted) {
+                sess?.close?.().catch?.(() => {});
+                if (!settled) {
+                  settled = true;
+                  const abortErr = new Error("awaitHostConfirmation aborted");
+                  abortErr.code = "closed";
+                  reject(abortErr);
+                }
+                return;
+              }
+              settled = true;
+              resolve(sess);
+            },
+            (err) => {
+              signal.removeEventListener("abort", onAbort);
+              if (settled) return;
+              settled = true;
+              reject(err);
+            }
+          );
+        });
+      } catch (err) {
+        const afterNow = nowMs();
+        if (signal?.aborted) {
+          const abortErr = new Error("awaitHostConfirmation aborted");
+          abortErr.code = "closed";
+          throw abortErr;
+        }
+        const uncommitted = err?.committed !== true;
+        const noFatalRefusal = !hasNonPendingRefusal(err);
+        if (uncommitted && noFatalRefusal && err?.code === "refused_pending") {
+          lastPendingAtMs = afterNow;
+        }
+        const decoyOpen =
+          afterNow - (lastPendingAtMs ?? loopStartMs) <= decoyWindowMs;
+        const retryable =
+          uncommitted &&
+          noFatalRefusal &&
+          (err?.code === "refused_pending" ||
+            isWakeableMiss(err) ||
+            (decoyOpen && err?.code === "host_key_unverified"));
+        if (!retryable) {
+          throw err;
+        }
+        const delayMs = host_confirm_delay_ms(attempt);
+        const remainingMs = deadlineMs - afterNow;
+        if (delayMs >= remainingMs) {
+          throw err;
+        }
+        lastErr = err;
+        await sleepWithSignal(delayMs);
+        attempt += 1;
+      }
+    }
+  }
+
   async #connectWithPolicy(wire, opts) {
     const {
       endpoint = null,
@@ -3287,10 +3459,10 @@ export class TendrilWebClient {
       const frame = await stream.recv(remainingBudgetMs(deadlineMs, `${base} handshake timed out`));
       this.#ensureOpen();
       if (frame.status === "would_block") {
-        throw new Error(`${base} handshake timed out`);
+        throw codedError("timeout", `${base} handshake timed out`);
       }
       if (frame.status === "eof") {
-        throw new Error(`${base} stream closed during handshake`);
+        throw codedError("closed", `${base} stream closed during handshake`);
       }
       const elapsedMs = Math.max(0, Math.floor(performance.now() - startedMs));
       const feed = () => {
@@ -3969,7 +4141,7 @@ export class TendrilWebClient {
           ? abortReasonWinner()
           : fatal
             ? new Error(`${label} aborted`)
-            : new Error(`${label} timed out`)
+            : codedError("timeout", `${label} timed out`)
       );
       await Promise.allSettled([...inFlight.values()]);
       await ingestPendingResults();
@@ -4100,9 +4272,13 @@ export class TendrilWebClient {
           failures.length > 0 &&
           failures.every((f) => f.provider === "relay" && f.error.includes("offline"));
         const err = relayOffline
-          ? new Error(RELAY_OFFLINE_ROTATED)
+          ? codedError("relay_offline", RELAY_OFFLINE_ROTATED)
           : (mostSevere(errors) ?? new Error("all candidates exhausted"));
-        throw attemptError(err, { skipped, failures });
+        throw attemptError(err, {
+          skipped,
+          failures,
+          failureCodes: errors.map((e) => e?.code ?? null),
+        });
       }
       try {
         this.#ensureUnlocked();

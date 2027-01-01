@@ -1224,6 +1224,26 @@ export class TendrilWebClient {
         crlSeq?: number | null;
       }
   ): Promise<TendrilWebSession>;
+  /**
+   * Waits up to `timeoutMs` (default `60000`) for host confirmation (`refused_pending`) on Wire
+   * v2 using jittered `[0.75 * base, base]` delays (`2, 5, 10, 30 s` cap). Retries
+   * `refused_pending`, uncommitted wakeable misses, and `host_key_unverified` within the `11 s`
+   * decoy window; stops immediately on non-pending refusals, security/local errors, abort, or
+   * deadline.
+   */
+  awaitHostConfirmation(
+    options: WebTransportDialOptions &
+      ConnectPolicyOptions & {
+        useRelayV2?: boolean;
+        targetHostId: string;
+        grantJson?: string | null;
+        skipHeldGrant?: boolean;
+        crlSeq?: number | null;
+        timeoutMs?: number;
+        signal?: AbortSignal | null;
+        nowMs?: () => number;
+      }
+  ): Promise<TendrilWebSession>;
   free(): void;
 }
 

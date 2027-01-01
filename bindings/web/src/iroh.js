@@ -149,12 +149,16 @@ class IrohStream {
       throw new RangeError(`iroh frame exceeds ${MAX_IROH_FRAME_LEN} bytes`);
     }
     if (this.#closed) {
-      throw new Error("iroh stream is closed");
+      const err = new Error("iroh stream is closed");
+      err.code = "closed";
+      throw err;
     }
     const copy = new Uint8Array(bytes);
     const job = this.#writeChain.then(() => {
       if (this.#closed || this.#freed) {
-        throw new Error("iroh stream is closed");
+        const err = new Error("iroh stream is closed");
+        err.code = "closed";
+        throw err;
       }
       return this.#inner.send_chunk(copy);
     });
@@ -324,7 +328,9 @@ async function raceIrohDial(startDial, { timeoutMs = 15000, signal = null }) {
   const timeoutPromise = new Promise((_, reject) => {
     timer = setTimeout(() => {
       closedOrAborted = true;
-      reject(new Error("timed out connecting to iroh endpoint"));
+      const err = new Error("timed out connecting to iroh endpoint");
+      err.code = "timeout";
+      reject(err);
     }, timeoutMs);
   });
   const racers = [dialPromise, timeoutPromise];

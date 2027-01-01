@@ -188,6 +188,9 @@ final class TendrilNative {
   public static native long sessionConnectWithOptions(
       long epPtr, String targetHostId, String optionsJson);
 
+  public static native long sessionAwaitHostConfirmation(
+      long epPtr, String targetHostId, long timeoutMs, String optionsJson);
+
   public static native long sessionConnect(
       long epPtr, String endpoint, String relayHost, String targetHostId, String grantJson);
 
