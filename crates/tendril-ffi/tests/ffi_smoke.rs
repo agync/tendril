@@ -3211,7 +3211,8 @@ fn ffi_wire_v2_pair_relay_v2_downgrade_guard_wake_rekey_and_revoke() {
     let ep1 = unsafe { take_cstr(ep1_p) };
     let ep1_c = CString::new(ep1).unwrap();
 
-    // Before pairing any v2 peer, serve_relay_v2 with NULL peer_id must fail NOT_FOUND.
+    // Before pairing any v2 peer, serve_relay_v2 with NULL peer_id succeeds and returns the
+    // canonical base URL (supervising dynamically once peers appear).
     let mut empty_v2_p: *mut c_char = ptr::null_mut();
     assert_eq!(
         unsafe {
@@ -3223,9 +3224,12 @@ fn ffi_wire_v2_pair_relay_v2_downgrade_guard_wake_rekey_and_revoke() {
                 &raw mut empty_v2_p,
             )
         },
-        TENDRIL_ERR_NOT_FOUND
+        TENDRIL_OK,
+        "0-peer serve_relay_v2 failed: {}",
+        read_last_err()
     );
-    assert!(empty_v2_p.is_null());
+    let empty_v2_ep = unsafe { take_cstr(empty_v2_p) };
+    assert_eq!(empty_v2_ep, relay_handle.ws_v2_url());
 
     let kind_c = CString::new("remote").unwrap();
     let mut code_p: *mut c_char = ptr::null_mut();
@@ -4947,4 +4951,205 @@ fn verify_wake_tag_c_abi_checks_window_and_args() {
         unsafe { tendril_verify_wake_tag(secret.as_ptr(), tag_c.as_ptr(), now, ptr::null_mut()) },
         TENDRIL_ERR_INVALID_ARG
     );
+}
+
+#[test]
+fn ffi_serve_relay_v2_zero_peer_and_await_host_confirmation() {
+    use tendril_ffi::{
+        tendril_endpoint_close, tendril_endpoint_confirm_peer, tendril_endpoint_free,
+        tendril_endpoint_issue_code, tendril_endpoint_new, tendril_endpoint_pair_v2_accept,
+        tendril_endpoint_pair_v2_initiate, tendril_endpoint_revoke_peer,
+        tendril_endpoint_serve_direct, tendril_session_await_host_confirmation,
+        tendril_session_close, tendril_session_free,
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let relay = rt
+        .block_on(tendril_runtime::providers::EmbeddedRelay::bind_local(
+            "127.0.0.1",
+        ))
+        .unwrap();
+    let ws_v2 = relay.ws_v2_url();
+    let ws_v2_c = CString::new(ws_v2.as_str()).unwrap();
+    let rhost_c = CString::new("127.0.0.1").unwrap();
+
+    let hname_c = CString::new("ffi-await-host").unwrap();
+    let cname_c = CString::new("ffi-await-cli").unwrap();
+    let host_ep = unsafe { tendril_endpoint_new(ptr::null(), hname_c.as_ptr()) };
+    let cli_ep = unsafe { tendril_endpoint_new(ptr::null(), cname_c.as_ptr()) };
+    assert!(!host_ep.is_null() && !cli_ep.is_null());
+
+    // Reject invalid wire / zero timeout.
+    let bad_wire = CString::new(r#"{"wire":1}"#).unwrap();
+    assert!(
+        unsafe {
+            tendril_session_await_host_confirmation(
+                cli_ep,
+                hname_c.as_ptr(),
+                5_000,
+                bad_wire.as_ptr(),
+            )
+        }
+        .is_null()
+    );
+    assert!(
+        unsafe {
+            tendril_session_await_host_confirmation(cli_ep, hname_c.as_ptr(), 0, ptr::null())
+        }
+        .is_null()
+    );
+
+    // 0-peer serve_relay_v2 succeeds and returns base URL.
+    let mut out_p: *mut c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            tendril_endpoint_serve_relay_v2(
+                host_ep,
+                ws_v2_c.as_ptr(),
+                rhost_c.as_ptr(),
+                ptr::null(),
+                &raw mut out_p,
+            )
+        },
+        TENDRIL_OK,
+        "{}",
+        read_last_err()
+    );
+    assert_eq!(unsafe { take_cstr(out_p) }, ws_v2);
+
+    // Pair over direct listener; host leaves client Pending.
+    let bind_c = CString::new("127.0.0.1:0").unwrap();
+    let mut direct_p: *mut c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe { tendril_endpoint_serve_direct(host_ep, bind_c.as_ptr(), &raw mut direct_p) },
+        TENDRIL_OK
+    );
+    let direct_c = CString::new(unsafe { take_cstr(direct_p) }).unwrap();
+    let kind_c = CString::new("lan").unwrap();
+    let mut code_p: *mut c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe { tendril_endpoint_issue_code(host_ep, kind_c.as_ptr(), &raw mut code_p) },
+        TENDRIL_OK
+    );
+    let code_c = CString::new(unsafe { take_cstr(code_p) }).unwrap();
+
+    let hep_addr = host_ep.addr();
+    let acc_thr = thread::spawn(move || {
+        let mut out: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                tendril_endpoint_pair_v2_accept(
+                    hep_addr as *mut tendril_ffi::TendrilEndpoint,
+                    10_000,
+                    &raw mut out,
+                )
+            },
+            TENDRIL_OK
+        );
+        serde_json::from_str::<Value>(&unsafe { take_cstr(out) }).unwrap()
+    });
+
+    let dev_kind_c = CString::new("cli").unwrap();
+    let mut pair_p: *mut c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            tendril_endpoint_pair_v2_initiate(
+                cli_ep,
+                direct_c.as_ptr(),
+                ptr::null(),
+                code_c.as_ptr(),
+                cname_c.as_ptr(),
+                dev_kind_c.as_ptr(),
+                ptr::null(),
+                &raw mut pair_p,
+            )
+        },
+        TENDRIL_OK,
+        "{}",
+        read_last_err()
+    );
+    let pair_val: Value = serde_json::from_str(&unsafe { take_cstr(pair_p) }).unwrap();
+    let acc_val = acc_thr.join().unwrap();
+    let dev_id = acc_val["device_id"].as_str().unwrap().to_owned();
+    let dev_id_c = CString::new(dev_id.as_str()).unwrap();
+    let sas_c = CString::new(pair_val["sas"].as_str().unwrap()).unwrap();
+
+    // Client confirms host locally; host stays Pending.
+    assert_eq!(
+        unsafe { tendril_endpoint_confirm_peer(cli_ep, hname_c.as_ptr(), sas_c.as_ptr()) },
+        TENDRIL_OK
+    );
+
+    // Host accepts sessions on background thread.
+    let stop_accept = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_c = std::sync::Arc::clone(&stop_accept);
+    let accept_thr = thread::spawn(move || {
+        let ep = hep_addr as *mut tendril_ffi::TendrilEndpoint;
+        while !stop_c.load(std::sync::atomic::Ordering::Acquire) {
+            let s = unsafe { tendril_ffi::tendril_session_accept_v2(ep, 200) };
+            if !s.is_null() {
+                unsafe {
+                    tendril_session_close(s, 1000, ptr::null());
+                    tendril_session_free(s);
+                }
+            }
+        }
+    });
+
+    // Confirm on host after 300ms while client waits via /v2/relay.
+    let confirm_thr = thread::spawn(move || {
+        thread::sleep(std::time::Duration::from_millis(300));
+        let dev_id_c = CString::new(dev_id).unwrap();
+        let sas_c = CString::new(pair_val["sas"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            unsafe {
+                tendril_endpoint_confirm_peer(
+                    hep_addr as *mut tendril_ffi::TendrilEndpoint,
+                    dev_id_c.as_ptr(),
+                    sas_c.as_ptr(),
+                )
+            },
+            TENDRIL_OK
+        );
+    });
+    let opts_c = CString::new(
+        serde_json::json!({
+            "wire": 2,
+            "endpoint": ws_v2,
+            "relay_host": "127.0.0.1"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let sess = unsafe {
+        tendril_session_await_host_confirmation(cli_ep, hname_c.as_ptr(), 15_000, opts_c.as_ptr())
+    };
+    confirm_thr.join().unwrap();
+    assert!(!sess.is_null(), "await failed: {}", read_last_err());
+    unsafe {
+        tendril_session_close(sess, 1000, ptr::null());
+        tendril_session_free(sess);
+    }
+
+    // Revoking stops mailbox immediately and non-pending refusal stops await immediately.
+    assert_eq!(
+        unsafe { tendril_endpoint_revoke_peer(host_ep, dev_id_c.as_ptr()) },
+        TENDRIL_OK
+    );
+    thread::sleep(std::time::Duration::from_millis(150));
+    let after_revoke = unsafe {
+        tendril_session_await_host_confirmation(cli_ep, hname_c.as_ptr(), 2_000, opts_c.as_ptr())
+    };
+    assert!(after_revoke.is_null());
+    let err_code = read_last_code();
+    assert_ne!(err_code, "refused_pending");
+
+    stop_accept.store(true, std::sync::atomic::Ordering::Release);
+    let _ = accept_thr.join();
+    unsafe {
+        tendril_endpoint_close(cli_ep);
+        tendril_endpoint_close(host_ep);
+        tendril_endpoint_free(cli_ep);
+        tendril_endpoint_free(host_ep);
+    }
 }

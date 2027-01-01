@@ -451,6 +451,17 @@ TendrilSession *tendril_session_connect_with_options(
     const char *target_host_id,
     const char *options_json
 );
+/* Waits up to timeout_ms for host confirmation (refused_pending) on Wire v2. options_json is
+ * NULL or as in tendril_session_connect_with_options (wire defaults to 2; wire != 2 and
+ * timeout_ms == 0 return NULL and set tendril_last_error). Exits promptly on
+ * tendril_endpoint_close, any non-pending refusal, or host_key_unverified outside the 11 s decoy
+ * window. */
+TendrilSession *tendril_session_await_host_confirmation(
+    TendrilEndpoint *ep,
+    const char *target_host_id,
+    uint64_t timeout_ms,
+    const char *options_json
+);
 int32_t tendril_session_shutdown(TendrilSession *sess);
 int32_t tendril_session_export_roster_json(const TendrilSession *sess, char **out_json);
 int32_t tendril_session_peer_id(const TendrilSession *sess, char **out_peer_id);
@@ -667,6 +678,9 @@ void tendril_stream_free(TendrilStream *s);
 
 int32_t tendril_endpoint_configure_transports_json(TendrilEndpoint *ep, const char *transport_config_json);
 int32_t tendril_endpoint_mint_relay_ticket(TendrilEndpoint *ep, const char *relay_host, const char *role, const char *target_pub_b64_or_wildcard, uint64_t ttl_secs, char **out_ticket_json);
+/* Registers blinded /v2/relay epoch mailboxes for peer_id_opt (active non-CRL-revoked peers only)
+ * or starts the dynamic roster supervisor for all eligible Active and Pending peers when null
+ * (0-peer startup succeeds after validating relay_url and expected_host). */
 int32_t tendril_endpoint_serve_relay_v2(TendrilEndpoint *ep, const char *relay_url, const char *expected_host, const char *peer_id_opt, char **out_endpoint);
 int32_t tendril_endpoint_pair_v2_initiate(TendrilEndpoint *ep, const char *endpoint, const char *relay_host_opt, const char *code, const char *name, const char *kind, const char *pinned_host_json_opt, char **out_json);
 /* As tendril_endpoint_pair_accept, for Wire v2: use one long call. A wrong v2 guess burns no
