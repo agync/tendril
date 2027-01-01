@@ -351,6 +351,17 @@ fn lock_inner(mu: &StdMutex<RelayV2SyncInner>) -> std::sync::MutexGuard<'_, Rela
     mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn explicit_peer_is_usable(roster: &Roster, peer_id: &str, secret: &[u8; 32]) -> bool {
+    roster.get(peer_id).is_some_and(|entry| {
+        is_usable_v2_entry(roster, entry)
+            && !roster.crl_revokes_identity(peer_id, &entry.static_pub)
+            && entry
+                .v2_secrets
+                .as_ref()
+                .is_some_and(|s| bool::from(s.mailbox_secret().ct_eq(secret)))
+    })
+}
+
 impl RelayV2RosterSync {
     /// Creates an empty, open dynamic `/v2/relay` listener registry.
     #[must_use]
@@ -469,14 +480,7 @@ impl RelayV2RosterSync {
                         return true;
                     }
                     if cur.explicit {
-                        match roster.get(pid) {
-                            Some(entry) if is_usable_v2_entry(&roster, entry) => {
-                                entry.v2_secrets.as_ref().is_none_or(|s| {
-                                    !bool::from(s.mailbox_secret().ct_eq(&*cur.secret))
-                                })
-                            }
-                            _ => true,
-                        }
+                        !explicit_peer_is_usable(&roster, pid, &cur.secret)
                     } else {
                         st.desired
                             .get(pid)
@@ -540,14 +544,7 @@ impl RelayV2RosterSync {
                 && existing.opts.matches(&opts)
             {
                 let roster = read_roster();
-                let still_usable = roster.get(peer_id).is_some_and(|entry| {
-                    is_usable_v2_entry(&roster, entry)
-                        && !roster.crl_revokes_identity(peer_id, &entry.static_pub)
-                        && entry
-                            .v2_secrets
-                            .as_ref()
-                            .is_some_and(|s| bool::from(s.mailbox_secret().ct_eq(&*secret)))
-                });
+                let still_usable = explicit_peer_is_usable(&roster, peer_id, &secret);
                 if !still_usable {
                     let removed = st.listeners.remove(&key).into_iter().collect::<Vec<_>>();
                     drop(st);
@@ -578,14 +575,7 @@ impl RelayV2RosterSync {
         let (closed_now, still_usable, to_stop) = {
             let mut st = lock_inner(&self.inner);
             let roster = read_roster();
-            let still_usable = roster.get(peer_id).is_some_and(|entry| {
-                is_usable_v2_entry(&roster, entry)
-                    && !roster.crl_revokes_identity(peer_id, &entry.static_pub)
-                    && entry
-                        .v2_secrets
-                        .as_ref()
-                        .is_some_and(|s| bool::from(s.mailbox_secret().ct_eq(&*secret)))
-            });
+            let still_usable = explicit_peer_is_usable(&roster, peer_id, &secret);
             if st.closed || !still_usable {
                 (st.closed, still_usable, None)
             } else {
@@ -746,14 +736,7 @@ impl RelayV2RosterSync {
                         {
                             return true;
                         }
-                        return match roster.get(pid) {
-                            Some(entry) if is_usable_v2_entry(&roster, entry) => {
-                                entry.v2_secrets.as_ref().is_none_or(|s| {
-                                    !bool::from(s.mailbox_secret().ct_eq(&*cur.secret))
-                                })
-                            }
-                            _ => true,
-                        };
+                        return !explicit_peer_is_usable(&roster, pid, &cur.secret);
                     }
                     let Some(slot) = st.slots.get(url) else {
                         return true;
@@ -1284,6 +1267,121 @@ mod tests {
             .unwrap();
         let got = desired_relay_v2_mailboxes(&roster, 100);
         assert!(got.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn explicit_listener_stops_when_crl_revokes_roster_key_alias() {
+        use tendril_core::grants::{RevocationListUnsigned, sign_crl};
+        use tendril_core::identity::EndpointIdentity;
+
+        use crate::providers::EmbeddedRelay;
+
+        let alias = "host-crl-alias";
+        let host = EndpointIdentity::generate().unwrap();
+        let mut base = Roster::new();
+        let peer_id = add_peer(&mut base, 0x91, PeerState::Active, Some(100), 0xF1);
+        assert_ne!(alias, peer_id);
+
+        let mut alias_json = serde_json::to_value(&base).unwrap();
+        let entry_val = alias_json["entries"]
+            .as_object_mut()
+            .unwrap()
+            .remove(&peer_id)
+            .unwrap();
+        let saved_v2_secrets = entry_val["v2_secrets"].clone();
+        assert!(!saved_v2_secrets.is_null());
+        alias_json["entries"]
+            .as_object_mut()
+            .unwrap()
+            .insert(alias.to_owned(), entry_val);
+        let alias_roster: Roster = serde_json::from_value(alias_json).unwrap();
+        assert_eq!(alias_roster.get(alias).unwrap().device_id, peer_id);
+        let secret = Zeroizing::new(
+            *alias_roster
+                .get(alias)
+                .unwrap()
+                .v2_secrets
+                .as_ref()
+                .unwrap()
+                .mailbox_secret(),
+        );
+
+        let mut revoked_by_alias = alias_roster.clone();
+        let crl = sign_crl(
+            RevocationListUnsigned {
+                v: 1,
+                issuer: host.host_id().to_owned(),
+                seq: 1,
+                revoked_devices: vec![alias.to_owned()],
+                revoked_nonces: Vec::new(),
+                ts: "2026-01-01T00:00:00Z".to_owned(),
+            },
+            host.signing_key(),
+        )
+        .unwrap();
+        revoked_by_alias
+            .ingest_crl(crl, host.host_id(), host.signing_key().public_key())
+            .unwrap();
+        let mut revoked_json = serde_json::to_value(&revoked_by_alias).unwrap();
+        revoked_json["entries"][alias]["state"] = serde_json::json!("active");
+        revoked_json["entries"][alias]["v2_secrets"] = saved_v2_secrets;
+        let revoked_by_alias: Roster = serde_json::from_value(revoked_json).unwrap();
+
+        let alias_entry = revoked_by_alias.get(alias).unwrap();
+        assert!(is_usable_v2_entry(&revoked_by_alias, alias_entry));
+        assert!(revoked_by_alias.crl_revokes_identity(alias, &alias_entry.static_pub));
+        assert!(alias_entry.v2_secrets.is_some());
+
+        let relay = EmbeddedRelay::bind_local("127.0.0.1").await.unwrap();
+        let sync = RelayV2RosterSync::new();
+        let router = InboundRouter::new();
+        let opts = RelayV2SlotOptions {
+            expected_host: Some("127.0.0.1".to_owned()),
+            ..RelayV2SlotOptions::default()
+        };
+
+        sync.bind_explicit(
+            &relay.ws_v2_url(),
+            opts.clone(),
+            alias,
+            secret.clone(),
+            &router,
+            &Handle::current(),
+            || alias_roster.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sync.active_listener_count(), 1);
+        sync.stop_unusable_with(|| revoked_by_alias.clone());
+        assert_eq!(sync.active_listener_count(), 0);
+        assert!(!sync.has_alive_listener(alias));
+
+        sync.bind_explicit(
+            &relay.ws_v2_url(),
+            opts,
+            alias,
+            secret,
+            &router,
+            &Handle::current(),
+            || alias_roster.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sync.active_listener_count(), 1);
+        sync.reconcile_and_bind(
+            &router,
+            &Handle::current(),
+            &|| revoked_by_alias.clone(),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sync.active_listener_count(), 0);
+        assert!(!sync.has_alive_listener(alias));
+
+        sync.stop_all();
+        router.close();
     }
 
     #[tokio::test]
