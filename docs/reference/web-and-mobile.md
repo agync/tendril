@@ -163,6 +163,31 @@ Android 15 limits `dataSync` foreground services to 6 hours in 24 and then calls
 - Verification note: `swift test` (60 tests in 6 suites, including the refusal suite `TendrilRefusalTests` (a refused Wire v2 `connectV2` and `connectWithOptions`, a Wire v1 refusal on a closed event, the endpoint calls, and a refusal read amid concurrent FFI calls), `keychainSealedEndpointHostsGroupAcrossRestart`, `keychainSealedEndpointMigratesLegacyRosterOnce`, and `keychainConcurrentFirstOpensShareOneIdentity` through the `customKeyProvider` seam and the group refusal without a state directory; verified 2026-11-27) and `aarch64-apple-darwin` (macOS arm64) release builds pass on macOS arm64 with Swift 6.4.2 (verified 2026-11-22); with full `Xcode.app` (`iPhoneOS` and `iPhoneSimulator` SDKs), `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `TendrilFFI.xcframework` (3 `arm64` slices), and `xcodebuild -scheme Tendril` builds for `generic/platform=iOS` and `generic/platform=iOS Simulator` all pass.
 - Swift test prerequisites: the full `Xcode.app` toolchain (`DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`; Command Line Tools alone cannot build Swift Testing), a release `tendril-ffi` build (`cargo build --release -p tendril-ffi --lib`; a debug build [overflows the test thread stack](../design/apple-platform.md#stack-use-on-worker-threads) in ML-DSA key generation, so clean `.build` after switching; older Swift build systems search `target/debug` before a path given with `-Xlinker`, so remove `target/debug/libtendril_ffi.*`, which `make examples/swift` builds, before `swift test`), and debug `tendril-relay` and `tendril-conformance-peer` binaries. Keychain tests skip themselves when no login Keychain is available, for example over ssh.
 
+## Revocable share links
+
+`@tendril-sdk/web` and `crates/tendril-wasm` implement the client side of revocable `tendril://share` links ([design](../design/share-links.md), `spec/share-v1.md`). Mobile Kotlin and Swift wrap the six C ABI functions documented in [Revocable share links](ffi-and-bindings.md#revocable-share-links).
+
+### Browser (`parseShareUri` and `TendrilWebClient.connectShare`)
+
+- **`parseShareUri(uri): ShareUriInfo`** (wrapping `parse_share_uri_json`): accepts a canonical `tendril://share?...` URI or `#` / `http://...#...` / `https://...#...` fragment wrapper (`<= 2,048` B raw, `<= 1,024` B extracted), rejects `"tendril://share"` or `"sk="` appearing before `#` (raw lowercased or single-pass percent-decoded lowercased), and returns `{v, host, sid, k, sh, id, seq, aud, sub, rp, ep, exp, rq, rs}` with **`sk` omitted**.
+- **`TendrilWebClient.connectShare(shareUri, opts?): Promise<TendrilWebSession>`** (wrapping `check_share_uri_not_expired` and `WasmV2SessionInitiator.new_share`):
+  - **Identity default:** for `any` audience links, generates a fresh ephemeral `WasmIdentity.generate(null)` per connect unless `useClientIdentity: true`. For `claim`, `device`, and `anchor` links, uses the client's persistent identity.
+  - **Zero roster writes:** creates an isolated throwaway `WasmRoster` per candidate and never calls `onPersistRoster` / `onPersistRosterBytes` or writes share state to client storage.
+  - **Upgrade and stream policy:** supports `stream/v1` via `stream: true` and forbids `webrtc/v1` upgrades (`is_share_session()` returns `true`; `can_send_path_upgrade()` returns `false`).
+  - **Options (`ConnectShareOptions`):** `endpoint`, `name`, `stream`, `anchorSigningPubB64`, `anchorGrantJson`, `useClientIdentity`, `idleTimeoutMs`, `relayAuthTicket`, `relayAuthSecret`, `relayAuthOrigins`, `allowInsecureWs`, `p2pRelayUrls`, `p2pRelayAuthToken`, `timeoutMs`, and `signal` (`p2pApiSecret` is rejected in browser clients).
+  - **Fatal codes and ranking:** `share_device_kicked`, `share_claim_limit_reached`, and `share_expired` rank at severity `5` alongside refusals; `invalid_share_uri` ranks at severity `2`. Fatal share errors (`rotation_fork_detected`, `peer_revoked`, `host_key_unverified`, `invalid_signature`, `version_downgrade`, `share_expired`, `share_device_kicked`, `share_claim_limit_reached`, `share_not_found`, `invalid_share_uri`) abort fallback across remaining candidates immediately.
+
+### Mobile entry points (Kotlin and Swift)
+
+| Operation | Kotlin (`TendrilEndpoint` / `TendrilNative`) | Swift (`TendrilEndpoint` / `TendrilCrypto`) |
+|---|---|---|
+| Parse URI (no `sk`) | `parseShareUri` / `TendrilNative.parseShareUriJson` | `parseShareUri` |
+| Issue share URI | `issueShareUri` | `issueShareUri` |
+| List active shares | `listShares` | `listShares` |
+| Withdraw share | `withdrawShare` | `withdrawShare` |
+| Kick claimed device | `kickShareDevice` | `kickShareDevice` |
+| Connect to share | `connectShare` | `connectShare` |
+
 ## Gate #7 baselines
 
 | Artifact | Target | Raw Size | Stripped / Compressed | Measurement Method |

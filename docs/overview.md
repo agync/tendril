@@ -17,6 +17,7 @@ Tendril is a reusable SDK for establishing private, end-to-end encrypted links b
 | Trust boundary | One Rust core owns keys, roster, sessions, grants, and path policy |
 | Network paths | Providers are untrusted byte pipes ranked by locality and reliability |
 | Authority | Confirmation of identity and minting of capabilities are distinct steps; default deny |
+| Share links | Revocable, `Roster`-independent `tendril://share` links over Wire v2 with `any`/`claim`/`device`/`anchor` audiences and `CLOSE 1008` teardown ([guide](usage/share-links.md), [design](design/share-links.md)) |
 | Groups | Single-root v1 groups (up to 32 devices) and opt-in multi-root quorum v2 groups (up to 9 roots, 256 inline members plus quorum-signed edge grants and five member modes); every link is its own pairwise hybrid PQ session |
 | Packaging | Thin bindings for Rust, Go, Python, TypeScript (Node and Web WASM), Swift, and Kotlin |
 | Relay model | Public relay out of the box, with self-hosted and embedded relays on the same protocol |
@@ -29,6 +30,7 @@ In scope:
 - Human-verified pairing via short code and SAS/fingerprint comparison, plus opt-in machine-to-machine (M2M) single-use token enrollment with trust anchors
 - One pairing QR code that carries several host-signed routes (LAN, overlay, relay), automatic fallback between them on later connects, and signed route updates when a host's addresses change (see [Seamless pairing defaults](usage/seamless-pairing.md))
 - Signed, expiring, revocable capability grants checked on connection and on every authorized action
+- Revocable public and scoped share links (`tendril://share`, Wire v2) for temporary or audience-scoped access without pairing or permanent device revocation (see [guide](usage/share-links.md), [design](design/share-links.md), and [ADR 0008](adr/0008-share-links.md))
 - Pluggable providers spanning local, direct, overlay, peer-to-peer, relay, and broker paths
 - Small peer mesh groups (v1, up to 32 devices, single root; see [Small peer mesh groups](design/groups.md)) and opt-in multi-root quorum groups (v2, up to 9 roots, epoch-chained root rotation, five member modes, up to 256 inline members plus quorum-signed edge grants; see [ADR 0007](adr/0007-groups-v2-quorum.md)), over independent pairwise sessions with revocation and rendezvous-key rotation
 
