@@ -40,8 +40,8 @@ use tendril_core::v2::{
     MeetingPairAction, MeetingPairOutcome, PaddingPolicy, PakeArgon2Params, RekeyStatus,
     RekeyThresholds, RendezvousReplayCache, ScheduleJitterPolicy, SealedSession,
     V2GroupMsg1Candidate, V2InnerFrame, V2MeetingInitiator, V2PairAction, V2PairOutcome,
-    V2PakePairInitiator, V2PakePairResponder, V2PinnedHost, V2RefusalCaches, V2SessionAction,
-    V2SessionInitiator, V2SessionResponder,
+    V2PakeMsg3Stage, V2PakePairInitiator, V2PakePairResponder, V2PinnedHost, V2RefusalCaches,
+    V2SessionAction, V2SessionInitiator, V2SessionResponder,
 };
 use tendril_core::wire::{
     FLAG_PAKE_PAIR, InnerFrameType, Intent, PREAMBLE_FLAG_NONE, PathUpgradeMsg, PathUpgradeState,
@@ -814,43 +814,77 @@ async fn drive_v2_pake_pair_responder_inner(
                 continue;
             }
             let claim_bytes = std::mem::take(&mut pending_claim_bytes);
-            match &backend {
-                V2ResponderRosterBackend::InMemory { roster } => {
-                    let m = machine.as_mut().ok_or_else(|| {
-                        RuntimeError::Protocol("v2 PAKE responder state missing".into())
-                    })?;
-                    let mut mgr = manager
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let mut rst = roster
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    m.feed_bytes(&claim_bytes, now_unix, &mut mgr, &mut rst)?
+            let mut m = machine
+                .take()
+                .ok_or_else(|| RuntimeError::Protocol("v2 PAKE responder state missing".into()))?;
+            let (mut m, stage) = tokio::task::spawn_blocking(move || {
+                let stage = m.prepare_pake_msg3(&claim_bytes)?;
+                Ok::<_, CoreError>((m, stage))
+            })
+            .await
+            .map_err(|err| {
+                RuntimeError::Protocol(format!("v2 PAKE msg3 prepare task failed: {err}"))
+            })??;
+            match stage {
+                V2PakeMsg3Stage::NeedMoreBytes => {
+                    machine = Some(m);
+                    continue;
                 }
-                V2ResponderRosterBackend::DiskStore { store, store_lock } => {
-                    let _guard = store_lock.lock().await;
-                    let mut m = machine.take().ok_or_else(|| {
-                        RuntimeError::Protocol("v2 PAKE responder state missing".into())
-                    })?;
-                    let store_c: StateStore = (**store).clone();
-                    let mgr_c = Arc::clone(manager);
-                    let blocking_res = tokio::task::spawn_blocking(move || {
-                        let actions = store_c.update_roster(|rst| {
-                            let mut mgr = mgr_c
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            m.feed_bytes(&claim_bytes, now_unix, &mut mgr, rst)
-                                .map_err(Into::into)
-                        })?;
-                        Ok::<_, RuntimeError>((m, actions))
+                V2PakeMsg3Stage::Actions(actions) => {
+                    machine = Some(m);
+                    actions
+                }
+                V2PakeMsg3Stage::ReadyToBurn => {
+                    {
+                        let mut mgr = manager
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        m.burn_pake_msg3_code(&mut mgr, now_unix)?;
+                    }
+                    let (mut m, err_actions) = tokio::task::spawn_blocking(move || {
+                        let actions = m.verify_pake_msg3_claim()?;
+                        Ok::<_, CoreError>((m, actions))
                     })
                     .await
                     .map_err(|err| {
-                        RuntimeError::Protocol(format!("v2 PAKE store task failed: {err}"))
-                    })?;
-                    let (returned_m, actions) = blocking_res?;
-                    machine = Some(returned_m);
-                    actions
+                        RuntimeError::Protocol(format!("v2 PAKE msg3 verify task failed: {err}"))
+                    })??;
+                    if let Some(actions) = err_actions {
+                        machine = Some(m);
+                        actions
+                    } else {
+                        match &backend {
+                            V2ResponderRosterBackend::InMemory { roster } => {
+                                let actions = {
+                                    let mut rst = roster
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    m.commit_pake_msg3(&mut rst, now_unix)?
+                                };
+                                machine = Some(m);
+                                actions
+                            }
+                            V2ResponderRosterBackend::DiskStore { store, store_lock } => {
+                                let _guard = store_lock.lock().await;
+                                let store_c: StateStore = (**store).clone();
+                                let (returned_m, actions) =
+                                    tokio::task::spawn_blocking(move || {
+                                        let actions = store_c.update_roster(|rst| {
+                                            m.commit_pake_msg3(rst, now_unix).map_err(Into::into)
+                                        })?;
+                                        Ok::<_, RuntimeError>((m, actions))
+                                    })
+                                    .await
+                                    .map_err(|err| {
+                                        RuntimeError::Protocol(format!(
+                                            "v2 PAKE store task failed: {err}"
+                                        ))
+                                    })??;
+                                machine = Some(returned_m);
+                                actions
+                            }
+                        }
+                    }
                 }
             }
         };

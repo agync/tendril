@@ -6898,6 +6898,36 @@ impl V2PakeMsg1Work {
     }
 }
 
+/// Stage returned by [`V2PakePairResponder::prepare_pake_msg3`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum V2PakeMsg3Stage {
+    NeedMoreBytes,
+    ReadyToBurn,
+    Actions(Vec<V2PairAction>),
+}
+
+struct PakeMsg3Ready {
+    transport: Box<NoiseTransport>,
+    post_msg2_hash: [u8; 32],
+    code: Zeroizing<String>,
+    peer_static: [u8; 32],
+    claim: PairClaim,
+}
+
+struct PakeMsg3Burned {
+    ready: Box<PakeMsg3Ready>,
+    burn_err_code: Option<&'static str>,
+}
+
+struct PakeMsg3Verified {
+    transport: Box<NoiseTransport>,
+    peer_static: [u8; 32],
+    claimed_key: Option<HybridSigningPublicKey>,
+    claim: PairClaim,
+    sas: String,
+    v2_secrets: V2PeerSecrets,
+}
+
 enum PakeRespPhase {
     AwaitPreamble,
     AwaitMsg1,
@@ -6906,6 +6936,9 @@ enum PakeRespPhase {
         hs: Box<NoiseHfsHandshake>,
         authenticated: Option<Box<PakeAuthenticatedMsg1>>,
     },
+    Msg3Ready(Box<PakeMsg3Ready>),
+    Msg3Burned(Box<PakeMsg3Burned>),
+    Msg3Verified(Box<PakeMsg3Verified>),
     Closed,
 }
 
@@ -7068,7 +7101,11 @@ impl V2PakePairResponder {
     ) -> Result<Option<V2PakeMsg1Work>, CoreError> {
         if matches!(
             self.phase,
-            PakeRespPhase::Msg1Pending | PakeRespPhase::AwaitMsg3 { .. }
+            PakeRespPhase::Msg1Pending
+                | PakeRespPhase::AwaitMsg3 { .. }
+                | PakeRespPhase::Msg3Ready(_)
+                | PakeRespPhase::Msg3Burned(_)
+                | PakeRespPhase::Msg3Verified(_)
         ) {
             return Err(CoreError::NotReady("v2 PAKE msg1 already parsed"));
         }
@@ -7268,6 +7305,246 @@ impl V2PakePairResponder {
         Ok(())
     }
 
+    fn prepare_msg3_from_state(
+        &mut self,
+        mut hs: Box<NoiseHfsHandshake>,
+        authenticated: Option<Box<PakeAuthenticatedMsg1>>,
+        body: &[u8],
+    ) -> Result<V2PakeMsg3Stage, CoreError> {
+        let Some(auth_box) = authenticated else {
+            // Unauthenticated probe: do NOT charge live pairing codes.
+            let _ = hs.read_message_vec(body);
+            return Err(CoreError::PairingAuthFailed);
+        };
+        let PakeAuthenticatedMsg1 {
+            keys,
+            post_msg2_hash,
+            code: code_str,
+        } = *auth_box;
+        // Do not burn/charge live pairing codes on msg3 failures: an attacker
+        // cannot reach msg3 without a fresh valid msg1 (`is_pake_msg1_allowed`),
+        // and legitimate retries require a fresh msg1 salt.
+        let pt = hs
+            .read_message_vec(body)
+            .map_err(|_| CoreError::PairingAuthFailed)?;
+        let (init_mac, claim_json) = unpad_pake_msg3_payload(&pt)?;
+        let expected_mac =
+            compute_pake_init_mac(&keys.pake_confirm_key, &post_msg2_hash, claim_json);
+        if !bool::from(expected_mac.ct_eq(&init_mac)) {
+            return Err(CoreError::PairingAuthFailed);
+        }
+
+        let peer_static: [u8; 32] = *hs.get_remote_static().ok_or(CoreError::ProtocolViolation(
+            "missing initiator static key in msg3",
+        ))?;
+        if !is_valid_x25519_public_key(&peer_static) {
+            return Err(CoreError::ProtocolViolation(
+                "invalid or low-order initiator static key",
+            ));
+        }
+        let mut transport = hs.into_transport_mode()?;
+
+        let claim: PairClaim = match serde_json::from_slice(claim_json) {
+            Ok(c) => c,
+            Err(_) => {
+                let mut actions = Vec::new();
+                write_v2_pair_error(&mut transport, "protocol_error", &mut actions)?;
+                return Ok(V2PakeMsg3Stage::Actions(actions));
+            }
+        };
+        if claim.name.is_empty()
+            || claim.kind.is_empty()
+            || claim.name.len() > 256
+            || claim.kind.len() > 64
+            || has_control_chars(&claim.name)
+            || has_control_chars(&claim.kind)
+        {
+            let mut actions = Vec::new();
+            write_v2_pair_error(&mut transport, "protocol_error", &mut actions)?;
+            return Ok(V2PakeMsg3Stage::Actions(actions));
+        }
+        if claim.signing_pub.is_some() != claim.enroll_proof.is_some() || claim.route_seq.is_some()
+        {
+            let mut actions = Vec::new();
+            write_v2_pair_error(&mut transport, "protocol_error", &mut actions)?;
+            return Ok(V2PakeMsg3Stage::Actions(actions));
+        }
+
+        self.phase = PakeRespPhase::Msg3Ready(Box::new(PakeMsg3Ready {
+            transport: Box::new(transport),
+            post_msg2_hash,
+            code: code_str,
+            peer_static,
+            claim,
+        }));
+        Ok(V2PakeMsg3Stage::ReadyToBurn)
+    }
+
+    /// Consumes inbound `msg3` bytes, decrypts and validates the claim syntax without holding
+    /// `PairingManager` or `Roster` locks, and advances to the burn stage when ready.
+    pub fn prepare_pake_msg3(&mut self, chunk: &[u8]) -> Result<V2PakeMsg3Stage, CoreError> {
+        if matches!(self.phase, PakeRespPhase::Closed) {
+            return Err(CoreError::SessionClosed {
+                code: SessionCloseCode::NORMAL,
+                reason: "v2 PAKE pairing session closed".to_string(),
+            });
+        }
+        if !matches!(self.phase, PakeRespPhase::AwaitMsg3 { .. }) {
+            return Err(CoreError::NotReady("v2 PAKE msg3 not expected"));
+        }
+        self.ingest_chunk(chunk)?;
+        let body = match self.reader.next_frame() {
+            Ok(Some(body)) => body,
+            Ok(None) => return Ok(V2PakeMsg3Stage::NeedMoreBytes),
+            Err(err) => {
+                self.phase = PakeRespPhase::Closed;
+                return Err(err);
+            }
+        };
+        let PakeRespPhase::AwaitMsg3 { hs, authenticated } =
+            std::mem::replace(&mut self.phase, PakeRespPhase::Closed)
+        else {
+            return Err(CoreError::NotReady("v2 PAKE msg3 not expected"));
+        };
+        self.prepare_msg3_from_state(hs, authenticated, &body)
+    }
+
+    /// Burns the authenticated pairing code in `manager` so it cannot be reused.
+    pub fn burn_pake_msg3_code(
+        &mut self,
+        manager: &mut PairingManager,
+        now_unix: u64,
+    ) -> Result<(), CoreError> {
+        let PakeRespPhase::Msg3Ready(ready) =
+            std::mem::replace(&mut self.phase, PakeRespPhase::Closed)
+        else {
+            return Err(CoreError::NotReady("v2 PAKE msg3 not ready to burn"));
+        };
+        let burn_err_code = manager
+            .burn_pake_code(&ready.code, self.path, now_unix)
+            .err()
+            .map(|e| e.pair_error_code());
+        self.phase = PakeRespPhase::Msg3Burned(Box::new(PakeMsg3Burned {
+            ready,
+            burn_err_code,
+        }));
+        Ok(())
+    }
+
+    /// Verifies the optional human signing-key claim and derives post-handshake secrets without
+    /// holding `PairingManager` or `Roster` locks.
+    pub fn verify_pake_msg3_claim(&mut self) -> Result<Option<Vec<V2PairAction>>, CoreError> {
+        let PakeRespPhase::Msg3Burned(mut burned) =
+            std::mem::replace(&mut self.phase, PakeRespPhase::Closed)
+        else {
+            return Err(CoreError::NotReady("v2 PAKE msg3 code not burned"));
+        };
+        if let Some(code) = burned.burn_err_code {
+            let mut actions = Vec::new();
+            write_v2_pair_error(&mut burned.ready.transport, code, &mut actions)?;
+            return Ok(Some(actions));
+        }
+        let claimed_key = match (
+            &burned.ready.claim.signing_pub,
+            &burned.ready.claim.enroll_proof,
+        ) {
+            (Some(key_b64), Some(proof_b64)) => match verify_human_key_claim(
+                key_b64,
+                proof_b64,
+                &burned.ready.post_msg2_hash,
+                &burned.ready.peer_static,
+            ) {
+                Ok(key) => Some(key),
+                Err(code) => {
+                    let mut actions = Vec::new();
+                    write_v2_pair_error(&mut burned.ready.transport, code, &mut actions)?;
+                    return Ok(Some(actions));
+                }
+            },
+            _ => None,
+        };
+        let sas = pairing_sas(&burned.ready.post_msg2_hash);
+        let (reconnect_secret, mailbox_secret) = burned
+            .ready
+            .transport
+            .export_v2_secrets(&self.local_static_pub);
+        let v2_secrets = V2PeerSecrets::new(*reconnect_secret, *mailbox_secret);
+        let PakeMsg3Ready {
+            transport,
+            peer_static,
+            claim,
+            ..
+        } = *burned.ready;
+        self.phase = PakeRespPhase::Msg3Verified(Box::new(PakeMsg3Verified {
+            transport,
+            peer_static,
+            claimed_key,
+            claim,
+            sas,
+            v2_secrets,
+        }));
+        Ok(None)
+    }
+
+    /// Records the verified peer in `roster` and emits the encrypted pairing response actions.
+    pub fn commit_pake_msg3(
+        &mut self,
+        roster: &mut Roster,
+        now_unix: u64,
+    ) -> Result<Vec<V2PairAction>, CoreError> {
+        let PakeRespPhase::Msg3Verified(mut verified) =
+            std::mem::replace(&mut self.phase, PakeRespPhase::Closed)
+        else {
+            return Err(CoreError::NotReady("v2 PAKE msg3 claim not verified"));
+        };
+        let mut actions = Vec::new();
+        let peer_id = match apply_responder_v2_record(
+            roster,
+            verified.peer_static,
+            verified.claimed_key,
+            &verified.claim.name,
+            &verified.claim.kind,
+            &verified.sas,
+            &verified.v2_secrets,
+            self.sas_required,
+            Some(now_unix),
+        ) {
+            Ok(id) => id,
+            Err(err) => {
+                write_v2_pair_error(&mut verified.transport, err.pair_error_code(), &mut actions)?;
+                return Ok(actions);
+            }
+        };
+
+        let resp = PairResponse::Success {
+            device_id: peer_id.clone(),
+            status: "pending".to_string(),
+            host_signing_pub: self.host_signing_key.public_key().to_b64url(),
+            #[cfg(not(test))]
+            route_set: None,
+            #[cfg(test)]
+            route_set: self.route_set_injection.clone(),
+        };
+        let json = Zeroizing::new(pad_v2_pair_response(
+            &serde_json::to_vec(&resp).map_err(|err| CoreError::Json(err.to_string()))?,
+        )?);
+        let ct = verified.transport.write_message_vec(&json)?;
+        actions.push(V2PairAction::WriteBytes(encode_frame(&ct)?));
+        actions.push(V2PairAction::Completed(V2PairOutcome::ResponderPending {
+            device_id: peer_id,
+            device_static_pub: verified.peer_static,
+            device_fingerprint: fingerprint_device(&verified.peer_static),
+            pairing_sas: verified.sas,
+            name: verified.claim.name,
+            kind: verified.claim.kind,
+            v2_secrets: verified.v2_secrets,
+        }));
+        actions.push(V2PairAction::CloseTransport(
+            "v2 pairing response sent".to_string(),
+        ));
+        Ok(actions)
+    }
+
     fn handle_frame(
         &mut self,
         body: &[u8],
@@ -7291,129 +7568,30 @@ impl V2PakePairResponder {
             PakeRespPhase::Msg1Pending => {
                 Err(CoreError::NotReady("v2 PAKE msg1 evaluation pending"))
             }
-            PakeRespPhase::AwaitMsg3 {
-                mut hs,
-                authenticated,
-            } => {
-                let Some(auth_box) = authenticated else {
-                    // Unauthenticated probe: do NOT charge live pairing codes.
-                    let _ = hs.read_message_vec(body);
-                    return Err(CoreError::PairingAuthFailed);
-                };
-                let PakeAuthenticatedMsg1 {
-                    keys,
-                    post_msg2_hash,
-                    code: code_str,
-                } = *auth_box;
-                // Do not burn/charge live pairing codes on msg3 failures: an attacker
-                // cannot reach msg3 without a fresh valid msg1 (`is_pake_msg1_allowed`),
-                // and legitimate retries require a fresh msg1 salt.
-                let pt = hs
-                    .read_message_vec(body)
-                    .map_err(|_| CoreError::PairingAuthFailed)?;
-                let (init_mac, claim_json) = unpad_pake_msg3_payload(&pt)?;
-                let expected_mac =
-                    compute_pake_init_mac(&keys.pake_confirm_key, &post_msg2_hash, claim_json);
-                if !bool::from(expected_mac.ct_eq(&init_mac)) {
-                    return Err(CoreError::PairingAuthFailed);
-                }
-
-                let peer_static: [u8; 32] = *hs.get_remote_static().ok_or(
-                    CoreError::ProtocolViolation("missing initiator static key in msg3"),
-                )?;
-                if !is_valid_x25519_public_key(&peer_static) {
-                    return Err(CoreError::ProtocolViolation(
-                        "invalid or low-order initiator static key",
-                    ));
-                }
-                let mut transport = hs.into_transport_mode()?;
-
-                let claim: PairClaim = match serde_json::from_slice(claim_json) {
-                    Ok(c) => c,
-                    Err(_) => {
-                        return write_v2_pair_error(&mut transport, "protocol_error", actions);
+            PakeRespPhase::AwaitMsg3 { hs, authenticated } => {
+                match self.prepare_msg3_from_state(hs, authenticated, body)? {
+                    V2PakeMsg3Stage::ReadyToBurn => {
+                        self.burn_pake_msg3_code(manager, now_unix)?;
+                        if let Some(err_actions) = self.verify_pake_msg3_claim()? {
+                            actions.extend(err_actions);
+                            return Ok(());
+                        }
+                        actions.extend(self.commit_pake_msg3(roster, now_unix)?);
+                        Ok(())
                     }
-                };
-                if claim.name.is_empty()
-                    || claim.kind.is_empty()
-                    || claim.name.len() > 256
-                    || claim.kind.len() > 64
-                    || has_control_chars(&claim.name)
-                    || has_control_chars(&claim.kind)
-                {
-                    return write_v2_pair_error(&mut transport, "protocol_error", actions);
-                }
-                if claim.signing_pub.is_some() != claim.enroll_proof.is_some()
-                    || claim.route_seq.is_some()
-                {
-                    return write_v2_pair_error(&mut transport, "protocol_error", actions);
-                }
-
-                if let Err(err) = manager.burn_pake_code(&code_str, self.path, now_unix) {
-                    return write_v2_pair_error(&mut transport, err.pair_error_code(), actions);
-                }
-
-                let claimed_key = match (&claim.signing_pub, &claim.enroll_proof) {
-                    (Some(key_b64), Some(proof_b64)) => match verify_human_key_claim(
-                        key_b64,
-                        proof_b64,
-                        &post_msg2_hash,
-                        &peer_static,
-                    ) {
-                        Ok(key) => Some(key),
-                        Err(code) => return write_v2_pair_error(&mut transport, code, actions),
-                    },
-                    _ => None,
-                };
-
-                let sas = pairing_sas(&post_msg2_hash);
-                let (reconnect_secret, mailbox_secret) =
-                    transport.export_v2_secrets(&self.local_static_pub);
-                let v2_secrets = V2PeerSecrets::new(*reconnect_secret, *mailbox_secret);
-                let peer_id = match apply_responder_v2_record(
-                    roster,
-                    peer_static,
-                    claimed_key,
-                    &claim.name,
-                    &claim.kind,
-                    &sas,
-                    &v2_secrets,
-                    self.sas_required,
-                    Some(now_unix),
-                ) {
-                    Ok(id) => id,
-                    Err(err) => {
-                        return write_v2_pair_error(&mut transport, err.pair_error_code(), actions);
+                    V2PakeMsg3Stage::Actions(err_actions) => {
+                        actions.extend(err_actions);
+                        Ok(())
                     }
-                };
-
-                let resp = PairResponse::Success {
-                    device_id: peer_id.clone(),
-                    status: "pending".to_string(),
-                    host_signing_pub: self.host_signing_key.public_key().to_b64url(),
-                    #[cfg(not(test))]
-                    route_set: None,
-                    #[cfg(test)]
-                    route_set: self.route_set_injection.clone(),
-                };
-                let json = Zeroizing::new(pad_v2_pair_response(
-                    &serde_json::to_vec(&resp).map_err(|err| CoreError::Json(err.to_string()))?,
-                )?);
-                let ct = transport.write_message_vec(&json)?;
-                actions.push(V2PairAction::WriteBytes(encode_frame(&ct)?));
-                actions.push(V2PairAction::Completed(V2PairOutcome::ResponderPending {
-                    device_id: peer_id,
-                    device_static_pub: peer_static,
-                    device_fingerprint: fingerprint_device(&peer_static),
-                    pairing_sas: sas,
-                    name: claim.name,
-                    kind: claim.kind,
-                    v2_secrets,
-                }));
-                actions.push(V2PairAction::CloseTransport(
-                    "v2 pairing response sent".to_string(),
-                ));
-                Ok(())
+                    V2PakeMsg3Stage::NeedMoreBytes => {
+                        Err(CoreError::NotReady("v2 PAKE msg3 not expected"))
+                    }
+                }
+            }
+            PakeRespPhase::Msg3Ready(_)
+            | PakeRespPhase::Msg3Burned(_)
+            | PakeRespPhase::Msg3Verified(_) => {
+                Err(CoreError::NotReady("v2 PAKE msg3 stage in progress"))
             }
             PakeRespPhase::AwaitPreamble => {
                 Err(CoreError::NotReady("v2 PAKE pairing preamble missing"))
@@ -8282,6 +8460,251 @@ mod tests {
         let entry = roster.get(&dev.device_id()).unwrap();
         assert_eq!(entry.state, PeerState::Pending);
         assert_eq!(entry.signing_pub, None);
+    }
+
+    fn split_msg2_with_tamper(
+        tamper: Option<crate::pairing::KeyClaimTamper>,
+        recorded: bool,
+    ) -> (
+        V2PakePairInitiator,
+        Vec<u8>,
+        V2PakePairResponder,
+        PairingManager,
+        String,
+        String,
+    ) {
+        let host = EndpointIdentity::from_keys(
+            StaticKeypair::from_scalar([0x41; 32]),
+            SigningKeypair::from_seed([0x42; 32]),
+        )
+        .with_host_id("host-split-msg3");
+        let cli = EndpointIdentity::from_keys(
+            StaticKeypair::from_scalar([0x51; 32]),
+            SigningKeypair::from_seed([0x52; 32]),
+        );
+        let cli_id = cli.device_id();
+        let params = PakeArgon2Params::for_testing_only();
+        let mut mgr = PairingManager::new(crate::pairing::PairingConfig::default());
+        let code = mgr
+            .issue_code(crate::pairing::PairingCodeKind::Remote3Group, TEST_NOW_UNIX)
+            .unwrap();
+        let mut init = V2PakePairInitiator::new(&cli, "Cli", "cli", &code, None, params).unwrap();
+        if let Some(t) = tamper {
+            init = init.with_key_claim_tamper_for_testing_only(t);
+        }
+        let mut resp = V2PakePairResponder::new(&host, PairingPathKind::Remote, params).unwrap();
+        let m1 = pake_wire(&init.start().unwrap());
+        let work = resp
+            .parse_pake_msg1_header(&m1)
+            .unwrap()
+            .expect("complete msg1");
+        let allowed = mgr.allowed_live_codes(work.path(), TEST_NOW_UNIX);
+        let cache_ok = mgr.is_pake_msg1_allowed(work.salt(), work.candidate_mac(), TEST_NOW_UNIX);
+        let matched = V2PakePairResponder::evaluate_pake_msg1(&work, &allowed, cache_ok).unwrap();
+        let committed =
+            recorded && mgr.commit_pake_msg1(*work.salt(), *work.candidate_mac(), TEST_NOW_UNIX);
+        let m2 = pake_wire(&resp.finish_pake_msg1(work, matched, committed).unwrap());
+        (init, m2, resp, mgr, code, cli_id)
+    }
+
+    #[test]
+    fn staged_pake_msg3_completes_happy_path() {
+        let (mut init, m2, mut resp, mut mgr, _code, cli_id) = split_msg2_with_tamper(None, true);
+        let m3 = pake_wire(&init.feed_bytes(&m2).unwrap());
+
+        assert_eq!(
+            resp.prepare_pake_msg3(&m3[..10]).unwrap(),
+            V2PakeMsg3Stage::NeedMoreBytes
+        );
+        assert_eq!(
+            resp.prepare_pake_msg3(&m3[10..]).unwrap(),
+            V2PakeMsg3Stage::ReadyToBurn
+        );
+        resp.burn_pake_msg3_code(&mut mgr, TEST_NOW_UNIX).unwrap();
+        assert_eq!(mgr.live_code_count(TEST_NOW_UNIX), 0);
+        assert!(resp.verify_pake_msg3_claim().unwrap().is_none());
+
+        let mut roster = Roster::new();
+        let m4 = resp.commit_pake_msg3(&mut roster, TEST_NOW_UNIX).unwrap();
+        assert!(m4.iter().any(|a| matches!(
+            a,
+            V2PairAction::Completed(V2PairOutcome::ResponderPending { .. })
+        )));
+        assert!(roster.get(&cli_id).is_some());
+        let done = init.feed_bytes(&pake_wire(&m4)).unwrap();
+        assert!(done.iter().any(|a| matches!(
+            a,
+            V2PairAction::Completed(V2PairOutcome::InitiatorPending { .. })
+        )));
+    }
+
+    #[test]
+    fn staged_pake_msg3_invalid_enroll_proof_burns_code_without_modifying_roster() {
+        use crate::pairing::KeyClaimTamper;
+
+        let (mut init, m2, mut resp, mut mgr, _code, cli_id) =
+            split_msg2_with_tamper(Some(KeyClaimTamper::CorruptEd25519), true);
+        let m3 = pake_wire(&init.feed_bytes(&m2).unwrap());
+
+        assert_eq!(
+            resp.prepare_pake_msg3(&m3).unwrap(),
+            V2PakeMsg3Stage::ReadyToBurn
+        );
+        resp.burn_pake_msg3_code(&mut mgr, TEST_NOW_UNIX).unwrap();
+        assert_eq!(mgr.live_code_count(TEST_NOW_UNIX), 0);
+
+        let err_actions = resp
+            .verify_pake_msg3_claim()
+            .unwrap()
+            .expect("invalid proof must produce error actions");
+        assert!(err_actions.iter().any(|a| matches!(
+            a,
+            V2PairAction::Completed(V2PairOutcome::Rejected { error }) if error == "unauthorized"
+        )));
+        let mut roster = Roster::new();
+        assert_eq!(
+            resp.commit_pake_msg3(&mut roster, TEST_NOW_UNIX),
+            Err(CoreError::NotReady("v2 PAKE msg3 claim not verified"))
+        );
+        assert!(roster.get(&cli_id).is_none());
+    }
+
+    #[test]
+    fn staged_pake_msg3_already_burned_code_rejects_without_modifying_roster() {
+        let (mut init, m2, mut resp, mut mgr, code, cli_id) = split_msg2_with_tamper(None, true);
+        let m3 = pake_wire(&init.feed_bytes(&m2).unwrap());
+        mgr.burn_pake_code(&code, PairingPathKind::Remote, TEST_NOW_UNIX)
+            .unwrap();
+
+        assert_eq!(
+            resp.prepare_pake_msg3(&m3).unwrap(),
+            V2PakeMsg3Stage::ReadyToBurn
+        );
+        resp.burn_pake_msg3_code(&mut mgr, TEST_NOW_UNIX).unwrap();
+        let err_actions = resp
+            .verify_pake_msg3_claim()
+            .unwrap()
+            .expect("burned code must produce error actions");
+        assert!(err_actions.iter().any(|a| matches!(
+            a,
+            V2PairAction::Completed(V2PairOutcome::Rejected { error }) if error == "unauthorized"
+        )));
+        let roster = Roster::new();
+        assert!(roster.get(&cli_id).is_none());
+    }
+
+    #[test]
+    fn staged_pake_msg3_decoy_rejects_without_manager_or_roster() {
+        let (_init, _m2, mut resp, _mgr) = split_msg2_with_recorded(false);
+        let decoy_m3 = encode_frame(&[0u8; 64]).unwrap();
+        assert_eq!(
+            resp.prepare_pake_msg3(&decoy_m3),
+            Err(CoreError::PairingAuthFailed)
+        );
+    }
+
+    #[test]
+    fn staged_pake_msg3_invalid_claim_syntax_skips_code_burn() {
+        use crate::pairing::KeyClaimTamper;
+
+        let (mut init, m2, mut resp, mgr, _code, _cli_id) =
+            split_msg2_with_tamper(Some(KeyClaimTamper::KeyOnly), true);
+        let m3 = pake_wire(&init.feed_bytes(&m2).unwrap());
+
+        let V2PakeMsg3Stage::Actions(actions) = resp.prepare_pake_msg3(&m3).unwrap() else {
+            panic!("expected protocol_error actions");
+        };
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            V2PairAction::Completed(V2PairOutcome::Rejected { error }) if error == "protocol_error"
+        )));
+        assert_eq!(mgr.live_code_count(TEST_NOW_UNIX), 1);
+    }
+
+    #[test]
+    fn staged_pake_msg3_out_of_order_calls_fail_closed() {
+        let host = EndpointIdentity::from_keys(
+            StaticKeypair::from_scalar([0x41; 32]),
+            SigningKeypair::from_seed([0x42; 32]),
+        )
+        .with_host_id("host-fresh-msg3");
+        let mut fresh = V2PakePairResponder::new(
+            &host,
+            PairingPathKind::Remote,
+            PakeArgon2Params::for_testing_only(),
+        )
+        .unwrap();
+        assert!(matches!(
+            fresh.prepare_pake_msg3(&[]),
+            Err(CoreError::NotReady("v2 PAKE msg3 not expected"))
+        ));
+
+        let (_init, _m2, mut resp, mut mgr, _code, _cli_id) = split_msg2_with_tamper(None, true);
+        assert_eq!(
+            resp.burn_pake_msg3_code(&mut mgr, TEST_NOW_UNIX),
+            Err(CoreError::NotReady("v2 PAKE msg3 not ready to burn"))
+        );
+        assert!(matches!(
+            resp.prepare_pake_msg3(&[]),
+            Err(CoreError::SessionClosed { .. })
+        ));
+
+        let (mut init, m2, mut resp, _mgr, _code, _cli_id) = split_msg2_with_tamper(None, true);
+        let m3 = pake_wire(&init.feed_bytes(&m2).unwrap());
+        assert_eq!(
+            resp.prepare_pake_msg3(&m3).unwrap(),
+            V2PakeMsg3Stage::ReadyToBurn
+        );
+        assert_eq!(
+            resp.parse_pake_msg1_header(&[1, 2, 3]).err(),
+            Some(CoreError::NotReady("v2 PAKE msg1 already parsed"))
+        );
+        assert_eq!(
+            resp.prepare_pake_msg3(&[]),
+            Err(CoreError::NotReady("v2 PAKE msg3 not expected"))
+        );
+        assert_eq!(
+            resp.verify_pake_msg3_claim(),
+            Err(CoreError::NotReady("v2 PAKE msg3 code not burned"))
+        );
+
+        let (mut init, m2, mut resp, mut mgr, _code, _cli_id) = split_msg2_with_tamper(None, true);
+        let m3 = pake_wire(&init.feed_bytes(&m2).unwrap());
+        assert_eq!(
+            resp.prepare_pake_msg3(&m3).unwrap(),
+            V2PakeMsg3Stage::ReadyToBurn
+        );
+        resp.burn_pake_msg3_code(&mut mgr, TEST_NOW_UNIX).unwrap();
+        assert_eq!(
+            resp.parse_pake_msg1_header(&[1, 2, 3]).err(),
+            Some(CoreError::NotReady("v2 PAKE msg1 already parsed"))
+        );
+        assert_eq!(
+            resp.prepare_pake_msg3(&[]),
+            Err(CoreError::NotReady("v2 PAKE msg3 not expected"))
+        );
+        let mut roster = Roster::new();
+        assert_eq!(
+            resp.commit_pake_msg3(&mut roster, TEST_NOW_UNIX),
+            Err(CoreError::NotReady("v2 PAKE msg3 claim not verified"))
+        );
+
+        let (mut init, m2, mut resp, mut mgr, _code, _cli_id) = split_msg2_with_tamper(None, true);
+        let m3 = pake_wire(&init.feed_bytes(&m2).unwrap());
+        assert_eq!(
+            resp.prepare_pake_msg3(&m3).unwrap(),
+            V2PakeMsg3Stage::ReadyToBurn
+        );
+        resp.burn_pake_msg3_code(&mut mgr, TEST_NOW_UNIX).unwrap();
+        assert!(resp.verify_pake_msg3_claim().unwrap().is_none());
+        assert_eq!(
+            resp.parse_pake_msg1_header(&[1, 2, 3]).err(),
+            Some(CoreError::NotReady("v2 PAKE msg1 already parsed"))
+        );
+        assert_eq!(
+            resp.burn_pake_msg3_code(&mut mgr, TEST_NOW_UNIX),
+            Err(CoreError::NotReady("v2 PAKE msg3 not ready to burn"))
+        );
     }
 }
 
