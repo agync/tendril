@@ -1334,6 +1334,7 @@ fn session_hello_groups_field_rules() {
         group_v2: None,
         groups_v2: None,
         quorum_grant: None,
+        share_claim: None,
     };
     let json = serde_json::to_string(&base).unwrap();
     assert!(!json.contains("groups"));

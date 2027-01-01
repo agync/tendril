@@ -1092,6 +1092,7 @@ fn build_session_transcript(
         group_v2: None,
         groups_v2: None,
         quorum_grant: None,
+        share_claim: None,
     };
     let session_hello_json = serde_json::to_string(&session_hello)?;
     let n3 = initiator.write_message(session_hello_json.as_bytes(), &mut buf)?;
@@ -1810,6 +1811,7 @@ fn build_v2_reconnect_vector(
         group_v2: None,
         groups_v2: None,
         quorum_grant: None,
+        share_claim: None,
     };
     let session_hello_json = serde_json::to_string(&session_hello)?;
     let msg3_padded_payload = pad_msg3_payload(session_hello_json.as_bytes())?;
@@ -2245,6 +2247,7 @@ fn build_session_refusal_v1(
         group_v2: None,
         groups_v2: None,
         quorum_grant: None,
+        share_claim: None,
     })?;
     let close_inner = encode_inner_frame(
         InnerFrameType::Close,

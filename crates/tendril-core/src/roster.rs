@@ -29,6 +29,7 @@ use crate::pairing::{
 };
 use crate::policy::ProviderId;
 use crate::routes::{MAX_ROUTE_SEQ, RouteSet};
+use crate::share::ShareTable;
 use crate::tracked::Tracked;
 use crate::wire::{WIRE_VERSION, WIRE_VERSION_V2};
 
@@ -784,7 +785,10 @@ fn cap_signed_union(protected: Vec<String>, others: Vec<String>) -> Vec<String> 
 
 const MAX_ANNOUNCED_PER_PROVIDER: usize = crate::pairing::MAX_ANNOUNCED_HINTS_PER_PROVIDER;
 
-fn signing_keys_share_identity(a: &HybridSigningPublicKey, b: &HybridSigningPublicKey) -> bool {
+pub(crate) fn signing_keys_share_identity(
+    a: &HybridSigningPublicKey,
+    b: &HybridSigningPublicKey,
+) -> bool {
     a == b || a.ed25519_bytes() == b.ed25519_bytes()
 }
 
@@ -893,6 +897,8 @@ struct StoredRoster {
     refusal_policy: RefusalPolicy,
     #[serde(default)]
     crl_scopes: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    shares: ShareTable,
 }
 
 impl From<StoredRoster> for Roster {
@@ -910,6 +916,7 @@ impl From<StoredRoster> for Roster {
             local_routes: stored.local_routes,
             refusal_policy: stored.refusal_policy,
             crl_scopes: stored.crl_scopes.into(),
+            shares: stored.shares.into(),
             ..Self::default()
         };
         // A notice and fork marker belong only to a `Revoked` entry.
@@ -954,6 +961,10 @@ impl From<StoredRoster> for Roster {
     }
 }
 
+fn shares_tracked_is_empty(shares: &Tracked<ShareTable>) -> bool {
+    shares.is_empty()
+}
+
 /// Authoritative in-memory peer roster, trust anchors, burn log, and verified CRL store.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(from = "StoredRoster")]
@@ -979,6 +990,9 @@ pub struct Roster {
     /// the entries here (`spec/pairing-v1.md` Section 5.2). A list without a record is wide.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     crl_scopes: Tracked<BTreeMap<String, BTreeSet<String>>>,
+    /// Revocable host share links tracked for admission revision changes (`ADR-0008`).
+    #[serde(default, skip_serializing_if = "shares_tracked_is_empty")]
+    shares: Tracked<ShareTable>,
     #[serde(skip)]
     signing_hash_pins: BTreeMap<String, [u8; 32]>,
     #[serde(skip)]
@@ -992,8 +1006,8 @@ impl Roster {
         Self::default()
     }
 
-    /// Names the state that decides which peers are admitted: entries, revocation lists and trust
-    /// anchors. While it stays the same, also on another copy, a peer that
+    /// Names the state that decides which peers are admitted: entries, revocation lists, trust
+    /// anchors, and share links. While it stays the same, also on another copy, a peer that
     /// [`SessionPeer::check_active`](crate::session::SessionPeer::check_active) admitted is still
     /// admitted.
     ///
@@ -1007,6 +1021,7 @@ impl Roster {
             .max(self.crls.revision())
             .max(self.crl_scopes.revision())
             .max(self.trust_anchors.revision())
+            .max(self.shares.revision())
     }
 
     /// Moves whenever the [`Self::revision`] of a roster of this process can have moved, for a
@@ -1031,6 +1046,7 @@ impl Roster {
         self.crls.adopt_revision(&previous.crls);
         self.crl_scopes.adopt_revision(&previous.crl_scopes);
         self.trust_anchors.adopt_revision(&previous.trust_anchors);
+        self.shares.adopt_revision(&previous.shares);
         true
     }
 
@@ -1050,6 +1066,18 @@ impl Roster {
             && *self.crls == *other.crls
             && *self.crl_scopes == *other.crl_scopes
             && *self.trust_anchors == *other.trust_anchors
+            && self.shares.admits_as(&other.shares)
+    }
+
+    /// Returns the host's revocable share link table.
+    #[must_use]
+    pub fn shares(&self) -> &ShareTable {
+        &self.shares
+    }
+
+    /// Returns a mutable reference to the host's share link table, advancing [`Self::revision`].
+    pub fn shares_mut(&mut self) -> &mut ShareTable {
+        &mut self.shares
     }
 
     /// Pins `peer_id` to the SHA-256 hash of its hybrid signing key for this in-memory roster only.
@@ -1273,13 +1301,31 @@ impl Roster {
     }
 
     /// Whether a list signed here or fed in by the application revokes `id`.
-    fn crl_revokes_widely(&self, id: &str) -> bool {
+    pub(crate) fn crl_revokes_widely(&self, id: &str) -> bool {
         self.crls
             .iter()
             .any(|(issuer, crl)| match self.crl_scopes.get(issuer) {
                 Some(wide) => wide.contains(id),
                 None => crl.revoked_devices.iter().any(|d| d == id),
             })
+    }
+
+    /// Whether any `Revoked` trust anchor or roster entry shares identity with `anchor_pub`, or a
+    /// wide CRL revokes `anchor_id`.
+    pub(crate) fn is_anchor_revoked(
+        &self,
+        anchor_pub: &HybridSigningPublicKey,
+        anchor_id: &str,
+    ) -> bool {
+        self.trust_anchors.values().any(|a| {
+            a.state == AnchorState::Revoked
+                && signing_keys_share_identity(&a.signing_pub, anchor_pub)
+        }) || self.entries.values().any(|e| {
+            e.state == PeerState::Revoked
+                && e.signing_pub
+                    .as_ref()
+                    .is_some_and(|s| signing_keys_share_identity(s, anchor_pub))
+        }) || self.crl_revokes_widely(anchor_id)
     }
 
     /// The device ids the list stored for `issuer` revokes for every entry here.

@@ -759,7 +759,10 @@ pub(crate) async fn open<C: SessionCore>(
         }
     })?;
     let stream = cfg.byte_stream(from.base)?;
-    let accepted = matches!(lock(&shared.core).peer(), Ok(SessionPeer::Device(_)));
+    let accepted = matches!(
+        lock(&shared.core).peer(),
+        Ok(SessionPeer::Device(_) | SessionPeer::Share(_))
+    );
     let keepalive = cfg.keepalive_of(accepted);
     let deadline = Instant::now() + cfg.open_timeout;
     let cell = Arc::new(StreamCell::new(
@@ -923,7 +926,9 @@ impl<C: SessionCore> Control for Pump<C> {
     fn look_before_read(&self) {
         // Read before the look, so a change after it is met by the next read.
         let seen = self.cell.roster_seen(self.shared.grant_changes());
-        if *lock(&self.cell.read_at) == Some(seen) {
+        if *lock(&self.cell.read_at) == Some(seen)
+            && !self.shared.peer.is_expired_at(current_unix_secs())
+        {
             return;
         }
         let _entered = self.cell.runtime.enter();

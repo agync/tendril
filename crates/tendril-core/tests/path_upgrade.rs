@@ -215,6 +215,7 @@ fn upgrade_caps_and_hello_json_validation() {
         group_v2: None,
         groups_v2: None,
         quorum_grant: None,
+        share_claim: None,
     };
     let sess_json = serde_json::to_string(&base_sess).unwrap();
     assert!(!sess_json.contains("upgrade"));
@@ -588,6 +589,7 @@ fn session_negotiation_intersection_and_unoffered_rejection() {
         group_v2: None,
         groups_v2: None,
         quorum_grant: None,
+        share_claim: None,
     })
     .unwrap();
     let m3 = encode_frame(&raw_init.write_message_vec(&bad_sh).unwrap()).unwrap();
@@ -815,6 +817,7 @@ fn v1_unsolicited_and_replayed_path_upgrade_fails_closed() {
         group_v2: None,
         groups_v2: None,
         quorum_grant: None,
+        share_claim: None,
     })
     .unwrap();
     let m3 = encode_frame(&raw_init.write_message_vec(&sh).unwrap()).unwrap();

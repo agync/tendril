@@ -352,6 +352,27 @@ pub enum CoreError {
 
     #[error("meeting expired")]
     MeetingExpired,
+
+    #[error("invalid share URI: {0}")]
+    InvalidShareUri(String),
+
+    #[error("share capability disallowed: {0}")]
+    ShareCapabilityDisallowed(String),
+
+    #[error("share not found: {0}")]
+    ShareNotFound(String),
+
+    #[error("maximum active share links reached")]
+    ShareLimitReached,
+
+    #[error("share link expired")]
+    ShareExpired,
+
+    #[error("share claim device limit reached")]
+    ShareClaimLimitReached,
+
+    #[error("share device has been kicked")]
+    ShareDeviceKicked,
 }
 
 impl CoreError {
@@ -442,6 +463,13 @@ impl CoreError {
             Self::Meeting(failure) => failure.code(),
             Self::MeetingNotFound => "meeting_not_found",
             Self::MeetingExpired => "meeting_expired",
+            Self::InvalidShareUri(_) => "invalid_share_uri",
+            Self::ShareCapabilityDisallowed(_) => "share_capability_disallowed",
+            Self::ShareNotFound(_) => "share_not_found",
+            Self::ShareLimitReached => "share_limit_reached",
+            Self::ShareExpired => "share_expired",
+            Self::ShareClaimLimitReached => "share_claim_limit_reached",
+            Self::ShareDeviceKicked => "share_device_kicked",
         }
     }
 
@@ -909,8 +937,24 @@ mod tests {
             ),
             (CoreError::MeetingNotFound, "meeting_not_found"),
             (CoreError::MeetingExpired, "meeting_expired"),
+            (
+                CoreError::InvalidShareUri(String::new()),
+                "invalid_share_uri",
+            ),
+            (
+                CoreError::ShareCapabilityDisallowed(String::new()),
+                "share_capability_disallowed",
+            ),
+            (CoreError::ShareNotFound(String::new()), "share_not_found"),
+            (CoreError::ShareLimitReached, "share_limit_reached"),
+            (CoreError::ShareExpired, "share_expired"),
+            (
+                CoreError::ShareClaimLimitReached,
+                "share_claim_limit_reached",
+            ),
+            (CoreError::ShareDeviceKicked, "share_device_kicked"),
         ];
-        assert_eq!(table.len(), 87);
+        assert_eq!(table.len(), 94);
         for (err, expected) in &table {
             assert_eq!(err.code(), *expected, "{err:?}");
         }

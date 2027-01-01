@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tendril_core::error::CoreError;
 use tendril_core::roster::Roster;
+use tendril_core::session::{SessionCloseCode, StreamClose};
+use tendril_core::stream::StreamError;
 
 use crate::announce::admission_count;
 use crate::driver::{SessionEvent, current_unix_secs};
@@ -42,6 +44,8 @@ pub(crate) fn data_is_next(events: &VecDeque<SessionEvent>) -> bool {
     events.front().is_some_and(is_data)
 }
 
+const NO_EXPIRY: u64 = u64::MAX;
+
 /// What a session remembers of its last peer check.
 pub(crate) struct PeerCheck {
     /// The revision that admitted the peer. `0` is an empty roster, which admits nobody.
@@ -62,6 +66,8 @@ pub(crate) struct PeerCheck {
     left: bool,
     /// Every event from a session that closed with its handshake has been handed out.
     drained: AtomicBool,
+    /// Effective Unix-second expiry for bounded share sessions (`NO_EXPIRY` when unbounded).
+    expires_at: AtomicU64,
 }
 
 impl Default for PeerCheck {
@@ -75,6 +81,7 @@ impl Default for PeerCheck {
             by_group: false,
             left: false,
             drained: AtomicBool::new(false),
+            expires_at: AtomicU64::new(NO_EXPIRY),
         }
     }
 }
@@ -87,6 +94,26 @@ impl PeerCheck {
             by_group,
             ..Self::default()
         }
+    }
+
+    /// For a share-link session with an optional effective Unix-second expiry (`ADR-0008`).
+    pub(crate) fn for_share(expires_at: Option<u64>) -> Self {
+        Self {
+            expires_at: AtomicU64::new(expires_at.unwrap_or(NO_EXPIRY)),
+            ..Self::default()
+        }
+    }
+
+    /// Updates the optional Unix-second expiry tracked by this check.
+    #[allow(dead_code)]
+    pub(crate) fn set_expires_at(&self, expires_at: Option<u64>) {
+        self.expires_at
+            .store(expires_at.unwrap_or(NO_EXPIRY), Ordering::Release);
+    }
+
+    pub(crate) fn is_expired_at(&self, now_unix: u64) -> bool {
+        let exp = self.expires_at.load(Ordering::Acquire);
+        exp != NO_EXPIRY && now_unix >= exp
     }
 
     /// Notes that the peer sent messages and its CLOSE together with its handshake.
@@ -113,7 +140,9 @@ impl PeerCheck {
         roster: &Roster,
     ) -> Result<(), CoreError> {
         let revision = roster.revision();
-        if revision != 0 && self.admitted_by.load(Ordering::Relaxed) == revision {
+        let exp = self.expires_at.load(Ordering::Acquire);
+        if exp == NO_EXPIRY && revision != 0 && self.admitted_by.load(Ordering::Relaxed) == revision
+        {
             return Ok(());
         }
         if core.close_is_pending()
@@ -125,14 +154,19 @@ impl PeerCheck {
             // The session ends anyway, and nobody was looked up.
             return Ok(());
         }
-        if self.by_group && !core.is_stream() && self.refusal(core, roster).is_none() {
+        let now = now_unix();
+        let expired = exp != NO_EXPIRY && now >= exp;
+        if !expired && revision != 0 && self.admitted_by.load(Ordering::Relaxed) == revision {
+            return Ok(());
+        }
+        if self.by_group && !core.is_stream() && self.refusal(core, roster, now).is_none() {
             self.admitted_by.store(revision, Ordering::Relaxed);
             return Ok(());
         }
         let admitted = if core.is_closed() {
-            self.refusal(core, roster).map_or(Ok(()), Err)
+            self.refusal(core, roster, now).map_or(Ok(()), Err)
         } else {
-            core.check_admitted(now_unix(), roster)
+            core.check_admitted(now, roster)
         };
         if let Err(err) = admitted {
             if !core.is_stream() {
@@ -146,8 +180,15 @@ impl PeerCheck {
     }
 
     /// Why `roster` no longer admits the peer of a message session. It changes nothing.
-    fn refusal<C: SessionCore>(&self, core: &C, roster: &Roster) -> Option<CoreError> {
-        let active = core.peer().and_then(|peer| peer.check_active(roster));
+    fn refusal<C: SessionCore>(
+        &self,
+        core: &C,
+        roster: &Roster,
+        now_unix: u64,
+    ) -> Option<CoreError> {
+        let active = core
+            .peer()
+            .and_then(|peer| peer.check_active_at(roster, now_unix));
         active
             .err()
             .filter(|err| !self.by_group || matches!(err, CoreError::PeerRevoked(_)))
@@ -166,16 +207,23 @@ impl PeerCheck {
             return Waiting::Refused;
         }
         let revision = roster.revision();
-        if revision != 0 && self.admitted_by.load(Ordering::Relaxed) == revision {
+        let exp = self.expires_at.load(Ordering::Acquire);
+        if exp == NO_EXPIRY && revision != 0 && self.admitted_by.load(Ordering::Relaxed) == revision
+        {
+            return Waiting::Allowed;
+        }
+        let now = now_unix();
+        let expired = exp != NO_EXPIRY && now >= exp;
+        if !expired && revision != 0 && self.admitted_by.load(Ordering::Relaxed) == revision {
             return Waiting::Allowed;
         }
         if !core.is_closed() && !core.close_is_pending() {
-            return match self.check(core, now_unix, roster) {
+            return match self.check(core, || now, roster) {
                 Ok(()) => Waiting::Allowed,
                 Err(_) => Waiting::Ends,
             };
         }
-        if let Some(err) = self.refusal(core, roster) {
+        if let Some(err) = self.refusal(core, roster, now) {
             *lock(&self.refused) = Some(err);
             self.cut.store(true, Ordering::Release);
             return Waiting::Refused;
@@ -189,13 +237,37 @@ impl PeerCheck {
     pub(crate) fn check_send<C: SessionCore>(&self, core: &mut C) -> Result<(), CoreError> {
         // Read before the roster, so a change after it is met by the next send.
         let count = admission_count();
-        if self.counted.load(Ordering::Relaxed) == count || core.is_stream() {
+        let now = current_unix_secs();
+        let expired = self.is_expired_at(now);
+        if (!expired && self.counted.load(Ordering::Relaxed) == count) || core.is_stream() {
             return Ok(());
         }
         // Held until the count is stored, so a `follow` in between is not lost.
         let followed = lock(&self.followed);
         if let Some(roster) = followed.as_ref() {
-            self.check(core, current_unix_secs, &lock(roster))?;
+            self.check(core, || now, &lock(roster))?;
+        } else if expired {
+            if !core.is_closed() && !core.close_is_pending() {
+                let empty = Roster::new();
+                let close = core.peer().map_or(
+                    StreamClose {
+                        code: SessionCloseCode::POLICY_VIOLATION,
+                        reason: "",
+                    },
+                    |peer| StreamClose {
+                        code: peer.inactive_close_code(&empty, now, core.refusal_mode()),
+                        reason: "",
+                    },
+                );
+                core.fail_stream(StreamError::PeerRevoked);
+                core.request_close(close);
+            }
+            let err = CoreError::ShareExpired;
+            if !core.is_stream() {
+                *lock(&self.refused) = Some(err.clone());
+                self.cut.store(true, Ordering::Release);
+            }
+            return Err(err);
         }
         self.counted.store(count, Ordering::Relaxed);
         Ok(())

@@ -12,6 +12,7 @@ use crate::group_v2::{GroupSeqV2, QuorumGrant};
 use crate::identity::RotationRecord;
 use crate::pairing::MAX_ENROLLMENT_ROUTE_SET_B64_LEN;
 use crate::routes::MAX_ROUTE_SEQ;
+use crate::share::ShareClaim;
 
 /// Fixed Noise protocol pattern for Tendril v1 and v2.
 pub const NOISE_PATTERN: &str = "Noise_XXhfs_25519+MLKEM768_ChaChaPoly_SHA256";
@@ -467,6 +468,9 @@ pub struct SessionHello {
     /// Quorum grant authenticating an un-membered edge peer on a bound v2 group dial.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quorum_grant: Option<QuorumGrant>,
+    /// Share-link redemption claim carried on Wire v2 share sessions (`ADR-0008`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_claim: Option<ShareClaim>,
 }
 
 #[derive(Deserialize)]
@@ -489,6 +493,8 @@ struct SessionHelloRepr {
     groups_v2: Option<Vec<GroupSeqV2>>,
     #[serde(default, deserialize_with = "crate::group::deserialize_some")]
     quorum_grant: Option<QuorumGrant>,
+    #[serde(default, deserialize_with = "crate::group::deserialize_some")]
+    share_claim: Option<ShareClaim>,
 }
 
 impl TryFrom<SessionHelloRepr> for SessionHello {
@@ -505,6 +511,7 @@ impl TryFrom<SessionHelloRepr> for SessionHello {
             group_v2: repr.group_v2,
             groups_v2: repr.groups_v2,
             quorum_grant: repr.quorum_grant,
+            share_claim: repr.share_claim,
         };
         hello.validate()?;
         Ok(hello)
@@ -558,6 +565,27 @@ impl SessionHello {
                 ));
             }
             qg.to_wire_bytes()?;
+        }
+        if let Some(ref claim) = self.share_claim {
+            claim.validate()?;
+            if self.grant.is_some()
+                || self.crl_seq.is_some()
+                || self.groups.is_some()
+                || self.route_seq.is_some()
+                || self.group_v2.is_some()
+                || self.groups_v2.is_some()
+                || self.quorum_grant.is_some()
+            {
+                return Err(CoreError::InvalidInnerFramePayload(
+                    "share_claim cannot coexist with paired or group SessionHello fields",
+                ));
+            }
+            if self.upgrade.len() > 1 || self.upgrade.iter().any(|cap| cap != UPGRADE_CAP_STREAM_V1)
+            {
+                return Err(CoreError::InvalidInnerFramePayload(
+                    "share_claim allows at most stream/v1 in upgrade",
+                ));
+            }
         }
         Ok(())
     }
@@ -1633,6 +1661,7 @@ mod tests {
             group_v2: None,
             groups_v2: None,
             quorum_grant: None,
+            share_claim: None,
         };
         let json = serde_json::to_string(&base).unwrap();
         assert!(!json.contains("route_seq"));

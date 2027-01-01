@@ -35,6 +35,7 @@ use tendril_core::session::{
     MAX_QUEUED_ROUTE_SETS, PongQueue, RekeyDirection, RouteExpectation, SessionCloseCode,
     SessionPeer, SessionRole as CoreRole, StreamClose,
 };
+use tendril_core::share::{ClaimedShareDevice, ShareConnectOptions, ShareSessionAuth, ShareUri};
 use tendril_core::stream::{ByteStream, ByteStreamConfig, ResetCode, StreamError, StreamIntake};
 use tendril_core::v2::{
     MeetingPairAction, MeetingPairOutcome, PaddingPolicy, PakeArgon2Params, RekeyStatus,
@@ -85,6 +86,7 @@ use crate::session_jobs::{
     Stop, changed, persist_ingested_crl, seal_stream_reset,
 };
 use crate::session_stream::{self, Opener, SessionStream, SessionStreamConfig};
+use crate::share_host::{ShareGuestPermit, ShareGuestQuota};
 use crate::store::StateStore;
 use crate::stream_slots::{
     StreamPermit, StreamSlots, asks_for_stream, offered_caps, path_caps, stream_caps,
@@ -141,6 +143,7 @@ pub struct V2ResponderState {
     refusal_explicit: bool,
     jitter: Arc<Mutex<ScheduleJitterPolicy>>,
     streams: StreamSlots,
+    share_guest_quota: ShareGuestQuota,
     config: V2ResponderConfig,
 }
 
@@ -169,8 +172,22 @@ impl V2ResponderState {
             refusal_explicit: false,
             jitter,
             streams: StreamSlots::default(),
+            share_guest_quota: ShareGuestQuota::new(),
             config,
         }
+    }
+
+    /// Returns this state with `quota` enforcing endpoint-wide and per-share guest concurrency.
+    #[must_use]
+    pub fn with_share_guest_quota(mut self, quota: ShareGuestQuota) -> Self {
+        self.share_guest_quota = quota;
+        self
+    }
+
+    /// Returns the shared [`ShareGuestQuota`] guarding inbound share-link sessions.
+    #[must_use]
+    pub const fn share_guest_quota(&self) -> &ShareGuestQuota {
+        &self.share_guest_quota
     }
 
     /// Lets the listeners of this endpoint accept byte streams (`stream/v1`) from now on, on both
@@ -275,6 +292,7 @@ impl V2ResponderState {
             refusal_explicit: self.refusal_explicit,
             jitter: Arc::clone(&self.jitter),
             streams: self.streams.clone(),
+            share_guest_quota: self.share_guest_quota.clone(),
             config,
         }
     }
@@ -1327,22 +1345,72 @@ enum SessionRole {
         local_host_id: String,
         local_device_id: String,
         target_host_id: String,
+        share_sid: Option<String>,
+        share_expires_at: Option<u64>,
     },
     Responder {
         local_host_id: String,
         local_signing_pub: HybridSigningPublicKey,
         peer_device_id: String,
         peer_static_pub: [u8; 32],
+        share_auth: Option<Box<ShareSessionAuth>>,
     },
 }
 
 impl SessionRole {
     fn peer(&self) -> SessionPeer<'_> {
         match self {
+            Self::Initiator {
+                share_sid: Some(_),
+                share_expires_at,
+                ..
+            } => SessionPeer::ShareHost {
+                expires_at: *share_expires_at,
+            },
             Self::Initiator { target_host_id, .. } => SessionPeer::Host(target_host_id),
+            Self::Responder {
+                share_auth: Some(auth),
+                ..
+            } => SessionPeer::Share(auth),
             Self::Responder {
                 peer_static_pub, ..
             } => SessionPeer::Device(peer_static_pub),
+        }
+    }
+
+    const fn is_share_session(&self) -> bool {
+        matches!(
+            self,
+            Self::Initiator {
+                share_sid: Some(_),
+                ..
+            } | Self::Responder {
+                share_auth: Some(_),
+                ..
+            }
+        )
+    }
+
+    fn matched_share_sid(&self) -> Option<&str> {
+        match self {
+            Self::Initiator { share_sid, .. } => share_sid.as_deref(),
+            Self::Responder { share_auth, .. } => share_auth.as_deref().map(|a| a.sid.as_str()),
+        }
+    }
+
+    fn share_expires_at(&self) -> Option<u64> {
+        match self {
+            Self::Initiator {
+                share_expires_at, ..
+            } => *share_expires_at,
+            Self::Responder { share_auth, .. } => share_auth.as_deref().and_then(|a| a.expires_at),
+        }
+    }
+
+    fn share_auth(&self) -> Option<&ShareSessionAuth> {
+        match self {
+            Self::Responder { share_auth, .. } => share_auth.as_deref(),
+            Self::Initiator { .. } => None,
         }
     }
 
@@ -1484,8 +1552,11 @@ impl V2TransportCore {
 
     /// Fails when `roster` no longer admits the peer, or when the list of the host names this
     /// device or the host itself. Never looks at a grant.
-    fn check_peer(&self, roster: &Roster) -> Result<(), CoreError> {
-        self.role.peer().check_active(roster)?;
+    fn check_peer(&self, now_unix: u64, roster: &Roster) -> Result<(), CoreError> {
+        self.role.peer().check_active_at(roster, now_unix)?;
+        if self.role.is_share_session() {
+            return Ok(());
+        }
         let (subject, root_id) = self.grant_ids();
         let listed = roster.crl(root_id).is_some_and(|list| {
             list.revoked_devices
@@ -1521,7 +1592,7 @@ impl V2TransportCore {
         now_unix: u64,
         roster: &Roster,
     ) -> Result<(), CoreError> {
-        self.check_peer(roster)?;
+        self.check_peer(now_unix, roster)?;
         self.drop_failed_grant(now_unix, roster);
         Ok(())
     }
@@ -1529,6 +1600,9 @@ impl V2TransportCore {
     /// Drops a grant that no longer verifies and leaves the reason in `rejected_grant`. That
     /// counts as an installation, so undoing a delivery made before it changes nothing.
     fn drop_failed_grant(&mut self, now_unix: u64, roster: &Roster) {
+        if self.role.is_share_session() {
+            return;
+        }
         let (subject, root_id) = self.grant_ids();
         if let Some(ref grant) = self.active_grant
             && let Err(err) = verify_grant_with_chain(
@@ -1557,6 +1631,12 @@ impl V2TransportCore {
         now_unix: u64,
         roster: &Roster,
     ) -> Result<(), CoreError> {
+        if let Some(auth) = self.role.share_auth() {
+            return roster
+                .shares()
+                .authorize(&auth.sid, &auth.peer_device_id, cap, now_unix)
+                .0;
+        }
         let (subject, root_id) = match &self.role {
             SessionRole::Initiator {
                 local_device_id,
@@ -1611,7 +1691,11 @@ impl V2TransportCore {
                     ts: now_unix,
                     subject: subject.to_owned(),
                     cap: audit_cap.clone(),
-                    grant_nonce: self.active_grant.as_ref().map(|g| g.nonce.clone()),
+                    grant_nonce: self
+                        .role
+                        .share_auth()
+                        .map(|a| a.sid.clone())
+                        .or_else(|| self.active_grant.as_ref().map(|g| g.nonce.clone())),
                     allow: false,
                     reason: err.to_string(),
                 },
@@ -1620,8 +1704,25 @@ impl V2TransportCore {
         if self.closed {
             return deny(self.closed_error());
         }
-        if let Err(err) = self.check_peer(roster) {
+        if let Err(err) = self.check_peer(now_unix, roster) {
             return deny(err);
+        }
+        if let Some(auth) = self.role.share_auth() {
+            return match raw_path {
+                Some(path) => roster.shares().authorize_path(
+                    &auth.sid,
+                    &auth.peer_device_id,
+                    action_or_cap,
+                    path,
+                    now_unix,
+                ),
+                None => roster.shares().authorize(
+                    &auth.sid,
+                    &auth.peer_device_id,
+                    action_or_cap,
+                    now_unix,
+                ),
+            };
         }
         let crl = roster.crl(root_id);
         match raw_path {
@@ -2340,16 +2441,7 @@ impl SessionCore for V2TransportCore {
     }
 
     fn grant_subject(&self) -> Result<&str, CoreError> {
-        match &self.role {
-            SessionRole::Initiator { .. } => {
-                Err(CoreError::NotReady("only a host delivers a grant"))
-            }
-            SessionRole::Responder {
-                peer_device_id,
-                peer_static_pub,
-                ..
-            } => SessionPeer::Device(peer_static_pub).grant_subject(peer_device_id),
-        }
+        self.role.peer().grant_subject(self.peer_device_id())
     }
 
     fn seal_delivery(
@@ -2363,12 +2455,12 @@ impl SessionCore for V2TransportCore {
             local_host_id,
             local_signing_pub,
             peer_device_id,
-            peer_static_pub,
+            ..
         } = &self.role
         else {
             return Err(CoreError::NotReady("only a host delivers a grant"));
         };
-        SessionPeer::Device(peer_static_pub).check_delivery(
+        self.role.peer().check_delivery(
             grant,
             peer_device_id,
             local_host_id,
@@ -2477,6 +2569,23 @@ impl SessionCore for V2TransportCore {
 
     fn request_close(&mut self, close: StreamClose) {
         self.sealed.request_close(close);
+    }
+
+    fn check_admitted(&mut self, now_unix: u64, roster: &Roster) -> Result<(), CoreError> {
+        if self.is_closed() || self.close_is_pending() {
+            return Ok(());
+        }
+        let peer = self.peer()?;
+        let Err(err) = peer.check_active_at(roster, now_unix) else {
+            return Ok(());
+        };
+        let close = StreamClose {
+            code: peer.inactive_close_code(roster, now_unix, self.refusal_mode()),
+            reason: "",
+        };
+        self.fail_stream(StreamError::PeerRevoked);
+        self.request_close(close);
+        Err(err)
     }
 
     fn seal_stream_frame(
@@ -2654,6 +2763,20 @@ fn extract_v2_reconnect_secret(
     Ok(Zeroizing::new(*secrets.reconnect_secret()))
 }
 
+fn acquire_share_guest_permit(
+    matched_share_sid: Option<&str>,
+    roster: &Roster,
+    quota: &ShareGuestQuota,
+) -> Result<Option<ShareGuestPermit>, CoreError> {
+    let Some(sid) = matched_share_sid else {
+        return Ok(None);
+    };
+    let Some(entry) = roster.shares().get(sid) else {
+        return Ok(None);
+    };
+    quota.try_acquire(sid, entry.max_concurrent).map(Some)
+}
+
 fn persist_v2_session_secrets_post_establish(
     roster: &mut Roster,
     peer_id: &str,
@@ -2716,10 +2839,12 @@ pub struct V2SessionDriver {
     peer_crl_seq: Option<u64>,
     peer_groups: Option<Vec<GroupSeq>>,
     applied_rotation: Vec<RotationRecord>,
-    exported_secrets: Option<V2PeerSecrets>,
+    exported_secrets: Option<Box<V2PeerSecrets>>,
     matched_rendezvous: Option<Box<Zeroizing<[u8; 32]>>>,
     matched_via_group_v2: bool,
     matched_group_v2_index: Option<usize>,
+    pending_claimed_device: Option<Box<(String, ClaimedShareDevice)>>,
+    guest_permit: Option<Box<ShareGuestPermit>>,
     jitter: ScheduleJitterPolicy,
     store: Option<StateStore>,
     _half_open: Option<HalfOpenGuard>,
@@ -2793,6 +2918,203 @@ impl V2RosterRef<'_> {
 }
 
 impl V2SessionDriver {
+    /// Initiates and completes a Wire v2 (`0x02`) share-link session handshake (`ADR-0008`)
+    /// over `stream`, never reading or mutating any caller [`Roster`].
+    pub async fn connect_share(
+        stream: Box<dyn PathStream>,
+        local_identity: &EndpointIdentity,
+        share_uri: ShareUri,
+        options: ShareConnectOptions,
+        now_unix: u64,
+    ) -> Result<Self, RuntimeError> {
+        Self::connect_share_with_source(
+            StreamSource::Stream(stream),
+            local_identity,
+            share_uri,
+            options,
+            now_unix,
+        )
+        .await
+    }
+
+    /// Dials `addr` through `dialer` (using relay fast-open when supported) and completes a Wire v2
+    /// share-link session handshake (`ADR-0008`), without touching any caller [`Roster`].
+    pub(crate) async fn connect_share_with_dialer(
+        dialer: &dyn PathDialer,
+        addr: &str,
+        local_identity: &EndpointIdentity,
+        share_uri: ShareUri,
+        options: ShareConnectOptions,
+        now_unix: u64,
+    ) -> Result<Self, RuntimeError> {
+        Self::connect_share_with_source(
+            StreamSource::Dial { dialer, addr },
+            local_identity,
+            share_uri,
+            options,
+            now_unix,
+        )
+        .await
+    }
+
+    async fn connect_share_with_source(
+        source: StreamSource<'_>,
+        local_identity: &EndpointIdentity,
+        share_uri: ShareUri,
+        options: ShareConnectOptions,
+        now_unix: u64,
+    ) -> Result<Self, RuntimeError> {
+        let started_at = Instant::now();
+        let wants_stream = options.stream;
+        let mut machine =
+            V2SessionInitiator::new_share(local_identity, share_uri, options, now_unix)?;
+        let start_actions = machine.start(now_unix)?;
+        let init_bytes = match start_actions.as_slice() {
+            [V2SessionAction::WriteBytes(bytes)] if !bytes.is_empty() => Some(bytes.as_slice()),
+            _ => None,
+        };
+        let (mut stream, fast_open_sent) = dial_source_with_init(source, init_bytes).await?;
+        let deadline = TokioInstant::now() + DEFAULT_PRE_AUTH_TIMEOUT;
+        let mut frame_reader = ResumableFrameReader::new();
+        let mut peer_static_pub = None;
+        let mut scratch_roster = Roster::new();
+        let handshake = async {
+            if !fast_open_sent {
+                for action in start_actions {
+                    if let V2SessionAction::WriteBytes(bytes) = action {
+                        await_deadline!(
+                            deadline,
+                            stream,
+                            "pre-auth v2 share handshake timed out",
+                            write_protocol_bytes_timed(stream.as_mut(), &bytes)
+                        );
+                    }
+                }
+            }
+
+            while !machine.is_established() {
+                if machine.is_closed() {
+                    return Err(RuntimeError::Closed);
+                }
+                let body = await_deadline!(
+                    deadline,
+                    stream,
+                    "pre-auth v2 share handshake timed out",
+                    recv_tendril_frame(stream.as_mut(), &mut frame_reader)
+                );
+                let framed = encode_frame(&body)?;
+                let now_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                for action in machine.feed_bytes(&framed, now_unix, now_ms, &mut scratch_roster)? {
+                    match action {
+                        V2SessionAction::WriteBytes(bytes) => {
+                            await_deadline!(
+                                deadline,
+                                stream,
+                                "pre-auth v2 share handshake timed out",
+                                write_protocol_bytes_timed(stream.as_mut(), &bytes)
+                            );
+                        }
+                        V2SessionAction::Established {
+                            peer_static_pub: p_pub,
+                            ..
+                        } => {
+                            peer_static_pub = Some(p_pub);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok::<(), RuntimeError>(())
+        }
+        .await;
+        if let Err(err) = handshake {
+            let _ = stream.close().await;
+            return Err(err);
+        }
+
+        let share_sid = machine.share_sid().map(str::to_owned);
+        let share_expires_at = machine.share_expires_at();
+        let verified_host_id = machine
+            .share_verified_host_id()
+            .unwrap_or_default()
+            .to_owned();
+        let negotiated_upgrade_caps = machine.negotiated_upgrade_caps().to_vec();
+        let peer_upgrade_caps = machine.peer_upgrade_caps().to_vec();
+        let mut upgrade_state = PathUpgradeState::new(true);
+        upgrade_state.set_negotiated(negotiated_upgrade_caps.clone());
+        let group_v2_state = machine.take_group_v2_state();
+        let (sealed, intake) = machine.into_sealed_parts()?;
+        let peer_static = peer_static_pub.ok_or_else(|| {
+            RuntimeError::Protocol("missing peer static key after v2 share establish".to_owned())
+        })?;
+
+        let mut driver = Self {
+            stream,
+            core: V2TransportCore {
+                sealed,
+                intake,
+                role: SessionRole::Initiator {
+                    local_host_id: local_identity.host_id().to_owned(),
+                    local_device_id: local_identity.device_id(),
+                    target_host_id: verified_host_id,
+                    share_sid,
+                    share_expires_at,
+                },
+                active_grant: None,
+                grants_installed: 0,
+                grant_ignored: false,
+                rejected_grant: None,
+                closed: false,
+                write_failed: false,
+                staged: None,
+                route_seq_sent: false,
+                peer_route_seq: None,
+                route_sets: Vec::new(),
+                pongs: PongQueue::default(),
+                negotiated_upgrade_caps,
+                peer_upgrade_caps,
+                upgrade_state,
+                remote_refusal: None,
+                group_v2: Box::new(group_v2_state),
+                peer_group_v2: None,
+                peer_groups_v2: None,
+                peer_quorum_grant: None,
+            },
+            frame_reader,
+            pending_events: VecDeque::new(),
+            started_at,
+            peer_static_pub: peer_static,
+            peer_crl_seq: None,
+            peer_groups: None,
+            applied_rotation: Vec::new(),
+            exported_secrets: None,
+            matched_rendezvous: None,
+            matched_via_group_v2: false,
+            matched_group_v2_index: None,
+            pending_claimed_device: None,
+            guest_permit: None,
+            jitter: ScheduleJitterPolicy::default(),
+            store: None,
+            _half_open: None,
+            verified_recovery: None,
+            route_ingest: IngestSlot::default(),
+            peer: PeerCheck::for_share(share_expires_at),
+            held: HeldGrants::default(),
+            activity: IdleActivity::default(),
+            write_timeout: None,
+            drain_until: None,
+            stream_permit: None,
+            pending_close: None,
+            #[cfg(feature = "webrtc")]
+            webrtc_upgrade_handle: None,
+            #[cfg(feature = "webrtc")]
+            pending_offer: None,
+        };
+        driver.check_stream_offered(wants_stream).await?;
+        driver.stream.peer_authenticated();
+        Ok(driver)
+    }
+
     /// Initiates and completes a Wire v2 (`0x02`) session handshake using the peer's
     /// persisted `v2_secrets.reconnect_secret` from `roster`.
     pub async fn connect(
@@ -3351,6 +3673,8 @@ impl V2SessionDriver {
                     local_host_id: local_identity.host_id().to_owned(),
                     local_device_id: local_identity.device_id(),
                     target_host_id: target_host_id.to_owned(),
+                    share_sid: None,
+                    share_expires_at: None,
                 },
                 active_grant,
                 grants_installed: 0,
@@ -3379,10 +3703,12 @@ impl V2SessionDriver {
             peer_crl_seq: None,
             peer_groups: None,
             applied_rotation,
-            exported_secrets,
+            exported_secrets: exported_secrets.map(Box::new),
             matched_rendezvous: None,
             matched_via_group_v2: false,
             matched_group_v2_index: None,
+            pending_claimed_device: None,
+            guest_permit: None,
             jitter: ScheduleJitterPolicy::default(),
             store: None,
             _half_open: None,
@@ -3783,51 +4109,92 @@ impl V2SessionDriver {
         let msg3_frame = encode_frame(&msg3_body)?;
         let now_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-        let msg3_actions = match &mut backend {
+        let (msg3_actions, guest_permit) = match &mut backend {
             V2AcceptBackend::InMemory(V2RosterRef::Direct(r)) => {
-                let mut cache = state
-                    .replay_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                feed_responder(
-                    &mut machine,
-                    &msg3_frame,
-                    (now_unix, now_ms),
-                    r,
-                    &mut cache,
-                    refusal.as_ref(),
-                )?
+                let res: Result<_, RuntimeError> = (|| {
+                    let permit = acquire_share_guest_permit(
+                        machine.matched_share_sid(),
+                        r,
+                        &state.share_guest_quota,
+                    )?;
+                    let mut cache = state
+                        .replay_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let actions = feed_responder(
+                        &mut machine,
+                        &msg3_frame,
+                        (now_unix, now_ms),
+                        r,
+                        &mut cache,
+                        refusal.as_ref(),
+                    )?;
+                    Ok((actions, permit))
+                })();
+                match res {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let _ = timeout(DEFAULT_WRITE_TIMEOUT, stream.close()).await;
+                        return Err(err);
+                    }
+                }
             }
             V2AcceptBackend::InMemory(V2RosterRef::Locked(m)) => {
-                let mut rst = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let mut cache = state
-                    .replay_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                feed_responder(
-                    &mut machine,
-                    &msg3_frame,
-                    (now_unix, now_ms),
-                    &mut rst,
-                    &mut cache,
-                    refusal.as_ref(),
-                )?
+                let res: Result<_, RuntimeError> = {
+                    let mut rst = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match acquire_share_guest_permit(
+                        machine.matched_share_sid(),
+                        &rst,
+                        &state.share_guest_quota,
+                    ) {
+                        Ok(permit) => {
+                            let mut cache = state
+                                .replay_cache
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            feed_responder(
+                                &mut machine,
+                                &msg3_frame,
+                                (now_unix, now_ms),
+                                &mut rst,
+                                &mut cache,
+                                refusal.as_ref(),
+                            )
+                            .map(|actions| (actions, permit))
+                            .map_err(RuntimeError::from)
+                        }
+                        Err(err) => Err(err.into()),
+                    }
+                };
+                match res {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let _ = timeout(DEFAULT_WRITE_TIMEOUT, stream.close()).await;
+                        return Err(err);
+                    }
+                }
             }
             V2AcceptBackend::DiskStore { store, store_lock } => {
                 let _guard = store_lock.lock().await;
                 let store_c = (*store).clone();
                 let cache_arc = Arc::clone(&state.replay_cache);
+                let guest_quota = state.share_guest_quota.clone();
                 let refusal_c = refusal.clone();
                 let mut m_owned = machine;
                 let local = (
                     local_identity.host_id().to_owned(),
                     local_identity.signing_key().public_key().clone(),
                 );
-                let (m_back, actions) = tokio::task::spawn_blocking(move || {
+                let persisted = tokio::task::spawn_blocking(move || {
                     store_c
                         .update_roster_persisting_revocations_with(
                             Some((&local.0, &local.1)),
                             |rst| {
+                                let permit = acquire_share_guest_permit(
+                                    m_owned.matched_share_sid(),
+                                    rst,
+                                    &guest_quota,
+                                )?;
                                 let mut cache = cache_arc
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3839,22 +4206,33 @@ impl V2SessionDriver {
                                     &mut cache,
                                     refusal_c.as_ref(),
                                 )?;
-                                if m_owned.is_established()
-                                    && let Some(peer_id) = m_owned.peer_device_id()
-                                {
-                                    persist_v2_session_secrets_post_establish(rst, peer_id)?;
+                                if m_owned.is_established() {
+                                    if m_owned.matched_share_sid().is_some() {
+                                        let _ = m_owned.take_pending_claimed_device();
+                                    } else if !m_owned.matched_via_group_v2()
+                                        && let Some(peer_id) = m_owned.peer_device_id()
+                                    {
+                                        persist_v2_session_secrets_post_establish(rst, peer_id)?;
+                                    }
                                 }
-                                Ok(actions)
+                                Ok((actions, permit))
                             },
                         )
-                        .map(|actions| (m_owned, actions))
+                        .map(|(actions, permit)| (m_owned, actions, permit))
                 })
                 .await
                 .map_err(|err| {
                     RuntimeError::Storage(format!("v2 accept store task failed: {err}"))
-                })??;
+                })?;
+                let (m_back, actions, permit) = match persisted {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = timeout(DEFAULT_WRITE_TIMEOUT, stream.close()).await;
+                        return Err(err);
+                    }
+                };
                 machine = m_back;
-                actions
+                (actions, permit)
             }
         };
 
@@ -3936,6 +4314,21 @@ impl V2SessionDriver {
         upgrade_state.set_negotiated(negotiated_upgrade_caps.clone());
         let matched_via_group_v2 = machine.matched_via_group_v2();
         let matched_group_v2_index = machine.matched_group_v2_index();
+        let share_auth = machine.share_auth().cloned().map(Box::new);
+        let pending_claimed_device = machine.take_pending_claimed_device();
+        if pending_claimed_device.is_some() {
+            note_admission_change();
+        }
+        #[cfg(feature = "webrtc")]
+        let webrtc_upgrade_handle = if share_auth.is_some() {
+            None
+        } else {
+            webrtc_upgrade_handle
+        };
+        let peer_check = match share_auth.as_deref() {
+            Some(auth) => PeerCheck::for_share(auth.expires_at),
+            None => PeerCheck::admitted_by_group(matched_via_group_v2),
+        };
         let group_v2_state = machine.take_group_v2_state();
         let peer_group_v2 = machine.peer_group_v2();
         let peer_groups_v2 = machine.peer_groups_v2().map(<[GroupSeqV2]>::to_vec);
@@ -3952,6 +4345,7 @@ impl V2SessionDriver {
                     local_signing_pub: local_identity.signing_key().public_key().clone(),
                     peer_device_id,
                     peer_static_pub: peer_static,
+                    share_auth,
                 },
                 active_grant,
                 grants_installed: 0,
@@ -3980,16 +4374,18 @@ impl V2SessionDriver {
             peer_crl_seq,
             peer_groups,
             applied_rotation: Vec::new(),
-            exported_secrets,
+            exported_secrets: exported_secrets.map(Box::new),
             matched_rendezvous,
             matched_via_group_v2,
             matched_group_v2_index,
+            pending_claimed_device: pending_claimed_device.map(Box::new),
+            guest_permit: guest_permit.map(Box::new),
             jitter: state.jitter(),
             store: disk_store,
             _half_open: half_open,
             verified_recovery: None,
             route_ingest: IngestSlot::default(),
-            peer: PeerCheck::admitted_by_group(matched_via_group_v2),
+            peer: peer_check,
             held: HeldGrants::default(),
             activity: IdleActivity::default(),
             write_timeout: None,
@@ -4470,7 +4866,10 @@ impl V2SessionDriver {
     /// Returns the newly exported v2 `(reconnect_secret, mailbox_secret)` derived at establish.
     #[must_use]
     pub const fn exported_v2_secrets(&self) -> Option<&V2PeerSecrets> {
-        self.exported_secrets.as_ref()
+        match &self.exported_secrets {
+            Some(boxed) => Some(boxed),
+            None => None,
+        }
     }
 
     /// Returns the reconnect secret that admitted an accepted session's `msg1` (responder only).
@@ -4489,6 +4888,29 @@ impl V2SessionDriver {
     #[must_use]
     pub const fn matched_group_v2_index(&self) -> Option<usize> {
         self.matched_group_v2_index
+    }
+
+    /// Reports whether this session was established via a revocable share link (`ADR-0008`).
+    #[must_use]
+    pub const fn is_share_session(&self) -> bool {
+        self.core.role.is_share_session()
+    }
+
+    /// Returns the share identifier (`shr_...`) for a share session, if any.
+    #[must_use]
+    pub fn matched_share_sid(&self) -> Option<&str> {
+        self.core.role.matched_share_sid()
+    }
+
+    /// Returns the effective expiry Unix timestamp for a bounded share session, if any.
+    #[must_use]
+    pub fn share_expires_at(&self) -> Option<u64> {
+        self.core.role.share_expires_at()
+    }
+
+    /// Takes the newly claimed `Claim` device slot awaiting atomic persistence, if any.
+    pub fn take_pending_claimed_device(&mut self) -> Option<(String, ClaimedShareDevice)> {
+        self.pending_claimed_device.take().map(|boxed| *boxed)
     }
 
     /// Binds the group ID and endpoint modes enforced on `0x0B`, `0x0E`, and `0x0F`.
@@ -4683,13 +5105,20 @@ impl V2SessionDriver {
     #[cfg(feature = "webrtc")]
     #[must_use]
     pub fn with_webrtc_upgrade_handle(mut self, handle: WebRtcUpgradeHandle) -> Self {
-        self.webrtc_upgrade_handle = Some(handle);
+        if !self.is_share_session() {
+            self.webrtc_upgrade_handle = Some(handle);
+        }
         self
     }
 
     /// Sets or clears the host-side [`WebRtcUpgradeHandle`] on an established [`V2SessionDriver`].
     #[cfg(feature = "webrtc")]
     pub fn set_webrtc_upgrade_handle(&mut self, handle: Option<WebRtcUpgradeHandle>) {
+        let handle = if self.is_share_session() {
+            None
+        } else {
+            handle
+        };
         if handle.is_none() {
             self.clear_pending_offer();
         }
@@ -5088,6 +5517,15 @@ impl V2SessionDriver {
         let peer_device_id = self.core.peer_device_id().to_owned();
         let negotiated_upgrade_caps = self.core.negotiated_upgrade_caps.clone();
         let peer_upgrade_caps = self.core.peer_upgrade_caps.clone();
+        let share = if self.core.role.is_share_session() {
+            Some(Box::new(ConcurrentShareMeta {
+                sid: self.core.role.matched_share_sid().map(str::to_owned),
+                expires_at: self.core.role.share_expires_at(),
+                _guest_permit: self.guest_permit,
+            }))
+        } else {
+            None
+        };
         let (reader, writer) = self.stream.into_split();
         let write_limit = self.write_timeout.unwrap_or(DEFAULT_SESSION_WRITE_TIMEOUT);
         ConcurrentV2Session {
@@ -5113,6 +5551,7 @@ impl V2SessionDriver {
             exported_secrets: self.exported_secrets,
             matched_via_group_v2: self.matched_via_group_v2,
             matched_group_v2_index: self.matched_group_v2_index,
+            share,
             jitter: self.jitter,
             store: self.store,
             _half_open: self._half_open,
@@ -5188,15 +5627,22 @@ enum V2AcceptBackend<'a> {
 /// `pending_events`. Neither `core`, `roster`, nor `pending_events` is held across `.await`.
 /// The client route ingest is never taken while `core` or `roster` is held (see
 /// `driver::IngestSlot`).
+struct ConcurrentShareMeta {
+    sid: Option<String>,
+    expires_at: Option<u64>,
+    _guest_permit: Option<Box<ShareGuestPermit>>,
+}
+
 pub struct ConcurrentV2Session {
     pub(crate) shared: Arc<Shared<V2TransportCore>>,
     pub(crate) reader: Arc<AsyncMutex<ReadHalf>>,
     route: AtomicU8,
     peer_device_id: String,
     peer_groups: Option<Vec<GroupSeq>>,
-    exported_secrets: Option<V2PeerSecrets>,
+    exported_secrets: Option<Box<V2PeerSecrets>>,
     matched_via_group_v2: bool,
     matched_group_v2_index: Option<usize>,
+    share: Option<Box<ConcurrentShareMeta>>,
     jitter: ScheduleJitterPolicy,
     store: Option<StateStore>,
     _half_open: Option<HalfOpenGuard>,
@@ -5396,6 +5842,11 @@ impl ConcurrentV2Session {
     /// Sets or clears the host-side [`WebRtcUpgradeHandle`] on an established [`ConcurrentV2Session`].
     #[cfg(feature = "webrtc")]
     pub fn set_webrtc_upgrade_handle(&self, handle: Option<WebRtcUpgradeHandle>) {
+        let handle = if self.is_share_session() {
+            None
+        } else {
+            handle
+        };
         *self
             .webrtc_upgrade_handle
             .lock()
@@ -5411,7 +5862,10 @@ impl ConcurrentV2Session {
     /// Returns the exported v2 `(reconnect_secret, mailbox_secret)` derived at establish.
     #[must_use]
     pub const fn exported_v2_secrets(&self) -> Option<&V2PeerSecrets> {
-        self.exported_secrets.as_ref()
+        match &self.exported_secrets {
+            Some(boxed) => Some(boxed),
+            None => None,
+        }
     }
 
     /// Returns the group gossip summary the initiator advertised in `SessionHello`, if any.
@@ -5478,6 +5932,27 @@ impl ConcurrentV2Session {
     #[must_use]
     pub const fn matched_group_v2_index(&self) -> Option<usize> {
         self.matched_group_v2_index
+    }
+
+    /// Reports whether this session was established via a revocable share link (`ADR-0008`).
+    #[must_use]
+    pub const fn is_share_session(&self) -> bool {
+        self.share.is_some()
+    }
+
+    /// Returns the share identifier (`shr_...`) for a share session, if any.
+    #[must_use]
+    pub fn matched_share_sid(&self) -> Option<&str> {
+        self.share.as_deref().and_then(|meta| meta.sid.as_deref())
+    }
+
+    /// Returns the effective expiry Unix timestamp for a bounded share session, if any.
+    #[must_use]
+    pub const fn share_expires_at(&self) -> Option<u64> {
+        match &self.share {
+            Some(meta) => meta.expires_at,
+            None => None,
+        }
     }
 
     /// Sends a `0x0E GROUP_BUNDLE` inside `0x09 PADDED` after evaluating `authority` under writer lock.

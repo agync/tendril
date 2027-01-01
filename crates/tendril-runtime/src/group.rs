@@ -31,6 +31,7 @@ use tendril_core::identity::EndpointIdentity;
 use tendril_core::pairing::is_v2_p2p_hint;
 use tendril_core::policy::{CandidateEndpoint, PathPolicyConfig, ProviderId};
 use tendril_core::roster::{PeerState, Roster, RosterEntry, V2PeerSecrets};
+use tendril_core::share::ClaimedShareDevice;
 use tendril_core::v2::{
     MAX_PADDED_PAYLOAD_LEN, PaddingPolicy, V2GroupMsg1Candidate, canonical_relay_host,
 };
@@ -792,6 +793,9 @@ struct Accepted {
     has_v1_grant: bool,
     matched_via_group_v2: bool,
     matched_group_v2_index: Option<usize>,
+    pub(crate) matched_share_sid: Option<String>,
+    pub(crate) share_expires_at: Option<u64>,
+    pub(crate) pending_claimed_device: Option<(String, ClaimedShareDevice)>,
     exported: Option<V2PeerSecrets>,
     matched: Option<Zeroizing<[u8; 32]>>,
     /// On a session this side dialed: the host id it dialed and the signing key the host proved.
@@ -2610,6 +2614,68 @@ impl GroupHub {
             crate::providers::webrtc::WebRtcUpgradeHandle,
         >,
     ) -> Result<InboundSession, RuntimeError> {
+        if let Some(sid) = accepted.matched_share_sid.clone() {
+            let now = current_unix_secs();
+            let store = self.store.clone();
+            let (mut roster, _stamp) = blocking(move || store.load_roster_with_stamp()).await?;
+            let live_check = match roster.shares().get(&sid) {
+                None => Err(CoreError::ShareNotFound(sid)),
+                Some(entry) if !entry.is_live_at(now) => Err(CoreError::ShareExpired),
+                Some(_) if accepted.share_expires_at.is_some_and(|exp| now >= exp) => {
+                    Err(CoreError::ShareExpired)
+                }
+                Some(_) => Ok(()),
+            };
+            if let Err(err) = live_check {
+                match accepted.io {
+                    AcceptedIo::V2(mut session) => {
+                        let _ = timeout(CLOSE_GRACE, session.send_close(1008, "")).await;
+                    }
+                    AcceptedIo::V1(mut session) => {
+                        let _ = timeout(CLOSE_GRACE, session.send_close(1008, "")).await;
+                    }
+                }
+                return Err(err.into());
+            }
+            let Accepted {
+                io,
+                pending_claimed_device,
+                ..
+            } = accepted;
+            let mut session = match io {
+                AcceptedIo::V2(session) => session,
+                AcceptedIo::V1(mut session) => {
+                    let _ = timeout(CLOSE_GRACE, session.send_close(1002, "")).await;
+                    return Err(
+                        CoreError::ProtocolViolation("share session requires Wire v2").into(),
+                    );
+                }
+            };
+            if let Some((claim_sid, claimed)) = pending_claimed_device {
+                let store = self.store.clone();
+                let persisted = blocking(move || {
+                    store.update_roster(|r| {
+                        r.shares_mut()
+                            .record_claimed_device(&claim_sid, claimed.clone())?;
+                        Ok(())
+                    })
+                })
+                .await;
+                if let Err(err) = persisted {
+                    let _ =
+                        timeout(CLOSE_GRACE, session.send_close(1008, "share claim error")).await;
+                    return Err(err);
+                }
+                let store = self.store.clone();
+                let (reloaded, _stamp) = blocking(move || store.load_roster_with_stamp()).await?;
+                roster = reloaded;
+            }
+            session.tick(current_unix_secs(), &roster).await?;
+            #[cfg(feature = "webrtc")]
+            session.set_webrtc_upgrade_handle(None);
+            session.attach_store(self.store.clone());
+            return Ok(InboundSession::OrdinaryV2 { session: *session });
+        }
         let store = self.store.clone();
         let (roster, stamp) = blocking(move || store.load_roster_with_stamp()).await?;
         if ordinary_entry(&roster, &accepted).is_none() {
@@ -2725,7 +2791,7 @@ async fn accept_handshake_with_group_v2(
     let now = current_unix_secs();
     let roster = Mutex::new(roster);
     if version >= 2 {
-        let driver = V2SessionDriver::accept_locked_with_group_v2(
+        let mut driver = V2SessionDriver::accept_locked_with_group_v2(
             stream,
             identity,
             &roster,
@@ -2742,6 +2808,9 @@ async fn accept_handshake_with_group_v2(
             .matched_rendezvous_secret()
             .map(|s| Zeroizing::new(*s))
             .ok_or_else(|| RuntimeError::Protocol("missing v2 rendezvous match".to_owned()))?;
+        let matched_share_sid = driver.matched_share_sid().map(str::to_owned);
+        let share_expires_at = driver.share_expires_at();
+        let pending_claimed_device = driver.take_pending_claimed_device();
         Ok(Accepted {
             peer_id: driver.peer_device_id().to_owned(),
             peer_static: *driver.peer_static_pub(),
@@ -2754,6 +2823,9 @@ async fn accept_handshake_with_group_v2(
             has_v1_grant: driver.active_grant().is_some(),
             matched_via_group_v2: driver.matched_via_group_v2(),
             matched_group_v2_index: driver.matched_group_v2_index(),
+            matched_share_sid,
+            share_expires_at,
+            pending_claimed_device,
             exported: driver.exported_v2_secrets().cloned(),
             matched: Some(matched),
             io: AcceptedIo::V2(Box::new(driver)),
@@ -2800,6 +2872,9 @@ async fn accept_handshake_with_group_v2(
             has_v1_grant: driver.active_grant().is_some(),
             matched_via_group_v2: false,
             matched_group_v2_index: None,
+            matched_share_sid: None,
+            share_expires_at: None,
+            pending_claimed_device: None,
             exported: None,
             matched: None,
             io: AcceptedIo::V1(Box::new(driver)),
@@ -4771,6 +4846,9 @@ impl Inner {
                                 has_v1_grant: false,
                                 matched_via_group_v2: false,
                                 matched_group_v2_index: None,
+                                matched_share_sid: None,
+                                share_expires_at: None,
+                                pending_claimed_device: None,
                                 exported: driver.exported_v2_secrets().cloned(),
                                 matched: Some(Zeroizing::new(secret)),
                                 io: AcceptedIo::V2(Box::new(driver)),
@@ -4795,6 +4873,9 @@ impl Inner {
                                 has_v1_grant: false,
                                 matched_via_group_v2: false,
                                 matched_group_v2_index: None,
+                                matched_share_sid: None,
+                                share_expires_at: None,
+                                pending_claimed_device: None,
                                 exported: None,
                                 matched: None,
                                 io: AcceptedIo::V1(Box::new(driver)),

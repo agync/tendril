@@ -24,9 +24,9 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::crypto::{
     ARGON2_KEY_LEN, HYBRID_SIG_LEN, HybridSigningPublicKey, SigningKeypair, StaticKeypair,
-    b64url_decode, b64url_encode, device_id, fingerprint_device, has_control_chars, hkdf_sha256_32,
-    is_valid_ed25519_public_key, is_valid_x25519_public_key, normalize_code, pairing_sas,
-    random_bytes,
+    b64url_decode, b64url_decode_array, b64url_encode, device_id, fingerprint_device,
+    has_control_chars, hkdf_sha256_32, is_valid_ed25519_public_key, is_valid_x25519_public_key,
+    normalize_code, pairing_sas, random_bytes,
 };
 use crate::error::{CoreError, RefusalReason};
 use crate::grants::{
@@ -42,8 +42,8 @@ use crate::group_v2::{
     GroupV2SessionState, QuorumGrant, encode_group_edge_bootstrap_frame,
 };
 use crate::identity::{
-    EndpointIdentity, RotationRecord, SigningKeyPin, is_valid_host_id, sign_host_key_proof,
-    verify_host_key_proof, verify_rotation_chain_pin,
+    EndpointIdentity, RotationRecord, SigningKeyPin, is_valid_host_id, parse_rfc3339_utc,
+    sign_host_key_proof, verify_host_key_proof, verify_rotation_chain_pin,
 };
 use crate::meeting::MeetingCode;
 use crate::noise::{MSG1_LEN, NoiseHfsHandshake, NoiseHfsHandshakeBuilder, NoiseTransport};
@@ -57,6 +57,7 @@ use crate::pairing::{
 use crate::refusal::{RefusalLimiter, RefusalMode, RefusalReplayCache};
 use crate::roster::{
     HostSlot, PairMergeOutcome, PeerState, Roster, RosterEntry, StaticResolution, V2PeerSecrets,
+    signing_keys_share_identity,
 };
 use crate::routes::RouteSet;
 use crate::session::{
@@ -66,13 +67,20 @@ use crate::session::{
     receive_route_set, receive_stream_data, refusal_decision, refuse_message_on_stream,
     verify_session_host,
 };
+use crate::share::{
+    ClaimedShareDevice, MAX_SHARE_LABEL_LEN, ShareAudience, ShareClaim, ShareConnectOptions,
+    ShareSessionAuth, ShareUri, ShareUriAudience, check_share_session_active,
+    derive_share_claim_key, derive_share_rendezvous_key, parse_share_id, share_claim_mac,
+    sign_share_key_proof, verify_anchor_share_grant, verify_share_claim_mac,
+    verify_share_key_proof,
+};
 use crate::stream::{ByteStream, ResetCode, StreamError, StreamFrame, StreamIntake};
 use crate::wire::{
     AEAD_TAG_LEN, FLAG_PAKE_PAIR, HostHello, InnerFrameType, Intent, MAX_FRAME_LEN,
     MAX_TRANSPORT_PLAINTEXT, PREAMBLE_FLAG_NONE, PREAMBLE_LEN, PairClaim, PairResponse,
     PathUpgradeMsg, PathUpgradeState, Preamble, ResumableFrameReader, STREAM_EXCLUSIVE,
-    SessionHello, WIRE_VERSION, WIRE_VERSION_V2, check_stream_request, decode_inner_frame,
-    encode_frame, encode_inner_frame, negotiate_upgrade_caps, split_stream_cap,
+    SessionHello, UPGRADE_CAP_STREAM_V1, WIRE_VERSION, WIRE_VERSION_V2, check_stream_request,
+    decode_inner_frame, encode_frame, encode_inner_frame, negotiate_upgrade_caps, split_stream_cap,
     validate_inner_payload, validate_upgrade_caps,
 };
 
@@ -1584,6 +1592,8 @@ pub struct SealedSession {
     stream_end: Option<StreamError>,
     /// `RESET` this side sealed, for the next call that has the intake.
     reset_sent: Option<ResetCode>,
+    /// True when established via a share link (`ADR-0008`), gating `0x02`/`0x03`/`0x0A..=0x0F`.
+    share_session: bool,
 }
 
 /// Progress of the one close recorded by [`SealedSession::request_close`].
@@ -1610,6 +1620,7 @@ impl SealedSession {
             refusal_mode: RefusalMode::Off,
             stream_end: None,
             reset_sent: None,
+            share_session: false,
         }
     }
 
@@ -1639,6 +1650,7 @@ impl SealedSession {
             refusal_mode: RefusalMode::Off,
             stream_end: None,
             reset_sent: None,
+            share_session: false,
         }
     }
 
@@ -1647,6 +1659,18 @@ impl SealedSession {
         self.stream_mode = stream_mode;
         self.refusal_mode = refusal_mode;
         self
+    }
+
+    /// Marks this session as established via a share link, enforcing bilateral transport gating.
+    const fn with_share_session(mut self, share_session: bool) -> Self {
+        self.share_session = share_session;
+        self
+    }
+
+    /// `true` when this session was established via a revocable share link (`ADR-0008`).
+    #[must_use]
+    pub const fn is_share_session(&self) -> bool {
+        self.share_session
     }
 
     /// `true` when every `0x01 DATA` payload of this session is a stream frame.
@@ -1732,7 +1756,7 @@ impl SealedSession {
             return Err(NO_STREAM);
         }
         self.check_not_closing()?;
-        if let Err(err) = peer.check_active(roster) {
+        if let Err(err) = peer.check_active_at(roster, now_unix) {
             self.stream_end.get_or_insert(StreamError::PeerRevoked);
             self.request_close(peer.inactive_close(roster, now_unix, self.refusal_mode));
             return Err(err);
@@ -1864,6 +1888,11 @@ impl SealedSession {
         kind: InnerFrameType,
         payload: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        if self.share_session && is_share_forbidden_frame(kind) {
+            return Err(CoreError::ProtocolViolation(
+                "frame disallowed on share session",
+            ));
+        }
         if matches!(
             kind,
             InnerFrameType::Rekey | InnerFrameType::Padding | InnerFrameType::Padded
@@ -2045,6 +2074,14 @@ impl SealedSession {
         } else {
             decode_v2_inner_frame(&plaintext, !self.padding.require_padded_rx)?
         };
+        if self.share_session
+            && let V2InnerFrame::Frame { kind, .. } = decoded
+            && is_share_forbidden_frame(kind)
+        {
+            return Err(CoreError::ProtocolViolation(
+                "frame disallowed on share session",
+            ));
+        }
         if let V2InnerFrame::Frame {
             kind: InnerFrameType::Rekey,
             ..
@@ -2640,6 +2677,16 @@ enum V2InitPhase {
     Closed,
 }
 
+struct ShareInitiatorState {
+    uri: ShareUri,
+    local_static_pub: [u8; 32],
+    local_signing_key: SigningKeypair,
+    options: ShareConnectOptions,
+    verified_host_id: Option<String>,
+    verified_host_signing_pub: Option<HybridSigningPublicKey>,
+    effective_expires_at: Option<u64>,
+}
+
 /// Wire v2 (`0x02`) pseudonymous paired reconnect initiator with full grant/CRL enforcement.
 pub struct V2SessionInitiator {
     phase: V2InitPhase,
@@ -2678,6 +2725,7 @@ pub struct V2SessionInitiator {
     group_v2: GroupV2SessionState,
     remote_refusal: Option<u16>,
     stream: StreamIntake,
+    share_state: Option<Box<ShareInitiatorState>>,
     #[cfg(any(test, feature = "test-utils"))]
     fixed_rendezvous_nonce: Option<[u8; 16]>,
 }
@@ -2687,6 +2735,7 @@ impl fmt::Debug for V2SessionInitiator {
         f.debug_struct("V2SessionInitiator")
             .field("target_host_id", &self.target_host_id)
             .field("established", &self.is_established())
+            .field("share_session", &self.is_share_session())
             .field("reconnect_secret", &"<redacted>")
             .finish()
     }
@@ -2741,9 +2790,166 @@ impl V2SessionInitiator {
             group_v2: GroupV2SessionState::new(true),
             remote_refusal: None,
             stream: StreamIntake::new(false),
+            share_state: None,
             #[cfg(any(test, feature = "test-utils"))]
             fixed_rendezvous_nonce: None,
         })
+    }
+
+    /// Creates a Wire v2 share-link initiator from a parsed signed [`ShareUri`] (`ADR-0008`).
+    ///
+    /// Enforces pre-dial expiry (`now_unix > exp + 60 s`), validates client options, derives the
+    /// share rendezvous key from `(uri.sk, sid_bytes)`, and never mutates the caller's [`Roster`].
+    pub fn new_share(
+        local_identity: &EndpointIdentity,
+        share_uri: ShareUri,
+        options: ShareConnectOptions,
+        now_unix: u64,
+    ) -> Result<Self, CoreError> {
+        share_uri.check_not_expired_for_dial(now_unix)?;
+        if let Some(ref name) = options.name
+            && (name.is_empty() || name.len() > MAX_SHARE_LABEL_LEN || has_control_chars(name))
+        {
+            return Err(CoreError::InvalidShareUri(
+                "share client name must be 1..=64 UTF-8 bytes without control chars".into(),
+            ));
+        }
+        match share_uri.audience {
+            ShareUriAudience::Anchor { .. } => {
+                if options.anchor_signing_pub.is_none() || options.anchor_grant.is_none() {
+                    return Err(CoreError::InvalidShareUri(
+                        "anchor share requires both anchor_signing_pub and anchor_grant".into(),
+                    ));
+                }
+            }
+            ShareUriAudience::Any | ShareUriAudience::Claim | ShareUriAudience::Device { .. } => {
+                if options.anchor_signing_pub.is_some() || options.anchor_grant.is_some() {
+                    return Err(CoreError::InvalidShareUri(
+                        "anchor credentials are only valid for anchor share URIs".into(),
+                    ));
+                }
+            }
+        }
+
+        let sid_bytes = parse_share_id(&share_uri.sid)?;
+        let rv_key = derive_share_rendezvous_key(share_uri.sk(), &sid_bytes);
+        let grant_exp = options
+            .anchor_grant
+            .as_ref()
+            .map(|g| parse_rfc3339_utc(&g.not_after))
+            .transpose()?;
+        let effective_expires_at = match (share_uri.expires_at, grant_exp) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let local_upgrade_caps = if options.stream {
+            vec![UPGRADE_CAP_STREAM_V1.to_string()]
+        } else {
+            Vec::new()
+        };
+        let target_host_id = share_uri.host_id.clone().unwrap_or_default();
+        let preamble = Preamble::v2(Intent::Session, PREAMBLE_FLAG_NONE).encode();
+        let hs = NoiseHfsHandshakeBuilder::new()
+            .local_private_key(local_identity.static_key().secret_bytes())
+            .prologue(&preamble)
+            .build_initiator()?;
+
+        Ok(Self {
+            phase: V2InitPhase::Init(Box::new(hs)),
+            reader: ResumableFrameReader::new(),
+            #[cfg(any(test, feature = "test-utils"))]
+            local_static_priv: Zeroizing::new(*local_identity.static_key().secret_bytes()),
+            local_host_id: local_identity.host_id().to_string(),
+            local_device_id: local_identity.device_id(),
+            target_host_id,
+            reconnect_secret: rv_key,
+            initial_grant: None,
+            grant_is_held: false,
+            ignored_grant: IgnoredGrant::default(),
+            rejected_grant: None,
+            initial_crl_seq: None,
+            initial_groups: None,
+            active_grant: None,
+            padding: PaddingPolicy::v2_default(),
+            jitter: ScheduleJitterPolicy::default(),
+            applied_rotation: Vec::new(),
+            peer_static_pub: None,
+            exported_secrets: None,
+            route_expectation: None,
+            local_route_seq: None,
+            presented_rotation: Vec::new(),
+            verified_recovery: None,
+            route_sets: Vec::new(),
+            local_upgrade_caps,
+            peer_upgrade_caps: Vec::new(),
+            upgrade_state: PathUpgradeState::new(true),
+            local_group_v2: None,
+            local_groups_v2: None,
+            local_quorum_grant: None,
+            group_v2: GroupV2SessionState::new(true),
+            remote_refusal: None,
+            stream: StreamIntake::new(false),
+            share_state: Some(Box::new(ShareInitiatorState {
+                uri: share_uri,
+                local_static_pub: *local_identity.static_key().public_bytes(),
+                local_signing_key: local_identity.signing_key().clone(),
+                options,
+                verified_host_id: None,
+                verified_host_signing_pub: None,
+                effective_expires_at,
+            })),
+            #[cfg(any(test, feature = "test-utils"))]
+            fixed_rendezvous_nonce: None,
+        })
+    }
+
+    /// Reports whether this initiator was constructed for a revocable share link (`ADR-0008`).
+    #[must_use]
+    pub const fn is_share_session(&self) -> bool {
+        self.share_state.is_some()
+    }
+
+    /// Returns the target share identifier when this is a share session.
+    #[must_use]
+    pub fn share_sid(&self) -> Option<&str> {
+        self.share_state.as_deref().map(|s| s.uri.sid.as_str())
+    }
+
+    /// Returns the effective share expiry Unix timestamp when this is a bounded share session.
+    #[must_use]
+    pub fn share_expires_at(&self) -> Option<u64> {
+        self.share_state
+            .as_deref()
+            .and_then(|s| s.effective_expires_at)
+    }
+
+    /// Returns the verified host signing key learned from `HostHello` on a share session.
+    #[must_use]
+    pub fn share_verified_host_signing_pub(&self) -> Option<&HybridSigningPublicKey> {
+        self.share_state
+            .as_deref()
+            .and_then(|s| s.verified_host_signing_pub.as_ref())
+    }
+
+    /// Returns the verified `host_id` learned from `HostHello` on a share session.
+    #[must_use]
+    pub fn share_verified_host_id(&self) -> Option<&str> {
+        self.share_state
+            .as_deref()
+            .and_then(|s| s.verified_host_id.as_deref())
+    }
+
+    /// Returns the [`SessionPeer`] describing this initiator's remote host.
+    #[must_use]
+    pub fn session_peer(&self) -> SessionPeer<'_> {
+        match self.share_state.as_deref() {
+            Some(share) => SessionPeer::ShareHost {
+                expires_at: share.effective_expires_at,
+            },
+            None => SessionPeer::Host(&self.target_host_id),
+        }
     }
 
     fn closed_error(&self) -> CoreError {
@@ -2767,6 +2973,11 @@ impl V2SessionInitiator {
 
     /// Sets the gossip summary advertised in the initiator `SessionHello` (before `msg3`).
     pub fn set_local_groups(&mut self, groups: Vec<GroupSeq>) -> Result<(), CoreError> {
+        if self.is_share_session() {
+            return Err(CoreError::ProtocolViolation(
+                "groups are disallowed on share sessions",
+            ));
+        }
         if !groups.is_empty()
             && (self.local_groups_v2.is_some() || self.local_quorum_grant.is_some())
         {
@@ -2825,6 +3036,11 @@ impl V2SessionInitiator {
     /// ROUTE_SET` frames, which arrive only inside `0x09 PADDED`.
     pub fn with_route_seq(mut self, route_seq: Option<u64>) -> Result<Self, CoreError> {
         self.require_unstarted()?;
+        if self.is_share_session() && route_seq.is_some() {
+            return Err(CoreError::ProtocolViolation(
+                "route_seq is disallowed on share sessions",
+            ));
+        }
         check_route_seq(route_seq)?;
         self.local_route_seq = route_seq;
         Ok(self)
@@ -2860,6 +3076,13 @@ impl V2SessionInitiator {
     pub fn with_upgrade_caps(mut self, caps: Vec<String>) -> Result<Self, CoreError> {
         self.require_unstarted()?;
         validate_upgrade_caps(&caps)?;
+        if self.is_share_session()
+            && (caps.len() > 1 || caps.iter().any(|c| c != UPGRADE_CAP_STREAM_V1))
+        {
+            return Err(CoreError::ProtocolViolation(
+                "share sessions allow at most stream/v1 upgrade capability",
+            ));
+        }
         self.local_upgrade_caps = caps;
         Ok(self)
     }
@@ -2896,6 +3119,11 @@ impl V2SessionInitiator {
         msg: &PathUpgradeMsg,
         now_ms: u64,
     ) -> Result<Vec<V2SessionAction>, CoreError> {
+        if self.is_share_session() {
+            return Err(CoreError::ProtocolViolation(
+                "frame disallowed on share session",
+            ));
+        }
         if self.remote_refusal.is_some() && matches!(self.phase, V2InitPhase::Closed) {
             return Err(self.closed_error());
         }
@@ -2941,6 +3169,11 @@ impl V2SessionInitiator {
     /// Configures `SessionHello.group_v2` opt-in before [`Self::start`].
     pub fn with_group_v2_opt_in(mut self, enabled: bool) -> Result<Self, CoreError> {
         self.require_unstarted()?;
+        if self.is_share_session() && enabled {
+            return Err(CoreError::ProtocolViolation(
+                "group_v2 is disallowed on share sessions",
+            ));
+        }
         if enabled {
             self.local_group_v2 = Some(true);
         } else {
@@ -2958,6 +3191,11 @@ impl V2SessionInitiator {
         quorum_grant: Option<QuorumGrant>,
     ) -> Result<Self, CoreError> {
         self.require_unstarted()?;
+        if self.is_share_session() {
+            return Err(CoreError::ProtocolViolation(
+                "groups_v2 is disallowed on share sessions",
+            ));
+        }
         let hello = SessionHello {
             device_id: self.local_device_id.clone(),
             grant: self.initial_grant.clone(),
@@ -2968,6 +3206,7 @@ impl V2SessionInitiator {
             group_v2: Some(true),
             groups_v2: Some(vec![seq]),
             quorum_grant,
+            share_claim: None,
         };
         hello.validate()?;
         self.local_group_v2 = hello.group_v2;
@@ -3061,6 +3300,11 @@ impl V2SessionInitiator {
         payload: &[u8],
         now_ms: u64,
     ) -> Result<Vec<V2SessionAction>, CoreError> {
+        if self.is_share_session() {
+            return Err(CoreError::ProtocolViolation(
+                "frame disallowed on share session",
+            ));
+        }
         if self.remote_refusal.is_some() && matches!(self.phase, V2InitPhase::Closed) {
             return Err(self.closed_error());
         }
@@ -3101,6 +3345,11 @@ impl V2SessionInitiator {
         frame: &GroupEdgeBootstrapFrame,
         now_ms: u64,
     ) -> Result<Vec<V2SessionAction>, CoreError> {
+        if self.is_share_session() {
+            return Err(CoreError::ProtocolViolation(
+                "frame disallowed on share session",
+            ));
+        }
         if self.remote_refusal.is_some() && matches!(self.phase, V2InitPhase::Closed) {
             return Err(self.closed_error());
         }
@@ -3128,6 +3377,9 @@ impl V2SessionInitiator {
 
     /// Emits the 6-byte v2 preamble + `msg1` carrying the 56-byte timestamped rendezvous proof.
     pub fn start(&mut self, now_unix: u64) -> Result<Vec<V2SessionAction>, CoreError> {
+        if let Some(ref share) = self.share_state {
+            share.uri.check_not_expired_for_dial(now_unix)?;
+        }
         let prev = std::mem::replace(&mut self.phase, V2InitPhase::Closed);
         let V2InitPhase::Init(mut hs) = prev else {
             return Err(CoreError::NotReady("v2 initiator already started"));
@@ -3247,6 +3499,9 @@ impl V2SessionInitiator {
                 mut hs,
                 rendezvous_nonce,
             } => {
+                if self.share_state.is_some() {
+                    return self.handle_share_msg2(hs, rendezvous_nonce, body, now_ms, actions);
+                }
                 let (outer_env, h_pre) = hs.read_msg2_with_pre_payload_hash(body)?;
                 let hello_json = match unseal_v2_hello_envelope(
                     &self.reconnect_secret,
@@ -3345,6 +3600,7 @@ impl V2SessionInitiator {
                     group_v2: self.local_group_v2,
                     groups_v2: self.local_groups_v2.clone(),
                     quorum_grant: self.local_quorum_grant.clone(),
+                    share_claim: None,
                 };
                 hello.validate()?;
                 self.group_v2.set_group_v2_supported(
@@ -3390,6 +3646,164 @@ impl V2SessionInitiator {
         }
     }
 
+    fn handle_share_msg2(
+        &mut self,
+        mut hs: Box<NoiseHfsHandshake>,
+        rendezvous_nonce: [u8; 16],
+        body: &[u8],
+        now_ms: u64,
+        actions: &mut Vec<V2SessionAction>,
+    ) -> Result<(), CoreError> {
+        let mut share = self
+            .share_state
+            .take()
+            .ok_or(CoreError::NotReady("share initiator state missing"))?;
+        let res = (|| -> Result<(), CoreError> {
+            let (outer_env, h_pre) = hs.read_msg2_with_pre_payload_hash(body)?;
+            let h_post_msg2 = *hs.get_handshake_hash();
+            let hello_json = unseal_v2_hello_envelope(
+                &self.reconnect_secret,
+                &rendezvous_nonce,
+                &h_pre,
+                &outer_env,
+            )?;
+            let host_hello: HostHello = serde_json::from_slice(&hello_json)
+                .map_err(|err| CoreError::Json(err.to_string()))?;
+            if host_hello.proto_version != WIRE_VERSION_V2 {
+                return Err(CoreError::UnsupportedVersion(host_hello.proto_version));
+            }
+            if !is_valid_host_id(&host_hello.host_id) {
+                return Err(CoreError::HostKeyUnverified);
+            }
+            let host_signing_pub = HybridSigningPublicKey::from_b64url(&host_hello.signing_pub)
+                .map_err(|_| CoreError::HostKeyUnverified)?;
+            let peer_static: [u8; 32] =
+                *hs.get_remote_static().ok_or(CoreError::HostKeyUnverified)?;
+            if !is_valid_x25519_public_key(&peer_static) {
+                return Err(CoreError::HostKeyUnverified);
+            }
+
+            let key_proof = b64url_decode(&host_hello.key_proof)
+                .map_err(|_| CoreError::ProtocolViolation("invalid key_proof in HostHello"))?;
+            verify_host_key_proof(&host_signing_pub, &h_pre, &peer_static, &key_proof)?;
+            self.presented_rotation.clone_from(&host_hello.rotation);
+
+            share.uri.verify_route_statement_with_chain(
+                &host_hello.host_id,
+                &peer_static,
+                &host_signing_pub,
+                &host_hello.rotation,
+            )?;
+            let rotated = !bool::from(peer_static.ct_eq(&share.uri.host_static_pub))
+                || !SigningKeyPin::Hash(share.uri.host_signing_pub_hash).matches(&host_signing_pub);
+            if rotated {
+                self.applied_rotation = host_hello.rotation;
+            }
+            share.verified_host_id = Some(host_hello.host_id.clone());
+            share.verified_host_signing_pub = Some(host_signing_pub);
+            self.target_host_id = host_hello.host_id;
+
+            let local_share_caps: Vec<String> = if self.padding.is_enabled() {
+                self.local_upgrade_caps
+                    .iter()
+                    .filter(|c| c.as_str() == UPGRADE_CAP_STREAM_V1)
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let negotiated_upgrade = negotiate_upgrade_caps(&local_share_caps, &host_hello.upgrade);
+            self.peer_upgrade_caps = host_hello.upgrade;
+            let (stream_mode, path_caps) = split_stream_cap(negotiated_upgrade.clone());
+            self.stream = StreamIntake::new(stream_mode);
+            self.upgrade_state.set_negotiated(path_caps);
+
+            let sid_bytes = parse_share_id(&share.uri.sid)?;
+            let claim_key = derive_share_claim_key(share.uri.sk(), &sid_bytes);
+            let proof = share_claim_mac(
+                &claim_key,
+                &h_post_msg2,
+                &share.local_static_pub,
+                &share.uri.sid,
+            );
+            let (signing_pub, key_proof_b64, anchor_grant) = match share.uri.audience {
+                ShareUriAudience::Any | ShareUriAudience::Device { .. } => (None, None, None),
+                ShareUriAudience::Claim => {
+                    let sig = sign_share_key_proof(
+                        &share.local_signing_key,
+                        &h_post_msg2,
+                        &share.local_static_pub,
+                        &share.uri.sid,
+                    )?;
+                    (
+                        Some(share.local_signing_key.public_key().to_b64url()),
+                        Some(b64url_encode(&sig)),
+                        None,
+                    )
+                }
+                ShareUriAudience::Anchor { .. } => (
+                    share
+                        .options
+                        .anchor_signing_pub
+                        .as_ref()
+                        .map(HybridSigningPublicKey::to_b64url),
+                    None,
+                    share.options.anchor_grant.clone(),
+                ),
+            };
+            let share_claim = ShareClaim {
+                sid: share.uri.sid.clone(),
+                proof: b64url_encode(&proof),
+                name: share.options.name.clone(),
+                signing_pub,
+                key_proof: key_proof_b64,
+                anchor_grant,
+            };
+            let hello = SessionHello {
+                device_id: self.local_device_id.clone(),
+                grant: None,
+                crl_seq: None,
+                groups: None,
+                route_seq: None,
+                upgrade: negotiated_upgrade,
+                group_v2: None,
+                groups_v2: None,
+                quorum_grant: None,
+                share_claim: Some(share_claim),
+            };
+            hello.validate()?;
+            let hello_bytes = Zeroizing::new(
+                serde_json::to_vec(&hello).map_err(|err| CoreError::Json(err.to_string()))?,
+            );
+            let msg3_payload = Zeroizing::new(pad_msg3_payload(&hello_bytes)?);
+            let msg3 = hs.write_message_vec(&msg3_payload)?;
+            let final_hash = *hs.get_handshake_hash();
+            let transport = hs.into_transport_mode()?;
+            let thresholds = self.jitter.sample_rekey_thresholds()?;
+            let sealed = SealedSession::with_v2_policies(
+                transport,
+                self.padding.clone(),
+                thresholds,
+                Some(self.jitter),
+                now_ms,
+            )
+            .with_modes(stream_mode, RefusalMode::Off)
+            .with_share_session(true);
+            self.peer_static_pub = Some(peer_static);
+            self.phase = V2InitPhase::Transport(Box::new(sealed));
+
+            actions.push(V2SessionAction::WriteBytes(encode_frame(&msg3)?));
+            actions.push(V2SessionAction::Established {
+                peer_device_id: self.target_host_id.clone(),
+                peer_static_pub: peer_static,
+                final_handshake_hash: final_hash,
+            });
+            Ok(())
+        })();
+        self.share_state = Some(share);
+        res
+    }
+
     fn handle_transport_frame(
         &mut self,
         decoded: V2InnerFrame,
@@ -3400,160 +3814,178 @@ impl V2SessionInitiator {
     ) -> Result<(), CoreError> {
         match decoded {
             V2InnerFrame::DummyCover { .. } => {}
-            V2InnerFrame::Frame { kind, mut payload } => match kind {
-                InnerFrameType::Data if self.stream_mode() => {
-                    let peer = SessionPeer::Host(&self.target_host_id);
-                    let payload = std::mem::take(&mut *payload);
-                    if let Err(close) = receive_stream_data(
-                        &mut self.stream,
-                        payload,
-                        peer,
-                        roster,
-                        now_unix,
-                        RefusalMode::Off,
-                    ) {
-                        self.request_close(close);
-                    }
+            V2InnerFrame::Frame { kind, mut payload } => {
+                if self.is_share_session() && is_share_forbidden_frame(kind) {
+                    return Err(CoreError::ProtocolViolation(
+                        "frame disallowed on share session",
+                    ));
                 }
-                InnerFrameType::Data => {
-                    actions.push(V2SessionAction::AppData(std::mem::take(&mut *payload)));
-                }
-                InnerFrameType::Grant => {
-                    let grant: Grant = serde_json::from_slice(&payload)
-                        .map_err(|err| CoreError::Json(err.to_string()))?;
-                    let root_id = &self.target_host_id;
-                    let verdict = verify_grant_with_chain(
-                        &grant,
-                        &self.local_device_id,
-                        root_id,
-                        now_unix,
-                        roster.crl(root_id),
-                        |issuer| roster.lookup_active_signing_key(issuer),
-                    );
-                    match verdict {
-                        Ok(()) => {
-                            self.active_grant = Some(grant.clone());
-                            actions.push(V2SessionAction::GrantUpdated(grant));
+                match kind {
+                    InnerFrameType::Data if self.stream_mode() => {
+                        let peer = match self.share_state.as_deref() {
+                            Some(share) => SessionPeer::ShareHost {
+                                expires_at: share.effective_expires_at,
+                            },
+                            None => SessionPeer::Host(&self.target_host_id),
+                        };
+                        let payload = std::mem::take(&mut *payload);
+                        if let Err(close) = receive_stream_data(
+                            &mut self.stream,
+                            payload,
+                            peer,
+                            roster,
+                            now_unix,
+                            RefusalMode::Off,
+                        ) {
+                            self.request_close(close);
                         }
-                        // A grant that does not verify is ignored; the previous one stays.
-                        Err(err) => self.ignored_grant.note(err),
+                    }
+                    InnerFrameType::Data => {
+                        actions.push(V2SessionAction::AppData(std::mem::take(&mut *payload)));
+                    }
+                    InnerFrameType::Grant => {
+                        let grant: Grant = serde_json::from_slice(&payload)
+                            .map_err(|err| CoreError::Json(err.to_string()))?;
+                        let root_id = &self.target_host_id;
+                        let verdict = verify_grant_with_chain(
+                            &grant,
+                            &self.local_device_id,
+                            root_id,
+                            now_unix,
+                            roster.crl(root_id),
+                            |issuer| roster.lookup_active_signing_key(issuer),
+                        );
+                        match verdict {
+                            Ok(()) => {
+                                self.active_grant = Some(grant.clone());
+                                actions.push(V2SessionAction::GrantUpdated(grant));
+                            }
+                            // A grant that does not verify is ignored; the previous one stays.
+                            Err(err) => self.ignored_grant.note(err),
+                        }
+                    }
+                    InnerFrameType::Revocation => {
+                        // A host with this host's own label: that slot holds the list signed here.
+                        if self.target_host_id == self.local_host_id {
+                            return Ok(());
+                        }
+                        let crl: RevocationList = serde_json::from_slice(&payload)
+                            .map_err(|err| CoreError::Json(err.to_string()))?;
+                        let root_id = self.target_host_id.clone();
+                        let root_pub = roster
+                            .lookup_active_signing_key(&root_id)
+                            .ok_or_else(|| CoreError::IncompletePin(root_id.clone()))?;
+                        let seq = crl.seq;
+                        if !roster.ingest_received_crl(crl, &root_id, &root_pub)? {
+                            return Ok(());
+                        }
+                        actions.push(V2SessionAction::RevocationUpdated {
+                            issuer: root_id,
+                            seq,
+                        });
+                        self.recheck_authority(now_unix, roster)?;
+                        actions.extend(
+                            self.take_rejected_grant()
+                                .map(|reason| V2SessionAction::GrantRejected { reason }),
+                        );
+                    }
+                    InnerFrameType::GroupManifest => {
+                        let manifest = GroupManifest::from_wire_bytes(&payload)?;
+                        actions.push(V2SessionAction::GroupManifestReceived(Box::new(manifest)));
+                    }
+                    InnerFrameType::GroupRendezvous => {
+                        let frame = decode_group_rendezvous_frame(&payload)?;
+                        self.group_v2
+                            .check_bound_rendezvous_group(&frame.group_id)?;
+                        actions.push(V2SessionAction::GroupRendezvousReceived(frame));
+                    }
+                    InnerFrameType::GroupBundle => {
+                        if let Some(artifact) =
+                            self.group_v2.receive_bundle_chunk(&payload, now_ms)?
+                        {
+                            actions.push(V2SessionAction::GroupBundleReceived(Box::new(artifact)));
+                        }
+                    }
+                    InnerFrameType::GroupEdgeBootstrap => {
+                        if let Some(frame) = self.group_v2.receive_edge_bootstrap(&payload)? {
+                            actions.push(V2SessionAction::GroupEdgeBootstrapReceived(frame));
+                        }
+                    }
+                    InnerFrameType::Rekey => {
+                        self.recheck_authority(now_unix, roster)?;
+                        actions.extend(
+                            self.take_rejected_grant()
+                                .map(|reason| V2SessionAction::GrantRejected { reason }),
+                        );
+                        actions.push(V2SessionAction::Rekeyed {
+                            direction: RekeyDirection::Incoming,
+                        });
+                    }
+                    InnerFrameType::Ping => {
+                        let cookie: [u8; 8] = payload.as_slice().try_into().map_err(|_| {
+                            CoreError::InvalidInnerFramePayload("PING must be 8 bytes")
+                        })?;
+                        let V2InitPhase::Transport(ref mut sealed) = self.phase else {
+                            return Err(CoreError::NotReady("v2 session not established"));
+                        };
+                        let mut reply =
+                            seal_transport_action(sealed, InnerFrameType::Pong, &cookie, now_ms)?;
+                        actions.append(&mut reply);
+                    }
+                    InnerFrameType::Pong => {
+                        let cookie: [u8; 8] = payload.as_slice().try_into().map_err(|_| {
+                            CoreError::InvalidInnerFramePayload("PONG must be 8 bytes")
+                        })?;
+                        actions.push(V2SessionAction::PongReceived(u64::from_be_bytes(cookie)));
+                    }
+                    InnerFrameType::Close => {
+                        let code = u16::from_be_bytes([payload[0], payload[1]]);
+                        let reason = String::from_utf8(payload[2..].to_vec()).map_err(|_| {
+                            CoreError::InvalidInnerFramePayload("CLOSE reason must be UTF-8")
+                        })?;
+                        self.phase = V2InitPhase::Closed;
+                        if RefusalReason::from_close_code(code).is_some() {
+                            self.remote_refusal = Some(code);
+                        }
+                        self.stream
+                            .disconnect(StreamError::from_close(code, SessionRole::Initiator));
+                        actions.push(V2SessionAction::CloseTransport { code, reason });
+                    }
+                    InnerFrameType::RouteSet => receive_route_set(
+                        SessionRole::Initiator,
+                        self.local_route_seq.is_some(),
+                        &payload,
+                        &mut self.route_sets,
+                    )?,
+                    InnerFrameType::PathUpgrade if self.stream_mode() => {
+                        self.stream.fail(StreamError::Protocol(STREAM_PATH_UPGRADE));
+                        self.request_close(StreamClose {
+                            code: SessionCloseCode::PROTOCOL_ERROR,
+                            reason: STREAM_PATH_UPGRADE,
+                        });
+                    }
+                    InnerFrameType::PathUpgrade => {
+                        let msg = self.upgrade_state.receive(&payload)?;
+                        actions.push(V2SessionAction::PathUpgradeReceived(msg));
+                    }
+                    InnerFrameType::Padding | InnerFrameType::Padded => {
+                        return Err(CoreError::UnknownInnerFrameType(kind as u8));
                     }
                 }
-                InnerFrameType::Revocation => {
-                    // A host with this host's own label: that slot holds the list signed here.
-                    if self.target_host_id == self.local_host_id {
-                        return Ok(());
-                    }
-                    let crl: RevocationList = serde_json::from_slice(&payload)
-                        .map_err(|err| CoreError::Json(err.to_string()))?;
-                    let root_id = self.target_host_id.clone();
-                    let root_pub = roster
-                        .lookup_active_signing_key(&root_id)
-                        .ok_or_else(|| CoreError::IncompletePin(root_id.clone()))?;
-                    let seq = crl.seq;
-                    if !roster.ingest_received_crl(crl, &root_id, &root_pub)? {
-                        return Ok(());
-                    }
-                    actions.push(V2SessionAction::RevocationUpdated {
-                        issuer: root_id,
-                        seq,
-                    });
-                    self.recheck_authority(now_unix, roster)?;
-                    actions.extend(
-                        self.take_rejected_grant()
-                            .map(|reason| V2SessionAction::GrantRejected { reason }),
-                    );
-                }
-                InnerFrameType::GroupManifest => {
-                    let manifest = GroupManifest::from_wire_bytes(&payload)?;
-                    actions.push(V2SessionAction::GroupManifestReceived(Box::new(manifest)));
-                }
-                InnerFrameType::GroupRendezvous => {
-                    let frame = decode_group_rendezvous_frame(&payload)?;
-                    self.group_v2
-                        .check_bound_rendezvous_group(&frame.group_id)?;
-                    actions.push(V2SessionAction::GroupRendezvousReceived(frame));
-                }
-                InnerFrameType::GroupBundle => {
-                    if let Some(artifact) = self.group_v2.receive_bundle_chunk(&payload, now_ms)? {
-                        actions.push(V2SessionAction::GroupBundleReceived(Box::new(artifact)));
-                    }
-                }
-                InnerFrameType::GroupEdgeBootstrap => {
-                    if let Some(frame) = self.group_v2.receive_edge_bootstrap(&payload)? {
-                        actions.push(V2SessionAction::GroupEdgeBootstrapReceived(frame));
-                    }
-                }
-                InnerFrameType::Rekey => {
-                    self.recheck_authority(now_unix, roster)?;
-                    actions.extend(
-                        self.take_rejected_grant()
-                            .map(|reason| V2SessionAction::GrantRejected { reason }),
-                    );
-                    actions.push(V2SessionAction::Rekeyed {
-                        direction: RekeyDirection::Incoming,
-                    });
-                }
-                InnerFrameType::Ping => {
-                    let cookie: [u8; 8] = payload
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| CoreError::InvalidInnerFramePayload("PING must be 8 bytes"))?;
-                    let V2InitPhase::Transport(ref mut sealed) = self.phase else {
-                        return Err(CoreError::NotReady("v2 session not established"));
-                    };
-                    let mut reply =
-                        seal_transport_action(sealed, InnerFrameType::Pong, &cookie, now_ms)?;
-                    actions.append(&mut reply);
-                }
-                InnerFrameType::Pong => {
-                    let cookie: [u8; 8] = payload
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| CoreError::InvalidInnerFramePayload("PONG must be 8 bytes"))?;
-                    actions.push(V2SessionAction::PongReceived(u64::from_be_bytes(cookie)));
-                }
-                InnerFrameType::Close => {
-                    let code = u16::from_be_bytes([payload[0], payload[1]]);
-                    let reason = String::from_utf8(payload[2..].to_vec()).map_err(|_| {
-                        CoreError::InvalidInnerFramePayload("CLOSE reason must be UTF-8")
-                    })?;
-                    self.phase = V2InitPhase::Closed;
-                    if RefusalReason::from_close_code(code).is_some() {
-                        self.remote_refusal = Some(code);
-                    }
-                    self.stream
-                        .disconnect(StreamError::from_close(code, SessionRole::Initiator));
-                    actions.push(V2SessionAction::CloseTransport { code, reason });
-                }
-                InnerFrameType::RouteSet => receive_route_set(
-                    SessionRole::Initiator,
-                    self.local_route_seq.is_some(),
-                    &payload,
-                    &mut self.route_sets,
-                )?,
-                InnerFrameType::PathUpgrade if self.stream_mode() => {
-                    self.stream.fail(StreamError::Protocol(STREAM_PATH_UPGRADE));
-                    self.request_close(StreamClose {
-                        code: SessionCloseCode::PROTOCOL_ERROR,
-                        reason: STREAM_PATH_UPGRADE,
-                    });
-                }
-                InnerFrameType::PathUpgrade => {
-                    let msg = self.upgrade_state.receive(&payload)?;
-                    actions.push(V2SessionAction::PathUpgradeReceived(msg));
-                }
-                InnerFrameType::Padding | InnerFrameType::Padded => {
-                    return Err(CoreError::UnknownInnerFrameType(kind as u8));
-                }
-            },
+            }
         }
         Ok(())
     }
 
     /// Fails when the authenticated peer is no longer an active, unrevoked roster entry, or
     /// when the root revocation list revokes this device.
+    ///
+    /// On share sessions the host is never stored in the client's [`Roster`], so this succeeds
+    /// while established.
     pub fn check_peer_active(&self, roster: &Roster) -> Result<(), CoreError> {
+        if self.is_share_session() {
+            return Ok(());
+        }
         SessionPeer::Host(&self.target_host_id).check_active(roster)?;
         let crl = roster.crl(&self.target_host_id);
         let local_revoked = crl.is_some_and(|list| {
@@ -3574,6 +4006,15 @@ impl V2SessionInitiator {
     /// Fails when the peer is no longer admitted. A grant that no longer verifies is dropped and
     /// left for [`Self::take_rejected_grant`]; the session goes on without it.
     fn recheck_authority(&mut self, now_unix: u64, roster: &Roster) -> Result<(), CoreError> {
+        if let Some(ref share) = self.share_state {
+            if share
+                .effective_expires_at
+                .is_some_and(|exp| now_unix >= exp)
+            {
+                return Err(CoreError::ShareExpired);
+            }
+            return Ok(());
+        }
         self.check_peer(roster)?;
         if let Some(ref grant) = self.active_grant
             && let Err(err) = verify_grant_with_chain(
@@ -3681,6 +4122,11 @@ impl V2SessionInitiator {
     /// [`crate::session::SessionMachine::set_held_grant`] does (before [`Self::start`]).
     pub fn set_held_grant(&mut self, grant: Grant) -> Result<(), CoreError> {
         self.require_unstarted()?;
+        if self.is_share_session() {
+            return Err(CoreError::ProtocolViolation(
+                "held grants are disallowed on share sessions",
+            ));
+        }
         if self.initial_grant.is_none() || self.grant_is_held {
             self.initial_grant = Some(grant.clone());
             self.active_grant = Some(grant);
@@ -3707,6 +4153,11 @@ impl V2SessionInitiator {
         grant: &Grant,
         now_ms: u64,
     ) -> Result<Vec<V2SessionAction>, CoreError> {
+        if self.is_share_session() {
+            return Err(CoreError::ProtocolViolation(
+                "frame disallowed on share session",
+            ));
+        }
         let sealed = self.transport_mut()?;
         let json = Zeroizing::new(
             serde_json::to_vec(grant).map_err(|err| CoreError::Json(err.to_string()))?,
@@ -3720,6 +4171,11 @@ impl V2SessionInitiator {
         crl: &RevocationList,
         now_ms: u64,
     ) -> Result<Vec<V2SessionAction>, CoreError> {
+        if self.is_share_session() {
+            return Err(CoreError::ProtocolViolation(
+                "frame disallowed on share session",
+            ));
+        }
         let sealed = self.transport_mut()?;
         let json = Zeroizing::new(
             serde_json::to_vec(crl).map_err(|err| CoreError::Json(err.to_string()))?,
@@ -3733,6 +4189,11 @@ impl V2SessionInitiator {
         manifest: &GroupManifest,
         now_ms: u64,
     ) -> Result<Vec<V2SessionAction>, CoreError> {
+        if self.is_share_session() {
+            return Err(CoreError::ProtocolViolation(
+                "frame disallowed on share session",
+            ));
+        }
         let sealed = self.transport_mut()?;
         let json = manifest.to_wire_bytes()?;
         seal_transport_action(sealed, InnerFrameType::GroupManifest, &json, now_ms)
@@ -3744,6 +4205,11 @@ impl V2SessionInitiator {
         payload: &[u8],
         now_ms: u64,
     ) -> Result<Vec<V2SessionAction>, CoreError> {
+        if self.is_share_session() {
+            return Err(CoreError::ProtocolViolation(
+                "frame disallowed on share session",
+            ));
+        }
         let sealed = self.transport_mut()?;
         seal_transport_action(sealed, InnerFrameType::GroupRendezvous, payload, now_ms)
     }
@@ -3939,13 +4405,14 @@ impl fmt::Debug for V2GroupMsg1Candidate {
     }
 }
 
-/// The roster entry or group-v2 candidate whose secret authenticated a genuine `msg1`.
+/// The roster entry, group-v2 candidate, or share entry whose secret authenticated a genuine `msg1`.
 struct MatchedPeer {
     device_id: String,
     static_pub: Option<[u8; 32]>,
     roster_key: String,
     via_alternate: bool,
     group_v2_index: Option<usize>,
+    share_sid: Option<String>,
 }
 
 /// Class of a verified `msg1` candidate (`spec/wire-v2.md` Section 3.1.3.1).
@@ -4033,6 +4500,9 @@ pub struct V2SessionResponder {
     group_v2: GroupV2SessionState,
     refusal_mode: RefusalMode,
     stream: StreamIntake,
+    matched_share_sid: Option<String>,
+    share_auth: Option<Box<ShareSessionAuth>>,
+    pending_claimed_device: Option<(String, ClaimedShareDevice)>,
     #[cfg(any(test, feature = "test-utils"))]
     fixed_ephemeral: Option<[u8; 32]>,
 }
@@ -4043,6 +4513,7 @@ impl fmt::Debug for V2SessionResponder {
             .field("local_host_id", &self.local_host_id)
             .field("established", &self.is_established())
             .field("peer_device_id", &self.peer_device_id)
+            .field("matched_share_sid", &self.matched_share_sid)
             .finish()
     }
 }
@@ -4099,9 +4570,66 @@ impl V2SessionResponder {
             group_v2: GroupV2SessionState::new(false),
             refusal_mode,
             stream: StreamIntake::new(false),
+            matched_share_sid: None,
+            share_auth: None,
+            pending_claimed_device: None,
             #[cfg(any(test, feature = "test-utils"))]
             fixed_ephemeral: None,
         })
+    }
+
+    /// Reports whether this responder matched a revocable share link (`ADR-0008`).
+    #[must_use]
+    pub const fn is_share_session(&self) -> bool {
+        self.matched_share_sid.is_some()
+    }
+
+    /// Returns the share identifier matched during `msg1`, if any.
+    #[must_use]
+    pub fn matched_share_sid(&self) -> Option<&str> {
+        self.matched_share_sid.as_deref()
+    }
+
+    /// Returns the authenticated share-session context once established on a share link.
+    #[must_use]
+    pub fn share_auth(&self) -> Option<&ShareSessionAuth> {
+        self.share_auth.as_deref()
+    }
+
+    /// Returns the effective expiry Unix timestamp for an established share session, if bounded.
+    #[must_use]
+    pub fn share_expires_at(&self) -> Option<u64> {
+        self.share_auth.as_deref().and_then(|a| a.expires_at)
+    }
+
+    /// Returns the newly claimed `Claim` device slot awaiting atomic store persistence, if any.
+    #[must_use]
+    pub fn pending_claimed_device(&self) -> Option<(&str, &ClaimedShareDevice)> {
+        self.pending_claimed_device
+            .as_ref()
+            .map(|(sid, dev)| (sid.as_str(), dev))
+    }
+
+    /// Takes the newly claimed `Claim` device slot for atomic store-backed persistence.
+    pub fn take_pending_claimed_device(&mut self) -> Option<(String, ClaimedShareDevice)> {
+        self.pending_claimed_device.take()
+    }
+
+    /// Returns the [`SessionPeer`] describing this responder's authenticated peer.
+    pub fn session_peer(&self) -> Result<SessionPeer<'_>, CoreError> {
+        if let Some(ref auth) = self.share_auth {
+            return Ok(SessionPeer::Share(auth));
+        }
+        self.peer_static_pub
+            .as_ref()
+            .map(SessionPeer::Device)
+            .ok_or(CoreError::NotReady("v2 session not established"))
+    }
+
+    /// Checks whether the authenticated peer (paired device or share guest) remains admitted
+    /// under `roster` at `now_unix`.
+    pub fn check_peer_active(&self, now_unix: u64, roster: &Roster) -> Result<(), CoreError> {
+        self.check_peer(now_unix, roster)
     }
 
     /// Overrides ephemeral Noise randomness strictly in tests.
@@ -4216,6 +4744,11 @@ impl V2SessionResponder {
         msg: &PathUpgradeMsg,
         now_ms: u64,
     ) -> Result<Vec<V2SessionAction>, CoreError> {
+        if self.is_share_session() {
+            return Err(CoreError::ProtocolViolation(
+                "frame disallowed on share session",
+            ));
+        }
         let V2RespPhase::Transport(ref mut sealed) = self.phase else {
             return Err(CoreError::NotReady("v2 session not established"));
         };
@@ -4236,6 +4769,11 @@ impl V2SessionResponder {
         payload: &[u8],
         now_ms: u64,
     ) -> Result<Vec<V2SessionAction>, CoreError> {
+        if self.is_share_session() {
+            return Err(CoreError::ProtocolViolation(
+                "frame disallowed on share session",
+            ));
+        }
         let V2RespPhase::Transport(ref mut sealed) = self.phase else {
             return Err(CoreError::NotReady("v2 session not established"));
         };
@@ -4329,6 +4867,11 @@ impl V2SessionResponder {
         payload: &[u8],
         now_ms: u64,
     ) -> Result<Vec<V2SessionAction>, CoreError> {
+        if self.is_share_session() {
+            return Err(CoreError::ProtocolViolation(
+                "frame disallowed on share session",
+            ));
+        }
         let V2RespPhase::Transport(ref mut sealed) = self.phase else {
             return Err(CoreError::NotReady("v2 session not established"));
         };
@@ -4366,6 +4909,11 @@ impl V2SessionResponder {
         frame: &GroupEdgeBootstrapFrame,
         now_ms: u64,
     ) -> Result<Vec<V2SessionAction>, CoreError> {
+        if self.is_share_session() {
+            return Err(CoreError::ProtocolViolation(
+                "frame disallowed on share session",
+            ));
+        }
         let V2RespPhase::Transport(ref mut sealed) = self.phase else {
             return Err(CoreError::NotReady("v2 session not established"));
         };
@@ -4591,6 +5139,14 @@ impl V2SessionResponder {
                         })
                     },
                 );
+                scan_share_msg1_candidates(
+                    roster,
+                    now_unix,
+                    payload_valid_len,
+                    &mac_input,
+                    &candidate_mac,
+                    &mut verified,
+                );
                 for (idx, cand) in self.group_v2_candidates.iter().enumerate() {
                     let ok = gated_rendezvous_check(payload_valid_len, || {
                         cand.midstate.verify_input(&mac_input, &candidate_mac)
@@ -4608,6 +5164,7 @@ impl V2SessionResponder {
                                 roster_key: String::new(),
                                 via_alternate: true,
                                 group_v2_index: Some(idx),
+                                share_sid: None,
                             },
                             secret: cand.secret.clone(),
                         });
@@ -4626,6 +5183,7 @@ impl V2SessionResponder {
                         // Each entry of a two-way pair has its own secret, and `msg3` compares
                         // ids: name the peer as its static key resolves.
                         if peer.group_v2_index.is_none()
+                            && peer.share_sid.is_none()
                             && let Some(pk) = peer.static_pub
                             && let StaticResolution::Active(entry) = roster.resolve_static(&pk)
                         {
@@ -4688,6 +5246,9 @@ impl V2SessionResponder {
                             self.matched_via_group_v2 = true;
                             self.matched_group_v2_index = Some(idx);
                         }
+                        if let Some(ref sid) = peer.share_sid {
+                            self.matched_share_sid = Some(sid.clone());
+                        }
                         self.matched_rendezvous_secret = Some(secret);
                         (msg2, Some(peer))
                     }
@@ -4723,6 +5284,7 @@ impl V2SessionResponder {
                 mut hs,
                 authenticated_peer,
             } => {
+                let h_post_msg2 = *hs.get_handshake_hash();
                 let pt = hs.read_message_vec(body)?;
                 let Some(matched) = authenticated_peer else {
                     return Err(CoreError::HostKeyUnverified);
@@ -4754,7 +5316,299 @@ impl V2SessionResponder {
                         "unoffered upgrade capability in session hello",
                     ));
                 }
+                if hello.share_claim.is_some() != matched.share_sid.is_some() {
+                    return Err(CoreError::ProtocolViolation(
+                        "share_claim presence must match share msg1 rendezvous",
+                    ));
+                }
                 let mixes_stream = hello.mixes_stream();
+
+                if let Some(matched_sid) = matched.share_sid {
+                    let claim = hello.share_claim.ok_or(CoreError::ProtocolViolation(
+                        "missing share_claim in SessionHello",
+                    ))?;
+                    if mixes_stream {
+                        return Err(CoreError::ProtocolViolation(STREAM_EXCLUSIVE));
+                    }
+                    if claim.sid != matched_sid {
+                        return Err(CoreError::ProtocolViolation("share_claim sid mismatch"));
+                    }
+                    let canonical_peer_id = device_id(&peer_static);
+
+                    let (
+                        effective_expires_at,
+                        verified_peer_signing,
+                        verified_anchor_pub,
+                        verified_anchor_grant,
+                        new_claimed_device,
+                    ) = {
+                        let entry = roster
+                            .shares()
+                            .get(&matched_sid)
+                            .ok_or_else(|| CoreError::ShareNotFound(matched_sid.clone()))?;
+                        if !entry.is_live_at(now_unix) {
+                            return Err(CoreError::ShareExpired);
+                        }
+                        let proof_bytes: [u8; 32] =
+                            b64url_decode_array(&claim.proof).map_err(|_| {
+                                CoreError::ProtocolViolation("invalid share_claim proof")
+                            })?;
+                        if !verify_share_claim_mac(
+                            entry.claim_key(),
+                            &h_post_msg2,
+                            &peer_static,
+                            &matched_sid,
+                            &proof_bytes,
+                        ) {
+                            return Err(CoreError::HostKeyUnverified);
+                        }
+
+                        // Exact per-audience field presence and cryptographic PoP checks.
+                        let (claim_signing, anchor_pub) = match entry.audience {
+                            ShareAudience::Any | ShareAudience::Device { .. } => {
+                                if claim.signing_pub.is_some()
+                                    || claim.key_proof.is_some()
+                                    || claim.anchor_grant.is_some()
+                                {
+                                    return Err(CoreError::ProtocolViolation(
+                                        "unexpected auth fields in share_claim",
+                                    ));
+                                }
+                                (None, None)
+                            }
+                            ShareAudience::Claim { .. } => {
+                                if claim.anchor_grant.is_some() {
+                                    return Err(CoreError::ProtocolViolation(
+                                        "anchor_grant disallowed on claim share",
+                                    ));
+                                }
+                                match (claim.signing_pub.as_deref(), claim.key_proof.as_deref()) {
+                                    (None, None) => (None, None),
+                                    (Some(sp_b64), Some(kp_b64)) => {
+                                        let sp = HybridSigningPublicKey::from_b64url(sp_b64)
+                                            .map_err(|_| {
+                                                CoreError::ProtocolViolation(
+                                                    "invalid signing_pub in share_claim",
+                                                )
+                                            })?;
+                                        let kp = b64url_decode(kp_b64).map_err(|_| {
+                                            CoreError::ProtocolViolation(
+                                                "invalid key_proof in share_claim",
+                                            )
+                                        })?;
+                                        verify_share_key_proof(
+                                            &sp,
+                                            &h_post_msg2,
+                                            &peer_static,
+                                            &matched_sid,
+                                            &kp,
+                                        )?;
+                                        (Some(sp), None)
+                                    }
+                                    _ => {
+                                        return Err(CoreError::ProtocolViolation(
+                                            "claim share requires signing_pub and key_proof together",
+                                        ));
+                                    }
+                                }
+                            }
+                            ShareAudience::Anchor { .. } => {
+                                if claim.key_proof.is_some() {
+                                    return Err(CoreError::ProtocolViolation(
+                                        "key_proof disallowed on anchor share",
+                                    ));
+                                }
+                                let (Some(sp_b64), Some(_)) =
+                                    (claim.signing_pub.as_deref(), claim.anchor_grant.as_ref())
+                                else {
+                                    return Err(CoreError::ProtocolViolation(
+                                        "anchor share requires signing_pub and anchor_grant",
+                                    ));
+                                };
+                                let ap =
+                                    HybridSigningPublicKey::from_b64url(sp_b64).map_err(|_| {
+                                        CoreError::ProtocolViolation(
+                                            "invalid anchor signing_pub in share_claim",
+                                        )
+                                    })?;
+                                (None, Some(ap))
+                            }
+                        };
+
+                        // Local revocation check across static key, device_id, and signing key.
+                        let claim_signing_hash = claim_signing
+                            .as_ref()
+                            .map(HybridSigningPublicKey::sha256_hash);
+                        if matches!(
+                            roster.resolve_static(&peer_static),
+                            StaticResolution::Revoked(_)
+                        ) || roster.revokes_device(
+                            &canonical_peer_id,
+                            &peer_static,
+                            claim_signing
+                                .as_ref()
+                                .map(HybridSigningPublicKey::ed25519_bytes),
+                            claim_signing_hash.as_ref(),
+                        ) {
+                            return Err(CoreError::PeerRevoked(canonical_peer_id));
+                        }
+
+                        // Audience evaluation.
+                        let mut effective_expires_at = entry.not_after;
+                        let mut verified_peer_signing = None;
+                        let mut verified_anchor_pub = None;
+                        let mut verified_anchor_grant = None;
+                        let mut new_claimed_device = None;
+
+                        match entry.audience {
+                            ShareAudience::Any => {}
+                            ShareAudience::Device { static_pub } => {
+                                if !bool::from(peer_static.ct_eq(&static_pub)) {
+                                    return Err(CoreError::HostKeyUnverified);
+                                }
+                            }
+                            ShareAudience::Claim { max_devices } => {
+                                let is_kicked = entry.claimed_devices.iter().any(|d| {
+                                    d.kicked
+                                        && (d.static_pub == peer_static
+                                            || d.device_id == canonical_peer_id
+                                            || claim_signing.as_ref().is_some_and(|s| {
+                                                signing_keys_share_identity(s, &d.signing_pub)
+                                            }))
+                                });
+                                if is_kicked {
+                                    return Err(CoreError::ShareDeviceKicked);
+                                }
+                                if let Some(existing) = entry
+                                    .claimed_devices
+                                    .iter()
+                                    .find(|d| d.static_pub == peer_static)
+                                {
+                                    if let Some(ref sp) = claim_signing
+                                        && *sp != existing.signing_pub
+                                    {
+                                        return Err(CoreError::ProtocolViolation(
+                                            "claimed share device signing_pub mismatch",
+                                        ));
+                                    }
+                                    let existing_hash = existing.signing_pub.sha256_hash();
+                                    if roster.revokes_device(
+                                        &canonical_peer_id,
+                                        &peer_static,
+                                        Some(existing.signing_pub.ed25519_bytes()),
+                                        Some(&existing_hash),
+                                    ) {
+                                        return Err(CoreError::PeerRevoked(canonical_peer_id));
+                                    }
+                                    verified_peer_signing = Some(existing.signing_pub.clone());
+                                } else {
+                                    if entry.claimed_devices.len() >= usize::from(max_devices) {
+                                        return Err(CoreError::ShareClaimLimitReached);
+                                    }
+                                    let sp = claim_signing.ok_or(CoreError::ProtocolViolation(
+                                        "new share claim requires signing_pub and key_proof",
+                                    ))?;
+                                    if entry
+                                        .claimed_devices
+                                        .iter()
+                                        .any(|d| signing_keys_share_identity(&sp, &d.signing_pub))
+                                    {
+                                        return Err(CoreError::ProtocolViolation(
+                                            "share claim signing key already bound to another device",
+                                        ));
+                                    }
+                                    let claimed = ClaimedShareDevice {
+                                        device_id: canonical_peer_id.clone(),
+                                        static_pub: peer_static,
+                                        signing_pub: sp.clone(),
+                                        name: claim.name.clone(),
+                                        claimed_at: now_unix,
+                                        kicked: false,
+                                    };
+                                    verified_peer_signing = Some(sp);
+                                    new_claimed_device = Some(claimed);
+                                }
+                            }
+                            ShareAudience::Anchor { signing_pub_hash } => {
+                                let anchor_pub = anchor_pub.ok_or(CoreError::ProtocolViolation(
+                                    "missing anchor signing_pub",
+                                ))?;
+                                let grant = claim
+                                    .anchor_grant
+                                    .clone()
+                                    .ok_or(CoreError::ProtocolViolation("missing anchor_grant"))?;
+                                let grant_not_after = verify_anchor_share_grant(
+                                    roster,
+                                    &matched_sid,
+                                    &signing_pub_hash,
+                                    &anchor_pub,
+                                    &grant,
+                                    &peer_static,
+                                    now_unix,
+                                )?;
+                                effective_expires_at = match effective_expires_at {
+                                    Some(share_exp) => Some(share_exp.min(grant_not_after)),
+                                    None => Some(grant_not_after),
+                                };
+                                verified_anchor_pub = Some(anchor_pub);
+                                verified_anchor_grant = Some(grant);
+                            }
+                        }
+
+                        (
+                            effective_expires_at,
+                            verified_peer_signing,
+                            verified_anchor_pub,
+                            verified_anchor_grant,
+                            new_claimed_device,
+                        )
+                    };
+
+                    let final_hash = *hs.get_handshake_hash();
+                    let transport = hs.into_transport_mode()?;
+                    let thresholds = self.jitter.sample_rekey_thresholds()?;
+                    let (stream_mode, path_caps) = split_stream_cap(hello.upgrade.clone());
+                    let sealed = SealedSession::with_v2_policies(
+                        transport,
+                        self.padding.clone(),
+                        thresholds,
+                        Some(self.jitter),
+                        now_ms,
+                    )
+                    .with_modes(stream_mode, RefusalMode::Off)
+                    .with_share_session(true);
+
+                    if let Some(ref claimed) = new_claimed_device {
+                        roster
+                            .shares_mut()
+                            .record_claimed_device(&matched_sid, claimed.clone())?;
+                        self.pending_claimed_device = Some((matched_sid.clone(), claimed.clone()));
+                    }
+
+                    self.peer_upgrade_caps = hello.upgrade;
+                    self.stream = StreamIntake::new(stream_mode);
+                    self.upgrade_state.set_negotiated(path_caps);
+                    self.peer_device_id = Some(canonical_peer_id.clone());
+                    self.peer_static_pub = Some(peer_static);
+                    self.share_auth = Some(Box::new(ShareSessionAuth {
+                        sid: matched_sid,
+                        peer_static_pub: peer_static,
+                        peer_device_id: canonical_peer_id.clone(),
+                        peer_name: claim.name,
+                        peer_signing_pub: verified_peer_signing,
+                        anchor_signing_pub: verified_anchor_pub,
+                        anchor_grant: verified_anchor_grant,
+                        expires_at: effective_expires_at,
+                    }));
+                    self.phase = V2RespPhase::Transport(Box::new(sealed));
+
+                    actions.push(V2SessionAction::Established {
+                        peer_device_id: canonical_peer_id,
+                        peer_static_pub: peer_static,
+                        final_handshake_hash: final_hash,
+                    });
+                    return Ok(());
+                }
                 if !self.padding.is_enabled()
                     && (hello.group_v2.is_some()
                         || hello.groups_v2.is_some()
@@ -5000,152 +5854,162 @@ impl V2SessionResponder {
     ) -> Result<(), CoreError> {
         match decoded {
             V2InnerFrame::DummyCover { .. } => {}
-            V2InnerFrame::Frame { kind, mut payload } => match kind {
-                InnerFrameType::Data if self.stream_mode() => {
-                    let peer = SessionPeer::Device(
-                        self.peer_static_pub
-                            .as_ref()
-                            .ok_or(CoreError::NotReady("peer static missing"))?,
-                    );
-                    let payload = std::mem::take(&mut *payload);
-                    if let Err(close) = receive_stream_data(
-                        &mut self.stream,
-                        payload,
-                        peer,
-                        roster,
-                        now_unix,
-                        self.refusal_mode,
-                    ) {
-                        self.request_close(close);
-                    }
-                }
-                InnerFrameType::Data => {
-                    actions.push(V2SessionAction::AppData(std::mem::take(&mut *payload)));
-                }
-                InnerFrameType::Grant => {
-                    let grant: Grant = serde_json::from_slice(&payload)
-                        .map_err(|err| CoreError::Json(err.to_string()))?;
-                    let root_id = self.local_host_id.clone();
-                    let subject = self
-                        .peer_device_id
-                        .as_deref()
-                        .ok_or(CoreError::NotReady("missing peer device_id"))?
-                        .to_string();
-                    let verdict = verify_grant_with_chain(
-                        &grant,
-                        &subject,
-                        &root_id,
-                        now_unix,
-                        roster.crl(&root_id),
-                        |issuer| self.lookup_issuer_key(roster, issuer),
-                    );
-                    match verdict {
-                        Ok(()) => {
-                            self.active_grant = Some(grant.clone());
-                            self.latest_delivery = Arc::default();
-                            actions.push(V2SessionAction::GrantUpdated(grant));
-                        }
-                        Err(err) => {
-                            actions.push(V2SessionAction::GrantRejected { reason: err.code() });
-                        }
-                    }
-                }
-                InnerFrameType::Revocation => {
-                    let crl: RevocationList = serde_json::from_slice(&payload)
-                        .map_err(|err| CoreError::Json(err.to_string()))?;
-                    let root_id = self.local_host_id.clone();
-                    let root_pub = self.local_signing_pub.clone();
-                    let seq = crl.seq;
-                    roster.ingest_crl(crl, &root_id, &root_pub)?;
-                    actions.push(V2SessionAction::RevocationUpdated {
-                        issuer: root_id,
-                        seq,
-                    });
-                    self.recheck_authority(now_unix, roster)?;
-                    actions.extend(
-                        self.take_rejected_grant()
-                            .map(|reason| V2SessionAction::GrantRejected { reason }),
-                    );
-                }
-                InnerFrameType::GroupManifest => {
-                    let manifest = GroupManifest::from_wire_bytes(&payload)?;
-                    actions.push(V2SessionAction::GroupManifestReceived(Box::new(manifest)));
-                }
-                InnerFrameType::GroupRendezvous => {
-                    let frame = decode_group_rendezvous_frame(&payload)?;
-                    self.group_v2
-                        .check_bound_rendezvous_group(&frame.group_id)?;
-                    actions.push(V2SessionAction::GroupRendezvousReceived(frame));
-                }
-                InnerFrameType::GroupBundle => {
-                    if let Some(artifact) = self.group_v2.receive_bundle_chunk(&payload, now_ms)? {
-                        actions.push(V2SessionAction::GroupBundleReceived(Box::new(artifact)));
-                    }
-                }
-                InnerFrameType::GroupEdgeBootstrap => {
-                    if let Some(frame) = self.group_v2.receive_edge_bootstrap(&payload)? {
-                        actions.push(V2SessionAction::GroupEdgeBootstrapReceived(frame));
-                    }
-                }
-                InnerFrameType::Rekey => {
-                    self.recheck_authority(now_unix, roster)?;
-                    actions.extend(
-                        self.take_rejected_grant()
-                            .map(|reason| V2SessionAction::GrantRejected { reason }),
-                    );
-                    actions.push(V2SessionAction::Rekeyed {
-                        direction: RekeyDirection::Incoming,
-                    });
-                }
-                InnerFrameType::Ping => {
-                    let cookie: [u8; 8] = payload
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| CoreError::InvalidInnerFramePayload("PING must be 8 bytes"))?;
-                    let V2RespPhase::Transport(ref mut sealed) = self.phase else {
-                        return Err(CoreError::NotReady("v2 session not established"));
-                    };
-                    let mut reply =
-                        seal_transport_action(sealed, InnerFrameType::Pong, &cookie, now_ms)?;
-                    actions.append(&mut reply);
-                }
-                InnerFrameType::Pong => {
-                    let cookie: [u8; 8] = payload
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| CoreError::InvalidInnerFramePayload("PONG must be 8 bytes"))?;
-                    actions.push(V2SessionAction::PongReceived(u64::from_be_bytes(cookie)));
-                }
-                InnerFrameType::Close => {
-                    let code = u16::from_be_bytes([payload[0], payload[1]]);
-                    let reason = String::from_utf8(payload[2..].to_vec()).map_err(|_| {
-                        CoreError::InvalidInnerFramePayload("CLOSE reason must be UTF-8")
-                    })?;
-                    self.phase = V2RespPhase::Closed;
-                    self.stream
-                        .disconnect(StreamError::from_close(code, SessionRole::Responder));
-                    actions.push(V2SessionAction::CloseTransport { code, reason });
-                }
-                InnerFrameType::RouteSet => {
-                    return Err(CoreError::InvalidInnerFramePayload(
-                        "route set from initiator",
+            V2InnerFrame::Frame { kind, mut payload } => {
+                if self.is_share_session() && is_share_forbidden_frame(kind) {
+                    return Err(CoreError::ProtocolViolation(
+                        "frame disallowed on share session",
                     ));
                 }
-                InnerFrameType::PathUpgrade if self.stream_mode() => {
-                    self.stream.fail(StreamError::Protocol(STREAM_PATH_UPGRADE));
-                    self.request_close(StreamClose {
-                        code: SessionCloseCode::PROTOCOL_ERROR,
-                        reason: STREAM_PATH_UPGRADE,
-                    });
+                match kind {
+                    InnerFrameType::Data if self.stream_mode() => {
+                        let peer = match self.share_auth.as_deref() {
+                            Some(auth) => SessionPeer::Share(auth),
+                            None => SessionPeer::Device(
+                                self.peer_static_pub
+                                    .as_ref()
+                                    .ok_or(CoreError::NotReady("peer static missing"))?,
+                            ),
+                        };
+                        let payload = std::mem::take(&mut *payload);
+                        if let Err(close) = receive_stream_data(
+                            &mut self.stream,
+                            payload,
+                            peer,
+                            roster,
+                            now_unix,
+                            self.refusal_mode,
+                        ) {
+                            self.request_close(close);
+                        }
+                    }
+                    InnerFrameType::Data => {
+                        actions.push(V2SessionAction::AppData(std::mem::take(&mut *payload)));
+                    }
+                    InnerFrameType::Grant => {
+                        let grant: Grant = serde_json::from_slice(&payload)
+                            .map_err(|err| CoreError::Json(err.to_string()))?;
+                        let root_id = self.local_host_id.clone();
+                        let subject = self
+                            .peer_device_id
+                            .as_deref()
+                            .ok_or(CoreError::NotReady("missing peer device_id"))?
+                            .to_string();
+                        let verdict = verify_grant_with_chain(
+                            &grant,
+                            &subject,
+                            &root_id,
+                            now_unix,
+                            roster.crl(&root_id),
+                            |issuer| self.lookup_issuer_key(roster, issuer),
+                        );
+                        match verdict {
+                            Ok(()) => {
+                                self.active_grant = Some(grant.clone());
+                                self.latest_delivery = Arc::default();
+                                actions.push(V2SessionAction::GrantUpdated(grant));
+                            }
+                            Err(err) => {
+                                actions.push(V2SessionAction::GrantRejected { reason: err.code() });
+                            }
+                        }
+                    }
+                    InnerFrameType::Revocation => {
+                        let crl: RevocationList = serde_json::from_slice(&payload)
+                            .map_err(|err| CoreError::Json(err.to_string()))?;
+                        let root_id = self.local_host_id.clone();
+                        let root_pub = self.local_signing_pub.clone();
+                        let seq = crl.seq;
+                        roster.ingest_crl(crl, &root_id, &root_pub)?;
+                        actions.push(V2SessionAction::RevocationUpdated {
+                            issuer: root_id,
+                            seq,
+                        });
+                        self.recheck_authority(now_unix, roster)?;
+                        actions.extend(
+                            self.take_rejected_grant()
+                                .map(|reason| V2SessionAction::GrantRejected { reason }),
+                        );
+                    }
+                    InnerFrameType::GroupManifest => {
+                        let manifest = GroupManifest::from_wire_bytes(&payload)?;
+                        actions.push(V2SessionAction::GroupManifestReceived(Box::new(manifest)));
+                    }
+                    InnerFrameType::GroupRendezvous => {
+                        let frame = decode_group_rendezvous_frame(&payload)?;
+                        self.group_v2
+                            .check_bound_rendezvous_group(&frame.group_id)?;
+                        actions.push(V2SessionAction::GroupRendezvousReceived(frame));
+                    }
+                    InnerFrameType::GroupBundle => {
+                        if let Some(artifact) =
+                            self.group_v2.receive_bundle_chunk(&payload, now_ms)?
+                        {
+                            actions.push(V2SessionAction::GroupBundleReceived(Box::new(artifact)));
+                        }
+                    }
+                    InnerFrameType::GroupEdgeBootstrap => {
+                        if let Some(frame) = self.group_v2.receive_edge_bootstrap(&payload)? {
+                            actions.push(V2SessionAction::GroupEdgeBootstrapReceived(frame));
+                        }
+                    }
+                    InnerFrameType::Rekey => {
+                        self.recheck_authority(now_unix, roster)?;
+                        actions.extend(
+                            self.take_rejected_grant()
+                                .map(|reason| V2SessionAction::GrantRejected { reason }),
+                        );
+                        actions.push(V2SessionAction::Rekeyed {
+                            direction: RekeyDirection::Incoming,
+                        });
+                    }
+                    InnerFrameType::Ping => {
+                        let cookie: [u8; 8] = payload.as_slice().try_into().map_err(|_| {
+                            CoreError::InvalidInnerFramePayload("PING must be 8 bytes")
+                        })?;
+                        let V2RespPhase::Transport(ref mut sealed) = self.phase else {
+                            return Err(CoreError::NotReady("v2 session not established"));
+                        };
+                        let mut reply =
+                            seal_transport_action(sealed, InnerFrameType::Pong, &cookie, now_ms)?;
+                        actions.append(&mut reply);
+                    }
+                    InnerFrameType::Pong => {
+                        let cookie: [u8; 8] = payload.as_slice().try_into().map_err(|_| {
+                            CoreError::InvalidInnerFramePayload("PONG must be 8 bytes")
+                        })?;
+                        actions.push(V2SessionAction::PongReceived(u64::from_be_bytes(cookie)));
+                    }
+                    InnerFrameType::Close => {
+                        let code = u16::from_be_bytes([payload[0], payload[1]]);
+                        let reason = String::from_utf8(payload[2..].to_vec()).map_err(|_| {
+                            CoreError::InvalidInnerFramePayload("CLOSE reason must be UTF-8")
+                        })?;
+                        self.phase = V2RespPhase::Closed;
+                        self.stream
+                            .disconnect(StreamError::from_close(code, SessionRole::Responder));
+                        actions.push(V2SessionAction::CloseTransport { code, reason });
+                    }
+                    InnerFrameType::RouteSet => {
+                        return Err(CoreError::InvalidInnerFramePayload(
+                            "route set from initiator",
+                        ));
+                    }
+                    InnerFrameType::PathUpgrade if self.stream_mode() => {
+                        self.stream.fail(StreamError::Protocol(STREAM_PATH_UPGRADE));
+                        self.request_close(StreamClose {
+                            code: SessionCloseCode::PROTOCOL_ERROR,
+                            reason: STREAM_PATH_UPGRADE,
+                        });
+                    }
+                    InnerFrameType::PathUpgrade => {
+                        let msg = self.upgrade_state.receive(&payload)?;
+                        actions.push(V2SessionAction::PathUpgradeReceived(msg));
+                    }
+                    InnerFrameType::Padding | InnerFrameType::Padded => {
+                        return Err(CoreError::UnknownInnerFrameType(kind as u8));
+                    }
                 }
-                InnerFrameType::PathUpgrade => {
-                    let msg = self.upgrade_state.receive(&payload)?;
-                    actions.push(V2SessionAction::PathUpgradeReceived(msg));
-                }
-                InnerFrameType::Padding | InnerFrameType::Padded => {
-                    return Err(CoreError::UnknownInnerFrameType(kind as u8));
-                }
-            },
+            }
         }
         Ok(())
     }
@@ -5162,7 +6026,10 @@ impl V2SessionResponder {
         }
     }
 
-    fn check_peer(&self, roster: &Roster) -> Result<(), CoreError> {
+    fn check_peer(&self, now_unix: u64, roster: &Roster) -> Result<(), CoreError> {
+        if let Some(ref auth) = self.share_auth {
+            return check_share_session_active(auth, roster, Some(now_unix));
+        }
         let peer_static = self
             .peer_static_pub
             .ok_or(CoreError::NotReady("peer static missing"))?;
@@ -5183,7 +6050,10 @@ impl V2SessionResponder {
     /// Fails when the peer is no longer admitted. A grant that no longer verifies is dropped and
     /// left for [`Self::take_rejected_grant`]; the session goes on without it.
     fn recheck_authority(&mut self, now_unix: u64, roster: &Roster) -> Result<(), CoreError> {
-        self.check_peer(roster)?;
+        self.check_peer(now_unix, roster)?;
+        if self.share_auth.is_some() {
+            return Ok(());
+        }
         if let Some(ref grant) = self.active_grant
             && let Err(err) = verify_grant_with_chain(
                 grant,
@@ -5201,7 +6071,8 @@ impl V2SessionResponder {
         Ok(())
     }
 
-    /// Authorizes `requested_cap` against the verified session grant, roster, and active CRL (default-deny).
+    /// Authorizes `requested_cap` against the verified session grant (or share capabilities),
+    /// roster, and active CRL (default-deny).
     pub fn authorize(
         &self,
         requested_cap: &str,
@@ -5241,7 +6112,11 @@ impl V2SessionResponder {
                     ts: now_unix,
                     subject: audit_subj.to_string(),
                     cap: audit_cap.clone(),
-                    grant_nonce: self.active_grant.as_ref().map(|g| g.nonce.clone()),
+                    grant_nonce: self
+                        .share_auth
+                        .as_deref()
+                        .map(|a| a.sid.clone())
+                        .or_else(|| self.active_grant.as_ref().map(|g| g.nonce.clone())),
                     allow: false,
                     reason: err.to_string(),
                 },
@@ -5250,8 +6125,25 @@ impl V2SessionResponder {
         if !self.is_established() {
             return deny(CoreError::NotReady("v2 session not established"));
         }
-        if let Err(err) = self.check_peer(roster) {
+        if let Err(err) = self.check_peer(now_unix, roster) {
             return deny(err);
+        }
+        if let Some(ref auth) = self.share_auth {
+            return match raw_path {
+                Some(path) => roster.shares().authorize_path(
+                    &auth.sid,
+                    &auth.peer_device_id,
+                    action_or_cap,
+                    path,
+                    now_unix,
+                ),
+                None => roster.shares().authorize(
+                    &auth.sid,
+                    &auth.peer_device_id,
+                    action_or_cap,
+                    now_unix,
+                ),
+            };
         }
         let crl = roster.crl(&self.local_host_id);
         match raw_path {
@@ -5299,6 +6191,11 @@ impl V2SessionResponder {
         now_ms: u64,
         roster: &Roster,
     ) -> Result<(Vec<V2SessionAction>, GrantRestore), CoreError> {
+        if self.is_share_session() {
+            return Err(CoreError::ProtocolViolation(
+                "grants are disallowed on share sessions",
+            ));
+        }
         let (Some(peer_static), Some(peer_id)) = (&self.peer_static_pub, &self.peer_device_id)
         else {
             return Err(CoreError::NotReady("v2 session not established"));
@@ -5335,6 +6232,11 @@ impl V2SessionResponder {
         grant: &Grant,
         now_ms: u64,
     ) -> Result<Vec<V2SessionAction>, CoreError> {
+        if self.is_share_session() {
+            return Err(CoreError::ProtocolViolation(
+                "frame disallowed on share session",
+            ));
+        }
         let V2RespPhase::Transport(ref mut sealed) = self.phase else {
             return Err(CoreError::NotReady("v2 session not established"));
         };
@@ -5350,6 +6252,11 @@ impl V2SessionResponder {
         crl: &RevocationList,
         now_ms: u64,
     ) -> Result<Vec<V2SessionAction>, CoreError> {
+        if self.is_share_session() {
+            return Err(CoreError::ProtocolViolation(
+                "frame disallowed on share session",
+            ));
+        }
         let V2RespPhase::Transport(ref mut sealed) = self.phase else {
             return Err(CoreError::NotReady("v2 session not established"));
         };
@@ -5365,6 +6272,11 @@ impl V2SessionResponder {
         manifest: &GroupManifest,
         now_ms: u64,
     ) -> Result<Vec<V2SessionAction>, CoreError> {
+        if self.is_share_session() {
+            return Err(CoreError::ProtocolViolation(
+                "frame disallowed on share session",
+            ));
+        }
         let V2RespPhase::Transport(ref mut sealed) = self.phase else {
             return Err(CoreError::NotReady("v2 session not established"));
         };
@@ -5378,6 +6290,11 @@ impl V2SessionResponder {
         payload: &[u8],
         now_ms: u64,
     ) -> Result<Vec<V2SessionAction>, CoreError> {
+        if self.is_share_session() {
+            return Err(CoreError::ProtocolViolation(
+                "frame disallowed on share session",
+            ));
+        }
         let V2RespPhase::Transport(ref mut sealed) = self.phase else {
             return Err(CoreError::NotReady("v2 session not established"));
         };
@@ -5603,6 +6520,61 @@ fn gated_rendezvous_check(payload_valid_len: bool, verify: impl FnOnce() -> bool
     payload_valid_len && mac_ok
 }
 
+/// Scans all stored share entries in constant time without early exit, using a dummy HMAC for
+/// expired shares and never producing `Msg1Class::Refusal`.
+fn scan_share_msg1_candidates(
+    roster: &Roster,
+    now_unix: u64,
+    payload_valid_len: bool,
+    mac_input: &RendezvousMacInput,
+    candidate_mac: &[u8; 32],
+    verified: &mut Vec<Msg1Candidate>,
+) {
+    let dummy_midstate = RendezvousMacMidstate::new(&[0u8; 32]);
+    for (sid, entry) in roster.shares().iter() {
+        let live = entry.is_live_at(now_unix);
+        let midstate = if live {
+            entry.rv_midstate()
+        } else {
+            &dummy_midstate
+        };
+        let mac_ok = gated_rendezvous_check(payload_valid_len, || {
+            midstate.verify_input(mac_input, candidate_mac)
+        });
+        let ok = mac_ok && live;
+        if ok {
+            verified.push(Msg1Candidate {
+                class: Msg1Class::Genuine,
+                revoked_entry: false,
+                peer: MatchedPeer {
+                    device_id: String::new(),
+                    static_pub: None,
+                    roster_key: String::new(),
+                    via_alternate: true,
+                    group_v2_index: None,
+                    share_sid: Some(sid.clone()),
+                },
+                secret: Zeroizing::new(*entry.rv_key()),
+            });
+        }
+    }
+}
+
+/// Returns `true` for transport inner frame types forbidden on share sessions (`0x02`, `0x03`, `0x0A..=0x0F`).
+const fn is_share_forbidden_frame(kind: InnerFrameType) -> bool {
+    matches!(
+        kind,
+        InnerFrameType::Grant
+            | InnerFrameType::Revocation
+            | InnerFrameType::GroupManifest
+            | InnerFrameType::GroupRendezvous
+            | InnerFrameType::RouteSet
+            | InnerFrameType::PathUpgrade
+            | InnerFrameType::GroupBundle
+            | InnerFrameType::GroupEdgeBootstrap
+    )
+}
+
 fn matched_peer(key: &str, entry: &RosterEntry, via_alternate: bool) -> MatchedPeer {
     MatchedPeer {
         device_id: entry.device_id.clone(),
@@ -5610,6 +6582,7 @@ fn matched_peer(key: &str, entry: &RosterEntry, via_alternate: bool) -> MatchedP
         roster_key: key.to_string(),
         via_alternate,
         group_v2_index: None,
+        share_sid: None,
     }
 }
 

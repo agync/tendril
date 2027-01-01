@@ -33,6 +33,7 @@ use crate::pairing::{PairingUri, RouteCheck, VerifiedRouteStatement};
 use crate::refusal::{RefusalLimiter, RefusalMode};
 use crate::roster::{PeerState, Roster, StaticResolution};
 use crate::routes::{MAX_ROUTE_SEQ, RouteSet};
+use crate::share::{ShareSessionAuth, check_share_session_active};
 use crate::stream::{ByteStream, StreamError, StreamFrame, StreamIntake};
 use crate::wire::{
     HostHello, InnerFrameType, Intent, PathUpgradeMsg, PathUpgradeState, Preamble,
@@ -98,6 +99,10 @@ pub enum SessionPeer<'a> {
     Host(&'a str),
     /// The device a responder accepted, by its Noise static key.
     Device(&'a [u8; 32]),
+    /// The guest device a responder accepted via a share link (`ADR-0008`).
+    Share(&'a ShareSessionAuth),
+    /// The host a share initiator dialed (never stored in the local roster).
+    ShareHost { expires_at: Option<u64> },
 }
 
 impl SessionPeer<'_> {
@@ -107,6 +112,8 @@ impl SessionPeer<'_> {
             Self::Device(static_pub) => {
                 return roster.lookup_active_by_static(static_pub).map(|_| ());
             }
+            Self::Share(auth) => return check_share_session_active(auth, roster, None),
+            Self::ShareHost { .. } => return Ok(()),
             Self::Host(host_id) => host_id,
         };
         let entry = roster
@@ -125,15 +132,35 @@ impl SessionPeer<'_> {
         }
     }
 
+    /// Checks that `roster` still admits this peer at `now_unix`, enforcing share TTLs and
+    /// anchor grant validity for share sessions.
+    pub fn check_active_at(self, roster: &Roster, now_unix: u64) -> Result<(), CoreError> {
+        match self {
+            Self::Host(_) | Self::Device(_) => self.check_active(roster),
+            Self::Share(auth) => check_share_session_active(auth, roster, Some(now_unix)),
+            Self::ShareHost { expires_at } => {
+                if expires_at.is_some_and(|exp| now_unix >= exp) {
+                    Err(CoreError::ShareExpired)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
     /// The subject of a grant for this peer, which the roster names `peer_id`.
     ///
     /// A client takes only a grant for its own device id. A peer that never paired as a client
     /// and is known by a custom host id goes by that id, so no grant for it can work: this fails
     /// with [`CoreError::PeerNotFound`]. Fails with [`CoreError::NotReady`] on a dialed session
-    /// ([`Self::Host`]): only a host delivers a grant.
+    /// ([`Self::Host`]): only a host delivers a grant. Fails with [`CoreError::ProtocolViolation`]
+    /// on share sessions.
     pub fn grant_subject(self, peer_id: &str) -> Result<&str, CoreError> {
         match self {
             Self::Host(_) => Err(CoreError::NotReady("only a host delivers a grant")),
+            Self::Share(_) | Self::ShareHost { .. } => Err(CoreError::ProtocolViolation(
+                "grants are disallowed on share sessions",
+            )),
             Self::Device(static_pub) if device_id(static_pub) != peer_id => {
                 Err(CoreError::PeerNotFound(format!(
                     "{peer_id} is known only as a host; pair it as a device to grant to it"
@@ -188,7 +215,9 @@ impl SessionPeer<'_> {
     #[must_use]
     pub fn inactive_close_code(self, roster: &Roster, now_unix: u64, mode: RefusalMode) -> u16 {
         match self {
-            Self::Host(_) => SessionCloseCode::POLICY_VIOLATION,
+            Self::Host(_) | Self::Share(_) | Self::ShareHost { .. } => {
+                SessionCloseCode::POLICY_VIOLATION
+            }
             Self::Device(static_pub)
                 if mode.is_enabled()
                     && roster.refusal_for_static(static_pub, now_unix)
@@ -248,7 +277,7 @@ pub(crate) fn receive_stream_data(
     now_unix: u64,
     mode: RefusalMode,
 ) -> Result<(), StreamClose> {
-    if peer.check_active(roster).is_err() {
+    if peer.check_active_at(roster, now_unix).is_err() {
         intake.fail(StreamError::PeerRevoked);
         return Err(peer.inactive_close(roster, now_unix, mode));
     }
@@ -1285,6 +1314,7 @@ impl SessionMachine {
             group_v2: Some(true),
             groups_v2: Some(vec![seq]),
             quorum_grant,
+            share_claim: None,
         };
         hello.validate()?;
         self.group_v2.local_group_v2 = hello.group_v2;
@@ -2036,6 +2066,7 @@ impl SessionMachine {
                     group_v2: self.group_v2.local_group_v2,
                     groups_v2: self.group_v2.local_groups_v2.clone(),
                     quorum_grant: self.group_v2.local_quorum_grant.clone(),
+                    share_claim: None,
                 };
                 hello.validate()?;
                 let (stream_mode, path_caps) = split_stream_cap(negotiated_upgrade);
@@ -2115,6 +2146,11 @@ impl SessionMachine {
                 }
                 let hello: SessionHello =
                     serde_json::from_slice(&pt).map_err(|err| CoreError::Json(err.to_string()))?;
+                if hello.share_claim.is_some() {
+                    return Err(CoreError::ProtocolViolation(
+                        "share_claim is disallowed on Wire v1 sessions",
+                    ));
+                }
                 if hello.device_id != device_id(&peer_static) {
                     return Err(CoreError::ProtocolViolation(
                         "SessionHello device_id does not match static key",

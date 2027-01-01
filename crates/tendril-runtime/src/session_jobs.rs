@@ -269,7 +269,7 @@ pub(crate) trait SessionCore: Send + 'static {
             return Ok(());
         }
         let peer = self.peer()?;
-        let Err(err) = peer.check_active(roster) else {
+        let Err(err) = peer.check_active_at(roster, now_unix) else {
             return Ok(());
         };
         let close = StreamClose {
@@ -945,7 +945,9 @@ impl<C: SessionCore> Shared<C> {
     ) -> Result<(), StreamError> {
         let core = lock(&self.core);
         let roster = lock(roster);
-        let admitted = core.peer().and_then(|peer| peer.check_active(&roster));
+        let admitted = core
+            .peer()
+            .and_then(|peer| peer.check_active_at(&roster, now_unix));
         if admitted.is_err() {
             return Err(StreamError::PeerRevoked);
         }

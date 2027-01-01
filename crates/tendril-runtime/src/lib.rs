@@ -24,6 +24,7 @@ pub mod redact;
 pub mod router;
 mod session_jobs;
 mod session_stream;
+pub mod share_host;
 pub mod store;
 mod stream_slots;
 #[cfg(test)]
@@ -136,6 +137,13 @@ pub use rate_limit::{
 };
 pub use router::{InboundQueue, InboundRouter, RoutedInbound, recv_routed};
 pub use session_stream::{SessionStream, SessionStreamConfig};
+#[cfg(feature = "p2p-iroh")]
+pub use share_host::ShareP2pConfig;
+pub use share_host::{
+    ConnectShareOptions, IssueShareOptions, MAX_DEDICATED_SHARE_P2P_ENDPOINTS,
+    MAX_GUEST_SESSIONS_TOTAL, SHARE_EXPIRY_SWEEP_INTERVAL, ShareGuestPermit, ShareGuestQuota,
+    ShareHostSupervisor, ShareRelayConfig, connect_share,
+};
 pub use store::{
     RosterStamp, StateStore, deserialize_identity_json, deserialize_identity_json_with_signer,
     serialize_identity_json, store_change_notifier, store_change_seq,

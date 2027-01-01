@@ -446,6 +446,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         group_v2: None,
         groups_v2: None,
         quorum_grant: None,
+        share_claim: None,
     };
 
     let admin_unsigned = grant.unsigned();

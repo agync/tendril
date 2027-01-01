@@ -42,6 +42,15 @@ use tendril_core::relay_auth::{
 };
 use tendril_core::roster::Roster;
 use tendril_core::routes::RouteSet;
+use tendril_core::share::{
+    MAX_ACTIVE_SHARES, MAX_SHARE_URI_LEN, MAX_SHARE_URI_WRAPPER_LEN, SHARE_CLAIM_INFO,
+    SHARE_CLAIM_MAC_DOMAIN, SHARE_KEY_PROOF_DOMAIN, SHARE_P2P_INFO, SHARE_RELAY_INFO,
+    SHARE_ROUTES_DOMAIN, SHARE_RV_INFO, ShareClaim, ShareUri, ShareUriAudience,
+    derive_share_claim_key, derive_share_p2p_seed, derive_share_relay_keypair,
+    derive_share_rendezvous_key, parse_share_id, share_claim_mac, share_claim_mac_input,
+    share_key_proof_bytes, share_route_statement_input, sign_share_key_proof_deterministic,
+    verify_share_claim_mac, verify_share_key_proof,
+};
 use tendril_core::stream::{
     ByteStream, ByteStreamConfig, DEFAULT_STREAM_WINDOW, MAX_STREAM_CHUNK, MAX_STREAM_WINDOW,
     MIN_STREAM_WINDOW, ReadOutcome, ResetCode, StreamError, StreamFrame,
@@ -4092,5 +4101,402 @@ fn stream_transcripts_match_vectors() {
                 other => panic!("unknown op {other}"),
             }
         }
+    }
+}
+
+#[derive(Deserialize)]
+struct ShareConstantsVector {
+    share_rv_info: String,
+    share_claim_info: String,
+    share_relay_info: String,
+    share_p2p_info: String,
+    share_routes_domain_hex: String,
+    share_claim_mac_domain_hex: String,
+    share_key_proof_domain_hex: String,
+    max_share_uri_len: usize,
+    max_share_wrapper_len: usize,
+    max_active_shares: usize,
+}
+
+#[derive(Deserialize)]
+struct ShareSidCase {
+    name: String,
+    sid: String,
+    sid_bytes_hex: String,
+    valid: bool,
+    expected_error: String,
+}
+
+#[derive(Deserialize)]
+struct ShareSubkeyCase {
+    name: String,
+    sid: String,
+    sid_bytes_hex: String,
+    sk_hex: String,
+    transport_seed_hex: String,
+    rendezvous_key_hex: String,
+    claim_key_hex: String,
+    relay_seed_hex: String,
+    relay_pub_hex: String,
+    p2p_seed_hex: String,
+}
+
+#[derive(Deserialize)]
+struct ShareUriCase {
+    name: String,
+    input: String,
+    extracted_uri: String,
+    canonical_uri: String,
+    uri_bytes_before_rs: String,
+    host: String,
+    sid: String,
+    sk_hex: String,
+    k_hex: String,
+    sh_hex: String,
+    id: String,
+    seq: Option<u64>,
+    aud: String,
+    sub_hex: String,
+    rp_hex: String,
+    ep: Vec<String>,
+    exp: Option<u64>,
+    rq: u64,
+    ed25519_seed_hex: String,
+    ed25519_pub_hex: String,
+    rs_input_hex: String,
+    rs_hex: String,
+}
+
+#[derive(Deserialize)]
+struct ShareUriRejectionCase {
+    name: String,
+    input: String,
+    expected_error: String,
+}
+
+#[derive(Deserialize)]
+struct ShareRotatedRsCase {
+    name: String,
+    uri: String,
+    issuance_signing_seed_hex: String,
+    issuance_signing_mldsa_seed_hex: String,
+    issuance_signing_pub_hex: String,
+    rotated_signing_seed_hex: String,
+    rotated_signing_mldsa_seed_hex: String,
+    rotated_signing_pub_hex: String,
+    rotated_static_pub_hex: String,
+    rotation_record: RotationRecord,
+    expect_valid: bool,
+}
+
+#[derive(Deserialize)]
+struct ShareClaimCase {
+    name: String,
+    sid: String,
+    sid_bytes_hex: String,
+    sk_hex: String,
+    h_post_msg2_hex: String,
+    peer_static_pub_hex: String,
+    claim_key_hex: String,
+    proof_input_hex: String,
+    proof_hex: String,
+    proof_b64url: String,
+    peer_signing_seed_hex: String,
+    peer_signing_mldsa_seed_hex: String,
+    peer_signing_pub_hex: String,
+    key_proof_input_hex: String,
+    key_proof_hex: String,
+    key_proof_b64url: String,
+    claim_json: String,
+}
+
+#[derive(Deserialize)]
+struct ShareVector {
+    constants: ShareConstantsVector,
+    sid_cases: Vec<ShareSidCase>,
+    subkeys: Vec<ShareSubkeyCase>,
+    uris: Vec<ShareUriCase>,
+    uri_rejections: Vec<ShareUriRejectionCase>,
+    rotated_rs_checks: Vec<ShareRotatedRsCase>,
+    share_claims: Vec<ShareClaimCase>,
+}
+
+#[test]
+fn share_vectors_match() {
+    let raw = fs::read_to_string(vectors_dir().join("share.json")).unwrap();
+    let v: ShareVector = serde_json::from_str(&raw).unwrap();
+
+    // 1. Constants.
+    assert_eq!(v.constants.share_rv_info.as_bytes(), SHARE_RV_INFO);
+    assert_eq!(v.constants.share_claim_info.as_bytes(), SHARE_CLAIM_INFO);
+    assert_eq!(v.constants.share_relay_info.as_bytes(), SHARE_RELAY_INFO);
+    assert_eq!(v.constants.share_p2p_info.as_bytes(), SHARE_P2P_INFO);
+    assert_eq!(
+        v.constants.share_routes_domain_hex,
+        hex::encode(SHARE_ROUTES_DOMAIN)
+    );
+    assert_eq!(
+        v.constants.share_claim_mac_domain_hex,
+        hex::encode(SHARE_CLAIM_MAC_DOMAIN)
+    );
+    assert_eq!(
+        v.constants.share_key_proof_domain_hex,
+        hex::encode(SHARE_KEY_PROOF_DOMAIN)
+    );
+    assert_eq!(v.constants.max_share_uri_len, MAX_SHARE_URI_LEN);
+    assert_eq!(v.constants.max_share_wrapper_len, MAX_SHARE_URI_WRAPPER_LEN);
+    assert_eq!(v.constants.max_active_shares, MAX_ACTIVE_SHARES);
+
+    // 2. Share ID validation cases.
+    assert_eq!(v.sid_cases.len(), 8);
+    for case in &v.sid_cases {
+        let res = parse_share_id(&case.sid);
+        if case.valid {
+            let bytes = res.unwrap_or_else(|e| panic!("{}: unexpected err {e}", case.name));
+            assert_eq!(hex::encode(bytes), case.sid_bytes_hex, "{}", case.name);
+        } else {
+            let err = res.expect_err(&case.name);
+            assert_eq!(err.code(), case.expected_error, "{}", case.name);
+        }
+    }
+
+    // 3. Derived subkeys.
+    assert_eq!(v.subkeys.len(), 2);
+    for case in &v.subkeys {
+        let sid_bytes = parse_share_id(&case.sid).expect(&case.name);
+        assert_eq!(hex::encode(sid_bytes), case.sid_bytes_hex, "{}", case.name);
+        let sk: [u8; 32] = decode_hex_array(&case.sk_hex);
+        let transport_seed: [u8; 32] = decode_hex_array(&case.transport_seed_hex);
+        let rv_key = derive_share_rendezvous_key(&sk, &sid_bytes);
+        let claim_key = derive_share_claim_key(&sk, &sid_bytes);
+        let relay_kp = derive_share_relay_keypair(&transport_seed, &sid_bytes);
+        let p2p_seed = derive_share_p2p_seed(&transport_seed, &sid_bytes);
+        assert_eq!(
+            hex::encode(*rv_key),
+            case.rendezvous_key_hex,
+            "{}",
+            case.name
+        );
+        assert_eq!(hex::encode(*claim_key), case.claim_key_hex, "{}", case.name);
+        assert_eq!(
+            hex::encode(relay_kp.to_bytes()),
+            case.relay_seed_hex,
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            hex::encode(relay_kp.verifying_key().to_bytes()),
+            case.relay_pub_hex,
+            "{}",
+            case.name
+        );
+        assert_eq!(hex::encode(*p2p_seed), case.p2p_seed_hex, "{}", case.name);
+    }
+
+    // 4. Share URIs and route statement signatures.
+    assert_eq!(v.uris.len(), 8);
+    for case in &v.uris {
+        let parsed = ShareUri::parse(&case.input).expect(&case.name);
+        assert_eq!(parsed.encode(), case.extracted_uri, "{}", case.name);
+        assert_eq!(parsed.encode(), case.canonical_uri, "{}", case.name);
+        assert_eq!(
+            parsed.signed_prefix(),
+            case.uri_bytes_before_rs,
+            "{}",
+            case.name
+        );
+        assert_eq!(parsed.host_name, case.host, "{}", case.name);
+        assert_eq!(parsed.sid, case.sid, "{}", case.name);
+        assert_eq!(hex::encode(parsed.sk()), case.sk_hex, "{}", case.name);
+        assert_eq!(
+            hex::encode(parsed.host_static_pub),
+            case.k_hex,
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            hex::encode(parsed.host_signing_pub_hash),
+            case.sh_hex,
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            parsed.host_id.as_deref().unwrap_or(""),
+            case.id,
+            "{}",
+            case.name
+        );
+        assert_eq!(parsed.rotation_seq, case.seq, "{}", case.name);
+        assert_eq!(parsed.audience.as_str(), case.aud, "{}", case.name);
+        let actual_sub_hex = match parsed.audience {
+            ShareUriAudience::Any | ShareUriAudience::Claim => String::new(),
+            ShareUriAudience::Device { static_pub } => hex::encode(static_pub),
+            ShareUriAudience::Anchor { signing_pub_hash } => hex::encode(signing_pub_hash),
+        };
+        assert_eq!(actual_sub_hex, case.sub_hex, "{}", case.name);
+        assert_eq!(
+            parsed.relay_pub.map(hex::encode).unwrap_or_default(),
+            case.rp_hex,
+            "{}",
+            case.name
+        );
+        assert_eq!(parsed.endpoints, case.ep, "{}", case.name);
+        assert_eq!(parsed.expires_at, case.exp, "{}", case.name);
+        assert_eq!(parsed.route_seq, case.rq, "{}", case.name);
+
+        let rs_input = share_route_statement_input(parsed.signed_prefix());
+        assert_eq!(hex::encode(&rs_input), case.rs_input_hex, "{}", case.name);
+        assert_eq!(
+            hex::encode(parsed.route_sig()),
+            case.rs_hex,
+            "{}",
+            case.name
+        );
+
+        let redacted: serde_json::Value =
+            serde_json::from_str(&parsed.to_redacted_json().expect(&case.name)).expect(&case.name);
+        assert!(redacted.get("sk").is_none(), "{}: sk leaked", case.name);
+
+        let ed_seed: [u8; 32] = decode_hex_array(&case.ed25519_seed_hex);
+        let ed_sk = ed25519_dalek::SigningKey::from_bytes(&ed_seed);
+        let ed_vk = ed_sk.verifying_key();
+        assert_eq!(
+            hex::encode(ed_vk.to_bytes()),
+            case.ed25519_pub_hex,
+            "{}",
+            case.name
+        );
+        let sig = ed25519_dalek::Signature::from_bytes(parsed.route_sig());
+        ed_vk.verify_strict(&rs_input, &sig).expect(&case.name);
+    }
+
+    // 5. URI rejection cases.
+    assert_eq!(v.uri_rejections.len(), 19);
+    for case in &v.uri_rejections {
+        let err = ShareUri::parse(&case.input).expect_err(&case.name);
+        assert_eq!(err.code(), case.expected_error, "{}", case.name);
+    }
+
+    // 6. Rotated host chain-anchored `rs` checks.
+    assert_eq!(v.rotated_rs_checks.len(), 2);
+    for case in &v.rotated_rs_checks {
+        let uri = ShareUri::parse(&case.uri).expect(&case.name);
+        let issuance_signing = SigningKeypair::from_seeds(
+            decode_hex_array::<32>(&case.issuance_signing_seed_hex),
+            decode_hex_array::<32>(&case.issuance_signing_mldsa_seed_hex),
+        );
+        assert_eq!(
+            hex::encode(issuance_signing.public_bytes()),
+            case.issuance_signing_pub_hex,
+            "{}",
+            case.name
+        );
+        let rotated_signing = SigningKeypair::from_seeds(
+            decode_hex_array::<32>(&case.rotated_signing_seed_hex),
+            decode_hex_array::<32>(&case.rotated_signing_mldsa_seed_hex),
+        );
+        assert_eq!(
+            hex::encode(rotated_signing.public_bytes()),
+            case.rotated_signing_pub_hex,
+            "{}",
+            case.name
+        );
+        let rotated_static_pub: [u8; 32] = decode_hex_array(&case.rotated_static_pub_hex);
+        let res = uri.verify_route_statement_with_chain(
+            uri.host_id.as_deref().expect(&case.name),
+            &rotated_static_pub,
+            rotated_signing.public_key(),
+            std::slice::from_ref(&case.rotation_record),
+        );
+        if case.expect_valid {
+            assert_eq!(res, Ok(1), "{}", case.name);
+        } else {
+            assert!(
+                matches!(res, Err(CoreError::InvalidShareUri(_))),
+                "{}: expected InvalidShareUri, got {res:?}",
+                case.name
+            );
+        }
+    }
+
+    // 7. ShareClaim proof, key_proof, and wire JSON roundtrip.
+    assert_eq!(v.share_claims.len(), 2);
+    for case in &v.share_claims {
+        let sid_bytes = parse_share_id(&case.sid).expect(&case.name);
+        assert_eq!(hex::encode(sid_bytes), case.sid_bytes_hex, "{}", case.name);
+        let sk: [u8; 32] = decode_hex_array(&case.sk_hex);
+        let h_post_msg2: [u8; 32] = decode_hex_array(&case.h_post_msg2_hex);
+        let peer_static_pub: [u8; 32] = decode_hex_array(&case.peer_static_pub_hex);
+
+        let claim_key = derive_share_claim_key(&sk, &sid_bytes);
+        assert_eq!(hex::encode(*claim_key), case.claim_key_hex, "{}", case.name);
+
+        let proof_input = share_claim_mac_input(&h_post_msg2, &peer_static_pub, &case.sid);
+        assert_eq!(
+            hex::encode(&proof_input),
+            case.proof_input_hex,
+            "{}",
+            case.name
+        );
+        let proof = share_claim_mac(&claim_key, &h_post_msg2, &peer_static_pub, &case.sid);
+        assert_eq!(hex::encode(proof), case.proof_hex, "{}", case.name);
+        assert_eq!(b64url_encode(&proof), case.proof_b64url, "{}", case.name);
+        assert!(
+            verify_share_claim_mac(
+                &claim_key,
+                &h_post_msg2,
+                &peer_static_pub,
+                &case.sid,
+                &proof
+            ),
+            "{}",
+            case.name
+        );
+
+        let peer_signing = SigningKeypair::from_seeds(
+            decode_hex_array::<32>(&case.peer_signing_seed_hex),
+            decode_hex_array::<32>(&case.peer_signing_mldsa_seed_hex),
+        );
+        assert_eq!(
+            hex::encode(peer_signing.public_bytes()),
+            case.peer_signing_pub_hex,
+            "{}",
+            case.name
+        );
+        let key_proof_input = share_key_proof_bytes(&h_post_msg2, &peer_static_pub, &case.sid);
+        assert_eq!(
+            hex::encode(&key_proof_input),
+            case.key_proof_input_hex,
+            "{}",
+            case.name
+        );
+        let key_proof = sign_share_key_proof_deterministic(
+            &peer_signing,
+            &h_post_msg2,
+            &peer_static_pub,
+            &case.sid,
+        )
+        .expect(&case.name);
+        assert_eq!(hex::encode(&key_proof), case.key_proof_hex, "{}", case.name);
+        assert_eq!(
+            b64url_encode(&key_proof),
+            case.key_proof_b64url,
+            "{}",
+            case.name
+        );
+        verify_share_key_proof(
+            peer_signing.public_key(),
+            &h_post_msg2,
+            &peer_static_pub,
+            &case.sid,
+            &key_proof,
+        )
+        .expect(&case.name);
+
+        let parsed_claim: ShareClaim = serde_json::from_str(&case.claim_json).expect(&case.name);
+        parsed_claim.validate().expect(&case.name);
+        let reencoded = serde_json::to_string(&parsed_claim).expect(&case.name);
+        assert!(!reencoded.contains("null"), "{}", case.name);
+        assert_eq!(reencoded, case.claim_json, "{}", case.name);
     }
 }
