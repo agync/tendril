@@ -297,6 +297,59 @@ struct TendrilRefusalTests {
       #expect((error as? TendrilError) == .refused(.revoked))
     }
   }
+
+  @Test
+  func awaitHostConfirmationValidatesArgsAndSucceedsAfterConfirm() throws {
+    let hostId = "swift-await-host"
+    let host = try TendrilEndpoint(hostId: hostId)
+    let client = try TendrilEndpoint(hostId: "swift-await-client")
+    defer {
+      host.close()
+      client.close()
+    }
+    _ = try host.serveDirect(listenAddr: "127.0.0.1:0")
+    let issued = try obj(host.issuePairingUri())
+    let hostBox = Box<String>("")
+    let sem = DispatchSemaphore(value: 0)
+    onDedicatedThread {
+      hostBox.set((try? host.pairV2Accept(timeoutMs: 15_000)) ?? "")
+      sem.signal()
+    }
+    let uri = issued["uri"] as! String
+    _ = try client.pairV2Uri(uri, name: "swift-await")
+    #expect(sem.wait(timeout: .now() + 15.0) == .success)
+    let hostRes = try obj(hostBox.get())
+    let peerId = hostRes["device_id"] as! String
+    let sas = hostRes["sas"] as? String
+
+    #expect(throws: TendrilError.self) {
+      try client.awaitHostConfirmation(targetHostId: hostId, timeoutMs: 0)
+    }
+
+    let accBox = Box<TendrilSession?>(nil)
+    let accSem = DispatchSemaphore(value: 0)
+    onDedicatedThread {
+      let deadline = Date().addingTimeInterval(15.0)
+      while Date() < deadline {
+        if let s = try? host.acceptV2(timeoutMs: 2500) {
+          accBox.set(s)
+          break
+        }
+      }
+      accSem.signal()
+    }
+    onDedicatedThread {
+      Thread.sleep(forTimeInterval: 0.4)
+      try? host.confirmPeer(peerId: peerId, sas: sas)
+    }
+    let cli = try client.awaitHostConfirmation(targetHostId: hostId, timeoutMs: 15_000)
+    defer {
+      cli.free()
+      _ = accSem.wait(timeout: .now() + 10.0)
+      accBox.get()?.free()
+    }
+    #expect(try cli.peerId() == hostId)
+  }
 }
 
 #endif

@@ -67,10 +67,10 @@ use tendril_runtime::{
     P2pRelayMode, P2pV2RosterSync, PairAccepted, PairAttempt, PairDriveResult, PairPump,
     PairStream, PathDialer, PathListener, PathStream, PowerProfile, PreAuthRateLimiter, PumpNext,
     RelayClientAuth, RelayDialer, RelayListener, RelayListenerConfig, RelayV2Dialer,
-    RelayV2Listener, RelayV2ListenerConfig, RoutedInbound, RuntimeError, SessionDriver,
-    SessionEvent, SessionStream, SessionStreamConfig, StateStore, V2PairDriveResult,
+    RelayV2ReloadFn, RelayV2RosterSync, RelayV2SlotOptions, RoutedInbound, RuntimeError,
+    SessionDriver, SessionEvent, SessionStream, SessionStreamConfig, StateStore, V2PairDriveResult,
     V2ResponderState, V2SessionDriver, WakeAdapterKind, WakeConfigSpec, WakeTag,
-    WakeTransportSettings, accept_pair_until, active_v2_mailbox_secrets, build_wake_provider,
+    WakeTransportSettings, accept_pair_until, await_host_confirmation_until, build_wake_provider,
     connect_with_wake_policy, default_p2p_dialer_port_mapping, default_p2p_listener_port_mapping,
     dial_endpoint_with_auth, drive_m2m_enroll_initiator_with_floor,
     drive_m2m_enroll_initiator_with_routes, drive_pair_initiator_with_store,
@@ -82,7 +82,7 @@ use tendril_runtime::{
     group_remove_member as rt_group_remove_member, handle_session_group_frame,
     lookup_v2_mailbox_secret_for_pair, lookup_v2_mailbox_secret_for_target,
     pairing_path_kind_for_stream, parse_p2p_relay_mode, parse_p2p_relay_modes,
-    pinned_pairing_floor, probe_p2p_v2_endpoint, usable_v2_mailbox_map,
+    pinned_pairing_floor, probe_p2p_v2_endpoint, usable_v2_mailbox_map, validate_relay_v2_url,
     verify_epoch_wake_tag_window,
 };
 use tokio::sync::Mutex as AsyncMutex;
@@ -176,15 +176,24 @@ async fn update_roster_async<T, F>(
     roster: &Arc<StdMutex<Roster>>,
     identity: &Arc<EndpointIdentity>,
     p2p_v2_sync: &P2pV2RosterSync,
+    relay_v2_sync: &RelayV2RosterSync,
     f: F,
 ) -> Result<T>
 where
     T: Send + 'static,
     F: FnOnce(&mut Roster) -> std::result::Result<T, RuntimeError> + Send + 'static,
 {
-    commit_roster_async(store, store_lock, roster, identity, p2p_v2_sync, f)
-        .await
-        .map_err(to_generic_err)
+    commit_roster_async(
+        store,
+        store_lock,
+        roster,
+        identity,
+        p2p_v2_sync,
+        relay_v2_sync,
+        f,
+    )
+    .await
+    .map_err(to_generic_err)
 }
 
 /// [`update_roster_async`] keeping the typed error.
@@ -194,6 +203,7 @@ async fn commit_roster_async<T, F>(
     roster: &Arc<StdMutex<Roster>>,
     identity: &Arc<EndpointIdentity>,
     p2p_v2_sync: &P2pV2RosterSync,
+    relay_v2_sync: &RelayV2RosterSync,
     f: F,
 ) -> std::result::Result<T, RuntimeError>
 where
@@ -211,20 +221,22 @@ where
         session_access(None, roster, identity).update(f)
     };
     p2p_v2_sync.stop_unusable_with(|| usable_v2_mailbox_map(&lock_roster(roster)));
+    relay_v2_sync.stop_unusable_with(|| lock_roster(roster).clone());
     res
 }
 
 /// Commits the revocations and CRLs live sessions learned in memory to the store and reloads
-/// the shared roster from the result, then stops unusable `iroh://v2` listeners once locks drop.
-/// Nothing is written when the store already holds them: no `roster.json` is created and an
-/// existing one keeps its mtime. Call it before any driver reads the store and after any session
-/// event or driver result that can revoke.
+/// the shared roster from the result, then stops unusable `iroh://v2` and `/v2/relay` listeners
+/// once locks drop. Nothing is written when the store already holds them: no `roster.json` is
+/// created and an existing one keeps its mtime. Call it before any driver reads the store and
+/// after any session event or driver result that can revoke.
 async fn sync_roster_async(
     store: Option<&Arc<StateStore>>,
     store_lock: &AsyncMutex<()>,
     roster: &Arc<StdMutex<Roster>>,
     identity: &Arc<EndpointIdentity>,
     p2p_v2_sync: &P2pV2RosterSync,
+    relay_v2_sync: &RelayV2RosterSync,
 ) -> Result<()> {
     let res = if let Some(store) = store {
         let _guard = store_lock.lock().await;
@@ -237,6 +249,7 @@ async fn sync_roster_async(
         Ok(())
     };
     p2p_v2_sync.stop_unusable_with(|| usable_v2_mailbox_map(&lock_roster(roster)));
+    relay_v2_sync.stop_unusable_with(|| lock_roster(roster).clone());
     res
 }
 
@@ -1600,6 +1613,7 @@ struct P2pV2SyncCtx {
     roster: Arc<StdMutex<Roster>>,
     router: Arc<InboundRouter>,
     sync: Arc<P2pV2RosterSync>,
+    relay_sync: Arc<RelayV2RosterSync>,
 }
 
 impl P2pV2SyncCtx {
@@ -1623,9 +1637,11 @@ impl P2pV2SyncCtx {
 
     async fn sync_listeners_async(&self) {
         let _ = self.try_sync_async(None).await;
+        self.relay_sync.notify();
     }
 
     fn sync_listeners_blocking(&self) {
+        self.relay_sync.notify();
         let Ok(Some(plan)) = self
             .sync
             .prepare_sync_with(|| usable_v2_mailbox_map(&lock_roster(&self.roster)), None)
@@ -1684,6 +1700,7 @@ pub struct Endpoint {
     stream_access: RosterAccess,
     announce: Arc<AnnouncerSlot>,
     p2p_v2_sync: Arc<P2pV2RosterSync>,
+    relay_v2_sync: Arc<RelayV2RosterSync>,
     meetings: MeetingState,
     v1_pairs: PairPump<PairDriveResult>,
     v2_pairs: PairPump<V2PairDriveResult>,
@@ -1703,6 +1720,7 @@ struct Responder {
     self_m2m: Arc<AtomicBool>,
     m2m: Arc<AtomicBool>,
     p2p_v2_sync: Arc<P2pV2RosterSync>,
+    relay_v2_sync: Arc<RelayV2RosterSync>,
 }
 
 impl Responder {
@@ -1715,6 +1733,7 @@ impl Responder {
             &self.roster,
             &self.identity,
             &self.p2p_v2_sync,
+            &self.relay_v2_sync,
         )
         .await
     }
@@ -1887,6 +1906,7 @@ impl Responder {
 impl Drop for Endpoint {
     fn drop(&mut self) {
         self.p2p_v2_sync.stop_all();
+        self.relay_v2_sync.stop_all();
     }
 }
 
@@ -1902,6 +1922,7 @@ impl Endpoint {
             self_m2m: Arc::clone(&self.self_m2m_enabled),
             m2m: Arc::clone(&self.m2m_enabled),
             p2p_v2_sync: Arc::clone(&self.p2p_v2_sync),
+            relay_v2_sync: Arc::clone(&self.relay_v2_sync),
         }
     }
 
@@ -1923,6 +1944,9 @@ impl Endpoint {
             session_access(store, &self.roster, &self.identity).update(f)
         };
         self.stop_unusable_p2p_v2_listeners();
+        self.relay_v2_sync
+            .stop_unusable_with(|| lock_roster(&self.roster).clone());
+        self.relay_v2_sync.notify();
         res
     }
 
@@ -1933,6 +1957,7 @@ impl Endpoint {
             &self.roster,
             &self.identity,
             &self.p2p_v2_sync,
+            &self.relay_v2_sync,
         )
         .await
     }
@@ -1951,6 +1976,7 @@ impl Endpoint {
             identity: Arc::clone(&self.identity),
             roster: Arc::clone(&self.roster),
             p2p_v2_sync: Arc::clone(&self.p2p_v2_sync),
+            relay_v2_sync: Arc::clone(&self.relay_v2_sync),
             access: self.access.clone(),
             stream_access: self.stream_access.clone(),
             session: Arc::new(backend),
@@ -2067,7 +2093,12 @@ impl Endpoint {
     }
 
     /// Day-2 connect through the runtime policy drivers.
-    async fn connect_policy(&self, target_host_id: &str, args: ConnectArgs) -> Result<Session> {
+    async fn connect_policy(
+        &self,
+        target_host_id: &str,
+        args: ConnectArgs,
+        await_timeout: Option<Duration>,
+    ) -> Result<Session> {
         let cfg = self.snapshot_transport_cfg();
         let is_stored = args.endpoint.is_none();
         let dialers =
@@ -2098,17 +2129,27 @@ impl Endpoint {
         let access = self.access.clone();
         let target = target_host_id.to_owned();
         let wire = args.wire;
+        let cancel_rx = self.router.subscribe_shutdown();
         let handle = tokio::runtime::Handle::current();
         // The drivers read and write the roster under the state directory lock: they run on a
         // blocking thread, never on a Tokio worker.
         let res = tokio::task::spawn_blocking(move || {
             handle.block_on(async move {
                 let connect = || policy_connect(wire, &identity, &target, &access, opts.clone());
-                match &wake {
-                    Some(w) => connect_with_wake_policy(&w.to_dial_options(), connect)
-                        .await
-                        .map(|(out, _)| out),
-                    None => connect().await,
+                let attempt = || async {
+                    match &wake {
+                        Some(w) => connect_with_wake_policy(&w.to_dial_options(), connect)
+                            .await
+                            .map(|(out, _)| out),
+                        None => connect().await,
+                    }
+                };
+                match await_timeout {
+                    Some(timeout_dur) => {
+                        let deadline = tokio::time::Instant::now() + timeout_dur;
+                        await_host_confirmation_until(deadline, cancel_rx, attempt).await
+                    }
+                    None => attempt().await,
                 }
             })
         })
@@ -2235,6 +2276,7 @@ impl Endpoint {
             roster: Arc::clone(&self.roster),
             router: Arc::clone(&self.router),
             sync: Arc::clone(&self.p2p_v2_sync),
+            relay_sync: Arc::clone(&self.relay_v2_sync),
         }
     }
 }
@@ -2328,6 +2370,7 @@ impl Endpoint {
                     lookup_v2_mailbox_secret_for_target(&lock_roster(&p2p_v2_roster), pid).ok()
                 },
             ))),
+            relay_v2_sync: Arc::new(RelayV2RosterSync::new()),
             meetings: MeetingState::new(),
         })
     }
@@ -2959,6 +3002,7 @@ impl Endpoint {
                     &self.roster,
                     &self.identity,
                     &self.p2p_v2_sync,
+                    &self.relay_v2_sync,
                     move |roster| {
                         roster
                             .apply_pair_initiator_outcome(&applied, host_name, Vec::new())
@@ -3211,6 +3255,8 @@ impl Endpoint {
             )
         };
         self.stop_unusable_p2p_v2_listeners();
+        self.relay_v2_sync
+            .stop_unusable_with(|| lock_roster(&self.roster).clone());
         res.map_err(|e| pairing_err(&e))?;
         self.clear_lkg_route(&host_id);
         Ok(())
@@ -3423,6 +3469,7 @@ impl Endpoint {
                         &self.roster,
                         &self.identity,
                         &self.p2p_v2_sync,
+                        &self.relay_v2_sync,
                         move |roster| {
                             roster
                                 .insert_pinned_host(
@@ -3481,7 +3528,7 @@ impl Endpoint {
             relay_host,
             ..ConnectArgs::default()
         };
-        self.connect_policy(&target_host_id, args).await
+        self.connect_policy(&target_host_id, args, None).await
     }
 
     #[napi]
@@ -3559,52 +3606,67 @@ impl Endpoint {
         peer_id: Option<String>,
     ) -> Result<String> {
         let cfg = self.snapshot_transport_cfg();
-        self.sync_roster_from_store().await?;
-        let secrets: Vec<[u8; 32]> = {
-            let roster = self
-                .roster
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(pid) = peer_id.as_deref().filter(|s| !s.is_empty()) {
-                vec![*lookup_v2_mailbox_secret_for_target(&roster, pid).map_err(to_generic_err)?]
-            } else {
-                let list: Vec<[u8; 32]> = active_v2_mailbox_secrets(&roster)
-                    .into_iter()
-                    .map(|(_, s)| *s)
-                    .collect();
-                if list.is_empty() {
-                    return Err(to_generic_err(
-                        "no active v2 peers with mailbox_secret in roster",
-                    ));
-                }
-                list
-            }
+        let opts = RelayV2SlotOptions {
+            expected_host,
+            auth: cfg.relay_auth.clone(),
+            power_profile: cfg.power_profile,
+            allow_insecure_ws: false,
         };
-
-        let mut bound_listeners: Vec<RelayV2Listener> = Vec::with_capacity(secrets.len());
-        for secret in secrets {
-            let lcfg = RelayV2ListenerConfig {
-                expected_host: expected_host.clone(),
-                write_timeout: DEFAULT_WRITE_TIMEOUT,
-                allow_insecure_ws: false,
-                replay_cache: None,
-                unix_secs: None,
-                auth: cfg.relay_auth.clone(),
-                power_profile: cfg.power_profile,
+        validate_relay_v2_url(&relay_url, opts.expected_host.as_deref(), false)
+            .map_err(to_generic_err)?;
+        self.sync_roster_from_store().await?;
+        let handle = tokio::runtime::Handle::current();
+        if let Some(pid) = peer_id.as_deref().filter(|s| !s.is_empty()) {
+            let secret = {
+                let roster = lock_roster(&self.roster);
+                lookup_v2_mailbox_secret_for_target(&roster, pid).map_err(to_generic_err)?
             };
-            let listener = RelayV2Listener::bind_with_config(&relay_url, secret, lcfg)
+            let local_ep = self
+                .relay_v2_sync
+                .bind_explicit(&relay_url, opts, pid, secret, &self.router, &handle, || {
+                    lock_roster(&self.roster).clone()
+                })
                 .await
                 .map_err(to_generic_err)?;
-            bound_listeners.push(listener);
+            self.announce.record_served(&local_ep, None).await;
+            return Ok(local_ep);
         }
-        let first_ep = bound_listeners.first().map(|l| l.local_endpoint());
-        for listener in bound_listeners {
-            self.announce
-                .record_served(&listener.local_endpoint(), None)
-                .await;
-            self.spawn_listener(Box::new(listener));
-        }
-        Ok(first_ep.unwrap_or(relay_url))
+        let roster_arc = Arc::clone(&self.roster);
+        let reload_fn: Option<RelayV2ReloadFn> = self.store.as_ref().map(|store| {
+            let store = Arc::clone(store);
+            let store_lock = Arc::clone(&self.store_lock);
+            let roster = Arc::clone(&self.roster);
+            let identity = Arc::clone(&self.identity);
+            Arc::new(move || {
+                let store = Arc::clone(&store);
+                let store_lock = Arc::clone(&store_lock);
+                let roster = Arc::clone(&roster);
+                let identity = Arc::clone(&identity);
+                Box::pin(async move {
+                    let _guard = store_lock.lock().await;
+                    let access = session_access(Some(&store), &roster, &identity);
+                    tokio::task::spawn_blocking(move || access.reload())
+                        .await
+                        .map_err(|e| RuntimeError::Protocol(e.to_string()))?
+                }) as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>
+            }) as RelayV2ReloadFn
+        });
+        let read_roster = Arc::new(move || lock_roster(&roster_arc).clone());
+        let (canonical_url, returned_ep) = self
+            .relay_v2_sync
+            .register_dynamic_and_sync(
+                &relay_url,
+                opts,
+                Arc::clone(&self.router),
+                handle,
+                self.store.clone(),
+                reload_fn,
+                read_roster,
+            )
+            .await
+            .map_err(to_generic_err)?;
+        self.announce.record_served(&canonical_url, None).await;
+        Ok(returned_ep)
     }
 
     #[napi(js_name = "pairV2Initiate")]
@@ -3807,7 +3869,7 @@ impl Endpoint {
             relay_host,
             ..ConnectArgs::default()
         };
-        self.connect_policy(&target_host_id, args).await
+        self.connect_policy(&target_host_id, args, None).await
     }
 
     /// Day-2 connect with every option in one JSON object: `wire` (`1` or `2`),
@@ -3844,7 +3906,54 @@ impl Endpoint {
             skip_held_grant: opts.skip_held_grant.unwrap_or(false),
             stream: opts.stream.unwrap_or(false),
         };
-        self.connect_policy(&target_host_id, args).await
+        self.connect_policy(&target_host_id, args, None).await
+    }
+
+    /// Waits up to `timeoutMs` for host confirmation (`refused_pending`) on Wire v2.
+    /// `optionsJson` defaults `wire` to `2`; `wire != 2` or `timeoutMs <= 0` rejects.
+    #[napi(js_name = "awaitHostConfirmation")]
+    pub async fn await_host_confirmation(
+        &self,
+        target_host_id: String,
+        timeout_ms: f64,
+        options_json: Option<String>,
+    ) -> Result<Session> {
+        let timeout_ms = f64_to_u64(timeout_ms, "timeout_ms")?;
+        if timeout_ms == 0 {
+            return Err(to_invalid_arg("timeout_ms must be >= 1"));
+        }
+        let opts: ConnectOptionsInput = parse_options(options_json.as_deref(), "options_json")?;
+        let wire = opts.wire.unwrap_or(2);
+        if wire != 2 {
+            return Err(to_invalid_arg(format!(
+                "invalid wire {wire}: awaitHostConfirmation requires wire 2"
+            )));
+        }
+        let policy = parse_route_policy(
+            opts.route_policy.as_deref(),
+            self.snapshot_transport_cfg().route_policy,
+        )?;
+        if opts.idle_timeout_ms == Some(0) {
+            return Err(to_invalid_arg("idle_timeout_ms must be >= 1"));
+        }
+        let args = ConnectArgs {
+            wire,
+            endpoint: opts.endpoint.filter(|e| !e.is_empty()),
+            grant: opts.grant,
+            recovery_uri: opts.recovery_uri.filter(|u| !u.is_empty()),
+            replace_routes: opts.replace_routes.unwrap_or(false),
+            policy: Some(policy),
+            relay_host: opts.relay_host,
+            idle_timeout: opts.idle_timeout_ms.map(Duration::from_millis),
+            skip_held_grant: opts.skip_held_grant.unwrap_or(false),
+            stream: opts.stream.unwrap_or(false),
+        };
+        self.connect_policy(
+            &target_host_id,
+            args,
+            Some(Duration::from_millis(timeout_ms)),
+        )
+        .await
     }
 
     /// Issues a pairing URI from the current announced route set.
@@ -3941,6 +4050,7 @@ impl Endpoint {
             &self.roster,
             &self.identity,
             &self.p2p_v2_sync,
+            &self.relay_v2_sync,
             move |roster| set_peer_routes(roster, &peer_id, &raw),
         )
         .await?;
@@ -3991,6 +4101,7 @@ impl Endpoint {
             &self.roster,
             &self.identity,
             &self.p2p_v2_sync,
+            &self.relay_v2_sync,
             move |roster| clear_peer_routes(roster, &peer_id, source),
         )
         .await?;
@@ -4023,6 +4134,7 @@ impl Endpoint {
             &self.roster,
             &self.identity,
             &self.p2p_v2_sync,
+            &self.relay_v2_sync,
             move |roster| apply_signed_route_uri(roster, &uri, apply),
         )
         .await?;
@@ -4131,6 +4243,7 @@ impl Endpoint {
     pub fn close(&self) {
         self.meetings.close();
         self.p2p_v2_sync.stop_all();
+        self.relay_v2_sync.stop_all();
         self.announce.stop();
         self.router.close();
         self.close_cached_dialers();
@@ -4317,6 +4430,7 @@ pub struct Session {
     identity: Arc<EndpointIdentity>,
     roster: Arc<StdMutex<Roster>>,
     p2p_v2_sync: Arc<P2pV2RosterSync>,
+    relay_v2_sync: Arc<RelayV2RosterSync>,
     access: RosterAccess,
     /// The roster of the live sessions, for the checks of an open stream.
     stream_access: RosterAccess,
@@ -4338,6 +4452,7 @@ impl Session {
                 &self.roster,
                 &self.identity,
                 &self.p2p_v2_sync,
+                &self.relay_v2_sync,
             )
             .await?;
             let peer = self.session.peer_device_id().ok_or_else(|| {
@@ -4532,6 +4647,7 @@ impl Session {
                             &self.roster,
                             &self.identity,
                             &self.p2p_v2_sync,
+                            &self.relay_v2_sync,
                         )
                         .await?;
                         serde_json::json!({
@@ -4590,6 +4706,7 @@ impl Session {
                     &self.roster,
                     &self.identity,
                     &self.p2p_v2_sync,
+                    &self.relay_v2_sync,
                 )
                 .await
                 .err();

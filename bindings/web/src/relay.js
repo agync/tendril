@@ -275,17 +275,25 @@ function waitForWsOpen(ws, canonicalUrl, label, timeoutMs, signal = null) {
       }
     };
     const onOpen = () => finish(null);
-    const onErr = () => finish(new Error(`failed connecting to ${label} ${redactHint(canonicalUrl)}`));
-    const onClose = () => finish(new Error(`${label} WebSocket closed before open`));
+    const onErr = () =>
+      finish(transportErr("io", `failed connecting to ${label} ${redactHint(canonicalUrl)}`));
+    const onClose = () =>
+      finish(transportErr("closed", `${label} WebSocket closed before open`));
     const onAbort = () => finish(abortError(signal));
     timer = setTimeout(() => {
-      finish(new Error(`${label} WebSocket open timed out`));
+      finish(transportErr("timeout", `${label} WebSocket open timed out`));
     }, timeoutMs);
     ws.addEventListener("open", onOpen, { once: true });
     ws.addEventListener("error", onErr, { once: true });
     ws.addEventListener("close", onClose, { once: true });
     signal?.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+function transportErr(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
 }
 
 function randomConnIdB64() {
@@ -676,7 +684,7 @@ async function openRelayHandshake({
   });
 
   ws.addEventListener("error", () => {
-    const err = new Error(`relay WebSocket error (${redactHint(canonicalUrl)})`);
+    const err = transportErr("io", `relay WebSocket error (${redactHint(canonicalUrl)})`);
     if (!ready) {
       failCtrl(err);
     } else {
@@ -686,7 +694,7 @@ async function openRelayHandshake({
 
   ws.addEventListener("close", () => {
     if (!ready && !ctrlErr) {
-      ctrlErr = new Error("relay WebSocket closed before ready");
+      ctrlErr = transportErr("closed", "relay WebSocket closed before ready");
       wakeCtrl();
     }
     stream._close();
@@ -708,7 +716,7 @@ async function openRelayHandshake({
         if (idx >= 0) {
           ctrlWaiters.splice(idx, 1);
         }
-        reject(new Error("relay control handshake timed out"));
+        reject(transportErr("timeout", "relay control handshake timed out"));
       }, timeoutMs);
       const w = {
         resolve: (v) => {
@@ -762,6 +770,9 @@ async function openRelayHandshake({
     if (reply.op === "error") {
       const err = new Error(`relay error: ${reply.code}`);
       err.relayCode = reply.code;
+      if (reply.code === "offline") {
+        err.code = "relay_offline";
+      }
       throw err;
     }
     if (reply.op !== "ready" || reply.conn_id !== connId) {

@@ -763,7 +763,9 @@ func (ep *Endpoint) MintRelayTicket(relayHost, role, targetPubOrWildcard string,
 	return ticket, err
 }
 
-// ServeRelayV2 registers blinded /v2/relay epoch mailboxes for peerIDOpt (or all active v2 peers when empty).
+// ServeRelayV2 registers blinded /v2/relay epoch mailboxes for peerIDOpt (active, non-CRL-revoked
+// peers only) or starts the dynamic roster supervisor for eligible Active and Pending peers when
+// empty (0-peer startup succeeds after validating relayURL and expectedHost).
 func (ep *Endpoint) ServeRelayV2(relayURL, expectedHost, peerIDOpt string) (string, error) {
 	var endpoint string
 	err := ep.withHandle(func(h *C.TendrilEndpoint) error {
@@ -2592,6 +2594,39 @@ func (ep *Endpoint) ConnectWithOptions(targetHostID string, opts *ConnectOptions
 		}
 		if raw == nil {
 			return callFailed("tendril_session_connect_with_options")
+		}
+		sess = newSession(raw)
+		return nil
+	})
+	return sess, err
+}
+
+// AwaitHostConfirmation waits up to timeout for host confirmation (refused_pending) on Wire v2.
+// opts may be nil (wire defaults to 2; wire != 2 and timeout < 1ms fail).
+func (ep *Endpoint) AwaitHostConfirmation(targetHostID string, timeout time.Duration, opts *ConnectOptions) (*Session, error) {
+	if timeout < time.Millisecond {
+		return nil, fmt.Errorf("tendril: timeout must be >= 1ms")
+	}
+	var sess *Session
+	err := ep.withHandle(func(h *C.TendrilEndpoint) error {
+		ctarget, err := toCStr(targetHostID, "targetHostID")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(ctarget))
+		var o any
+		if opts != nil {
+			o = opts
+		}
+		var raw *C.TendrilSession
+		if err := withOptJSON(o, "opts", func(co *C.char) error {
+			raw = C.tendril_session_await_host_confirmation(h, ctarget, C.uint64_t(timeout.Milliseconds()), co)
+			return nil
+		}); err != nil {
+			return err
+		}
+		if raw == nil {
+			return callFailed("tendril_session_await_host_confirmation")
 		}
 		sess = newSession(raw)
 		return nil

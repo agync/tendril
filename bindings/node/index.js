@@ -100,6 +100,7 @@ wrap(native.Endpoint.prototype, [
   "connect",
   "connectV2",
   "connectWithOptions",
+  "awaitHostConfirmation",
   "pairInitiate",
   "pairAccept",
   "pairV2Initiate",

@@ -3807,6 +3807,7 @@ public final class TendrilJniConformanceTest {
     verifyShutdownEndsBlockedGrant();
     System.out.println("JNI_GRANT_OK=true");
     verifyConfigureTransportsAndRelayAdmission(root);
+    testServeRelayV2ZeroPeerAndAwaitHostConfirmation(ensureRelayBinary(root));
     verifyWireV2ConformancePeer(peerBin);
     System.out.println("JNI_V2_RELAY_OK=true");
     verifyGroupMesh();
@@ -4224,6 +4225,105 @@ public final class TendrilJniConformanceTest {
       TendrilNative.endpointFree(r2);
       TendrilNative.endpointClose(r1);
       TendrilNative.endpointFree(r1);
+    }
+  }
+
+  private static void testServeRelayV2ZeroPeerAndAwaitHostConfirmation(Path relayBin)
+      throws Exception {
+    try (RelayProcess relay = new RelayProcess(relayBin, null)) {
+      long host = TendrilNative.endpointNew(null, "jni-await-host");
+      long client = TendrilNative.endpointNew(null, "jni-await-cli");
+      try {
+        String gotEp = TendrilNative.endpointServeRelayV2(host, relay.v2Url, "127.0.0.1", null);
+        check(!gotEp.contains("#"), "0-peer endpointServeRelayV2 must return base URL: " + gotEp);
+
+        String direct = TendrilNative.endpointServeDirect(host, "127.0.0.1:0");
+        String code = TendrilNative.endpointIssueCode(host, "lan");
+        final String[] accRaw = new String[1];
+        Thread pAcc = new Thread(() -> accRaw[0] = TendrilNative.endpointPairV2Accept(host, 10000));
+        pAcc.start();
+        Map<String, Object> initRes =
+            asObj(
+                Json.parse(
+                    TendrilNative.endpointPairV2Initiate(
+                        client, direct, null, code, "jni-await-cli", "kotlin", null)));
+        pAcc.join(10000);
+        Map<String, Object> accRes = asObj(Json.parse(accRaw[0]));
+        TendrilNative.endpointConfirmPeer(client, "jni-await-host", asStr(initRes.get("sas")));
+
+        boolean badTimeout = false;
+        try {
+          TendrilNative.sessionAwaitHostConfirmation(client, "jni-await-host", 0L, null);
+        } catch (IllegalArgumentException e) {
+          badTimeout = true;
+        }
+        check(badTimeout, "timeoutMs=0 must throw IllegalArgumentException");
+
+        boolean badWire = false;
+        try {
+          TendrilNative.sessionAwaitHostConfirmation(
+              client, "jni-await-host", 5000L, "{\"wire\":1}");
+        } catch (IllegalStateException e) {
+          badWire = true;
+        }
+        check(badWire, "wire=1 must fail sessionAwaitHostConfirmation");
+
+        final long[] hostSess = new long[1];
+        Thread sAcc =
+            new Thread(
+                () -> {
+                  long deadline = System.currentTimeMillis() + 15000L;
+                  while (System.currentTimeMillis() < deadline) {
+                    try {
+                      hostSess[0] = TendrilNative.sessionAcceptV2(host, 2500);
+                      return;
+                    } catch (RuntimeException ignored) {
+                      // retry accept window until client connects after confirm
+                    }
+                  }
+                });
+        sAcc.start();
+        Thread confirm =
+            new Thread(
+                () -> {
+                  try {
+                    Thread.sleep(400L);
+                    TendrilNative.endpointConfirmPeer(
+                        host, asStr(accRes.get("device_id")), asStr(accRes.get("sas")));
+                  } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                  }
+                });
+        confirm.start();
+
+        String opts =
+            Json.stringify(
+                Map.of(
+                    "wire", 2,
+                    "endpoint", relay.v2Url,
+                    "relay_host", "127.0.0.1"));
+        long cliSess =
+            TendrilNative.sessionAwaitHostConfirmation(client, "jni-await-host", 15000L, opts);
+        confirm.join(5000);
+        sAcc.join(15000);
+        try {
+          check(
+              "jni-await-host".equals(TendrilNative.sessionPeerId(cliSess)),
+              "awaited cliSess.peerId mismatch");
+          check(hostSess[0] != 0, "expected host session to accept awaited client");
+          TendrilNative.sessionClose(cliSess, 1000, "done");
+        } finally {
+          TendrilNative.sessionFree(cliSess);
+          if (hostSess[0] != 0) {
+            TendrilNative.sessionFree(hostSess[0]);
+          }
+        }
+      } finally {
+        TendrilNative.endpointClose(host);
+        TendrilNative.endpointFree(host);
+        TendrilNative.endpointClose(client);
+        TendrilNative.endpointFree(client);
+      }
     }
   }
 }

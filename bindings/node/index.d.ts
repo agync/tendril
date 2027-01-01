@@ -468,6 +468,18 @@ export class Endpoint {
    */
   connectWithOptions(targetHostId: string, optionsJson: string): Promise<Session>;
   /**
+   * Waits up to `timeoutMs` for host confirmation (`refused_pending`) on Wire v2.
+   * `optionsJson` defaults `wire` to `2`; `wire != 2` or `timeoutMs <= 0` rejects.
+   * Retries `refused_pending`, uncommitted wakeable misses, and `host_key_unverified`
+   * within the `11 s` decoy window; exits promptly on close, non-pending refusals,
+   * security/local errors, or deadline.
+   */
+  awaitHostConfirmation(
+    targetHostId: string,
+    timeoutMs: number,
+    optionsJson?: string | null
+  ): Promise<Session>;
+  /**
    * Issues a pairing URI from the announced route set. Options
    * `{"kind": "auto" | "lan" | "remote", "host_name": string, "sign_routes": boolean,
    * "include_exp": boolean}`. `include_exp` defaults to `false` until 1.0.

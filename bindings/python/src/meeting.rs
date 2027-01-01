@@ -326,6 +326,7 @@ impl Endpoint {
         let roster = Arc::clone(&self.roster);
         let identity = Arc::clone(&self.identity);
         let p2p_v2_sync = Arc::clone(&self.p2p_v2_sync);
+        let relay_v2_sync = Arc::clone(&self.relay_v2_sync);
         let event = self.meeting_call(py, async {
             host.next_event(&id, wait)
                 .await
@@ -351,8 +352,10 @@ impl Endpoint {
                         &roster,
                         &identity,
                         &p2p_v2_sync,
+                        &relay_v2_sync,
                     )
                 });
+                relay_v2_sync.notify();
                 out.set_item("event", "paired")?;
                 out.set_item("peer_id", device_id)?;
                 out.set_item("sas", pairing_sas)?;
@@ -414,6 +417,7 @@ impl Endpoint {
                 &roster,
                 &identity,
                 &sync_ctx.sync,
+                &sync_ctx.relay_sync,
             )
         })?;
         let result = self.meeting_call(py, async {
@@ -427,6 +431,7 @@ impl Endpoint {
                 &roster,
                 &identity,
                 &sync_ctx.sync,
+                &sync_ctx.relay_sync,
             )
             .await;
             Ok(result)

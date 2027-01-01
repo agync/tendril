@@ -1908,6 +1908,37 @@ JNIEXPORT jlong JNICALL Java_dev_tendril_TendrilNative_sessionConnectWithOptions
   return (jlong)(uintptr_t)sess;
 }
 
+JNIEXPORT jlong JNICALL Java_dev_tendril_TendrilNative_sessionAwaitHostConfirmation(
+    JNIEnv *env, jclass cls, jlong ep_ptr, jstring target_host_id, jlong timeout_ms,
+    jstring options_json) {
+  (void)cls;
+  if (ep_ptr == 0 || target_host_id == NULL || timeout_ms <= 0) {
+    throw_ex(
+        env,
+        "java/lang/IllegalArgumentException",
+        "invalid sessionAwaitHostConfirmation arguments");
+    return 0;
+  }
+  char *c_target = NULL;
+  char *c_opts = NULL;
+  TendrilSession *sess = NULL;
+  if (dup_opt_utf8(env, target_host_id, &c_target) && dup_opt_utf8(env, options_json, &c_opts)) {
+    sess = tendril_session_await_host_confirmation(
+        (TendrilEndpoint *)(uintptr_t)ep_ptr, c_target, (uint64_t)timeout_ms, c_opts);
+  }
+  free(c_target);
+  zeroize_cstr_free(c_opts);
+  if ((*env)->ExceptionCheck(env)) {
+    return 0;
+  }
+  if (sess == NULL) {
+    throw_ffi_error(
+        env, TENDRIL_ERR_INTERNAL, "tendril_session_await_host_confirmation failed");
+    return 0;
+  }
+  return (jlong)(uintptr_t)sess;
+}
+
 JNIEXPORT jlong JNICALL Java_dev_tendril_TendrilNative_sessionConnect(
     JNIEnv *env, jclass cls, jlong ep_ptr, jstring endpoint, jstring relay_host,
     jstring target_host_id, jstring grant_json) {

@@ -66,10 +66,10 @@ use tendril_runtime::{
     P2pRelayMode, P2pV2RosterSync, PairAccepted, PairAttempt, PairDriveResult, PairPump,
     PairStream, PathDialer, PathListener, PathStream, PowerProfile, PreAuthRateLimiter, PumpNext,
     RelayClientAuth, RelayDialer, RelayListener, RelayListenerConfig, RelayV2Dialer,
-    RelayV2Listener, RelayV2ListenerConfig, RoutedInbound, RuntimeError, SessionDriver,
-    SessionEvent, SessionStream, SessionStreamConfig, StateStore, V2PairDriveResult,
+    RelayV2ReloadFn, RelayV2RosterSync, RelayV2SlotOptions, RoutedInbound, RuntimeError,
+    SessionDriver, SessionEvent, SessionStream, SessionStreamConfig, StateStore, V2PairDriveResult,
     V2ResponderState, V2SessionDriver, WakeAdapterKind, WakeConfigSpec, WakeTag,
-    WakeTransportSettings, accept_pair_until, active_v2_mailbox_secrets, build_wake_provider,
+    WakeTransportSettings, accept_pair_until, await_host_confirmation_until, build_wake_provider,
     connect_with_wake_policy, default_p2p_dialer_port_mapping, default_p2p_listener_port_mapping,
     dial_endpoint_with_auth, drive_m2m_enroll_initiator_with_floor,
     drive_m2m_enroll_initiator_with_routes, drive_pair_initiator_with_store,
@@ -81,7 +81,7 @@ use tendril_runtime::{
     group_remove_member as rt_group_remove_member, handle_session_group_frame,
     lookup_v2_mailbox_secret_for_pair, lookup_v2_mailbox_secret_for_target,
     pairing_path_kind_for_stream, parse_p2p_relay_mode, parse_p2p_relay_modes,
-    pinned_pairing_floor, probe_p2p_v2_endpoint, usable_v2_mailbox_map,
+    pinned_pairing_floor, probe_p2p_v2_endpoint, usable_v2_mailbox_map, validate_relay_v2_url,
     verify_epoch_wake_tag_window,
 };
 use tokio::runtime::Runtime;
@@ -250,9 +250,19 @@ fn update_roster_blocking<T>(
     roster: &Arc<StdMutex<Roster>>,
     identity: &EndpointIdentity,
     p2p_v2_sync: &P2pV2RosterSync,
+    relay_v2_sync: &RelayV2RosterSync,
     f: impl FnOnce(&mut Roster) -> Result<T, RuntimeError>,
 ) -> PyResult<T> {
-    commit_roster_blocking(store, store_lock, roster, identity, p2p_v2_sync, f).map_err(py_err)
+    commit_roster_blocking(
+        store,
+        store_lock,
+        roster,
+        identity,
+        p2p_v2_sync,
+        relay_v2_sync,
+        f,
+    )
+    .map_err(py_err)
 }
 
 /// [`update_roster_blocking`] keeping the typed error.
@@ -262,6 +272,7 @@ fn commit_roster_blocking<T>(
     roster: &Arc<StdMutex<Roster>>,
     identity: &EndpointIdentity,
     p2p_v2_sync: &P2pV2RosterSync,
+    relay_v2_sync: &RelayV2RosterSync,
     f: impl FnOnce(&mut Roster) -> Result<T, RuntimeError>,
 ) -> Result<T, RuntimeError> {
     let res = {
@@ -269,22 +280,33 @@ fn commit_roster_blocking<T>(
         session_access(store, roster, identity).update(f)
     };
     p2p_v2_sync.stop_unusable_with(|| usable_v2_mailbox_map(&lock_roster(roster)));
+    relay_v2_sync.stop_unusable_with(|| lock_roster(roster).clone());
     res
 }
 
 /// Commits the revocations and CRLs live sessions learned in memory to the store and reloads
 /// the shared roster from the result, under the `store_lock` -> roster lock order, then stops
-/// unusable `iroh://v2` listeners once locks drop. Nothing is written when the store already
-/// holds them: no `roster.json` is created and an existing one keeps its mtime. Call it before
-/// any driver reads the store and after any session event or driver result that can revoke.
+/// unusable `iroh://v2` and `/v2/relay` listeners once locks drop. Nothing is written when the
+/// store already holds them: no `roster.json` is created and an existing one keeps its mtime.
+/// Call it before any driver reads the store and after any session event or driver result that
+/// can revoke.
 fn sync_roster_blocking(
     store: Option<&Arc<StateStore>>,
     store_lock: &AsyncMutex<()>,
     roster: &Arc<StdMutex<Roster>>,
     identity: &EndpointIdentity,
     p2p_v2_sync: &P2pV2RosterSync,
+    relay_v2_sync: &RelayV2RosterSync,
 ) -> PyResult<()> {
-    commit_held_blocking(store, store_lock, roster, identity, p2p_v2_sync).map_err(py_err)
+    commit_held_blocking(
+        store,
+        store_lock,
+        roster,
+        identity,
+        p2p_v2_sync,
+        relay_v2_sync,
+    )
+    .map_err(py_err)
 }
 
 /// [`sync_roster_blocking`] keeping the typed error.
@@ -294,6 +316,7 @@ fn commit_held_blocking(
     roster: &Arc<StdMutex<Roster>>,
     identity: &EndpointIdentity,
     p2p_v2_sync: &P2pV2RosterSync,
+    relay_v2_sync: &RelayV2RosterSync,
 ) -> Result<(), RuntimeError> {
     let res = if let Some(store) = store {
         let _guard = store_lock.blocking_lock();
@@ -304,6 +327,7 @@ fn commit_held_blocking(
         Ok(())
     };
     p2p_v2_sync.stop_unusable_with(|| usable_v2_mailbox_map(&lock_roster(roster)));
+    relay_v2_sync.stop_unusable_with(|| lock_roster(roster).clone());
     res
 }
 
@@ -314,6 +338,7 @@ async fn sync_roster_async(
     roster: &Arc<StdMutex<Roster>>,
     identity: &Arc<EndpointIdentity>,
     p2p_v2_sync: &P2pV2RosterSync,
+    relay_v2_sync: &RelayV2RosterSync,
 ) -> Result<(), RuntimeError> {
     let res = if let Some(store) = store {
         let _guard = store_lock.lock().await;
@@ -325,6 +350,7 @@ async fn sync_roster_async(
         Ok(())
     };
     p2p_v2_sync.stop_unusable_with(|| usable_v2_mailbox_map(&lock_roster(roster)));
+    relay_v2_sync.stop_unusable_with(|| lock_roster(roster).clone());
     res
 }
 
@@ -1499,11 +1525,13 @@ struct P2pV2SyncCtx {
     roster: Arc<StdMutex<Roster>>,
     router: Arc<InboundRouter>,
     sync: Arc<P2pV2RosterSync>,
+    relay_sync: Arc<RelayV2RosterSync>,
 }
 
 impl P2pV2SyncCtx {
     fn sync_listeners(&self) {
         let _ = self.try_sync_listeners(None);
+        self.relay_sync.notify();
     }
 
     fn try_sync_listeners(&self, new_dynamic_opts: Option<P2pOptions>) -> PyResult<Option<String>> {
@@ -1552,6 +1580,7 @@ struct Endpoint {
     stream_access: RosterAccess,
     announce: Arc<AnnouncerSlot>,
     p2p_v2_sync: Arc<P2pV2RosterSync>,
+    relay_v2_sync: Arc<RelayV2RosterSync>,
     meetings: MeetingState,
     v1_pairs: Arc<PairPump<PairDriveResult>>,
     v2_pairs: Arc<PairPump<V2PairDriveResult>>,
@@ -1572,6 +1601,7 @@ struct Responder {
     self_m2m: Arc<AtomicBool>,
     m2m: Arc<AtomicBool>,
     p2p_v2_sync: Arc<P2pV2RosterSync>,
+    relay_v2_sync: Arc<RelayV2RosterSync>,
 }
 
 impl Responder {
@@ -1584,6 +1614,7 @@ impl Responder {
             &self.roster,
             &self.identity,
             &self.p2p_v2_sync,
+            &self.relay_v2_sync,
         )
         .await
     }
@@ -1756,6 +1787,7 @@ impl Responder {
 impl Drop for Endpoint {
     fn drop(&mut self) {
         self.p2p_v2_sync.stop_all();
+        self.relay_v2_sync.stop_all();
     }
 }
 
@@ -1771,6 +1803,7 @@ impl Endpoint {
             self_m2m: Arc::clone(&self.self_m2m_enabled),
             m2m: Arc::clone(&self.m2m_enabled),
             p2p_v2_sync: Arc::clone(&self.p2p_v2_sync),
+            relay_v2_sync: Arc::clone(&self.relay_v2_sync),
         }
     }
 
@@ -1780,6 +1813,7 @@ impl Endpoint {
             roster: Arc::clone(&self.roster),
             router: Arc::clone(&self.router),
             sync: Arc::clone(&self.p2p_v2_sync),
+            relay_sync: Arc::clone(&self.relay_v2_sync),
         }
     }
 
@@ -1794,6 +1828,7 @@ impl Endpoint {
             identity: Arc::clone(&self.identity),
             roster: Arc::clone(&self.roster),
             p2p_v2_sync: Arc::clone(&self.p2p_v2_sync),
+            relay_v2_sync: Arc::clone(&self.relay_v2_sync),
             access: self.access.clone(),
             stream_access: self.stream_access.clone(),
             session: Arc::new(backend),
@@ -1904,6 +1939,7 @@ impl Endpoint {
         py: Python<'_>,
         target_host_id: &str,
         args: ConnectArgs,
+        await_timeout: Option<Duration>,
     ) -> PyResult<Session> {
         let cfg = self.snapshot_transport_cfg();
         let is_stored = args.endpoint.is_none();
@@ -1932,6 +1968,8 @@ impl Endpoint {
         let store_lock = Arc::clone(&self.store_lock);
         let access = self.access.clone();
         let p2p_v2_sync = Arc::clone(&self.p2p_v2_sync);
+        let relay_v2_sync = Arc::clone(&self.relay_v2_sync);
+        let cancel_rx = self.router.subscribe_shutdown();
         let target = target_host_id.to_owned();
         let wire = args.wire;
         // A configured wake target applies to Wire v2 connects (explicit endpoint or stored
@@ -1945,14 +1983,24 @@ impl Endpoint {
                 &roster,
                 &identity,
                 &p2p_v2_sync,
+                &relay_v2_sync,
             )?;
             let res = rt.block_on(async {
                 let connect = || policy_connect(wire, &identity, &target, &access, opts.clone());
-                match &wake {
-                    Some(w) => connect_with_wake_policy(&w.to_dial_options(), connect)
-                        .await
-                        .map(|(out, _)| out),
-                    None => connect().await,
+                let attempt = || async {
+                    match &wake {
+                        Some(w) => connect_with_wake_policy(&w.to_dial_options(), connect)
+                            .await
+                            .map(|(out, _)| out),
+                        None => connect().await,
+                    }
+                };
+                match await_timeout {
+                    Some(timeout_dur) => {
+                        let deadline = tokio::time::Instant::now() + timeout_dur;
+                        await_host_confirmation_until(deadline, cancel_rx, attempt).await
+                    }
+                    None => attempt().await,
                 }
             });
             let synced = sync_roster_blocking(
@@ -1961,6 +2009,7 @@ impl Endpoint {
                 &roster,
                 &identity,
                 &p2p_v2_sync,
+                &relay_v2_sync,
             );
             let out = res.map_err(attempt_err)?;
             synced?;
@@ -2030,6 +2079,7 @@ impl Endpoint {
                 &roster,
                 &identity,
                 &sync_ctx.sync,
+                &sync_ctx.relay_sync,
             )?;
             let res = rt.block_on(async {
                 if v2 {
@@ -2054,6 +2104,7 @@ impl Endpoint {
                 &roster,
                 &identity,
                 &sync_ctx.sync,
+                &sync_ctx.relay_sync,
             );
             let (outcome, report) = res.map_err(|e| match e.error.refusal() {
                 Some(reason) => refused_err(reason, &attempt_message(&e)),
@@ -2084,6 +2135,7 @@ impl Endpoint {
         let roster = Arc::clone(&self.roster);
         let identity = Arc::clone(&self.identity);
         let p2p_v2_sync = Arc::clone(&self.p2p_v2_sync);
+        let relay_v2_sync = Arc::clone(&self.relay_v2_sync);
         move || {
             sync_roster_blocking(
                 store.as_ref(),
@@ -2091,6 +2143,7 @@ impl Endpoint {
                 &roster,
                 &identity,
                 &p2p_v2_sync,
+                &relay_v2_sync,
             )
         }
     }
@@ -2202,6 +2255,7 @@ impl Endpoint {
                         lookup_v2_mailbox_secret_for_target(&lock_roster(&p2p_v2_roster), pid).ok()
                     },
                 ))),
+                relay_v2_sync: Arc::new(RelayV2RosterSync::new()),
                 meetings: MeetingState::new(),
             })
         })
@@ -2822,72 +2876,87 @@ impl Endpoint {
         peer_id: Option<&str>,
     ) -> PyResult<String> {
         let cfg = self.snapshot_transport_cfg();
-        {
-            let store = self.store.clone();
-            let store_lock = Arc::clone(&self.store_lock);
-            let roster = Arc::clone(&self.roster);
-            let identity = Arc::clone(&self.identity);
-            let p2p_v2_sync = Arc::clone(&self.p2p_v2_sync);
-            py.detach(move || {
-                sync_roster_blocking(
-                    store.as_ref(),
-                    &store_lock,
-                    &roster,
-                    &identity,
-                    &p2p_v2_sync,
-                )
-            })?;
-        }
-        let secrets: Vec<[u8; 32]> = {
-            let roster = lock_roster(&self.roster);
-            if let Some(pid) = peer_id.filter(|s| !s.is_empty()) {
-                vec![*lookup_v2_mailbox_secret_for_target(&roster, pid).map_err(py_err)?]
-            } else {
-                let list: Vec<[u8; 32]> = active_v2_mailbox_secrets(&roster)
-                    .into_iter()
-                    .map(|(_, s)| *s)
-                    .collect();
-                if list.is_empty() {
-                    return Err(PyRuntimeError::new_err(
-                        "no active v2 peers with mailbox_secret in roster",
-                    ));
-                }
-                list
-            }
+        let opts = RelayV2SlotOptions {
+            expected_host: expected_host.map(ToOwned::to_owned),
+            auth: cfg.relay_auth.clone(),
+            power_profile: cfg.power_profile,
+            allow_insecure_ws: false,
         };
-
+        validate_relay_v2_url(relay_url, opts.expected_host.as_deref(), false).map_err(py_err)?;
+        let store = self.store.clone();
+        let store_lock = Arc::clone(&self.store_lock);
+        let roster = Arc::clone(&self.roster);
+        let identity = Arc::clone(&self.identity);
+        let p2p_v2_sync = Arc::clone(&self.p2p_v2_sync);
+        let relay_v2_sync = Arc::clone(&self.relay_v2_sync);
         let rt = Arc::clone(&self.rt);
         let router = Arc::clone(&self.router);
         let url_s = relay_url.to_owned();
-        let exp_host = expected_host.map(ToOwned::to_owned);
         let announce = Arc::clone(&self.announce);
+        let peer_opt = peer_id.filter(|s| !s.is_empty()).map(ToOwned::to_owned);
         py.detach(move || {
-            let mut bound_listeners = Vec::with_capacity(secrets.len());
-            for secret in secrets {
-                let lcfg = RelayV2ListenerConfig {
-                    expected_host: exp_host.clone(),
-                    write_timeout: DEFAULT_WRITE_TIMEOUT,
-                    allow_insecure_ws: false,
-                    replay_cache: None,
-                    unix_secs: None,
-                    auth: cfg.relay_auth.clone(),
-                    power_profile: cfg.power_profile,
+            sync_roster_blocking(
+                store.as_ref(),
+                &store_lock,
+                &roster,
+                &identity,
+                &p2p_v2_sync,
+                &relay_v2_sync,
+            )?;
+            if let Some(pid) = peer_opt {
+                let secret = {
+                    let guard = lock_roster(&roster);
+                    lookup_v2_mailbox_secret_for_target(&guard, &pid).map_err(py_err)?
                 };
-                let listener = rt
-                    .block_on(RelayV2Listener::bind_with_config(
-                        url_s.clone(),
+                let local_ep = rt
+                    .block_on(relay_v2_sync.bind_explicit(
+                        &url_s,
+                        opts,
+                        &pid,
                         secret,
-                        lcfg,
+                        &router,
+                        rt.handle(),
+                        || lock_roster(&roster).clone(),
                     ))
                     .map_err(py_err)?;
-                bound_listeners.push(listener);
+                announce.record_served(&local_ep, None);
+                return Ok(local_ep);
             }
-            let first_ep = bound_listeners.first().map(|l| l.local_endpoint());
-            for listener in bound_listeners {
-                announce.record_served(&listener.local_endpoint(), None);
-                router.spawn_listener(rt.handle(), Box::new(listener));
-            }
-            Ok(first_ep.unwrap_or(url_s))
+            let reload_fn: Option<RelayV2ReloadFn> = store.as_ref().map(|s| {
+                let store_c = Arc::clone(s);
+                let store_lock_c = Arc::clone(&store_lock);
+                let roster_c = Arc::clone(&roster);
+                let identity_c = Arc::clone(&identity);
+                Arc::new(move || {
+                    let store_c = Arc::clone(&store_c);
+                    let store_lock_c = Arc::clone(&store_lock_c);
+                    let roster_c = Arc::clone(&roster_c);
+                    let identity_c = Arc::clone(&identity_c);
+                    Box::pin(async move {
+                        let _guard = store_lock_c.lock().await;
+                        let access = session_access(Some(&store_c), &roster_c, &identity_c);
+                        tokio::task::spawn_blocking(move || access.reload())
+                            .await
+                            .map_err(|e| RuntimeError::Protocol(e.to_string()))?
+                    })
+                        as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>
+                }) as RelayV2ReloadFn
+            });
+            let roster_c = Arc::clone(&roster);
+            let read_roster = Arc::new(move || lock_roster(&roster_c).clone());
+            let (canonical_url, returned_ep) = rt
+                .block_on(relay_v2_sync.register_dynamic_and_sync(
+                    &url_s,
+                    opts,
+                    router,
+                    rt.handle().clone(),
+                    store,
+                    reload_fn,
+                    read_roster,
+                ))
+                .map_err(py_err)?;
+            announce.record_served(&canonical_url, None);
+            Ok(returned_ep)
         })
     }
 
@@ -2935,6 +3004,7 @@ impl Endpoint {
         let router = Arc::clone(&self.router);
         let announce = Arc::clone(&self.announce);
         let p2p_v2_sync = Arc::clone(&self.p2p_v2_sync);
+        let relay_v2_sync = Arc::clone(&self.relay_v2_sync);
         let sync_ctx = self.v2_sync_ctx();
         let peer_opt = peer_id.filter(|s| !s.is_empty()).map(ToOwned::to_owned);
         py.detach(move || {
@@ -2944,6 +3014,7 @@ impl Endpoint {
                 &roster,
                 &identity,
                 &p2p_v2_sync,
+                &relay_v2_sync,
             )?;
             let local_ep = if let Some(pid) = peer_opt {
                 let secret = {
@@ -3018,6 +3089,7 @@ impl Endpoint {
                 &roster_arc,
                 &identity_sync,
                 &sync_ctx.sync,
+                &sync_ctx.relay_sync,
             )?;
             let roster_snapshot = lock_roster(&roster_arc).clone();
             let v2_secret = if is_v2_relay_endpoint(&ep_s) {
@@ -3078,6 +3150,7 @@ impl Endpoint {
                         &roster_arc,
                         &identity_sync,
                         &sync_ctx.sync,
+                        &sync_ctx.relay_sync,
                         |roster| {
                             roster
                                 .apply_pair_initiator_outcome(&outcome, host_id.clone(), Vec::new())
@@ -3135,6 +3208,7 @@ impl Endpoint {
                 roster_arc,
                 identity,
                 &sync_ctx.sync,
+                &sync_ctx.relay_sync,
             )?;
             refresh_m2m_flags(self_m2m, m2m, &lock_roster(roster_arc));
             let accepted = Cell::new(false);
@@ -3158,6 +3232,7 @@ impl Endpoint {
                     roster_arc,
                     identity,
                     &sync_ctx.sync,
+                    &sync_ctx.relay_sync,
                 )
             } else {
                 Ok(())
@@ -3221,6 +3296,7 @@ impl Endpoint {
                 &roster_arc,
                 &identity,
                 &sync_ctx.sync,
+                &sync_ctx.relay_sync,
                 |roster| {
                     roster
                         .confirm_peer(&pid, sas_owned.as_deref())
@@ -3254,6 +3330,7 @@ impl Endpoint {
         let store = self.store.clone();
         let store_lock = Arc::clone(&self.store_lock);
         let p2p_v2_sync = Arc::clone(&self.p2p_v2_sync);
+        let relay_v2_sync = Arc::clone(&self.relay_v2_sync);
         let pid = peer_id.to_owned();
         py.detach(move || {
             let nonce = random_bytes::<16>().map_err(py_err)?;
@@ -3263,6 +3340,7 @@ impl Endpoint {
                 &roster_arc,
                 &identity,
                 &p2p_v2_sync,
+                &relay_v2_sync,
                 |roster| {
                     let now = now_unix();
                     roster
@@ -3309,6 +3387,7 @@ impl Endpoint {
                 &roster_arc,
                 &identity,
                 &sync_ctx.sync,
+                &sync_ctx.relay_sync,
                 |roster| {
                     roster
                         .revoke_peer_listing_at(&pid, notify.unwrap_or(true), now_unix())
@@ -3353,6 +3432,7 @@ impl Endpoint {
         let store = self.store.clone();
         let store_lock = Arc::clone(&self.store_lock);
         let p2p_v2_sync = Arc::clone(&self.p2p_v2_sync);
+        let relay_v2_sync = Arc::clone(&self.relay_v2_sync);
         py.detach(move || {
             update_roster_blocking(
                 store.as_ref(),
@@ -3360,6 +3440,7 @@ impl Endpoint {
                 &roster_arc,
                 &identity,
                 &p2p_v2_sync,
+                &relay_v2_sync,
                 |roster| {
                     roster.set_refusal_policy(policy);
                     Ok(())
@@ -3376,6 +3457,7 @@ impl Endpoint {
         let store = self.store.clone();
         let store_lock = Arc::clone(&self.store_lock);
         let p2p_v2_sync = Arc::clone(&self.p2p_v2_sync);
+        let relay_v2_sync = Arc::clone(&self.relay_v2_sync);
         let pid = peer_id.to_owned();
         py.detach(move || {
             update_roster_blocking(
@@ -3384,6 +3466,7 @@ impl Endpoint {
                 &roster_arc,
                 &identity,
                 &p2p_v2_sync,
+                &relay_v2_sync,
                 |roster| {
                     roster
                         .clear_refusal_notice(&pid)
@@ -3403,6 +3486,7 @@ impl Endpoint {
         let roster = Arc::clone(&self.roster);
         let identity = Arc::clone(&self.identity);
         let p2p_v2_sync = Arc::clone(&self.p2p_v2_sync);
+        let relay_v2_sync = Arc::clone(&self.relay_v2_sync);
         py.detach(move || {
             sync_roster_blocking(
                 store.as_ref(),
@@ -3410,6 +3494,7 @@ impl Endpoint {
                 &roster,
                 &identity,
                 &p2p_v2_sync,
+                &relay_v2_sync,
             )?;
             Ok(lock_roster(&roster).pending_hosts_json().to_string())
         })
@@ -3422,6 +3507,7 @@ impl Endpoint {
         let store = self.store.clone();
         let store_lock = Arc::clone(&self.store_lock);
         let p2p_v2_sync = Arc::clone(&self.p2p_v2_sync);
+        let relay_v2_sync = Arc::clone(&self.relay_v2_sync);
         let host = host_id.to_owned();
         py.detach(move || {
             update_roster_blocking(
@@ -3430,6 +3516,7 @@ impl Endpoint {
                 &roster_arc,
                 &identity,
                 &p2p_v2_sync,
+                &relay_v2_sync,
                 |roster| {
                     roster
                         .remove_pending_host_claims(&host)
@@ -3461,6 +3548,9 @@ impl Endpoint {
             sync_ctx
                 .sync
                 .stop_unusable_with(|| usable_v2_mailbox_map(&lock_roster(&roster_arc)));
+            sync_ctx
+                .relay_sync
+                .stop_unusable_with(|| lock_roster(&roster_arc).clone());
             res.map_err(|e| pairing_rt_err(&e))
         })?;
         self.clear_lkg_route(host_id);
@@ -3475,6 +3565,7 @@ impl Endpoint {
         let store = self.store.clone();
         let store_lock = Arc::clone(&self.store_lock);
         let p2p_v2_sync = Arc::clone(&self.p2p_v2_sync);
+        let relay_v2_sync = Arc::clone(&self.relay_v2_sync);
         let device = device_id.to_owned();
         let self_m2m = Arc::clone(&self.self_m2m_enabled);
         let m2m = Arc::clone(&self.m2m_enabled);
@@ -3485,6 +3576,7 @@ impl Endpoint {
                 &roster_arc,
                 &identity,
                 &p2p_v2_sync,
+                &relay_v2_sync,
                 |roster| {
                     roster
                         .revoke_pending_host(&device)
@@ -3510,6 +3602,7 @@ impl Endpoint {
         let store = self.store.clone();
         let store_lock = Arc::clone(&self.store_lock);
         let p2p_v2_sync = Arc::clone(&self.p2p_v2_sync);
+        let relay_v2_sync = Arc::clone(&self.relay_v2_sync);
         let self_m2m = Arc::clone(&self.self_m2m_enabled);
         let m2m = Arc::clone(&self.m2m_enabled);
         let router = Arc::clone(&self.router);
@@ -3520,6 +3613,7 @@ impl Endpoint {
                 &roster_arc,
                 &identity,
                 &p2p_v2_sync,
+                &relay_v2_sync,
                 |roster| {
                     roster
                         .add_trust_anchor(aid, key)
@@ -3540,6 +3634,7 @@ impl Endpoint {
         let store = self.store.clone();
         let store_lock = Arc::clone(&self.store_lock);
         let p2p_v2_sync = Arc::clone(&self.p2p_v2_sync);
+        let relay_v2_sync = Arc::clone(&self.relay_v2_sync);
         let self_m2m = Arc::clone(&self.self_m2m_enabled);
         let m2m = Arc::clone(&self.m2m_enabled);
         py.detach(move || {
@@ -3549,6 +3644,7 @@ impl Endpoint {
                 &roster_arc,
                 &identity,
                 &p2p_v2_sync,
+                &relay_v2_sync,
                 |roster| roster.revoke_trust_anchor(&aid).map_err(RuntimeError::from),
             )?;
             refresh_m2m_flags(&self_m2m, &m2m, &lock_roster(&roster_arc));
@@ -3639,6 +3735,7 @@ impl Endpoint {
                 &roster_arc,
                 &identity_sync,
                 &sync_ctx.sync,
+                &sync_ctx.relay_sync,
             )?;
             let fallback_floor = pinned_pairing_floor(&lock_roster(&roster_arc), &pinned_host);
             let store_for_enroll = store.clone();
@@ -3708,6 +3805,7 @@ impl Endpoint {
                             &roster_arc,
                             &identity_sync,
                             &sync_ctx.sync,
+                            &sync_ctx.relay_sync,
                         )?;
                     } else {
                         commit_roster_blocking(
@@ -3716,6 +3814,7 @@ impl Endpoint {
                             &roster_arc,
                             &identity_sync,
                             &sync_ctx.sync,
+                            &sync_ctx.relay_sync,
                             |roster| {
                                 roster
                                     .insert_pinned_host(
@@ -3792,6 +3891,7 @@ impl Endpoint {
                 &roster_arc,
                 &identity_sync,
                 &sync_ctx.sync,
+                &sync_ctx.relay_sync,
             )?;
             let roster_snapshot = lock_roster(&roster_arc).clone();
 
@@ -3890,6 +3990,7 @@ impl Endpoint {
                             &roster_arc,
                             &identity_sync,
                             &sync_ctx.sync,
+                            &sync_ctx.relay_sync,
                         )?;
                     } else {
                         let mut roster = roster_arc
@@ -3954,6 +4055,7 @@ impl Endpoint {
                     &responder.roster,
                     &responder.identity,
                     &responder.p2p_v2_sync,
+                    &responder.relay_v2_sync,
                 )
             } else {
                 Ok(())
@@ -4008,7 +4110,7 @@ impl Endpoint {
             stream,
             ..ConnectArgs::default()
         };
-        self.connect_policy(py, target_host_id, args)
+        self.connect_policy(py, target_host_id, args, None)
     }
 
     /// Wire v2 Day-2 connect; `endpoint` as in [`Self::connect`]. A configured wake target with an
@@ -4035,7 +4137,7 @@ impl Endpoint {
             stream,
             ..ConnectArgs::default()
         };
-        self.connect_policy(py, target_host_id, args)
+        self.connect_policy(py, target_host_id, args, None)
     }
 
     /// Day-2 connect with every option in one JSON object: `wire` (`1` or `2`),
@@ -4075,7 +4177,56 @@ impl Endpoint {
             skip_held_grant: skip_held_grant || opts.skip_held_grant.unwrap_or(false),
             stream: stream || opts.stream.unwrap_or(false),
         };
-        self.connect_policy(py, target_host_id, args)
+        self.connect_policy(py, target_host_id, args, None)
+    }
+
+    /// Wait up to `timeout_ms` for host confirmation (`refused_pending`) on Wire v2.
+    /// `options_json` defaults `wire` to `2`; `wire != 2` or `timeout_ms == 0` raises `ValueError`.
+    #[pyo3(signature = (target_host_id, timeout_ms, options_json=None, *, skip_held_grant=false, stream=false))]
+    fn await_host_confirmation(
+        &self,
+        py: Python<'_>,
+        target_host_id: &str,
+        timeout_ms: u64,
+        options_json: Option<&str>,
+        skip_held_grant: bool,
+        stream: bool,
+    ) -> PyResult<Session> {
+        if timeout_ms == 0 {
+            return Err(PyValueError::new_err("timeout_ms must be >= 1"));
+        }
+        let opts: ConnectOptionsInput = parse_options(options_json, "options_json")?;
+        let wire = opts.wire.unwrap_or(2);
+        if wire != 2 {
+            return Err(PyValueError::new_err(format!(
+                "invalid wire {wire}: await_host_confirmation requires wire 2"
+            )));
+        }
+        let policy = parse_route_policy(
+            opts.route_policy.as_deref(),
+            self.snapshot_transport_cfg().route_policy,
+        )?;
+        if opts.idle_timeout_ms == Some(0) {
+            return Err(PyValueError::new_err("idle_timeout_ms must be >= 1"));
+        }
+        let args = ConnectArgs {
+            wire,
+            endpoint: opts.endpoint.filter(|e| !e.is_empty()),
+            grant: opts.grant,
+            recovery_uri: opts.recovery_uri.filter(|u| !u.is_empty()),
+            replace_routes: opts.replace_routes.unwrap_or(false),
+            policy: Some(policy),
+            relay_host: opts.relay_host,
+            idle_timeout: opts.idle_timeout_ms.map(Duration::from_millis),
+            skip_held_grant: skip_held_grant || opts.skip_held_grant.unwrap_or(false),
+            stream: stream || opts.stream.unwrap_or(false),
+        };
+        self.connect_policy(
+            py,
+            target_host_id,
+            args,
+            Some(Duration::from_millis(timeout_ms)),
+        )
     }
 
     /// Issues a pairing URI from the current announced route set.
@@ -4173,6 +4324,7 @@ impl Endpoint {
         let roster = Arc::clone(&self.roster);
         let identity = Arc::clone(&self.identity);
         let p2p_v2_sync = Arc::clone(&self.p2p_v2_sync);
+        let relay_v2_sync = Arc::clone(&self.relay_v2_sync);
         let peer = peer_id.to_owned();
         let routes = py.detach(move || {
             update_roster_blocking(
@@ -4181,6 +4333,7 @@ impl Endpoint {
                 &roster,
                 &identity,
                 &p2p_v2_sync,
+                &relay_v2_sync,
                 |roster| set_peer_routes(roster, &peer, &raw),
             )
         })?;
@@ -4196,6 +4349,7 @@ impl Endpoint {
         let roster = Arc::clone(&self.roster);
         let identity = Arc::clone(&self.identity);
         let p2p_v2_sync = Arc::clone(&self.p2p_v2_sync);
+        let relay_v2_sync = Arc::clone(&self.relay_v2_sync);
         let access = self.access.clone();
         let peer = peer_id.to_owned();
         py.detach(move || {
@@ -4205,6 +4359,7 @@ impl Endpoint {
                 &roster,
                 &identity,
                 &p2p_v2_sync,
+                &relay_v2_sync,
             )?;
             let last = access.last_route_set(&peer);
             let view = peer_routes(&lock_roster(&roster), &peer, last).map_err(py_err)?;
@@ -4249,6 +4404,7 @@ impl Endpoint {
         let roster = Arc::clone(&self.roster);
         let identity = Arc::clone(&self.identity);
         let p2p_v2_sync = Arc::clone(&self.p2p_v2_sync);
+        let relay_v2_sync = Arc::clone(&self.relay_v2_sync);
         let peer = peer_id.to_owned();
         py.detach(move || {
             update_roster_blocking(
@@ -4257,6 +4413,7 @@ impl Endpoint {
                 &roster,
                 &identity,
                 &p2p_v2_sync,
+                &relay_v2_sync,
                 |roster| clear_peer_routes(roster, &peer, source),
             )
         })?;
@@ -4289,6 +4446,7 @@ impl Endpoint {
         let roster = Arc::clone(&self.roster);
         let identity = Arc::clone(&self.identity);
         let p2p_v2_sync = Arc::clone(&self.p2p_v2_sync);
+        let relay_v2_sync = Arc::clone(&self.relay_v2_sync);
         let res = py.detach(move || {
             update_roster_blocking(
                 store.as_ref(),
@@ -4296,6 +4454,7 @@ impl Endpoint {
                 &roster,
                 &identity,
                 &p2p_v2_sync,
+                &relay_v2_sync,
                 |roster| apply_signed_route_uri(roster, &uri, apply),
             )
         })?;
@@ -4462,6 +4621,7 @@ impl Endpoint {
     fn close(&self, py: Python<'_>) {
         self.meetings.close();
         self.p2p_v2_sync.stop_all();
+        self.relay_v2_sync.stop_all();
         let router = Arc::clone(&self.router);
         let rt = Arc::clone(&self.rt);
         let pools: Vec<Arc<GroupPool>> = self
@@ -4650,6 +4810,7 @@ struct Session {
     identity: Arc<EndpointIdentity>,
     roster: Arc<StdMutex<Roster>>,
     p2p_v2_sync: Arc<P2pV2RosterSync>,
+    relay_v2_sync: Arc<RelayV2RosterSync>,
     access: RosterAccess,
     /// The roster of the live sessions, for the checks of an open stream.
     stream_access: RosterAccess,
@@ -4748,6 +4909,7 @@ impl Session {
         let store_lock = Arc::clone(&self.store_lock);
         let identity = Arc::clone(&self.identity);
         let p2p_v2_sync = Arc::clone(&self.p2p_v2_sync);
+        let relay_v2_sync = Arc::clone(&self.relay_v2_sync);
         let wait = Duration::from_millis(timeout_ms);
         let initiator = self.initiator;
 
@@ -4783,6 +4945,7 @@ impl Session {
                                     &roster,
                                     &identity,
                                     &p2p_v2_sync,
+                                    &relay_v2_sync,
                                 )
                                 .await
                                 .map_err(py_err)?;
@@ -4814,6 +4977,7 @@ impl Session {
                                     &roster,
                                     &identity,
                                     &p2p_v2_sync,
+                                    &relay_v2_sync,
                                 )
                                 .await
                                 .map_err(py_err)?;
@@ -4851,6 +5015,7 @@ impl Session {
                             &roster,
                             &identity,
                             &p2p_v2_sync,
+                            &relay_v2_sync,
                         )
                         .await;
                         match sync_res {
