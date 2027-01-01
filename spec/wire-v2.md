@@ -196,6 +196,7 @@ sealed_refusal   = ChaCha20Poly1305(key = refusal_seal_key, nonce = 0x00^12, aad
 - `bucket` is the responder's genuine `HostHello` bucket (Section 3.1.3 step 3), so `sealed_refusal` is exactly `bucket` bytes and the three `msg2` kinds have identical length.
 - `h_pre` is the Noise handshake hash immediately before `msg2` payload encryption, as for `hello_seal_key`. The Noise handshake for a refusal uses `decoy_static`, never the real static key.
 - An on-path attacker cannot forge or replay a refusal: the key needs the pair secret and is salted with the initiator's fresh `rendezvous_nonce`, and the AEAD binds the transcript through `h_pre`.
+- Dynamic `/v2/relay` mailbox supervision for `pending` peers (0-peer startup, `refusal_policy.pending` gate, `8`-mailbox cap, `15`-minute age limit, `pending` to `active` continuity, and immediate stop on revocation) is specified in `spec/pairing-v1.md` Section 5.1.
 
 ---
 
