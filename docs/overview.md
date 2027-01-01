@@ -27,9 +27,9 @@ Tendril is a reusable SDK for establishing private, end-to-end encrypted links b
 In scope:
 
 - Pairwise encrypted links between desktop, phone, browser, and server endpoints
-- Human-verified pairing via short code and SAS/fingerprint comparison, plus opt-in machine-to-machine (M2M) single-use token enrollment with trust anchors
-- One pairing QR code that carries several host-signed routes (LAN, overlay, relay), automatic fallback between them on later connects, and signed route updates when a host's addresses change (see [Seamless pairing defaults](usage/seamless-pairing.md))
-- Signed, expiring, revocable capability grants checked on connection and on every authorized action
+- Human-verified pairing via short code and SAS/fingerprint comparison (with optional pairing URI `exp` and client-side `await_host_confirmation`), plus opt-in machine-to-machine (M2M) single-use token enrollment with trust anchors
+- One pairing QR code that carries several host-signed routes (LAN, overlay, relay), automatic fallback between them on later connects, signed route updates when a host's addresses change, and live `SessionRoute` active-path reporting (see [Seamless pairing defaults](usage/seamless-pairing.md))
+- Signed, expiring, revocable capability grants checked on connection and on every authorized action, plus initiator-side `forget_host` to drop a host's pin, routes, and grants locally
 - Revocable public and scoped share links (`tendril://share`, Wire v2) for temporary or audience-scoped access without pairing or permanent device revocation (see [guide](usage/share-links.md), [design](design/share-links.md), and [ADR 0008](adr/0008-share-links.md))
 - Pluggable providers spanning local, direct, overlay, peer-to-peer, relay, and broker paths
 - Small peer mesh groups (v1, up to 32 devices, single root; see [Small peer mesh groups](design/groups.md)) and opt-in multi-root quorum groups (v2, up to 9 roots, epoch-chained root rotation, five member modes, up to 256 inline members plus quorum-signed edge grants; see [ADR 0007](adr/0007-groups-v2-quorum.md)), over independent pairwise sessions with revocation and rendezvous-key rotation

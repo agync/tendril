@@ -92,6 +92,9 @@ make help     # list all targets
 The [documentation bundle](docs/index.md) is kept as an OKF v0.2 wiki:
 
 - [Quick starts](docs/usage/quick-start.md): pairing, grants and messages in each language
+- [Starter templates](docs/usage/starters.md): 50-line MCP phone approval and expiring-grant CRDT browser sync
+- [Seamless pairing defaults](docs/usage/seamless-pairing.md): one signed QR code, optional `exp`, route fallback and updates
+- [Revocable share links](docs/usage/share-links.md): temporary or scoped `tendril://share` links without pairing
 - [HTTP over a paired session](docs/usage/http.md): serve an HTTP app you already have to a paired device
 - [Overview](docs/overview.md): goals, non-goals, and design boundaries
 - [Architecture](docs/architecture/index.md): layered trust boundary and module responsibilities

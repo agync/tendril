@@ -176,9 +176,9 @@
     <li><span class="n">01</span><h3>Finding each other</h3><p>Six ways to connect, from a local socket to a relay. Every path is untrusted. It counts only once the peer proves who it is.</p></li>
     <li><span class="n">02</span><h3>Knowing it is the right device</h3><p>The code is bound to this one handshake. Then a person compares a 16-character check string on both screens. Machines with no screen enroll with a signed, <span class="nowrap">single-use</span> token instead.</p></li>
     <li><span class="n">03</span><h3>Where keys live</h3><p>Files only your user account can read on desktops and servers, wiped from memory after use. On phones, sealed by a Secure Enclave or Android Keystore key.</p></li>
-    <li><span class="n">04</span><h3>Revoking a lost device</h3><p>Each device is pending, active or revoked. Revoking one ends its open sessions, and the revocation survives a restart. A revoked device that tries again is told why, for 30 days by default.</p></li>
+    <li><span class="n">04</span><h3>Revoking a lost device</h3><p>Each device is pending, active or revoked. Revoking one ends its open sessions, and the revocation survives a restart. A revoked device that tries again is told why, for 30 days by default. Paired clients can also forget a host locally, and share links can be withdrawn without touching the device roster.</p></li>
     <li><span class="n">05</span><h3>What the link may do</h3><p>Nothing, until a signed grant (a permission) says so. Grants expire. They can be passed on, but only narrower, and at most four times.</p></li>
-    <li><span class="n">06</span><h3>When the network changes</h3><p>The pairing belongs to the devices, not the path. The host signs every route it can be reached on and sends a new list when they change. A new path needs a new handshake, never a new pairing.</p></li>
+    <li><span class="n">06</span><h3>When the network changes</h3><p>The pairing belongs to the devices, not the path. The host signs every route it can be reached on and sends a new list when they change. Sessions report the active path and route changes. A new path needs a new handshake, never a new pairing.</p></li>
   </ol>
   <a class="more" href="/docs/overview.html">How each one works</a>
 </section>
@@ -674,6 +674,7 @@ tendril --state-dir ./mac-mini-state mint &lt;device_id&gt; --cap backup.write
 </div>
   </div>
   <p class="small muted code-foot">Events are polled, not called back, so nothing re-enters your event loop. In the browser, install <code>@tendril-sdk/web</code> from npm to join as a client through a relay or a broker. Prebuilt <code>tendril-ffi</code> archives for Go and standalone <code>tendril-node</code> tarballs (Linux, macOS and Windows), plus the <code>TendrilFFI.xcframework</code> that the Swift package fetches, ship on <a href="https://github.com/agync/tendril/releases">GitHub Releases</a>; <code>dev.agync:tendril-android</code> is published on GitHub Packages Maven.</p>
+  <p class="more-row"><a class="more" href="/docs/usage/quick-start.html">All quick starts</a><a class="more" href="/docs/usage/starters.html">Starter templates</a><a class="more" href="/docs/usage/share-links.html">Share links guide</a></p>
 </section>
 
 <section id="trust" class="band wrap" aria-labelledby="h-trust">
@@ -699,6 +700,7 @@ tendril --state-dir ./mac-mini-state mint &lt;device_id&gt; --cap backup.write
         <div><dt>Signed routes</dt><dd>The host signs the addresses in its QR code and every later update. A route only says where to dial. The handshake still has to prove the host</dd></div>
         <div><dt>Confirm, then grant</dt><dd>Approving a device and granting it anything are separate steps</dd></div>
         <div><dt>Grants</dt><dd>Default deny. Exact names or a prefix, no patterns</dd></div>
+        <div><dt>Share links</dt><dd>Revocable <code>tendril://share</code> links over Wire v2: four audiences (<code>any</code>, <code>claim</code>, <code>device</code>, <code>anchor</code>), signed routes, fragment-wrapped URLs that keep secrets out of server logs, and instant withdrawal without touching the device roster</dd></div>
         <div><dt>Revocation</dt><dd>Signed lists that only move forward and only grow, pushed into live sessions</dd></div>
         <div><dt>Quorum groups</dt><dd>Opt-in groups v2: weighted strict-majority root quorum (up to 9 roots), dual-quorum epoch rotation, durable pre-sign equivocation guards, five member modes, and chunked <code>0x0E</code> bundles</dd></div>
         <div><dt>Refusals</dt><dd>A host tells a revoked or pending device why it was turned away, in a message only that device can read. A stranger sees no change</dd></div>
@@ -711,7 +713,7 @@ tendril --state-dir ./mac-mini-state mint &lt;device_id&gt; --cap backup.write
     <div class="relay-col"><p class="col-head">A relay can see</p><ul><li>IP addresses</li><li>When devices connect, and how much they send</li><li>The key a waiting device uses as its mailbox. By default it never changes, so a relay can link that device's sessions</li></ul></div>
   </div>
   <p class="small muted relay-foot">Wire v2, an opt-in mode, changes the mailbox key every hour, rounds sizes up to fixed steps and varies the timing of keepalives. A host can also give the peer-to-peer path a new identity every hour. Addresses, and when devices send, stay visible. <a href="/how-it-works#limits">What it hides</a></p>
-  <p class="more-row"><a class="more" href="/docs/design/wire-and-pairing.html">Read the pairing design</a><a class="more" href="/docs/adr/0004-hybrid-post-quantum-v1.html">Why the handshake is hybrid</a></p>
+  <p class="more-row"><a class="more" href="/docs/design/wire-and-pairing.html">Read the pairing design</a><a class="more" href="/docs/adr/0004-hybrid-post-quantum-v1.html">Why the handshake is hybrid</a><a class="more" href="/docs/usage/share-links.html">Share links guide</a></p>
 </section>
 
 <section class="band wrap split" aria-labelledby="h-plat">

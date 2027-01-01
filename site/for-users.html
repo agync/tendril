@@ -251,7 +251,9 @@
       <p><strong>The list.</strong> The device that runs the app keeps a roster: every device it has paired, whether each is pending, active or removed, and its grants. A grant is a signed permission with an end time.</p>
       <p><strong>Checks.</strong> The app asks Tendril before it acts on a request. The answer is no unless an active device holds a grant that covers it.</p>
       <p><strong>Removing.</strong> A removed device is marked revoked and its grants are cleared, so its next request is denied, even in a connection that is already open. It cannot open a new one, or pair again with the same key. A phone that is offline learns of it when it next connects. If the removed phone tries again, the laptop can tell it that it was removed, so its app can show you why. The removal is kept when the laptop restarts.</p>
-      <p class="more-link">Read more: <a href="/how-it-works#grants">Grants</a> and <a href="/how-it-works#revocation">Revocation</a> on How it works</p>
+      <p><strong>Removing a host on your own device.</strong> You can also ask your phone or browser to forget a paired host. It drops that host's key, addresses and permissions locally so it will no longer connect, without changing the host's own list.</p>
+      <p><strong>Share links.</strong> An app can give you a temporary or capped share link instead of pairing. Anyone with an open link can use what the link allows until it expires or the host withdraws it. Withdrawing a link cuts open sessions right away without permanently blocking your device.</p>
+      <p class="more-link">Read more: <a href="/how-it-works#grants">Grants</a>, <a href="/how-it-works#share-links">Share links</a> and <a href="/how-it-works#revocation">Revocation</a> on How it works</p>
     </div>
   </details>
 </section>
