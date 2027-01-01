@@ -965,6 +965,74 @@ int32_t tendril_group_v2_authorize_peer(
 int32_t tendril_group_v2_close(TendrilGroupV2 *group);
 void tendril_group_v2_free(TendrilGroupV2 *group);
 
+/*
+ * Revocable public and scoped share links (tendril://share, ADR-0008).
+ *
+ * Every out_json string is NUL-terminated UTF-8 owned by the caller; free with
+ * tendril_string_free. On failure *out_json is set to NULL (when out_json is non-NULL) and
+ * tendril_last_error / tendril_last_error_code hold the redacted message and stable machine code:
+ *   TENDRIL_ERR_INVALID_ARG (-1): invalid_share_uri, share_capability_disallowed
+ *   TENDRIL_ERR_NOT_FOUND   (-2): share_not_found, peer_not_found
+ *   TENDRIL_ERR_PROTOCOL    (-6): share_limit_reached, protocol_violation, ...
+ *   TENDRIL_ERR_REFUSED     (-8): share_expired, share_claim_limit_reached, share_device_kicked
+ *
+ * Safe to invoke concurrently across threads on one TendrilEndpoint (except tendril_endpoint_free).
+ * Share secrets (sk, transport_seed) are never returned by tendril_parse_share_uri_json or
+ * tendril_endpoint_list_shares_json.
+ */
+
+/* Parses and validates a raw tendril://share?v=1&... URI or fragment-wrapped
+ * (#tendril://share?... / http(s)://...#tendril://share?...) string.
+ * Writes redacted JSON {"v", "host", "sid", "k", "sh", "id", "seq", "aud", "sub", "rp",
+ * "ep", "exp", "rq", "rs"} to *out_json (strictly omits sk). Free with tendril_string_free. */
+int32_t tendril_parse_share_uri_json(const char *uri, char **out_json);
+
+/* Issues a revocable share link on ep, binds isolated share listeners as configured, and persists
+ * the share in the endpoint's roster.
+ * options_json: {"caps": [string], "label"?: string, "ttl_secs"?: u64|null,
+ * "audience"?: "any"|"claim"|"device"|"anchor", "max_devices"?: u8, "subject_b64"?: string,
+ * "max_concurrent"?: u16, "host_name"?: string, "advertise_local"?: bool}.
+ * *out_json: {"share_id", "uri", "uri_len", "qr_version_m", "route_seq", "expires_at",
+ * "audience", "caps", "dropped"}. Free with tendril_string_free. */
+int32_t tendril_endpoint_issue_share_uri(
+    TendrilEndpoint *ep,
+    const char *options_json,
+    char **out_json
+);
+
+/* Lists live share links on ep as a JSON array of {"share_id", "label", "audience",
+ * "subject_b64", "caps", "created_at", "expires_at", "max_devices", "max_concurrent",
+ * "p2p_mode", "claimed_devices": [{"device_id", "name", "claimed_at", "kicked"}]}.
+ * Strictly omits sk and transport_seed. Free with tendril_string_free. */
+int32_t tendril_endpoint_list_shares_json(TendrilEndpoint *ep, char **out_json);
+
+/* Withdraws share_id immediately, closing its isolated listeners and cutting active sessions for
+ * that share without revoking any paired peer entry. Returns TENDRIL_ERR_NOT_FOUND
+ * ("share_not_found") when share_id is unknown. */
+int32_t tendril_endpoint_withdraw_share(TendrilEndpoint *ep, const char *share_id);
+
+/* Marks device_id as kicked on a Claim share, keeping its claimed slot counted against
+ * max_devices and cutting active sessions for that device without revoking any paired entry.
+ * Returns TENDRIL_ERR_NOT_FOUND ("share_not_found" or "peer_not_found") when unknown. */
+int32_t tendril_endpoint_kick_share_device(
+    TendrilEndpoint *ep,
+    const char *share_id,
+    const char *device_id
+);
+
+/* Connects to a remote revocable share URI without mutating ep's roster.
+ * options_json_opt: NULL or {"endpoint"?: string, "name"?: string, "stream"?: bool,
+ * "anchor_signing_pub_b64"?: string, "anchor_grant_json"?: string, "idle_timeout_ms"?: u64,
+ * "ephemeral_identity"?: bool} (ephemeral_identity defaults to true for "any", false for
+ * "claim", "device", and "anchor").
+ * Returns a TendrilSession handle (free with tendril_session_free) or NULL on failure with
+ * tendril_last_error / tendril_last_error_code populated. */
+TendrilSession *tendril_session_connect_share(
+    TendrilEndpoint *ep,
+    const char *share_uri,
+    const char *options_json_opt
+);
+
 #ifdef __cplusplus
 }
 #endif

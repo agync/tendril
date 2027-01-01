@@ -55,6 +55,7 @@ use tendril_core::routes::RouteSet;
 use tendril_core::session::{
     RouteExpectation, SessionAction, SessionMachine, SessionPeer, check_peer_allows_wire_v1,
 };
+use tendril_core::share::{ShareConnectOptions, ShareUri};
 use tendril_core::v2::{
     MeetingPairAction, PaddingPolicy, PakeArgon2Params, RELAY_V2_EPOCH_SECS, V2MeetingInitiator,
     V2PairAction, V2PairOutcome, V2PakePairInitiator, V2PinnedHost, V2SessionAction,
@@ -861,6 +862,28 @@ fn check_pairing_uri_expiry_inner(
             .map_err(WasmError::from)?;
     }
     Ok(())
+}
+
+/// Parses a signed `tendril://share` URI (or `#` fragment wrapper) and returns its redacted JSON
+/// view, strictly omitting the bearer secret `sk`.
+#[wasm_bindgen]
+pub fn parse_share_uri_json(uri: &str) -> Result<String, JsValue> {
+    let parsed = ShareUri::parse(uri).map_err(to_js_err)?;
+    parsed.to_redacted_json().map_err(to_js_err)
+}
+
+/// Fails with `share_expired` when `uri` carries `exp` and `now_unix > exp + 60`.
+#[wasm_bindgen]
+pub fn check_share_uri_not_expired(uri: &str, now_unix: f64) -> Result<(), JsValue> {
+    check_share_uri_not_expired_inner(uri, now_unix).map_err(to_js_err)
+}
+
+fn check_share_uri_not_expired_inner(uri: &str, now_unix: f64) -> Result<(), WasmError> {
+    let parsed = ShareUri::parse(uri).map_err(WasmError::from)?;
+    let now_u64 = f64_to_u64(now_unix, "now_unix")?;
+    parsed
+        .check_not_expired_for_dial(now_u64)
+        .map_err(WasmError::from)
 }
 
 /// Classifies a pairing code as a person typed it (any case, hyphens optional): `lan2_group` or
@@ -4426,6 +4449,53 @@ pub struct WasmV2SessionInitiator {
     pending_events: Vec<serde_json::Value>,
     evidence: SessionEvidence,
     started: bool,
+    is_share: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ShareConnectOptionsInput {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    anchor_signing_pub_b64: Option<String>,
+    #[serde(default)]
+    anchor_grant_json: Option<String>,
+    #[serde(default)]
+    stream: bool,
+}
+
+fn parse_share_connect_options(
+    options_json: Option<&str>,
+) -> Result<ShareConnectOptions, WasmError> {
+    let raw = match options_json {
+        Some(s) if !s.trim().is_empty() => s,
+        _ => return Ok(ShareConnectOptions::default()),
+    };
+    let input: ShareConnectOptionsInput = serde_json::from_str(raw)
+        .map_err(|e| WasmError::from(format!("invalid share options JSON: {e}")))?;
+    let anchor_signing_pub = input
+        .anchor_signing_pub_b64
+        .as_deref()
+        .map(|b64| {
+            HybridSigningPublicKey::from_b64url(b64)
+                .map_err(|e| WasmError::core_in("invalid anchor_signing_pub_b64", &e))
+        })
+        .transpose()?;
+    let anchor_grant = input
+        .anchor_grant_json
+        .as_deref()
+        .map(|g| {
+            serde_json::from_str::<Grant>(g)
+                .map_err(|e| WasmError::from(format!("invalid anchor_grant_json: {e}")))
+        })
+        .transpose()?;
+    Ok(ShareConnectOptions {
+        name: input.name,
+        stream: input.stream,
+        anchor_signing_pub,
+        anchor_grant,
+    })
 }
 
 impl WasmV2SessionInitiator {
@@ -4469,6 +4539,37 @@ impl WasmV2SessionInitiator {
             pending_events: Vec::new(),
             evidence: SessionEvidence::default(),
             started: false,
+            is_share: false,
+        })
+    }
+
+    fn new_share_inner(
+        identity: &WasmIdentity,
+        share_uri: &str,
+        options_json: Option<&str>,
+        now_unix: f64,
+    ) -> Result<Self, WasmError> {
+        let parsed_uri = ShareUri::parse(share_uri).map_err(WasmError::from)?;
+        let opts = parse_share_connect_options(options_json)?;
+        let now_u = f64_to_u64(now_unix, "now_unix")?;
+        let target_host_id = parsed_uri.host_id.clone().unwrap_or_default();
+        let machine = V2SessionInitiator::new_share(&identity.inner, parsed_uri, opts, now_u)
+            .map_err(WasmError::from)?
+            .with_padding_policy(PaddingPolicy::v2_default());
+        Ok(Self {
+            phase: V2WasmSessionPhase::Active(Box::new(machine)),
+            target_host_id,
+            local_device_id: identity.inner.device_id(),
+            peer_device_id: None,
+            pending_rendezvous: Vec::new(),
+            pending_v2_bundles: Vec::new(),
+            pending_edge_bootstrap: Vec::new(),
+            next_v2_frame_seq: 1,
+            pending_writes: Vec::new(),
+            pending_events: Vec::new(),
+            evidence: SessionEvidence::default(),
+            started: false,
+            is_share: true,
         })
     }
 
@@ -4577,11 +4678,13 @@ impl WasmV2SessionInitiator {
                 peer_static_pub,
                 ..
             } => {
-                roster
-                    .set_peer_min_wire_version(&self.target_host_id, WIRE_VERSION_V2)
-                    .map_err(WasmError::from)?;
-                self.evidence
-                    .record_host_keys(&peer_static_pub, roster.get(&self.target_host_id));
+                if !self.is_share {
+                    roster
+                        .set_peer_min_wire_version(&self.target_host_id, WIRE_VERSION_V2)
+                        .map_err(WasmError::from)?;
+                    self.evidence
+                        .record_host_keys(&peer_static_pub, roster.get(&self.target_host_id));
+                }
                 self.peer_device_id = Some(core_device_id(&peer_static_pub));
                 self.pending_events.push(json!({
                     "event": "established",
@@ -4770,6 +4873,23 @@ impl WasmV2SessionInitiator {
     }
 
     #[wasm_bindgen]
+    pub fn new_share(
+        identity: &WasmIdentity,
+        share_uri: &str,
+        options_json: Option<String>,
+        now_unix: f64,
+    ) -> Result<WasmV2SessionInitiator, JsValue> {
+        Self::new_share_inner(identity, share_uri, options_json.as_deref(), now_unix)
+            .map_err(to_js_err)
+    }
+
+    #[wasm_bindgen]
+    #[must_use]
+    pub fn is_share_session(&self) -> bool {
+        self.is_share
+    }
+
+    #[wasm_bindgen]
     pub fn start(&mut self, now_unix: f64) -> Result<Vec<u8>, JsValue> {
         let now_u = f64_to_u64(now_unix, "now_unix").map_err(to_js_err)?;
         let V2WasmSessionPhase::Active(ref mut machine) = self.phase else {
@@ -4853,6 +4973,9 @@ impl WasmV2SessionInitiator {
     pub fn check_peer_active(&self, roster: &WasmRoster) -> Result<(), JsValue> {
         if let V2WasmSessionPhase::Active(ref machine) = self.phase {
             return machine.check_peer_active(&roster.inner).map_err(to_js_err);
+        }
+        if self.is_share {
+            return Ok(());
         }
         SessionPeer::Host(&self.target_host_id)
             .check_active(&roster.inner)
@@ -5080,6 +5203,9 @@ impl WasmV2SessionInitiator {
     #[wasm_bindgen]
     #[must_use]
     pub fn can_send_path_upgrade(&self) -> bool {
+        if self.is_share {
+            return false;
+        }
         match self.phase {
             V2WasmSessionPhase::Active(ref machine) => {
                 machine.is_established() && !machine.negotiated_upgrade_caps().is_empty()

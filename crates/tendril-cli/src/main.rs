@@ -5,6 +5,7 @@ mod group_v2;
 mod pipe;
 
 use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::future::Future;
 use std::io::Read;
 use std::net::SocketAddr;
@@ -19,9 +20,10 @@ use tendril_core::crypto::{
     HYBRID_SIGNING_HASH_LEN, HYBRID_SIGNING_PUB_LEN, HybridSigningPublicKey, SigningKeypair,
     StaticKeypair, b64url_decode, b64url_decode_array, b64url_encode, random_bytes,
 };
+use tendril_core::error::CoreError;
 use tendril_core::grants::{Grant, canonical_json};
 use tendril_core::group::{GroupBook, RevokedMemberAction, RevokedMembership};
-use tendril_core::identity::SigningKeyPin;
+use tendril_core::identity::{EndpointIdentity, SigningKeyPin};
 use tendril_core::meeting::MeetingCode;
 use tendril_core::pairing::{
     DEFAULT_ENROLLMENT_TTL_SECS, EnrollmentPolicy, IssueOptions, PairOutcome, PairingCodeKind,
@@ -34,7 +36,13 @@ use tendril_core::roster::{
     AlsoRevoked, AnchorState, PeerState, RevokedKind, RevokedReason, Roster, RouteSource,
     StoredRoute,
 };
+use tendril_core::routes::MAX_ROUTE_SEQ;
 use tendril_core::session::SessionPeer;
+use tendril_core::share::{
+    ShareAudience, ShareCreateParams, ShareDroppedHint, ShareSummary, ShareUri, ShareUriAudience,
+    build_signed_share_uri, is_valid_share_endpoint_hint, validate_share_caps,
+};
+use tendril_core::stream::StreamError;
 use tendril_core::v2::{V2PairOutcome, canonical_relay_host, derive_epoch_mailbox_window};
 use tendril_runtime::provider::DEFAULT_SESSION_WRITE_TIMEOUT;
 use tendril_runtime::providers::hints::{
@@ -44,19 +52,21 @@ use tendril_runtime::providers::hints::{
 use tendril_runtime::redact::{redact_error, redact_hint, redact_text, redact_url_str};
 use tendril_runtime::{
     AddressSource, AdvertiseInputs, AdvertiseMode, ApnsPushMode, AttemptError, BrokerListener,
-    BrokerServerConfig, CandidateFailure, ConnectOpts, ConnectResult, DEFAULT_PRE_AUTH_TIMEOUT,
-    DEFAULT_WRITE_TIMEOUT, DirectListener, EmbeddedRelay, EnrollRouteWarning, HalfOpenGuard,
-    InboundQueue, InboundRouter, InboundSession, LastRouteSet, ListAddrSource, M2mEnrollOptions,
-    MeetingAdmission, MeetingEvent, MeetingHost, MeetingHostOptions, MeetingIssuer,
-    MeetingPairOptions, OverlayListener, P2pDialer, P2pListener, P2pOptions, P2pRelayAuth,
-    P2pRelayMode, P2pV2Listener, PairPolicyOptions, PathDialer, PathListener, PathStream,
-    PowerProfile, PreAuthRateLimiter, RecoveryRoutes, RefusalState, RelayClientAuth, RelayListener,
-    RelayListenerConfig, RelayV2Dialer, RelayV2Listener, RelayV2ListenerConfig, RosterAccess,
-    RouteAnnouncer, RouteSetSink, RuntimeError, SessionDriver, SessionEvent, StateStore,
-    V2ResponderState, V2SessionDriver, WakeAdapterKind, WakeConfigSpec, WakeDialOptions,
-    WakeOutcome, WakeSecret, WebRtcUpgradeEndpoint, WebRtcUpgradeHandle, WtListener,
-    await_host_confirmation_until, build_wake_provider, check_relay_url, connect_with_wake_policy,
-    default_p2p_dialer_port_mapping, default_p2p_listener_port_mapping, desired_relay_v2_mailboxes,
+    BrokerServerConfig, CandidateFailure, ConnectOpts, ConnectResult, ConnectShareOptions,
+    DEFAULT_PRE_AUTH_TIMEOUT, DEFAULT_WRITE_TIMEOUT, DirectListener, EmbeddedRelay,
+    EnrollRouteWarning, HalfOpenGuard, InboundQueue, InboundRouter, InboundSession, LastRouteSet,
+    ListAddrSource, M2mEnrollOptions, MeetingAdmission, MeetingEvent, MeetingHost,
+    MeetingHostOptions, MeetingIssuer, MeetingPairOptions, OverlayListener, P2pDialer, P2pListener,
+    P2pOptions, P2pRelayAuth, P2pRelayMode, P2pV2Listener, PairPolicyOptions, PathDialer,
+    PathListener, PathStream, PowerProfile, PreAuthRateLimiter, RecoveryRoutes, RefusalState,
+    RelayClientAuth, RelayListener, RelayListenerConfig, RelayV2Dialer, RelayV2Listener,
+    RelayV2ListenerConfig, RosterAccess, RouteAnnouncer, RouteSetSink, RuntimeError, SessionDriver,
+    SessionEvent, SessionStreamConfig, ShareGuestQuota, ShareHostSupervisor, ShareP2pConfig,
+    ShareRelayConfig, StateStore, V2ResponderState, V2SessionDriver, WakeAdapterKind,
+    WakeConfigSpec, WakeDialOptions, WakeOutcome, WakeSecret, WebRtcUpgradeEndpoint,
+    WebRtcUpgradeHandle, WtListener, await_host_confirmation_until, build_wake_provider,
+    check_relay_url, connect_share, connect_with_wake_policy, default_p2p_dialer_port_mapping,
+    default_p2p_listener_port_mapping, desired_relay_v2_mailboxes,
     dial_endpoint_with_auth as runtime_dial_endpoint_with_auth,
     drive_m2m_enroll_initiator_with_routes, drive_pair_initiator_with_policy,
     drive_pair_responder_with_store, drive_v2_pair_initiator_with_policy,
@@ -64,6 +74,7 @@ use tendril_runtime::{
     pairing_path_kind_for_stream, parse_p2p_bind_addrs, parse_p2p_relay_mode,
     parse_p2p_relay_modes, probe_p2p_v2_endpoint, recv_routed,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -321,7 +332,260 @@ enum RouteCommand {
     },
 }
 
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+enum ShareAudienceArg {
+    #[default]
+    Any,
+    Claim,
+    Device,
+    Anchor,
+}
+
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
+enum ShareCommand {
+    /// Create a revocable share link and persist it in the local roster.
+    Create {
+        /// Capability granted by this share link (repeatable; at least one required).
+        #[arg(long = "cap", required = true)]
+        caps: Vec<String>,
+        /// Human-readable operator label (1..=64 bytes, no control chars).
+        #[arg(long)]
+        label: Option<String>,
+        /// Share lifetime in seconds (mutually exclusive with --permanent; default 86400).
+        #[arg(long, alias = "ttl-secs", conflicts_with = "permanent")]
+        ttl: Option<u64>,
+        /// Create a share link without a fixed expiry timestamp.
+        #[arg(long, conflicts_with = "ttl")]
+        permanent: bool,
+        /// Audience policy: any, claim, device, or anchor.
+        #[arg(long, value_enum, default_value_t)]
+        audience: ShareAudienceArg,
+        /// Maximum claimed devices for --audience claim (1..=16, default 1).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=16))]
+        max_devices: Option<u8>,
+        /// Base64url 32-byte subject key (static_pub for device, signing_pub_hash for anchor).
+        #[arg(long, allow_hyphen_values = true)]
+        subject: Option<String>,
+        /// Maximum simultaneous guest sessions for this share (1..=32, default 8).
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=32))]
+        max_concurrent: Option<u16>,
+        /// Display name encoded in the share URI host= parameter (defaults to local host_id).
+        #[arg(long)]
+        host_name: Option<String>,
+        /// Include local/direct endpoint hints from stored host routes or --endpoint flags.
+        #[arg(long)]
+        advertise_local: bool,
+        /// Optional endpoint hint to embed in the issued share URI (repeatable).
+        #[arg(long = "endpoint", value_name = "HINT")]
+        endpoints: Vec<String>,
+        /// Emit compact JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List live share links stored in the local roster (read-only; omits sk and transport_seed).
+    List {
+        /// Emit compact JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Withdraw a share link immediately so new and active sessions are denied.
+    Withdraw {
+        share_id: String,
+        /// Emit compact JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Kick a claimed device from a claim share without revoking any paired peer entry.
+    Kick {
+        share_id: String,
+        device_id: String,
+        /// Emit compact JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+const SHARE_PIPE_REQUEST: u8 = 0x01;
+const SHARE_PIPE_ACCEPTED: u8 = 0x00;
+const SHARE_PIPE_DENIED: u8 = 0x01;
+const SHARE_PIPE_UNREACHABLE: u8 = 0x02;
+const SHARE_PIPE_MAX_NAME: usize = 32;
+
+fn parse_pipe_service_name(name: &str) -> Result<String, String> {
+    let plain = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let ok = name.len() <= SHARE_PIPE_MAX_NAME
+        && name.bytes().next().is_some_and(plain)
+        && name.bytes().all(|c| plain(c) || c == b'-');
+    if ok {
+        Ok(name.to_owned())
+    } else {
+        Err("a service name is [a-z0-9][a-z0-9-]{0,31}".to_owned())
+    }
+}
+
+#[derive(Debug, Args)]
+struct PipeCliArgs {
+    /// Name of a service that the host exposes.
+    #[arg(value_name = "NAME", value_parser = parse_pipe_service_name)]
+    service: String,
+    /// Paired host to reach (mutually exclusive with --share-uri).
+    #[arg(
+        long,
+        required_unless_present = "share_uri",
+        conflicts_with = "share_uri"
+    )]
+    target: Option<String>,
+    /// Revocable share link URI to connect to without mutating the local roster.
+    #[arg(
+        long,
+        required_unless_present = "target",
+        conflicts_with_all = ["target", "grant"]
+    )]
+    share_uri: Option<String>,
+    /// Optional client display name carried in ShareClaim.name (1..=64 bytes).
+    #[arg(long = "name", value_name = "CLIENT_NAME", requires = "share_uri")]
+    client_name: Option<String>,
+    /// Explicitly request stream/v1 mode (always enabled for pipe).
+    #[arg(long, requires = "share_uri")]
+    stream: bool,
+    /// Base64url-encoded 1984-byte anchor hybrid signing public key (for anchor shares).
+    #[arg(long, allow_hyphen_values = true, requires = "share_uri")]
+    anchor_pub: Option<String>,
+    /// Signed direct share.redeem grant as JSON or @PATH (for anchor shares).
+    #[arg(long, allow_hyphen_values = true, requires = "share_uri")]
+    anchor_grant: Option<String>,
+    /// Use this device's persistent identity instead of an ephemeral identity on any shares.
+    #[arg(long, requires = "share_uri")]
+    use_identity: bool,
+    /// Dial only this endpoint; without it the stored routes (or share URI hints) are used.
+    #[arg(long)]
+    endpoint: Option<String>,
+    /// Grant to present, as JSON or @FILE, in place of the one kept from the host.
+    #[arg(long, allow_hyphen_values = true)]
+    grant: Option<String>,
+    /// Connect over Wire v2.
+    #[arg(long)]
+    wire_v2: bool,
+    /// Most KiB the host may send ahead of what stdout has taken (default 1024).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(64..=16384))]
+    window_kib: Option<u32>,
+    /// Limit of one write on the session, for slow links (default 30000).
+    #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u64).range(1000..=120_000))]
+    write_timeout_ms: Option<u64>,
+    /// Host name that a relay must prove.
+    #[arg(long)]
+    relay_host: Option<String>,
+    #[command(flatten)]
+    origins: RelayOriginArgs,
+    #[command(flatten)]
+    relay_auth: RelayAuthArgs,
+    #[command(flatten)]
+    p2p_args: P2pTransportArgs,
+}
+
+#[derive(Debug, Parser)]
+struct PipeDelegator {
+    #[command(flatten)]
+    args: pipe::PipeArgs,
+}
+
+#[derive(Debug, clap::Args)]
+struct DialArgs {
+    /// Paired host id to dial (mutually exclusive with --share-uri).
+    #[arg(
+        long,
+        required_unless_present = "share_uri",
+        conflicts_with = "share_uri"
+    )]
+    target: Option<String>,
+    /// Revocable share link URI to dial without mutating the local roster.
+    #[arg(
+        long,
+        required_unless_present = "target",
+        conflicts_with_all = ["target", "pairing_uri", "grant", "await_confirmation_secs", "wake_url"]
+    )]
+    share_uri: Option<String>,
+    /// Optional client display name carried in ShareClaim.name (1..=64 bytes).
+    #[arg(long, requires = "share_uri")]
+    name: Option<String>,
+    /// Request stream/v1 mode on a share session.
+    #[arg(long, requires = "share_uri")]
+    stream: bool,
+    /// Base64url-encoded 1984-byte anchor hybrid signing public key (for anchor shares).
+    #[arg(long, allow_hyphen_values = true, requires = "share_uri")]
+    anchor_pub: Option<String>,
+    /// Signed direct share.redeem grant as JSON or @PATH (for anchor shares).
+    #[arg(long, allow_hyphen_values = true, requires = "share_uri")]
+    anchor_grant: Option<String>,
+    /// Use this device's persistent identity instead of an ephemeral identity on any shares.
+    #[arg(long, requires = "share_uri")]
+    use_identity: bool,
+    /// Dial only this endpoint; without it the stored routes (or share URI hints) are used.
+    #[arg(long)]
+    endpoint: Option<String>,
+    /// Fresh pairing URI of this peer, used as a recovery URI (its code is never sent).
+    #[arg(long)]
+    pairing_uri: Option<String>,
+    /// Approve replacing the signed routes with the recovery URI's routes.
+    #[arg(long, requires = "pairing_uri")]
+    replace_routes: bool,
+    #[arg(long, value_enum, default_value_t)]
+    route_policy: RoutePolicyArg,
+    #[command(flatten)]
+    origins: RelayOriginArgs,
+    #[arg(long)]
+    relay_host: Option<String>,
+    #[arg(long)]
+    wire_v2: bool,
+    #[arg(long)]
+    relay_v2: bool,
+    #[arg(long, value_name = "URL")]
+    wake_url: Option<String>,
+    #[arg(long, value_enum)]
+    wake_adapter: Option<WakeAdapterArg>,
+    #[arg(long, value_name = "PATH")]
+    wake_secret_file: Option<PathBuf>,
+    #[arg(long, value_name = "PATH")]
+    wake_auth_header_file: Option<PathBuf>,
+    #[arg(long)]
+    wake_pre_wake: bool,
+    #[arg(long, value_name = "MS")]
+    wake_retry_max_delay_ms: Option<u64>,
+    #[arg(long, value_enum)]
+    wake_apns_mode: Option<ApnsPushModeArg>,
+    #[arg(long, value_name = "TOPIC")]
+    wake_apns_topic: Option<String>,
+    #[arg(long, value_name = "KEY")]
+    wake_apns_loc_key: Option<String>,
+    #[arg(long, value_name = "TEAM_ID")]
+    wake_apns_team_id: Option<String>,
+    #[arg(long, value_name = "KEY_ID")]
+    wake_apns_key_id: Option<String>,
+    #[arg(long, value_name = "PATH")]
+    wake_apns_p8_file: Option<PathBuf>,
+    #[command(flatten)]
+    p2p_args: P2pTransportArgs,
+    #[command(flatten)]
+    relay_auth: RelayAuthArgs,
+    #[arg(long, value_enum, default_value_t)]
+    power_profile: PowerProfileArg,
+    #[arg(long, value_name = "MS")]
+    idle_timeout_ms: Option<u64>,
+    /// Limit of one write on an established session, for slow links (default 30000).
+    #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u64).range(1000..=120_000))]
+    write_timeout_ms: Option<u64>,
+    /// Wait up to this many seconds for host confirmation (`refused_pending`) on Wire v2.
+    #[arg(long, value_name = "SECS")]
+    await_confirmation_secs: Option<u64>,
+    #[arg(long, allow_hyphen_values = true)]
+    grant: Option<String>,
+    #[arg(long, allow_hyphen_values = true)]
+    message: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Command {
     /// Initialize or load endpoint identity and roster state directory.
     Init {
@@ -425,11 +689,17 @@ enum Command {
         )]
         expose_keepalive_secs: u64,
     },
-    /// Connect stdin and stdout to a service that a paired host exposes with `serve --expose`.
+    /// Connect stdin and stdout to a service that a host exposes with `serve --expose`.
     ///
-    /// The grant of the host must allow `pipe.open:NAME`. Exit codes: 0 done, 1 connection lost
-    /// or host busy, 2 usage, 3 denied, 4 service unreachable, 5 the host offers no streams.
-    Pipe(pipe::PipeArgs),
+    /// The grant or share link of the host must allow `pipe.open:NAME`. Exit codes: 0 done, 1
+    /// connection lost or host busy, 2 usage, 3 denied, 4 service unreachable, 5 the host offers
+    /// no streams.
+    Pipe(Box<PipeCliArgs>),
+    /// Manage revocable public and scoped share links (`tendril://share`, ADR-0008).
+    Share {
+        #[command(subcommand)]
+        cmd: ShareCommand,
+    },
     /// Mint a signed stateless Ed25519 relay admission ticket (`RelayTicket`).
     RelayTicket {
         #[arg(long)]
@@ -551,72 +821,8 @@ enum Command {
         #[arg(long, default_value_t = 3600)]
         ttl_secs: u64,
     },
-    /// Open an authenticated session to a pinned host and optionally send one payload.
-    Dial {
-        #[arg(long)]
-        target: String,
-        /// Dial only this endpoint; without it the stored routes are raced.
-        #[arg(long)]
-        endpoint: Option<String>,
-        /// Fresh pairing URI of this peer, used as a recovery URI (its code is never sent).
-        #[arg(long)]
-        pairing_uri: Option<String>,
-        /// Approve replacing the signed routes with the recovery URI's routes.
-        #[arg(long, requires = "pairing_uri")]
-        replace_routes: bool,
-        #[arg(long, value_enum, default_value_t)]
-        route_policy: RoutePolicyArg,
-        #[command(flatten)]
-        origins: RelayOriginArgs,
-        #[arg(long)]
-        relay_host: Option<String>,
-        #[arg(long)]
-        wire_v2: bool,
-        #[arg(long)]
-        relay_v2: bool,
-        #[arg(long, value_name = "URL")]
-        wake_url: Option<String>,
-        #[arg(long, value_enum)]
-        wake_adapter: Option<WakeAdapterArg>,
-        #[arg(long, value_name = "PATH")]
-        wake_secret_file: Option<PathBuf>,
-        #[arg(long, value_name = "PATH")]
-        wake_auth_header_file: Option<PathBuf>,
-        #[arg(long)]
-        wake_pre_wake: bool,
-        #[arg(long, value_name = "MS")]
-        wake_retry_max_delay_ms: Option<u64>,
-        #[arg(long, value_enum)]
-        wake_apns_mode: Option<ApnsPushModeArg>,
-        #[arg(long, value_name = "TOPIC")]
-        wake_apns_topic: Option<String>,
-        #[arg(long, value_name = "KEY")]
-        wake_apns_loc_key: Option<String>,
-        #[arg(long, value_name = "TEAM_ID")]
-        wake_apns_team_id: Option<String>,
-        #[arg(long, value_name = "KEY_ID")]
-        wake_apns_key_id: Option<String>,
-        #[arg(long, value_name = "PATH")]
-        wake_apns_p8_file: Option<PathBuf>,
-        #[command(flatten)]
-        p2p_args: P2pTransportArgs,
-        #[command(flatten)]
-        relay_auth: RelayAuthArgs,
-        #[arg(long, value_enum, default_value_t)]
-        power_profile: PowerProfileArg,
-        #[arg(long, value_name = "MS")]
-        idle_timeout_ms: Option<u64>,
-        /// Limit of one write on an established session, for slow links (default 30000).
-        #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u64).range(1000..=120_000))]
-        write_timeout_ms: Option<u64>,
-        /// Wait up to this many seconds for host confirmation (`refused_pending`) on Wire v2.
-        #[arg(long, value_name = "SECS")]
-        await_confirmation_secs: Option<u64>,
-        #[arg(long, allow_hyphen_values = true)]
-        grant: Option<String>,
-        #[arg(long, allow_hyphen_values = true)]
-        message: Option<String>,
-    },
+    /// Open an authenticated session to a pinned host or a revocable share URI and optionally send one payload.
+    Dial(Box<DialArgs>),
     /// Revoke an existing peer (`pair.revoke`), failing closed on all future sessions.
     ///
     /// Open sessions of the peer end too: a running `serve` notices within about a quarter of a
@@ -1522,20 +1728,20 @@ fn build_hint_dialers(
     )
 }
 
-fn build_hint_dialers_with_profile(
+fn build_hint_dialer_config_with_profile(
     relay_auth: RelayClientAuth,
     relay_host: Option<&str>,
     p2p_args: &P2pTransportArgs,
     operator_endpoint: Option<&str>,
     power_profile: PowerProfile,
-) -> Result<Arc<HintDialers>, Box<dyn std::error::Error>> {
+) -> Result<HintDialerConfig, Box<dyn std::error::Error>> {
     let relay_host = relay_host.map(str::trim).filter(|s| !s.is_empty());
     let operator_iroh = operator_endpoint
         .is_some_and(|ep| ep.starts_with("iroh://") || ep.starts_with("p2p:iroh://"));
     let p2p_relay_mode =
         resolve_explicit_p2p_relay_mode(p2p_args, relay_host.filter(|_| operator_iroh))?;
     let p2p_allow_private_addrs = matches!(p2p_relay_mode, Some(P2pRelayMode::Disabled));
-    Ok(Arc::new(HintDialers::new(HintDialerConfig {
+    Ok(HintDialerConfig {
         relay_auth,
         relay_expected_host: relay_host.map(ToOwned::to_owned),
         p2p_relay_mode: p2p_relay_mode.unwrap_or(P2pRelayMode::N0Public),
@@ -1545,7 +1751,417 @@ fn build_hint_dialers_with_profile(
         p2p_port_mapping: dialer_port_mapping(p2p_args),
         p2p_bind_addrs: parse_p2p_bind_addrs("--p2p-bind", &p2p_args.p2p_bind)?,
         ..HintDialerConfig::default().with_power_profile(power_profile)
-    })))
+    })
+}
+
+fn build_hint_dialers_with_profile(
+    relay_auth: RelayClientAuth,
+    relay_host: Option<&str>,
+    p2p_args: &P2pTransportArgs,
+    operator_endpoint: Option<&str>,
+    power_profile: PowerProfile,
+) -> Result<Arc<HintDialers>, Box<dyn std::error::Error>> {
+    let config = build_hint_dialer_config_with_profile(
+        relay_auth,
+        relay_host,
+        p2p_args,
+        operator_endpoint,
+        power_profile,
+    )?;
+    Ok(Arc::new(HintDialers::new(config)))
+}
+
+fn share_dropped_json(dropped: &[ShareDroppedHint]) -> serde_json::Value {
+    dropped
+        .iter()
+        .map(|d| serde_json::json!({ "hint": redact_hint(&d.hint), "reason": d.reason }))
+        .collect()
+}
+
+fn extract_v1_relay_share_url(hint: &str) -> Option<String> {
+    let raw = hint.strip_prefix("relay:").unwrap_or(hint);
+    if !(raw.starts_with("ws://") || raw.starts_with("wss://")) || is_v2_relay_endpoint(raw) {
+        return None;
+    }
+    let bare = raw.split_once('#').map_or(raw, |(head, _)| head);
+    is_valid_share_endpoint_hint(bare).then(|| bare.to_owned())
+}
+
+fn is_share_direct_hint_cli(hint: &str) -> bool {
+    if hint.starts_with("ws://")
+        || hint.starts_with("wss://")
+        || hint.starts_with("relay:")
+        || hint.starts_with("iroh://")
+        || hint.starts_with("p2p:")
+    {
+        return false;
+    }
+    if let Some(addr_s) = hint.strip_prefix("direct:")
+        && let Ok(addr) = addr_s.parse::<SocketAddr>()
+        && addr.ip().is_unspecified()
+    {
+        return false;
+    }
+    is_valid_share_endpoint_hint(hint)
+}
+
+fn format_shares_table(shares: &[ShareSummary]) -> String {
+    if shares.is_empty() {
+        return "No active shares.".to_owned();
+    }
+    let mut out = String::from("SHARE_ID\tAUDIENCE\tEXPIRES\tCLAIMED\tLABEL\tCAPS\n");
+    for s in shares {
+        let exp = s
+            .expires_at
+            .map_or_else(|| "never".to_owned(), |ts| ts.to_string());
+        let label = s
+            .label
+            .as_deref()
+            .map(sanitize_peer_text)
+            .unwrap_or_else(|| "-".to_owned());
+        let claimed = match s.max_devices {
+            Some(max) => format!("{}/{max}", s.claimed_devices.len()),
+            None => "-".to_owned(),
+        };
+        let caps = s.caps.join(",");
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\n",
+            s.share_id, s.audience, exp, claimed, label, caps
+        ));
+    }
+    out.trim_end_matches('\n').to_owned()
+}
+
+fn parse_cli_share_audience(
+    audience: ShareAudienceArg,
+    max_devices: Option<u8>,
+    subject: Option<&str>,
+) -> Result<ShareAudience, Box<dyn std::error::Error>> {
+    let resolved = match audience {
+        ShareAudienceArg::Any => {
+            if max_devices.is_some() || subject.is_some() {
+                return Err("--max-devices and --subject are not valid with --audience any".into());
+            }
+            ShareAudience::Any
+        }
+        ShareAudienceArg::Claim => {
+            if subject.is_some() {
+                return Err("--subject is not valid with --audience claim".into());
+            }
+            ShareAudience::Claim {
+                max_devices: max_devices.unwrap_or(1),
+            }
+        }
+        ShareAudienceArg::Device => {
+            if max_devices.is_some() {
+                return Err("--max-devices is only valid with --audience claim".into());
+            }
+            let raw = subject.ok_or("--audience device requires --subject <b64>")?;
+            let static_pub = b64url_decode_array::<32>(raw)
+                .map_err(|_| "invalid base64url 32-byte --subject for device audience")?;
+            ShareAudience::Device { static_pub }
+        }
+        ShareAudienceArg::Anchor => {
+            if max_devices.is_some() {
+                return Err("--max-devices is only valid with --audience claim".into());
+            }
+            let raw = subject.ok_or("--audience anchor requires --subject <b64>")?;
+            let signing_pub_hash = b64url_decode_array::<32>(raw)
+                .map_err(|_| "invalid base64url 32-byte --subject for anchor audience")?;
+            ShareAudience::Anchor { signing_pub_hash }
+        }
+    };
+    resolved.validate()?;
+    Ok(resolved)
+}
+
+fn push_cli_opt(argv: &mut Vec<OsString>, flag: &str, value: OsString) {
+    let mut arg = OsString::from(flag);
+    arg.push("=");
+    arg.push(value);
+    argv.push(arg);
+}
+
+fn into_paired_pipe_args(args: PipeCliArgs) -> Result<pipe::PipeArgs, clap::Error> {
+    let mut argv: Vec<OsString> =
+        vec![OsString::from("tendril-pipe"), OsString::from(args.service)];
+    if let Some(target) = args.target {
+        push_cli_opt(&mut argv, "--target", OsString::from(target));
+    }
+    if let Some(ep) = args.endpoint {
+        push_cli_opt(&mut argv, "--endpoint", OsString::from(ep));
+    }
+    if let Some(grant) = args.grant {
+        argv.push(OsString::from("--grant"));
+        argv.push(OsString::from(grant));
+    }
+    if args.wire_v2 {
+        argv.push(OsString::from("--wire-v2"));
+    }
+    if let Some(kib) = args.window_kib {
+        push_cli_opt(&mut argv, "--window-kib", OsString::from(kib.to_string()));
+    }
+    if let Some(ms) = args.write_timeout_ms {
+        push_cli_opt(
+            &mut argv,
+            "--write-timeout-ms",
+            OsString::from(ms.to_string()),
+        );
+    }
+    if let Some(rh) = args.relay_host {
+        push_cli_opt(&mut argv, "--relay-host", OsString::from(rh));
+    }
+    for origin in args.origins.relay_auth_origins {
+        push_cli_opt(&mut argv, "--relay-auth-origin", OsString::from(origin));
+    }
+    if let Some(p) = args.relay_auth.relay_auth_secret_file {
+        push_cli_opt(&mut argv, "--relay-auth-secret-file", p.into_os_string());
+    }
+    if let Some(p) = args.relay_auth.relay_ticket_file {
+        push_cli_opt(&mut argv, "--relay-ticket-file", p.into_os_string());
+    }
+    if args.p2p_args.p2p_local {
+        argv.push(OsString::from("--p2p-local"));
+    }
+    for r in args.p2p_args.p2p_relay {
+        push_cli_opt(&mut argv, "--p2p-relay", OsString::from(r));
+    }
+    if let Some(p) = args.p2p_args.p2p_relay_token_file {
+        push_cli_opt(&mut argv, "--p2p-relay-token-file", p.into_os_string());
+    }
+    if let Some(p) = args.p2p_args.p2p_api_secret_file {
+        push_cli_opt(&mut argv, "--p2p-api-secret-file", p.into_os_string());
+    }
+    if args.p2p_args.p2p_pkarr {
+        argv.push(OsString::from("--p2p-pkarr"));
+    }
+    if args.p2p_args.no_pkarr {
+        argv.push(OsString::from("--no-pkarr"));
+    }
+    if args.p2p_args.p2p_no_port_mapping {
+        argv.push(OsString::from("--p2p-no-port-mapping"));
+    }
+    if args.p2p_args.p2p_port_mapping {
+        argv.push(OsString::from("--p2p-port-mapping"));
+    }
+    for b in args.p2p_args.p2p_bind {
+        push_cli_opt(&mut argv, "--p2p-bind", OsString::from(b));
+    }
+    PipeDelegator::try_parse_from(argv).map(|d| d.args)
+}
+
+fn share_pipe_exit_code(err: &RuntimeError) -> i32 {
+    if err.refusal().is_some() {
+        return 3;
+    }
+    match err {
+        RuntimeError::Stream(StreamError::Unsupported) => 5,
+        RuntimeError::Stream(StreamError::Denied | StreamError::PeerRevoked)
+        | RuntimeError::Core(
+            CoreError::ShareExpired
+            | CoreError::ShareClaimLimitReached
+            | CoreError::ShareDeviceKicked
+            | CoreError::PeerRevoked(_)
+            | CoreError::PeerPending(_)
+            | CoreError::GrantDenied(_),
+        ) => 3,
+        RuntimeError::Core(
+            CoreError::InvalidShareUri(_)
+            | CoreError::ShareCapabilityDisallowed(_)
+            | CoreError::PeerNotFound(_),
+        ) => 2,
+        _ => 1,
+    }
+}
+
+fn share_pipe_io_exit_code(err: &std::io::Error) -> i32 {
+    match err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<StreamError>())
+        .copied()
+    {
+        Some(cause) => share_pipe_exit_code(&RuntimeError::Stream(cause)),
+        None => 1,
+    }
+}
+
+#[cfg(unix)]
+fn close_share_pipe_stdout() -> std::io::Result<()> {
+    let null = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
+    Ok(rustix::stdio::dup2_stdout(&null)?)
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+const fn close_share_pipe_stdout() -> std::io::Result<()> {
+    Ok(())
+}
+
+async fn run_share_pipe(store: Arc<StateStore>, args: PipeCliArgs) -> i32 {
+    match run_share_pipe_inner(store, args).await {
+        Ok(()) => 0,
+        Err((code, msg)) => {
+            eprintln!("tendril pipe: {msg}");
+            code
+        }
+    }
+}
+
+async fn run_share_pipe_inner(
+    store: Arc<StateStore>,
+    args: PipeCliArgs,
+) -> Result<(), (i32, String)> {
+    let _ = args.stream;
+    validate_explicit_p2p_args(&args.p2p_args).map_err(|e| (2, e.to_string()))?;
+    validate_relay_auth_origins(&args.origins.relay_auth_origins)
+        .map_err(|e| (2, e.to_string()))?;
+    let share_uri = args
+        .share_uri
+        .ok_or_else(|| (2, "missing --share-uri".to_owned()))?;
+    let service = args.service;
+    let parsed = ShareUri::parse(&share_uri).map_err(|e| (2, redact_text(&e.to_string())))?;
+    let use_ephemeral = !args.use_identity && matches!(parsed.audience, ShareUriAudience::Any);
+    let local_identity = if use_ephemeral {
+        EndpointIdentity::generate().map_err(|e| (1, e.to_string()))?
+    } else {
+        store.load_identity().map_err(|e| (2, e.to_string()))?
+    };
+    let anchor_signing_pub = args
+        .anchor_pub
+        .as_deref()
+        .map(HybridSigningPublicKey::from_b64url)
+        .transpose()
+        .map_err(|e| (2, format!("--anchor-pub: {e}")))?;
+    let anchor_grant = args
+        .anchor_grant
+        .as_deref()
+        .map(load_anchor_grant_arg)
+        .transpose()
+        .map_err(|e| (2, format!("--anchor-grant: {e}")))?;
+    let resolved_relay_auth =
+        resolve_relay_auth(&args.relay_auth).map_err(|e| (2, e.to_string()))?;
+    let dialer_config = build_hint_dialer_config_with_profile(
+        resolved_relay_auth,
+        args.relay_host.as_deref(),
+        &args.p2p_args,
+        args.endpoint.as_deref(),
+        PowerProfile::Standard,
+    )
+    .map_err(|e| (2, e.to_string()))?;
+    let opts = ConnectShareOptions {
+        endpoint: args.endpoint,
+        name: args.client_name,
+        stream: true,
+        anchor_signing_pub,
+        anchor_grant,
+        idle_timeout_ms: None,
+        ephemeral_identity: Some(false),
+        dialer_config,
+        relay_auth_origins: args.origins.relay_auth_origins,
+    };
+    let mut driver = connect_share(&local_identity, &share_uri, opts)
+        .await
+        .map_err(|e| (share_pipe_exit_code(&e), redact_error(&e)))?;
+    if let Some(ms) = args.write_timeout_ms {
+        driver.set_write_timeout(Duration::from_millis(ms));
+    }
+    let session = Arc::new(driver.into_concurrent());
+    let mut cfg = SessionStreamConfig::new().keepalive(Duration::from_secs(30));
+    if let Some(kib) = args.window_kib {
+        cfg = cfg.window(kib * 1024);
+    }
+    let stream_res: Result<(), (i32, String)> = async {
+        let mut stream = session
+            .open_stream(RosterAccess::memory(Roster::new()), cfg)
+            .await
+            .map_err(|e| (share_pipe_exit_code(&e), redact_error(&e)))?;
+        let len = u8::try_from(service.len()).map_err(|e| (2, e.to_string()))?;
+        let mut request = Vec::with_capacity(2 + service.len());
+        request.push(SHARE_PIPE_REQUEST);
+        request.push(len);
+        request.extend_from_slice(service.as_bytes());
+        stream
+            .write_all(&request)
+            .await
+            .map_err(|e| (share_pipe_io_exit_code(&e), e.to_string()))?;
+        let mut reply = [0u8; 1];
+        tokio::time::timeout(Duration::from_secs(30), stream.read_exact(&mut reply))
+            .await
+            .map_err(|_| (1, "the host did not answer".to_owned()))?
+            .map_err(|e| (share_pipe_io_exit_code(&e), e.to_string()))?;
+        match reply[0] {
+            SHARE_PIPE_ACCEPTED => {}
+            SHARE_PIPE_DENIED => {
+                let _ = stream.close(Duration::from_secs(10)).await;
+                return Err((
+                    3,
+                    format!("denied: the share must grant pipe.open:{service}"),
+                ));
+            }
+            SHARE_PIPE_UNREACHABLE => {
+                let _ = stream.close(Duration::from_secs(10)).await;
+                return Err((4, "the host cannot reach the service".to_owned()));
+            }
+            _ => {
+                let _ = stream.close(Duration::from_secs(10)).await;
+                return Err((1, "the host answered with an unknown reply".to_owned()));
+            }
+        }
+        let inbound = async {
+            let mut theirs = &stream;
+            let mut stdout = tokio::io::stdout();
+            tokio::io::copy(&mut theirs, &mut stdout).await?;
+            stdout.flush().await?;
+            close_share_pipe_stdout()
+        };
+        let outbound = async {
+            let mut stdin = tokio::io::stdin();
+            let mut theirs = &stream;
+            tokio::io::copy(&mut stdin, &mut theirs).await?;
+            theirs.shutdown().await
+        };
+        let over = async {
+            stream.ended().await.map_err(|err| match err {
+                RuntimeError::Stream(cause) => std::io::Error::other(cause),
+                other => std::io::Error::other(other),
+            })
+        };
+        tokio::pin!(inbound, outbound, over);
+        let (mut received, mut sent, mut ended) = (false, false, false);
+        while !(received && sent && ended) {
+            let err = tokio::select! {
+                done = &mut inbound, if !received => {
+                    done.map_err(|e| (share_pipe_io_exit_code(&e), e.to_string()))?;
+                    received = true;
+                    continue;
+                }
+                done = &mut outbound, if !sent => match done {
+                    Ok(()) => {
+                        sent = true;
+                        continue;
+                    }
+                    Err(err) => err,
+                },
+                done = &mut over, if !ended => match done {
+                    Ok(()) => {
+                        ended = true;
+                        continue;
+                    }
+                    Err(err) => err,
+                },
+            };
+            stream.abort();
+            return Err((share_pipe_io_exit_code(&err), err.to_string()));
+        }
+        stream
+            .close(Duration::from_secs(30))
+            .await
+            .map_err(|e| (share_pipe_exit_code(&e), redact_error(&e)))
+    }
+    .await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), session.send_close(1000, "")).await;
+    session.shutdown();
+    stream_res
 }
 
 /// Parses a scanned pairing URI; the error is its redacted display text (`invalid pairing
@@ -2782,6 +3398,8 @@ async fn run_v2_session(
 ) {
     let peer_id = driver.peer_device_id().to_owned();
     let peer_static = *driver.peer_static_pub();
+    let is_share = driver.is_share_session();
+    let share_id = driver.matched_share_sid().map(ToOwned::to_owned);
     let provider = format!("{:?}", driver.provider_id());
     let (initial_roster, initial_stamp) = {
         let _guard = store_lock.lock().await;
@@ -2796,12 +3414,16 @@ async fn run_v2_session(
     if driver.tick(now_unix(), &initial_roster).await.is_err() {
         return;
     }
-    print_json_line(&serde_json::json!({
+    let mut est = serde_json::json!({
         "event": "session_established",
         "peer_device_id": peer_id,
         "provider": provider,
         "wire_version": 2,
-    }));
+    });
+    if let Some(ref sid) = share_id {
+        est["share_id"] = serde_json::Value::String(sid.clone());
+    }
+    print_json_line(&est);
     let session = Arc::new(driver.into_concurrent());
     session.set_write_timeout(write_timeout);
     if register_route_sink(&announcer, session.clone(), session.peer_route_seq())
@@ -2902,18 +3524,29 @@ async fn run_v2_session(
                         break;
                     }
                 }
-                let still_active = SessionPeer::Device(&peer_static)
-                    .check_active(&roster_arc.lock().expect("roster lock"))
-                    .is_ok();
-                if !still_active {
-                    // Finds the same and sends the CLOSE the peer may see.
-                    let _ = session.tick_locked(now_unix(), &roster_arc).await;
-                    print_json_line(&serde_json::json!({
-                        "event": "closed",
-                        "code": 1000,
-                        "reason": "peer revoked",
-                    }));
-                    break;
+                if is_share {
+                    if let Err(err) = session.tick_locked(now_unix(), &roster_arc).await {
+                        print_json_line(&serde_json::json!({
+                            "event": "closed",
+                            "code": 1000,
+                            "reason": err.to_string(),
+                        }));
+                        break;
+                    }
+                } else {
+                    let still_active = SessionPeer::Device(&peer_static)
+                        .check_active(&roster_arc.lock().expect("roster lock"))
+                        .is_ok();
+                    if !still_active {
+                        // Finds the same and sends the CLOSE the peer may see.
+                        let _ = session.tick_locked(now_unix(), &roster_arc).await;
+                        print_json_line(&serde_json::json!({
+                            "event": "closed",
+                            "code": 1000,
+                            "reason": "peer revoked",
+                        }));
+                        break;
+                    }
                 }
                 let shown_utf8 = if redact_logs {
                     "<redacted>".to_owned()
@@ -3441,6 +4074,27 @@ fn load_grant_arg(arg: &str) -> Result<Grant, Box<dyn std::error::Error>> {
     }
 }
 
+fn load_anchor_grant_arg(arg: &str) -> Result<Grant, Box<dyn std::error::Error>> {
+    if let Some(path) = arg.strip_prefix('@') {
+        let raw_bytes = read_private_secret_bytes(Path::new(path), "anchor-grant")?;
+        let text =
+            std::str::from_utf8(&raw_bytes).map_err(|_| "anchor-grant file must be valid UTF-8")?;
+        return Ok(serde_json::from_str(text.trim())?);
+    }
+    let trimmed = arg.trim_start();
+    if trimmed.starts_with('{') {
+        return Ok(serde_json::from_str(arg)?);
+    }
+    let path = Path::new(arg);
+    if path.is_file() {
+        let raw_bytes = read_private_secret_bytes(path, "anchor-grant")?;
+        let text =
+            std::str::from_utf8(&raw_bytes).map_err(|_| "anchor-grant file must be valid UTF-8")?;
+        return Ok(serde_json::from_str(text.trim())?);
+    }
+    Ok(serde_json::from_str(arg)?)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
@@ -3459,6 +4113,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             print_json_line(&serde_json::json!({ "peers": rows }));
         } else {
             println!("{}", format_peers_table(&rows, hidden_revoked));
+        }
+        return Ok(());
+    }
+    if let Command::Share {
+        cmd: ShareCommand::List { json },
+    } = &cli.cmd
+    {
+        let roster = load_roster_read_only(&cli.state_dir)?;
+        let shares = roster.shares().list_live_summaries(now_unix());
+        if *json {
+            print_json_line(&shares);
+        } else {
+            println!("{}", format_shares_table(&shares));
         }
         return Ok(());
     }
@@ -3574,13 +4241,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 (None, None, None)
             };
+            let share_guest_quota = ShareGuestQuota::new();
             let v2_state = Arc::new(
                 V2ResponderState::with_config(tendril_runtime::V2ResponderConfig {
                     jitter: serve_power_profile.v2_jitter(),
                     webrtc_upgrade_handle: webrtc_handle.clone(),
                     ..Default::default()
                 })
-                .with_refusal_state(router.refusal_state().clone()),
+                .with_refusal_state(router.refusal_state().clone())
+                .with_share_guest_quota(share_guest_quota.clone()),
             );
             let pipes = (!services.is_empty()).then(|| {
                 v2_state.set_accept_streams(true);
@@ -3906,6 +4575,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 issued_json = Some(payload);
             }
             let announcer_timer = announcer.spawn(None);
+
+            let share_access = RosterAccess::from_store(Arc::clone(&store))?.with_local_signer(
+                identity.host_id(),
+                identity.signing_key().public_key().clone(),
+            );
+            let mut share_sup = ShareHostSupervisor::with_roster_access(
+                (*identity).clone(),
+                share_access,
+                Arc::clone(&router),
+                share_guest_quota,
+            );
+            if let Some(ref relay_url) = served_v1_relay {
+                let mut relay_cfg = ShareRelayConfig::new(relay_url.clone())
+                    .with_expected_host(effective_host.clone())
+                    .with_listener_config(
+                        RelayListenerConfig::new()
+                            .with_write_timeout(DEFAULT_WRITE_TIMEOUT)
+                            .with_power_profile(serve_power_profile),
+                    );
+                if !matches!(resolved_relay_auth, RelayClientAuth::None) {
+                    relay_cfg = relay_cfg.with_auth(Some(resolved_relay_auth.clone()));
+                }
+                share_sup = share_sup.with_relay(relay_cfg);
+            }
+            if want_p2p || p2p_v2 {
+                let share_p2p_opts = build_p2p_v2_listener_options(
+                    &p2p_args,
+                    resolved_p2p_auth.clone(),
+                    serve_power_profile,
+                )?;
+                share_sup = share_sup.with_p2p(ShareP2pConfig::from_options(share_p2p_opts));
+            }
+            let share_supervisor = Arc::new(share_sup);
+            let mut last_share_roster_stamp = store.roster_stamp().ok().flatten();
+            if wire_v2 {
+                if let Err(err) = share_supervisor.rehydrate_from_roster().await {
+                    tracing::warn!(error = %err, "failed to rehydrate share link listeners");
+                }
+                share_supervisor.start_expiry_sweep();
+            }
 
             let shown = |v: &str| -> String {
                 if redact_logs {
@@ -4324,6 +5033,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 tracing::warn!(error = %err, "failed to sync v2 p2p listeners");
                             }
                         }
+                        if wire_v2
+                            && let Ok(curr_stamp) = store.roster_stamp()
+                            && curr_stamp != last_share_roster_stamp
+                        {
+                            last_share_roster_stamp = curr_stamp;
+                            if let Err(err) = share_supervisor.rehydrate_from_roster().await {
+                                tracing::warn!(error = %err, "failed to sync share link listeners");
+                            }
+                        }
                     }
                 }
             }
@@ -4337,6 +5055,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             for (_, stop_tx) in active_v2_relays.into_values() {
                 let _ = stop_tx.send(true);
             }
+            share_supervisor.shutdown().await;
             drop(meeting_host);
             router.close();
             group_hub.shutdown();
@@ -4722,48 +5441,266 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             })?;
             print_json_line(&grant);
         }
-        Command::Dial {
-            target,
-            endpoint,
-            pairing_uri,
-            replace_routes,
-            route_policy,
-            origins,
-            relay_host,
-            wire_v2,
-            relay_v2,
-            wake_url,
-            wake_adapter,
-            wake_secret_file,
-            wake_auth_header_file,
-            wake_pre_wake,
-            wake_retry_max_delay_ms,
-            wake_apns_mode,
-            wake_apns_topic,
-            wake_apns_loc_key,
-            wake_apns_team_id,
-            wake_apns_key_id,
-            wake_apns_p8_file,
-            p2p_args,
-            relay_auth,
-            power_profile,
-            idle_timeout_ms,
-            write_timeout_ms,
-            await_confirmation_secs,
-            grant,
-            message,
-        } => {
+        Command::Share { cmd } => match cmd {
+            ShareCommand::Create {
+                caps,
+                label,
+                ttl,
+                permanent,
+                audience,
+                max_devices,
+                subject,
+                max_concurrent,
+                host_name,
+                advertise_local,
+                endpoints,
+                json,
+            } => {
+                validate_share_caps(&caps)?;
+                let share_audience =
+                    parse_cli_share_audience(audience, max_devices, subject.as_deref())?;
+                let ttl_secs = if permanent {
+                    None
+                } else {
+                    let secs = ttl.unwrap_or(86_400);
+                    if secs == 0 {
+                        return Err(
+                            CoreError::InvalidShareUri("ttl must be at least 1".into()).into()
+                        );
+                    }
+                    Some(secs)
+                };
+                let identity = store.load_identity()?;
+                let host_label = host_name.unwrap_or_else(|| identity.host_id().to_owned());
+                let mut uri_endpoints: Vec<String> = Vec::new();
+                for ep in endpoints {
+                    if let Some(relay_url) = extract_v1_relay_share_url(&ep) {
+                        uri_endpoints.push(relay_url);
+                    } else {
+                        uri_endpoints.push(ep);
+                    }
+                }
+                let existing_roster = store.load_roster()?;
+                if let Some(local_routes) = existing_roster.local_routes() {
+                    for hint in local_routes.routes() {
+                        if let Some(relay_url) = extract_v1_relay_share_url(hint) {
+                            uri_endpoints.push(relay_url);
+                        } else if advertise_local && is_share_direct_hint_cli(hint) {
+                            uri_endpoints.push(hint.clone());
+                        }
+                    }
+                }
+                let now = now_unix();
+                let params = ShareCreateParams {
+                    label,
+                    audience: share_audience,
+                    caps,
+                    ttl_secs,
+                    max_concurrent,
+                    p2p_active: false,
+                };
+                let (entry, route_seq) = store.update_roster(|roster| {
+                    let entry = roster.shares_mut().create_share(params, now)?.clone();
+                    let seq = roster
+                        .local_routes()
+                        .map_or(0, |s| s.seq())
+                        .saturating_add(1)
+                        .clamp(1, MAX_ROUTE_SEQ);
+                    Ok((entry, seq))
+                })?;
+                let issued = match build_signed_share_uri(
+                    &identity,
+                    &entry,
+                    &host_label,
+                    &uri_endpoints,
+                    route_seq,
+                ) {
+                    Ok(issued) => issued,
+                    Err(err) => {
+                        let rollback_sid = entry.sid.clone();
+                        let _ = store.update_roster(|roster| {
+                            let _ = roster.shares_mut().withdraw_share(&rollback_sid);
+                            Ok(())
+                        });
+                        return Err(err.into());
+                    }
+                };
+                if json {
+                    let out = Zeroizing::new(
+                        serde_json::json!({
+                            "share_id": issued.share_id,
+                            "uri": issued.uri,
+                            "uri_len": issued.uri_len,
+                            "qr_version_m": issued.qr_version_m,
+                            "route_seq": issued.route_seq,
+                            "expires_at": issued.expires_at,
+                            "audience": issued.audience.as_str(),
+                            "caps": issued.caps,
+                            "dropped": share_dropped_json(&issued.dropped),
+                        })
+                        .to_string(),
+                    );
+                    println!("{}", *out);
+                } else {
+                    let exp_str = issued
+                        .expires_at
+                        .map_or_else(|| "never".to_owned(), |ts| ts.to_string());
+                    println!("share_id: {}", issued.share_id);
+                    println!("audience: {}", issued.audience.as_str());
+                    println!("caps: {}", issued.caps.join(", "));
+                    println!("expires_at: {exp_str}");
+                    println!("uri: {}", issued.uri);
+                }
+            }
+            ShareCommand::List { .. } => unreachable!("handled before opening writable store"),
+            ShareCommand::Withdraw { share_id, json } => {
+                let sid = share_id.clone();
+                store.update_roster(|roster| {
+                    roster.shares_mut().withdraw_share(&sid)?;
+                    Ok(())
+                })?;
+                if json {
+                    print_json_line(&serde_json::json!({ "withdrawn": share_id }));
+                } else {
+                    println!("withdrawn {share_id}");
+                }
+            }
+            ShareCommand::Kick {
+                share_id,
+                device_id,
+                json,
+            } => {
+                let sid = share_id.clone();
+                let dev = device_id.clone();
+                store.update_roster(|roster| {
+                    roster.shares_mut().kick_share_device(&sid, &dev)?;
+                    Ok(())
+                })?;
+                if json {
+                    print_json_line(&serde_json::json!({
+                        "share_id": share_id,
+                        "kicked": device_id,
+                    }));
+                } else {
+                    println!("kicked {device_id} from {share_id}");
+                }
+            }
+        },
+        Command::Dial(args) => {
+            let DialArgs {
+                target,
+                share_uri,
+                name,
+                stream,
+                anchor_pub,
+                anchor_grant,
+                use_identity,
+                endpoint,
+                pairing_uri,
+                replace_routes,
+                route_policy,
+                origins,
+                relay_host,
+                wire_v2,
+                relay_v2,
+                wake_url,
+                wake_adapter,
+                wake_secret_file,
+                wake_auth_header_file,
+                wake_pre_wake,
+                wake_retry_max_delay_ms,
+                wake_apns_mode,
+                wake_apns_topic,
+                wake_apns_loc_key,
+                wake_apns_team_id,
+                wake_apns_key_id,
+                wake_apns_p8_file,
+                p2p_args,
+                relay_auth,
+                power_profile,
+                idle_timeout_ms,
+                write_timeout_ms,
+                await_confirmation_secs,
+                grant,
+                message,
+            } = *args;
             validate_explicit_p2p_args(&p2p_args)?;
             if idle_timeout_ms == Some(0) {
                 return Err("--idle-timeout-ms must be >= 1".into());
             }
+            validate_relay_auth_origins(&origins.relay_auth_origins)?;
+            let dial_power_profile: PowerProfile = power_profile.into();
+
+            if let Some(uri) = share_uri {
+                let parsed = ShareUri::parse(&uri).map_err(redacted_error)?;
+                let use_ephemeral =
+                    !use_identity && matches!(parsed.audience, ShareUriAudience::Any);
+                let local_identity = if use_ephemeral {
+                    EndpointIdentity::generate()?
+                } else {
+                    store.load_identity()?
+                };
+                let anchor_signing_pub = anchor_pub
+                    .as_deref()
+                    .map(HybridSigningPublicKey::from_b64url)
+                    .transpose()?;
+                let anchor_grant_obj = anchor_grant
+                    .as_deref()
+                    .map(load_anchor_grant_arg)
+                    .transpose()?;
+                let resolved_relay_auth = resolve_relay_auth(&relay_auth)?;
+                let dialer_config = build_hint_dialer_config_with_profile(
+                    resolved_relay_auth,
+                    relay_host.as_deref(),
+                    &p2p_args,
+                    endpoint.as_deref(),
+                    dial_power_profile,
+                )?;
+                let opts = ConnectShareOptions {
+                    endpoint,
+                    name,
+                    stream,
+                    anchor_signing_pub,
+                    anchor_grant: anchor_grant_obj,
+                    idle_timeout_ms,
+                    ephemeral_identity: Some(false),
+                    dialer_config,
+                    relay_auth_origins: origins.relay_auth_origins,
+                };
+                let mut driver = connect_share(&local_identity, &uri, opts)
+                    .await
+                    .map_err(redacted_error)?;
+                if let Some(ms) = write_timeout_ms {
+                    driver.set_write_timeout(Duration::from_millis(ms));
+                }
+                let connected_peer = driver.peer_device_id().to_owned();
+                let provider = format!("{:?}", driver.provider_id());
+                let mut empty_roster = Roster::new();
+                if !stream {
+                    await_pong_v2(&mut driver, &mut empty_roster, 1).await?;
+                    if let Some(msg) = message {
+                        driver.send_data(msg.as_bytes()).await?;
+                        await_pong_v2(&mut driver, &mut empty_roster, 2).await?;
+                    }
+                }
+                driver.send_close(1000, "done").await?;
+                print_json_line(&serde_json::json!({
+                    "connected": connected_peer,
+                    "share_id": parsed.sid,
+                    "provider": provider,
+                    "wire_version": 2,
+                    "stream": stream,
+                }));
+                return Ok(());
+            }
+
+            let target = target.ok_or("--target or --share-uri is required")?;
             if await_confirmation_secs == Some(0) {
                 return Err("--await-confirmation-secs must be >= 1".into());
             }
             if await_confirmation_secs.is_some() && !wire_v2 {
                 return Err("--await-confirmation-secs requires --wire-v2".into());
             }
-            let dial_power_profile: PowerProfile = power_profile.into();
             let idle_timeout = idle_timeout_ms.map(Duration::from_millis);
             if relay_v2 && !wire_v2 {
                 return Err("--relay-v2 requires --wire-v2".into());
@@ -4789,7 +5726,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .into(),
                 );
             }
-            validate_relay_auth_origins(&origins.relay_auth_origins)?;
 
             let identity = store.load_identity()?;
             let grant_obj = grant.as_deref().map(load_grant_arg).transpose()?;
@@ -4993,7 +5929,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::Group {
             cmd: GroupCli::Other(cmd),
         } => group::run(Arc::clone(&store), cmd).await?,
-        Command::Pipe(args) => std::process::exit(pipe::run(Arc::clone(&store), args).await),
+        Command::Pipe(args) => {
+            let args = *args;
+            let code = if args.share_uri.is_some() {
+                run_share_pipe(Arc::clone(&store), args).await
+            } else {
+                match into_paired_pipe_args(args) {
+                    Ok(pipe_args) => pipe::run(Arc::clone(&store), pipe_args).await,
+                    Err(err) => {
+                        eprintln!("tendril pipe: {err}");
+                        2
+                    }
+                }
+            };
+            std::process::exit(code);
+        }
         Command::Revoke { peer_id, no_notify } => {
             let now = now_unix();
             let (notice, also_revoked) = store.update_roster(|roster| {
@@ -5349,9 +6299,10 @@ mod tests {
             "[::1]:0",
         ])
         .expect("flags parse");
-        let Command::Dial { p2p_args, .. } = cli.cmd else {
+        let Command::Dial(dial_args) = cli.cmd else {
             panic!("expected dial");
         };
+        let p2p_args = dial_args.p2p_args;
         assert!(p2p_args.p2p_no_port_mapping);
         assert_eq!(p2p_args.p2p_bind, ["127.0.0.1:0", "[::1]:0"]);
         let only = tendril_runtime::P2pBindAddrs::Only {
