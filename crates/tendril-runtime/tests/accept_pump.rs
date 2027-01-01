@@ -295,6 +295,7 @@ async fn a_pairing_stored_as_the_router_closes_is_an_ordinary_pending_peer() {
         let roster = host.roster.lock().expect("roster");
         let (_, entry) = roster.entries().next().expect("entry");
         assert!(entry.last_pairing_sas.is_some());
+        assert!(entry.paired_at.is_some());
         let mut entry = serde_json::to_value(entry).expect("entry");
         let mut row = roster.peers_json()[0].clone();
         assert_eq!(row["state"], "pending");
@@ -310,6 +311,7 @@ async fn a_pairing_stored_as_the_router_closes_is_an_ordinary_pending_peer() {
                 fields.remove(own);
             }
             fields.remove("last_pairing_sas");
+            fields.remove("paired_at");
         }
         rows.push((entry, row));
     }

@@ -7379,6 +7379,7 @@ impl V2PakePairResponder {
                     &sas,
                     &v2_secrets,
                     self.sas_required,
+                    Some(now_unix),
                 ) {
                     Ok(id) => id,
                     Err(err) => {
@@ -7435,16 +7436,18 @@ fn apply_responder_v2_record(
     sas: &str,
     v2_secrets: &V2PeerSecrets,
     requiring_sas: bool,
+    paired_at: Option<u64>,
 ) -> Result<String, CoreError> {
     let mut staged = roster.clone();
     let peer_id = staged
-        .record_pending_pair_with(
+        .record_pending_pair_with_at(
             peer_static,
             signing_pub,
             name.to_string(),
             kind.to_string(),
             sas.to_string(),
             requiring_sas,
+            paired_at,
         )?
         .device_id
         .clone();
@@ -8692,5 +8695,49 @@ mod group_v2_candidate_tests {
             .feed_bytes_with_limiter(&m3, now, 0, &mut v1_resp_roster, &mut v1_lim)
             .unwrap_err();
         assert!(matches!(err, CoreError::PeerRevoked(_)));
+    }
+
+    #[test]
+    fn v2_pair_responder_records_paired_at() {
+        use crate::pairing::{PairingCodeKind, PairingConfig, PairingManager, PairingPathKind};
+
+        let host = EndpointIdentity::generate().unwrap();
+        let dev = EndpointIdentity::generate().unwrap();
+        let mut mgr = PairingManager::new(PairingConfig::default());
+        let now = 1_700_000_456;
+        let code = mgr.issue_code(PairingCodeKind::Lan2Group, now).unwrap();
+        let mut roster = Roster::new();
+        let params = PakeArgon2Params::for_testing_only();
+        let mut init = V2PakePairInitiator::new(&dev, "Dev", "cli", &code, None, params).unwrap();
+        let mut resp = V2PakePairResponder::new(&host, PairingPathKind::Lan, params).unwrap();
+        let m1 = init
+            .start()
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a {
+                V2PairAction::WriteBytes(b) => Some(b),
+                _ => None,
+            })
+            .unwrap();
+        let m2 = resp
+            .feed_bytes(&m1, now, &mut mgr, &mut roster)
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a {
+                V2PairAction::WriteBytes(b) => Some(b),
+                _ => None,
+            })
+            .unwrap();
+        let m3 = init
+            .feed_bytes(&m2)
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a {
+                V2PairAction::WriteBytes(b) => Some(b),
+                _ => None,
+            })
+            .unwrap();
+        resp.feed_bytes(&m3, now, &mut mgr, &mut roster).unwrap();
+        assert_eq!(roster.get(&dev.device_id()).unwrap().paired_at, Some(now));
     }
 }

@@ -13,6 +13,7 @@ pub mod p2p;
 pub mod p2p_v2;
 pub mod relay;
 pub mod relay_v2;
+pub mod relay_v2_sync;
 #[cfg(feature = "webrtc")]
 pub mod webrtc;
 #[cfg(feature = "webtransport")]
@@ -81,6 +82,11 @@ pub use relay_v2::{
     RelayV2Dialer, RelayV2Listener, RelayV2ListenerConfig, active_v2_mailbox_secrets,
     is_usable_v2_entry, lookup_v2_mailbox_secret_for_pair, lookup_v2_mailbox_secret_for_target,
     usable_v2_mailbox_map,
+};
+pub use relay_v2_sync::{
+    DesiredRelayV2Peer, DesiredRelayV2Set, MAX_PENDING_RELAY_V2_LISTENERS,
+    PENDING_RELAY_V2_TTL_SECS, RelayV2ReloadFn, RelayV2RosterSync, RelayV2SlotOptions,
+    desired_relay_v2_mailboxes, validate_relay_v2_url,
 };
 #[cfg(feature = "webrtc")]
 pub use webrtc::{

@@ -15,6 +15,7 @@ mod held_grant;
 pub mod meeting;
 pub mod pair_accept;
 mod peer_check;
+pub mod pending_retry;
 pub mod power;
 pub mod provider;
 pub mod providers;
@@ -86,6 +87,10 @@ pub use meeting::{
 pub use pair_accept::{
     BurnExit, PairAccepted, PairAttempt, PairDrive, PairStream, accept_pair_until,
 };
+pub use pending_retry::{
+    HOST_CONFIRM_DECOY_WINDOW, await_host_confirmation, await_host_confirmation_until,
+    is_rate_limited_pending_decoy, should_retry_host_confirmation,
+};
 pub use power::{
     HOST_BOOK_WATCH_FALLBACK, LOW_POWER_EPOCH_OVERLAP_SECS, LOW_POWER_P2P_IDLE_TIMEOUT,
     PowerProfile,
@@ -96,14 +101,16 @@ pub use provider::{
     split_path_stream_fallback,
 };
 pub use providers::{
-    BrokerDialer, BrokerListener, BrokerServerConfig, DirectDialer, DirectListener, EmbeddedRelay,
-    LocalDialer, LocalListener, LocalReachability, OverlayConfig, OverlayDialer, OverlayListener,
-    OverlayMode, OverlayResolvedMode, RelayClientAuth, RelayDialer, RelayListener,
-    RelayListenerConfig, RelayV2Dialer, RelayV2Listener, RelayV2ListenerConfig,
-    active_v2_mailbox_secrets, check_relay_url, dial_endpoint, dial_endpoint_with_auth,
-    is_final_relay_error, is_loopback_host, is_metadata_or_link_local_ip, is_tailnet_ip,
-    is_usable_v2_entry, lookup_v2_mailbox_secret_for_pair, lookup_v2_mailbox_secret_for_target,
-    select_overlay_mode, usable_v2_mailbox_map,
+    BrokerDialer, BrokerListener, BrokerServerConfig, DesiredRelayV2Peer, DesiredRelayV2Set,
+    DirectDialer, DirectListener, EmbeddedRelay, LocalDialer, LocalListener, LocalReachability,
+    MAX_PENDING_RELAY_V2_LISTENERS, OverlayConfig, OverlayDialer, OverlayListener, OverlayMode,
+    OverlayResolvedMode, PENDING_RELAY_V2_TTL_SECS, RelayClientAuth, RelayDialer, RelayListener,
+    RelayListenerConfig, RelayV2Dialer, RelayV2Listener, RelayV2ListenerConfig, RelayV2ReloadFn,
+    RelayV2RosterSync, RelayV2SlotOptions, active_v2_mailbox_secrets, check_relay_url,
+    desired_relay_v2_mailboxes, dial_endpoint, dial_endpoint_with_auth, is_final_relay_error,
+    is_loopback_host, is_metadata_or_link_local_ip, is_tailnet_ip, is_usable_v2_entry,
+    lookup_v2_mailbox_secret_for_pair, lookup_v2_mailbox_secret_for_target, select_overlay_mode,
+    usable_v2_mailbox_map, validate_relay_v2_url,
 };
 #[cfg(feature = "p2p-iroh")]
 pub use providers::{
