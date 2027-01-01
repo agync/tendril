@@ -16,7 +16,8 @@ use tendril_core::identity::{EndpointIdentity, sign_rotation};
 use tendril_core::pairing::{PairingCodeKind, PairingConfig, PairingManager, PairingPathKind};
 use tendril_core::policy::{CandidateEndpoint, PathPolicyConfig, ProviderId};
 use tendril_core::roster::{PeerState, Roster, V2PeerSecrets};
-use tendril_core::wire::{Intent, Preamble};
+use tendril_core::v2::{PakeArgon2Params, V2PairAction, V2PakePairInitiator};
+use tendril_core::wire::{Intent, Preamble, encode_frame};
 use tendril_runtime::{
     DirectDialer, DirectListener, InboundRouter, LocalDialer, LocalListener, PathDialer,
     PathListener, PathStream, PreAuthConfig, RuntimeError, SessionDriver, StateStore,
@@ -207,8 +208,8 @@ async fn sec05_concurrent_pake_msg1_never_hold_the_pairing_manager_lock() {
 
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     let msg1_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // Gate msg3 until every responder finishes msg1 so msg3's PairingManager lock
-    // (burn_pake_code + unoptimized Noise/signature work) never overlaps Argon2id.
+    // Gate msg3 until every responder finishes msg1 so Argon2id sampling is isolated
+    // from msg3's brief burn_pake_code lock on PairingManager.
     let msg2_barrier = Arc::new(tokio::sync::Barrier::new(CONCURRENT));
     let sampler = {
         let mgr = Arc::clone(&mgr);
@@ -309,6 +310,338 @@ async fn sec05_concurrent_pake_msg1_never_hold_the_pairing_manager_lock() {
         unlocked_in_argon2 > blocked_in_argon2,
         "PairingManager lock was held while Argon2id ran (unlocked={unlocked_in_argon2}, blocked={blocked_in_argon2})"
     );
+}
+
+struct GateBeforeMsg3Stream {
+    inner: Box<dyn PathStream>,
+    sent_msg2: bool,
+    msg3_released: bool,
+    msg2_sent_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    release_msg3_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+#[async_trait]
+impl PathStream for GateBeforeMsg3Stream {
+    fn provider_id(&self) -> ProviderId {
+        self.inner.provider_id()
+    }
+
+    fn peer_ip(&self) -> Option<std::net::IpAddr> {
+        self.inner.peer_ip()
+    }
+
+    fn peer_transport_id(&self) -> Option<String> {
+        self.inner.peer_transport_id()
+    }
+
+    async fn send_chunk(&mut self, bytes: &[u8]) -> Result<(), RuntimeError> {
+        self.inner.send_chunk(bytes).await?;
+        if !self.sent_msg2 {
+            self.sent_msg2 = true;
+            if let Some(tx) = self.msg2_sent_tx.take() {
+                let _ = tx.send(());
+            }
+        }
+        Ok(())
+    }
+
+    async fn recv_chunk(&mut self, buf: &mut [u8]) -> Result<usize, RuntimeError> {
+        if self.sent_msg2 && !self.msg3_released {
+            self.msg3_released = true;
+            if let Some(rx) = self.release_msg3_rx.take() {
+                let _ = rx.await;
+            }
+        }
+        self.inner.recv_chunk(buf).await
+    }
+
+    async fn close(&mut self) -> Result<(), RuntimeError> {
+        self.inner.close().await
+    }
+
+    async fn shutdown_write(&mut self) -> Result<(), RuntimeError> {
+        self.inner.shutdown_write().await
+    }
+
+    fn set_write_timeout(&mut self, limit: Duration) {
+        self.inner.set_write_timeout(limit);
+    }
+
+    fn peer_authenticated(&mut self) {
+        self.inner.peer_authenticated();
+    }
+
+    fn into_split(
+        self: Box<Self>,
+    ) -> (
+        Box<dyn tendril_runtime::PathReader>,
+        Box<dyn tendril_runtime::PathWriter>,
+    ) {
+        self.inner.into_split()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_pake_msg3_decoy_never_acquires_manager_or_roster_lock() {
+    let now_unix = now_unix_secs();
+    let host_id = EndpointIdentity::generate()
+        .expect("host")
+        .with_host_id("host-decoy-msg3");
+    let mut mgr = PairingManager::new(PairingConfig::default());
+    let live_code = mgr
+        .issue_code(PairingCodeKind::Remote3Group, now_unix)
+        .expect("issue live code");
+    let mut other_mgr = PairingManager::new(PairingConfig::default());
+    let mut wrong_code = other_mgr
+        .issue_code(PairingCodeKind::Remote3Group, now_unix)
+        .expect("issue wrong code");
+    while wrong_code == live_code {
+        wrong_code = other_mgr
+            .issue_code(PairingCodeKind::Remote3Group, now_unix)
+            .expect("issue distinct wrong code");
+    }
+    let mgr = Arc::new(Mutex::new(mgr));
+    let roster = Arc::new(Mutex::new(Roster::new()));
+    let state = Arc::new(V2ResponderState::with_config(V2ResponderConfig::default()));
+    let dir = tempdir().expect("tempdir");
+    let sock = common::ipc_path(&dir, "decoy.sock");
+    let mut listener = LocalListener::bind(&sock).expect("bind");
+    let ep = listener.local_endpoint();
+
+    let (msg2_sent_tx, msg2_sent_rx) = tokio::sync::oneshot::channel();
+    let (release_msg3_tx, release_msg3_rx) = tokio::sync::oneshot::channel();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+
+    let responder = {
+        let host_id = host_id.clone();
+        let mgr = Arc::clone(&mgr);
+        let roster = Arc::clone(&roster);
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let inner = listener.accept().await.expect("accept");
+            let mut s = GateBeforeMsg3Stream {
+                inner,
+                sent_msg2: false,
+                msg3_released: false,
+                msg2_sent_tx: Some(msg2_sent_tx),
+                release_msg3_rx: Some(release_msg3_rx),
+            };
+            drive_v2_pake_pair_responder(
+                &mut s,
+                &host_id,
+                &mgr,
+                &roster,
+                PairingPathKind::Remote,
+                now_unix,
+                &state,
+                None,
+            )
+            .await
+        })
+    };
+
+    let initiator = tokio::spawn(async move {
+        let cli = EndpointIdentity::generate().expect("cli");
+        let mut init = V2PakePairInitiator::new(
+            &cli,
+            "Cli",
+            "cli",
+            wrong_code,
+            None,
+            PakeArgon2Params::production(),
+        )
+        .expect("init");
+        let m1: Vec<u8> = init
+            .start()
+            .expect("start")
+            .into_iter()
+            .filter_map(|a| match a {
+                V2PairAction::WriteBytes(b) => Some(b),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let mut s = LocalDialer::new().dial(&ep).await.expect("dial");
+        s.send_chunk(&m1).await.expect("send msg1");
+        let mut received = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            if received.len() >= 2 {
+                let frame_len = 2 + usize::from(u16::from_be_bytes([received[0], received[1]]));
+                if received.len() >= frame_len {
+                    break;
+                }
+            }
+            let n = s.recv_chunk(&mut buf).await.expect("recv msg2");
+            assert!(n > 0, "unexpected EOF waiting for decoy msg2");
+            received.extend_from_slice(&buf[..n]);
+        }
+        let decoy_m3 = encode_frame(&[0xAAu8; 64]).expect("encode decoy msg3");
+        s.send_chunk(&decoy_m3).await.expect("send decoy msg3");
+        let _ = done_rx.await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), msg2_sent_rx)
+        .await
+        .expect("timed out waiting for decoy msg2")
+        .expect("msg2 signal dropped");
+
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+    let (unlock_tx, unlock_rx) = std::sync::mpsc::channel();
+    let locker = {
+        let mgr = Arc::clone(&mgr);
+        let roster = Arc::clone(&roster);
+        std::thread::spawn(move || {
+            let _mgr_guard = mgr.lock().expect("lock mgr");
+            let _roster_guard = roster.lock().expect("lock roster");
+            let _ = locked_tx.send(());
+            let _ = unlock_rx.recv();
+        })
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), locked_rx)
+        .await
+        .expect("timed out acquiring locks after msg2")
+        .expect("locker dropped");
+    let _ = release_msg3_tx.send(());
+
+    let res = tokio::time::timeout(Duration::from_secs(5), responder)
+        .await
+        .expect("decoy msg3 blocked on PairingManager or Roster lock")
+        .expect("responder join");
+    assert!(
+        matches!(res, Err(RuntimeError::Core(CoreError::PairingAuthFailed))),
+        "expected PairingAuthFailed, got {res:?}"
+    );
+
+    let _ = unlock_tx.send(());
+    let _ = done_tx.send(());
+    locker.join().expect("locker join");
+    initiator.await.expect("initiator join");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_pake_msg3_releases_manager_lock_before_roster_commit() {
+    let now_unix = now_unix_secs();
+    let host_id = EndpointIdentity::generate()
+        .expect("host")
+        .with_host_id("host-msg3-burn-release");
+    let mut mgr = PairingManager::new(PairingConfig::default());
+    let code = mgr
+        .issue_code(PairingCodeKind::Remote3Group, now_unix)
+        .expect("issue code");
+    let mgr = Arc::new(Mutex::new(mgr));
+    let roster = Arc::new(Mutex::new(Roster::new()));
+    let state = Arc::new(V2ResponderState::with_config(V2ResponderConfig::default()));
+    let dir = tempdir().expect("tempdir");
+    let sock = common::ipc_path(&dir, "burn_release.sock");
+    let mut listener = LocalListener::bind(&sock).expect("bind");
+    let ep = listener.local_endpoint();
+
+    let (msg2_sent_tx, msg2_sent_rx) = tokio::sync::oneshot::channel();
+    let (release_msg3_tx, release_msg3_rx) = tokio::sync::oneshot::channel();
+
+    let responder = {
+        let host_id = host_id.clone();
+        let mgr = Arc::clone(&mgr);
+        let roster = Arc::clone(&roster);
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let inner = listener.accept().await.expect("accept");
+            let mut s = GateBeforeMsg3Stream {
+                inner,
+                sent_msg2: false,
+                msg3_released: false,
+                msg2_sent_tx: Some(msg2_sent_tx),
+                release_msg3_rx: Some(release_msg3_rx),
+            };
+            drive_v2_pake_pair_responder(
+                &mut s,
+                &host_id,
+                &mgr,
+                &roster,
+                PairingPathKind::Remote,
+                now_unix,
+                &state,
+                None,
+            )
+            .await
+        })
+    };
+
+    let cli = EndpointIdentity::generate().expect("cli");
+    let cli_id = cli.device_id();
+    let initiator = tokio::spawn(async move {
+        let mut s = LocalDialer::new().dial(&ep).await.expect("dial");
+        drive_v2_pake_pair_initiator(
+            s.as_mut(),
+            &cli,
+            "Cli".to_owned(),
+            "cli".to_owned(),
+            code,
+            None,
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), msg2_sent_rx)
+        .await
+        .expect("timed out waiting for msg2")
+        .expect("msg2 signal dropped");
+
+    let (roster_locked_tx, roster_locked_rx) = tokio::sync::oneshot::channel();
+    let (roster_unlock_tx, roster_unlock_rx) = std::sync::mpsc::channel();
+    let roster_locker = {
+        let roster = Arc::clone(&roster);
+        std::thread::spawn(move || {
+            let _roster_guard = roster.lock().expect("lock roster");
+            let _ = roster_locked_tx.send(());
+            let _ = roster_unlock_rx.recv();
+        })
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), roster_locked_rx)
+        .await
+        .expect("timed out locking roster")
+        .expect("roster locker dropped");
+    let _ = release_msg3_tx.send(());
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let burned_with_mgr_unlocked = loop {
+        let is_burned = match mgr.try_lock() {
+            Ok(mut guard) => guard
+                .allowed_live_codes(PairingPathKind::Remote, now_unix)
+                .is_empty(),
+            Err(std::sync::TryLockError::WouldBlock) => false,
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("PairingManager poisoned"),
+        };
+        if is_burned {
+            break true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(
+        burned_with_mgr_unlocked,
+        "PairingManager lock was not released after burning code while roster lock was held"
+    );
+
+    let _ = roster_unlock_tx.send(());
+    roster_locker.join().expect("roster locker join");
+
+    tokio::time::timeout(Duration::from_secs(5), responder)
+        .await
+        .expect("responder timed out after releasing roster lock")
+        .expect("responder join")
+        .expect("responder succeeds");
+    tokio::time::timeout(Duration::from_secs(5), initiator)
+        .await
+        .expect("initiator timed out after releasing roster lock")
+        .expect("initiator join")
+        .expect("initiator succeeds");
+    assert!(roster.lock().expect("lock roster").get(&cli_id).is_some());
 }
 
 fn fork_roster_entry(roster: &mut Roster, id: &str) -> (SigningKeypair, [u8; 32]) {
