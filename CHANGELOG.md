@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.9.0](https://github.com/agync/tendril/compare/v0.8.0...v0.9.0) (2027-01-01)
+
+
+### Features
+
+* **bindings:** add share links across SDKs ([d14ff23](https://github.com/agync/tendril/commit/d14ff239503d9b0b8b49b76db6b8280a4ffc367b))
+* **bindings:** expose await_host_confirmation ([fc4b01c](https://github.com/agync/tendril/commit/fc4b01ce4cef06d34dbf411aca3e621caf9cbaf1))
+* **bindings:** expose forget_host across SDKs ([3db0535](https://github.com/agync/tendril/commit/3db05358f46f8a8f3e89a8fcf9aa0716a851ad17))
+* **bindings:** expose pairing URI exp across SDKs ([59ded7b](https://github.com/agync/tendril/commit/59ded7b942893fec65e9905a685c7bc08abd2716))
+* **bindings:** expose session route across SDKs ([50215fd](https://github.com/agync/tendril/commit/50215fd97409e608504d364dc9796a6f7e117fa8))
+* **cli,ffi,wasm:** expose forget_host ([d61c58c](https://github.com/agync/tendril/commit/d61c58c30b3a3c7ad9118f457b524a9867ee9558))
+* **cli,ffi,wasm:** expose pairing URI exp opt-in ([39e2fe7](https://github.com/agync/tendril/commit/39e2fe7594e4422ef32893d2be5ea4aa7f5fd2d3))
+* **cli,ffi,wasm:** expose pending relay and await ([202d370](https://github.com/agync/tendril/commit/202d3702351d0f76d24949bceea266d4f9c58907))
+* **cli,ffi,wasm:** expose share link APIs ([66d41cd](https://github.com/agync/tendril/commit/66d41cd82673a4770c095f20e72232e9efff3304))
+* **core,runtime:** add initiator-side forget_host ([ebfff60](https://github.com/agync/tendril/commit/ebfff60ed576fdf08c37b78ee23c712721bfc72a))
+* **core,runtime:** add optional pairing URI exp ([08a1683](https://github.com/agync/tendril/commit/08a1683b3690cb3fb1da25ad80546b0247482127))
+* **core,runtime:** add pending relay and await ([cca1e78](https://github.com/agync/tendril/commit/cca1e78c3ea8dc0d7c6011df144c5acbe4e14b5a))
+* **core,runtime:** add revocable share links ([97572b5](https://github.com/agync/tendril/commit/97572b52cc4e855cc61a4ee4bc03b691da822c7d))
+* **core,runtime:** add SessionRoute and event ([48c12aa](https://github.com/agync/tendril/commit/48c12aac74f56480dbc362d86510d1b3f310d7a5))
+* **examples:** add crdt expiring-grant starter ([91bc34e](https://github.com/agync/tendril/commit/91bc34ec166dad8ac81b31374404c936a42b8cb9))
+* **examples:** add mcp phone approval starter ([0e5c1e3](https://github.com/agync/tendril/commit/0e5c1e39b778b3e5829d0686457d05a59ded03c4))
+* **ffi,wasm:** expose session route json ([7e3237a](https://github.com/agync/tendril/commit/7e3237aad47d26e7e34940c24e3bcbd4f641ad60))
+
+
+### Bug Fixes
+
+* **cli:** re-check v2 CRL nonces in print guard ([66a7bfd](https://github.com/agync/tendril/commit/66a7bfdecbc29bab94d785851a4bc3c94f773e2a))
+* **runtime:** check CRL on explicit relay drop ([90d3496](https://github.com/agync/tendril/commit/90d34969011c5525c9e6c41fed91033527085c1b))
+* **runtime:** release pairing lock during v2 msg3 ([3cdb724](https://github.com/agync/tendril/commit/3cdb724b097382c20dc270ce315baf82ec50da36))
+* **webtransport:** stop unknown uni with 0x0103 ([77112f4](https://github.com/agync/tendril/commit/77112f47bcf80c5343bf36356c24d5d3c1faee4c))
+
 ## [0.8.0](https://github.com/agync/tendril/compare/v0.7.1...v0.8.0) (2026-12-31)
 
 
