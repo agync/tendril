@@ -34,19 +34,19 @@ use tendril_core::{PREAMBLE_LEN, UPGRADE_CAP_WEBRTC_V1};
 use tendril_runtime::{
     ApnsPushMode, BrokerDialer, BrokerListener, BrokerServerConfig, DEFAULT_PRE_AUTH_TIMEOUT,
     DEFAULT_WRITE_TIMEOUT, DirectDialer, DirectListener, GroupPoolConfig, GroupPoolV2,
-    GroupV2Event, GroupV2GrantSender, LocalDialer, MAX_OUTER_FRAME_LEN, OverlayDialer, P2pDialer,
-    P2pOptions, P2pRelayAuth, P2pRelayMode, P2pV2Listener, PathDialer, PathListener, PathStream,
-    PrefixedPathStream, RelayClientAuth, RelayDialer, RelayListener, RelayV2Dialer,
-    RelayV2Listener, RelayV2ListenerConfig, SessionDriver, SessionEvent, StateStore,
-    V2ResponderState, V2SessionDriver, WakeAdapterKind, WakeConfigSpec, WakeTransportSettings,
-    WebRtcUpgradeEndpoint, WebRtcUpgradeHandle, WtDialer, WtListener, active_v2_mailbox_secrets,
-    build_wake_provider, drive_pair_responder_with_policy, drive_v2_pake_pair_initiator,
-    drive_v2_pake_pair_responder, group_v2_ingest_crl, group_v2_ingest_epoch_batch,
-    group_v2_ingest_local_grant, group_v2_ingest_manifest, group_v2_init_single,
-    group_v2_prepare_and_sign_manifest, group_v2_register_pinned_genesis,
+    GroupV2Event, GroupV2GrantSender, InboundRouter, LocalDialer, MAX_OUTER_FRAME_LEN,
+    OverlayDialer, P2pDialer, P2pOptions, P2pRelayAuth, P2pRelayMode, P2pV2Listener, PathDialer,
+    PathListener, PathStream, PowerProfile, PrefixedPathStream, RelayClientAuth, RelayDialer,
+    RelayListener, RelayV2Dialer, RelayV2RosterSync, RelayV2SlotOptions, SessionDriver,
+    SessionEvent, StateStore, V2ResponderState, V2SessionDriver, WakeAdapterKind, WakeConfigSpec,
+    WakeTransportSettings, WebRtcUpgradeEndpoint, WebRtcUpgradeHandle, WtDialer, WtListener,
+    active_v2_mailbox_secrets, build_wake_provider, drive_pair_responder_with_policy,
+    drive_v2_pake_pair_initiator, drive_v2_pake_pair_responder, group_v2_ingest_crl,
+    group_v2_ingest_epoch_batch, group_v2_ingest_local_grant, group_v2_ingest_manifest,
+    group_v2_init_single, group_v2_prepare_and_sign_manifest, group_v2_register_pinned_genesis,
     group_v2_validate_proposal, lookup_v2_mailbox_secret_for_pair,
     lookup_v2_mailbox_secret_for_target, pairing_path_kind_for_stream, parse_p2p_relay_mode,
-    parse_p2p_relay_modes, peek_exact, pinned_pairing_floor, probe_p2p_v2_endpoint,
+    parse_p2p_relay_modes, peek_exact, pinned_pairing_floor, probe_p2p_v2_endpoint, recv_routed,
     wake_and_connect_v2_session,
 };
 use tokio::sync::mpsc;
@@ -644,6 +644,9 @@ struct PeerState {
     webrtc_tx: mpsc::Sender<Box<dyn PathStream>>,
     webrtc_rx: mpsc::Receiver<Box<dyn PathStream>>,
     listener_tasks: Vec<JoinHandle<()>>,
+    relay_v2_router: Arc<InboundRouter>,
+    relay_v2_roster_mirror: Arc<StdMutex<Roster>>,
+    relay_v2_sync: Arc<RelayV2RosterSync>,
     session: Option<SessionBackend>,
     v2_pools: HashMap<String, GroupPoolV2>,
 }
@@ -652,6 +655,21 @@ impl PeerState {
     fn new() -> Self {
         let (accepted_tx, accepted_rx) = mpsc::channel(32);
         let (webrtc_tx, webrtc_rx) = mpsc::channel(8);
+        let relay_v2_router = Arc::new(InboundRouter::new());
+        let (v2_pair_q, v2_sess_q) = relay_v2_router.split_v2_queues();
+        let mut listener_tasks = Vec::new();
+        for q in [v2_pair_q, v2_sess_q] {
+            let tx = accepted_tx.clone();
+            listener_tasks.push(tokio::spawn(async move {
+                while let Ok(Some((stream, _guard))) =
+                    recv_routed(&q, Duration::from_secs(3600)).await
+                {
+                    if tx.send(stream).await.is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
         Self {
             store: None,
             identity: None,
@@ -665,7 +683,10 @@ impl PeerState {
             webrtc_handle: None,
             webrtc_tx,
             webrtc_rx,
-            listener_tasks: Vec::new(),
+            listener_tasks,
+            relay_v2_router,
+            relay_v2_roster_mirror: Arc::new(StdMutex::new(Roster::new())),
+            relay_v2_sync: Arc::new(RelayV2RosterSync::new()),
             session: None,
             v2_pools: HashMap::new(),
         }
@@ -690,7 +711,23 @@ impl PeerState {
         Ok(bound)
     }
 
+    fn sync_relay_v2_mirror(&self) {
+        *self
+            .relay_v2_roster_mirror
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = self.roster.clone();
+        let mirror = Arc::clone(&self.relay_v2_roster_mirror);
+        self.relay_v2_sync.stop_unusable_with(move || {
+            mirror
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        });
+        self.relay_v2_sync.notify();
+    }
+
     fn persist_roster(&self) -> Result<(), String> {
+        self.sync_relay_v2_mirror();
         if let Some(store) = &self.store {
             store.save_roster(&self.roster).map_err(|e| e.to_string())?;
         }
@@ -723,6 +760,8 @@ impl PeerState {
 
 impl Drop for PeerState {
     fn drop(&mut self) {
+        self.relay_v2_sync.stop_all();
+        self.relay_v2_router.close();
         self.close_v2_pools();
         self.shutdown_listeners();
     }
@@ -1242,50 +1281,69 @@ async fn dispatch_cmd(state: &mut PeerState, cmd: PeerCmd) -> (serde_json::Value
                 }
                 None => None,
             };
-            let secrets: Vec<[u8; 32]> = if let Some(ref pid) = peer_id.filter(|s| !s.is_empty()) {
-                match lookup_v2_mailbox_secret_for_target(&state.roster, pid) {
-                    Ok(sec) => vec![*sec],
+            state.sync_relay_v2_mirror();
+            let opts = RelayV2SlotOptions {
+                expected_host,
+                auth: state.transport_cfg.relay_auth.clone(),
+                power_profile: PowerProfile::Standard,
+                allow_insecure_ws: false,
+            };
+            let mirror = Arc::clone(&state.relay_v2_roster_mirror);
+            let read_roster = Arc::new(move || {
+                mirror
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            });
+            let bound_ep = if let Some(ref pid) = peer_id.filter(|s| !s.is_empty()) {
+                let secret = match lookup_v2_mailbox_secret_for_target(&state.roster, pid) {
+                    Ok(sec) => sec,
+                    Err(e) => return (err_json(e.to_string()), false),
+                };
+                match state
+                    .relay_v2_sync
+                    .bind_explicit(
+                        &relay_url,
+                        opts,
+                        pid,
+                        secret,
+                        &state.relay_v2_router,
+                        &tokio::runtime::Handle::current(),
+                        || {
+                            state
+                                .relay_v2_roster_mirror
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clone()
+                        },
+                    )
+                    .await
+                {
+                    Ok(ep) => Some(ep),
                     Err(e) => return (err_json(e.to_string()), false),
                 }
             } else {
-                let list: Vec<[u8; 32]> = active_v2_mailbox_secrets(&state.roster)
-                    .into_iter()
-                    .map(|(_, sec)| *sec)
-                    .collect();
-                if list.is_empty() {
-                    return (
-                        err_json("no active v2 peers with mailbox_secret in roster"),
-                        false,
-                    );
-                }
-                list
-            };
-            let mut first_ep = None;
-            for secret in secrets {
-                let cfg = RelayV2ListenerConfig {
-                    expected_host: expected_host.clone(),
-                    write_timeout: DEFAULT_WRITE_TIMEOUT,
-                    allow_insecure_ws: false,
-                    replay_cache: None,
-                    unix_secs: None,
-                    auth: state.transport_cfg.relay_auth.clone(),
-                    ..RelayV2ListenerConfig::default()
-                };
-                match RelayV2Listener::bind_with_config(relay_url.clone(), secret, cfg).await {
-                    Ok(listener) => {
-                        if first_ep.is_none() {
-                            first_ep = Some(listener.local_endpoint());
-                        }
-                        let task = state.spawn_listener(Box::new(listener));
-                        state.listener_tasks.push(task);
-                    }
+                match state
+                    .relay_v2_sync
+                    .register_dynamic_and_sync(
+                        &relay_url,
+                        opts,
+                        Arc::clone(&state.relay_v2_router),
+                        tokio::runtime::Handle::current(),
+                        None,
+                        None,
+                        read_roster,
+                    )
+                    .await
+                {
+                    Ok((_, returned)) => Some(returned),
                     Err(e) => return (err_json(e.to_string()), false),
                 }
-            }
+            };
             (
                 serde_json::json!({
                     "ok": true,
-                    "endpoint": first_ep,
+                    "endpoint": bound_ep,
                     "webrtc_upgrade_addr": webrtc_addr,
                 }),
                 false,

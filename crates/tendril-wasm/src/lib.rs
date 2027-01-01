@@ -10423,3 +10423,32 @@ mod session_route_tests {
         assert!(tendril_core::policy::ProviderId::parse("bogus").is_none());
     }
 }
+
+/// Returns the jittered retry delay in milliseconds for `await_host_confirmation` attempt
+/// `attempt` (`0`-indexed), sampled in `[0.75 * base, base]` (`2, 5, 10, 30 s` cap).
+#[wasm_bindgen]
+pub fn host_confirm_delay_ms(attempt: u32) -> f64 {
+    let rand_u32 = u32::from_le_bytes(tendril_core::crypto::random_bytes::<4>().unwrap_or([0; 4]));
+    tendril_core::host_confirm_delay_ms(attempt as usize, rand_u32) as f64
+}
+
+#[cfg(test)]
+mod host_confirm_tests {
+    use super::*;
+
+    #[test]
+    fn host_confirm_delay_ms_stays_in_spec_bands() {
+        for (attempt, min, max) in [
+            (0u32, 1500.0, 2000.0),
+            (1, 3750.0, 5000.0),
+            (2, 7500.0, 10000.0),
+            (3, 22500.0, 30000.0),
+            (10, 22500.0, 30000.0),
+        ] {
+            for _ in 0..8 {
+                let d = host_confirm_delay_ms(attempt);
+                assert!((min..=max).contains(&d), "attempt={attempt} d={d}");
+            }
+        }
+    }
+}

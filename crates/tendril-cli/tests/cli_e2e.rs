@@ -5261,3 +5261,134 @@ fn cli_e2e_pairing_uri_include_exp_opt_in_and_expired_pair_fails_pre_dial() {
     assert!(stderr.contains("pairing code expired"), "stderr={stderr}");
     assert!(stderr.contains("\"committed\":false"), "stderr={stderr}");
 }
+
+#[test]
+fn cli_e2e_serve_relay_v2_zero_peer_and_dial_await_confirmation() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let relay = rt
+        .block_on(tendril_runtime::providers::EmbeddedRelay::bind_local(
+            "127.0.0.1",
+        ))
+        .unwrap();
+    let v2_url = relay.ws_v2_url();
+
+    let (host_dir, client_dir, cli_dev_id) = init_pair_dirs("cli-await-host");
+
+    // Host starts with 0 paired peers serving /v2/relay and a direct listener for pairing.
+    let (_serve, _serve_stdout, listening) = spawn_serve(
+        host_dir.path(),
+        &[
+            "--listen",
+            "127.0.0.1:0",
+            "--relay",
+            &v2_url,
+            "--relay-host",
+            "127.0.0.1",
+            "--issue-code",
+            "lan",
+            "--wire-v2",
+        ],
+    );
+    let direct = listening["direct_endpoint"]
+        .as_str()
+        .expect("direct endpoint");
+    let code = listening["pairing_code"].as_str().expect("pairing code");
+
+    // Pair client over direct with wire-v2 (host remains Pending).
+    let pair_out = run_tendril(
+        client_dir.path(),
+        &[
+            "pair",
+            "--endpoint",
+            direct,
+            "--code",
+            code,
+            "--name",
+            "cli-await-client",
+            "--wire-v2",
+        ],
+    );
+    assert!(
+        pair_out.status.success(),
+        "pair failed: {}",
+        String::from_utf8_lossy(&pair_out.stderr)
+    );
+    let pair_json: serde_json::Value = serde_json::from_slice(&pair_out.stdout).unwrap();
+    let sas = pair_json["sas"].as_str().unwrap().to_owned();
+    let dev_id = cli_dev_id;
+
+    // Client confirms host locally.
+    let cli_confirm = run_tendril(
+        client_dir.path(),
+        &["confirm", "cli-await-host", "--sas", &sas],
+    );
+    assert!(
+        cli_confirm.status.success(),
+        "client confirm failed: {}",
+        String::from_utf8_lossy(&cli_confirm.stderr)
+    );
+
+    // Reject missing --wire-v2 or 0 timeout.
+    let bad_flag = run_tendril(
+        client_dir.path(),
+        &[
+            "dial",
+            "--target",
+            "cli-await-host",
+            "--endpoint",
+            &v2_url,
+            "--await-confirmation-secs",
+            "5",
+        ],
+    );
+    assert!(!bad_flag.status.success());
+    let zero_flag = run_tendril(
+        client_dir.path(),
+        &[
+            "dial",
+            "--target",
+            "cli-await-host",
+            "--endpoint",
+            &v2_url,
+            "--wire-v2",
+            "--await-confirmation-secs",
+            "0",
+        ],
+    );
+    assert!(!zero_flag.status.success());
+
+    // Host confirms after 400ms while client waits via /v2/relay.
+    let host_path = host_dir.path().to_path_buf();
+    let confirm_thr = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let out = run_tendril(&host_path, &["confirm", &dev_id, "--sas", &sas]);
+        assert!(
+            out.status.success(),
+            "host confirm failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    });
+    let dial_out = run_tendril(
+        client_dir.path(),
+        &[
+            "dial",
+            "--target",
+            "cli-await-host",
+            "--endpoint",
+            &v2_url,
+            "--relay-host",
+            "127.0.0.1",
+            "--wire-v2",
+            "--relay-v2",
+            "--await-confirmation-secs",
+            "15",
+        ],
+    );
+    confirm_thr.join().unwrap();
+    assert!(
+        dial_out.status.success(),
+        "dial --await-confirmation-secs failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&dial_out.stdout),
+        String::from_utf8_lossy(&dial_out.stderr)
+    );
+}

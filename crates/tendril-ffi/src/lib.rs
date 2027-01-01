@@ -64,18 +64,19 @@ use tendril_runtime::{
     MeetingPairOptions, NetworkSnapshot, OverlayDialer, PairAccepted, PairAttempt, PairDriveResult,
     PairPump, PairStream, PathDialer, PathListener, PathStream, PowerProfile, PreAuthRateLimiter,
     PumpNext, RelayClientAuth, RelayDialer, RelayListener, RelayListenerConfig, RelayV2Dialer,
-    RelayV2Listener, RelayV2ListenerConfig, RosterAccess, RouteAnnouncer, RouteSetSink,
-    RoutedInbound, RuntimeError, ServedListener, SessionDriver, SessionEvent, StateStore,
-    V2PairDriveResult, V2ResponderState, V2SessionDriver, WakeAdapterKind, WakeConfigSpec, WakeTag,
-    WakeTransportSettings, accept_pair_until, active_v2_mailbox_secrets, build_wake_provider,
-    connect_with_wake_policy, deserialize_identity_json_with_signer, dial_endpoint_with_auth,
+    RelayV2ReloadFn, RelayV2RosterSync, RelayV2SlotOptions, RosterAccess, RouteAnnouncer,
+    RouteSetSink, RoutedInbound, RuntimeError, ServedListener, SessionDriver, SessionEvent,
+    StateStore, V2PairDriveResult, V2ResponderState, V2SessionDriver, WakeAdapterKind,
+    WakeConfigSpec, WakeTag, WakeTransportSettings, accept_pair_until,
+    await_host_confirmation_until, build_wake_provider, connect_with_wake_policy,
+    deserialize_identity_json_with_signer, dial_endpoint_with_auth,
     drive_m2m_enroll_initiator_with_floor, drive_m2m_enroll_initiator_with_routes,
     drive_pair_responder_with_policy, drive_pair_responder_with_store,
     drive_v2_pake_pair_initiator_with_timeout, drive_v2_pake_pair_responder_with_options,
     drive_v2_pake_pair_responder_with_store, group_add_member, group_create, group_ingest_manifest,
     group_remove_member, lookup_v2_mailbox_secret_for_pair, lookup_v2_mailbox_secret_for_target,
     pairing_path_kind_for_stream, pinned_pairing_floor, recv_routed, serialize_identity_json,
-    verify_epoch_wake_tag_window,
+    validate_relay_v2_url, verify_epoch_wake_tag_window,
 };
 #[cfg(feature = "p2p-iroh")]
 use tendril_runtime::{
@@ -1182,7 +1183,7 @@ pub struct TendrilEndpoint {
     identity: Arc<EndpointIdentity>,
     roster: Arc<StdMutex<Roster>>,
     pair_mgr: Arc<StdMutex<PairingManager>>,
-    router: InboundRouter,
+    router: Arc<InboundRouter>,
     v2_state: Arc<V2ResponderState>,
     transport_cfg: StdMutex<EndpointTransportConfig>,
     default_power_profile: PowerProfile,
@@ -1221,6 +1222,9 @@ pub struct TendrilEndpoint {
     /// before `roster`.
     #[cfg(feature = "p2p-iroh")]
     p2p_v2_sync: Arc<P2pV2RosterSync>,
+    /// Dynamic `/v2/relay` listeners synced to eligible Active and Pending v2 peers; lock order:
+    /// `relay_v2_sync` before `roster`.
+    relay_v2_sync: Arc<RelayV2RosterSync>,
     /// True when the endpoint is configured as an extension/client-only handle that must never serve.
     client_only: bool,
 }
@@ -1230,6 +1234,7 @@ impl Drop for TendrilEndpoint {
         self.router.close();
         self.release_meetings();
         self.stop_p2p_v2_listeners();
+        self.relay_v2_sync.stop_all();
         let groups = self
             .group_rt
             .lock()
@@ -1509,6 +1514,11 @@ impl TendrilEndpoint {
 
     /// Runs a route write on the shared roster handle (which folds held revocations in before it
     /// writes) under the endpoint's store lock, so it serializes with [`Self::mutate_roster`].
+    fn stop_unusable_relay_v2_listeners(&self) {
+        self.relay_v2_sync
+            .stop_unusable_with(|| lock_roster(&self.roster).clone());
+    }
+
     fn route_write<T>(
         &self,
         f: impl FnOnce(&RosterAccess) -> Result<T, RuntimeError>,
@@ -1522,6 +1532,7 @@ impl TendrilEndpoint {
         };
         #[cfg(feature = "p2p-iroh")]
         self.stop_unusable_p2p_v2_listeners();
+        self.stop_unusable_relay_v2_listeners();
         res
     }
 
@@ -1536,6 +1547,7 @@ impl TendrilEndpoint {
         let res = commit_held_revocations_locked(&self.route_access, &self.store_lock, &self.rt);
         #[cfg(feature = "p2p-iroh")]
         self.stop_unusable_p2p_v2_listeners();
+        self.stop_unusable_relay_v2_listeners();
         res
     }
 
@@ -1560,6 +1572,8 @@ impl TendrilEndpoint {
         };
         #[cfg(feature = "p2p-iroh")]
         self.stop_unusable_p2p_v2_listeners();
+        self.stop_unusable_relay_v2_listeners();
+        self.relay_v2_sync.notify();
         res
     }
 
@@ -1569,6 +1583,7 @@ impl TendrilEndpoint {
         let res = reload_roster_locked(&self.route_access, &self.store_lock, &self.rt);
         #[cfg(feature = "p2p-iroh")]
         self.stop_unusable_p2p_v2_listeners();
+        self.stop_unusable_relay_v2_listeners();
         res
     }
 
@@ -2145,7 +2160,7 @@ fn build_endpoint_handle(
         identity: Arc::new(identity),
         roster,
         pair_mgr: Arc::new(StdMutex::new(PairingManager::new(PairingConfig::default()))),
-        router,
+        router: Arc::new(router),
         v2_state: Arc::new(V2ResponderState::with_config(
             tendril_runtime::V2ResponderConfig {
                 jitter: default_power_profile.v2_jitter(),
@@ -2175,6 +2190,7 @@ fn build_endpoint_handle(
         p2p_v2_sync: Arc::new(P2pV2RosterSync::new_with_roster_check(Arc::new(
             move |pid| lookup_v2_mailbox_secret_for_target(&lock_roster(&p2p_v2_roster), pid).ok(),
         ))),
+        relay_v2_sync: Arc::new(RelayV2RosterSync::new()),
         client_only,
     }))
 }
@@ -2382,6 +2398,7 @@ pub struct TendrilSession {
     initiator: bool,
     #[cfg(feature = "p2p-iroh")]
     p2p_v2_sync: Arc<P2pV2RosterSync>,
+    relay_v2_sync: Arc<RelayV2RosterSync>,
     session: SessionBackend,
 }
 
@@ -2442,12 +2459,18 @@ impl TendrilSession {
             .stop_unusable_with(|| usable_v2_mailbox_map(&lock_roster(&self.roster)));
     }
 
+    fn stop_unusable_relay_v2_listeners(&self) {
+        self.relay_v2_sync
+            .stop_unusable_with(|| lock_roster(&self.roster).clone());
+    }
+
     /// Reloads the roster from the store, keeping the revocation state only memory holds. Never
     /// writes.
     fn load_roster_from_store(&self) -> Result<(), String> {
         let res = reload_roster_locked(&self.route_access, &self.store_lock, &self.rt);
         #[cfg(feature = "p2p-iroh")]
         self.stop_unusable_p2p_v2_listeners();
+        self.stop_unusable_relay_v2_listeners();
         res
     }
 
@@ -2457,6 +2480,7 @@ impl TendrilSession {
         let res = commit_held_revocations_locked(&self.route_access, &self.store_lock, &self.rt);
         #[cfg(feature = "p2p-iroh")]
         self.stop_unusable_p2p_v2_listeners();
+        self.stop_unusable_relay_v2_listeners();
         res
     }
 
@@ -3345,6 +3369,7 @@ pub unsafe extern "C" fn tendril_endpoint_close(ep: *mut TendrilEndpoint) -> i32
         ep.router.close();
         ep.release_meetings();
         ep.stop_p2p_v2_listeners();
+        ep.relay_v2_sync.stop_all();
         if let Some(groups) = ep.group_runtime() {
             groups.shutdown();
         }
@@ -3943,10 +3968,11 @@ pub unsafe extern "C" fn tendril_endpoint_pair_accept(
             },
         ));
         // A pairing from the handshake of an earlier call counts as well.
-        if (accepted.get() || matches!(res, Ok(PairAccepted::Done(_))))
-            && let Err(e) = ep.commit_held_revocations()
-        {
-            return fail_accept_sync(res.err(), e);
+        if accepted.get() || matches!(res, Ok(PairAccepted::Done(_))) {
+            if let Err(e) = ep.commit_held_revocations() {
+                return fail_accept_sync(res.err(), e);
+            }
+            ep.relay_v2_sync.notify();
         }
 
         match pair_accept_result(res, "timed out accepting pair") {
@@ -4923,7 +4949,11 @@ struct ConnectRequest<'a> {
 /// A Wire v2 connect on an endpoint with a configured `WakeProvider` runs wake around the policy
 /// connect ([`connect_with_wake_policy`]) for both explicit endpoints and stored-route dials, so
 /// a woken connect also negotiates `route_seq`, ingests route sets and honours a recovery URI.
-fn connect_session(ep: &TendrilEndpoint, req: ConnectRequest<'_>) -> *mut TendrilSession {
+fn connect_session(
+    ep: &TendrilEndpoint,
+    req: ConnectRequest<'_>,
+    await_timeout: Option<Duration>,
+) -> *mut TendrilSession {
     let cfg = ep.snapshot_transport_cfg();
     let eff_profile = ep.effective_power_profile(&cfg);
     let endpoint = req.endpoint.filter(|e| !e.is_empty());
@@ -4957,17 +4987,28 @@ fn connect_session(ep: &TendrilEndpoint, req: ConnectRequest<'_>) -> *mut Tendri
         policy_connect(ep, req.wire, req.target, opts)
     };
     let wake = cfg.wake.as_ref().filter(|_| req.wire == 2);
-    let res = ep.rt.block_on(async {
+    let attempt = || async {
         match wake {
             Some(wake) => connect_with_wake_policy(&wake.to_dial_options(), connect_once)
                 .await
                 .map(|(outcome, _)| outcome),
             None => connect_once().await,
         }
+    };
+    let res = ep.rt.block_on(async {
+        match await_timeout {
+            Some(timeout_dur) => {
+                let deadline = tokio::time::Instant::now() + timeout_dur;
+                await_host_confirmation_until(deadline, ep.router.subscribe_shutdown(), attempt)
+                    .await
+            }
+            None => attempt().await,
+        }
     });
     let synced = ep.commit_held_revocations();
     #[cfg(feature = "p2p-iroh")]
     ep.stop_unusable_p2p_v2_listeners();
+    ep.stop_unusable_relay_v2_listeners();
     match res {
         Ok((session, winning_addr)) => {
             if endpoint.is_none() {
@@ -4989,6 +5030,7 @@ fn connect_session(ep: &TendrilEndpoint, req: ConnectRequest<'_>) -> *mut Tendri
                 initiator: true,
                 #[cfg(feature = "p2p-iroh")]
                 p2p_v2_sync: Arc::clone(&ep.p2p_v2_sync),
+                relay_v2_sync: Arc::clone(&ep.relay_v2_sync),
                 session,
             }))
         }
@@ -5091,6 +5133,7 @@ pub unsafe extern "C" fn tendril_session_connect(
                 idle_timeout: None,
                 stream: false,
             },
+            None,
         )
     })
 }
@@ -5160,6 +5203,7 @@ pub unsafe extern "C" fn tendril_session_accept(
                     initiator: false,
                     #[cfg(feature = "p2p-iroh")]
                     p2p_v2_sync: Arc::clone(&ep.p2p_v2_sync),
+                    relay_v2_sync: Arc::clone(&ep.relay_v2_sync),
                     session,
                 }))
             }
@@ -5800,63 +5844,100 @@ pub unsafe extern "C" fn tendril_endpoint_serve_relay_v2(
             return TENDRIL_ERR_INVALID_ARG;
         }
         let cfg = ep.snapshot_transport_cfg();
+        let eff_profile = ep.effective_power_profile(&cfg);
+        let opts = RelayV2SlotOptions {
+            expected_host: exp_host.map(ToOwned::to_owned),
+            auth: cfg.relay_auth.clone(),
+            power_profile: eff_profile,
+            allow_insecure_ws: false,
+        };
+        if let Err(e) = validate_relay_v2_url(url_s, opts.expected_host.as_deref(), false) {
+            set_last_error(e.to_string());
+            return TENDRIL_ERR_PROTOCOL;
+        }
+        if let Err((rc, msg)) = ep.start_hosting() {
+            set_last_error(msg);
+            return rc;
+        }
         if let Err(e) = ep.commit_held_revocations() {
             set_last_error(e);
             return TENDRIL_ERR_INTERNAL;
         }
-        let secrets: Vec<[u8; 32]> = {
-            let roster = lock_roster(&ep.roster);
-            if let Some(pid) = peer_opt.filter(|s| !s.is_empty()) {
+        let roster_arc = Arc::clone(&ep.roster);
+        let returned = if let Some(pid) = peer_opt.filter(|s| !s.is_empty()) {
+            let secret = {
+                let roster = lock_roster(&ep.roster);
                 match lookup_v2_target_secret(&roster, pid) {
-                    Ok(sec) => vec![*sec],
+                    Ok(sec) => sec,
                     Err((rc, msg)) => {
                         set_last_error(msg);
                         return rc;
                     }
                 }
-            } else {
-                let list: Vec<[u8; 32]> = active_v2_mailbox_secrets(&roster)
-                    .into_iter()
-                    .map(|(_, s)| *s)
-                    .collect();
-                if list.is_empty() {
-                    set_last_error("no active v2 peers with mailbox_secret in roster");
-                    return TENDRIL_ERR_NOT_FOUND;
-                }
-                list
-            }
-        };
-
-        let eff_profile = ep.effective_power_profile(&cfg);
-        let mut bound_listeners: Vec<RelayV2Listener> = Vec::with_capacity(secrets.len());
-        for secret in secrets {
-            let lcfg = RelayV2ListenerConfig {
-                expected_host: exp_host.map(ToOwned::to_owned),
-                write_timeout: DEFAULT_WRITE_TIMEOUT,
-                allow_insecure_ws: false,
-                replay_cache: None,
-                unix_secs: None,
-                auth: cfg.relay_auth.clone(),
-                power_profile: eff_profile,
             };
-            match ep
-                .rt
-                .block_on(RelayV2Listener::bind_with_config(url_s, secret, lcfg))
-            {
-                Ok(listener) => bound_listeners.push(listener),
+            match ep.rt.block_on(ep.relay_v2_sync.bind_explicit(
+                url_s,
+                opts,
+                pid,
+                secret,
+                &ep.router,
+                ep.rt.handle(),
+                || lock_roster(&roster_arc).clone(),
+            )) {
+                Ok(local_ep) => {
+                    ep.record_served(local_ep.clone(), None);
+                    local_ep
+                }
+                Err(RuntimeError::Closed) => {
+                    set_last_error("endpoint is closed");
+                    return TENDRIL_ERR_CLOSED;
+                }
                 Err(e) => {
                     set_last_error(e.to_string());
                     return TENDRIL_ERR_PROTOCOL;
                 }
             }
-        }
-        let first_ep = bound_listeners.first().map(|l| l.local_endpoint());
-        for listener in bound_listeners {
-            ep.spawn_listener(Box::new(listener));
-        }
-        let local_ep = first_ep.unwrap_or_else(|| url_s.to_owned());
-        ep.record_served(local_ep.clone(), None);
-        unsafe { write_out_cstring(out_endpoint, &local_ep) }
+        } else {
+            let reload_fn: Option<RelayV2ReloadFn> = ep.store.as_ref().map(|_| {
+                let access = ep.route_access.clone();
+                let store_lock = Arc::clone(&ep.store_lock);
+                Arc::new(move || {
+                    let access = access.clone();
+                    let store_lock = Arc::clone(&store_lock);
+                    Box::pin(async move {
+                        let _guard = store_lock.lock().await;
+                        tokio::task::spawn_blocking(move || access.reload())
+                            .await
+                            .map_err(|e| RuntimeError::Protocol(e.to_string()))?
+                    })
+                        as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>
+                }) as RelayV2ReloadFn
+            });
+            let read_roster = Arc::new(move || lock_roster(&roster_arc).clone());
+            match ep.rt.block_on(ep.relay_v2_sync.register_dynamic_and_sync(
+                url_s,
+                opts,
+                Arc::clone(&ep.router),
+                ep.rt.handle().clone(),
+                ep.store.clone(),
+                reload_fn,
+                read_roster,
+            )) {
+                Ok((canonical_url, returned_ep)) => {
+                    ep.record_served(canonical_url, None);
+                    returned_ep
+                }
+                Err(RuntimeError::Closed) => {
+                    set_last_error("endpoint is closed");
+                    return TENDRIL_ERR_CLOSED;
+                }
+                Err(e) => {
+                    set_last_error(e.to_string());
+                    return TENDRIL_ERR_PROTOCOL;
+                }
+            }
+        };
+        unsafe { write_out_cstring(out_endpoint, &returned) }
     })
 }
 
@@ -6086,10 +6167,11 @@ pub unsafe extern "C" fn tendril_endpoint_pair_v2_accept(
             },
         ));
         // A pairing from the handshake of an earlier call counts as well.
-        if (accepted.get() || matches!(res, Ok(PairAccepted::Done(_))))
-            && let Err(e) = ep.commit_held_revocations()
-        {
-            return fail_accept_sync(res.err(), e);
+        if accepted.get() || matches!(res, Ok(PairAccepted::Done(_))) {
+            if let Err(e) = ep.commit_held_revocations() {
+                return fail_accept_sync(res.err(), e);
+            }
+            ep.relay_v2_sync.notify();
         }
 
         match pair_accept_result(res, "timed out accepting v2 pair") {
@@ -6481,6 +6563,7 @@ pub unsafe extern "C" fn tendril_endpoint_meeting_wait(
                         "peer_id": device_id,
                         "sas": pairing_sas,
                     });
+                    ep.relay_v2_sync.notify();
                     unsafe { write_out_cstring(out_json, &out.to_string()) }
                 }
                 V2PairOutcome::InitiatorPending { .. } | V2PairOutcome::Rejected { .. } => {
@@ -6767,6 +6850,7 @@ pub unsafe extern "C" fn tendril_session_connect_v2(
                 idle_timeout: None,
                 stream: false,
             },
+            None,
         )
     })
 }
@@ -6834,6 +6918,7 @@ pub unsafe extern "C" fn tendril_session_accept_v2(
                     initiator: false,
                     #[cfg(feature = "p2p-iroh")]
                     p2p_v2_sync: Arc::clone(&ep.p2p_v2_sync),
+                    relay_v2_sync: Arc::clone(&ep.relay_v2_sync),
                     session,
                 }))
             }
@@ -7318,6 +7403,7 @@ unsafe fn pair_uri_impl(
             if r.host_confirmed {
                 ep.sync_p2p_v2_listeners();
             }
+            ep.relay_v2_sync.notify();
             r
         }
         Err(error) => return fail_pair_rejected(error),
@@ -7480,6 +7566,76 @@ pub unsafe extern "C" fn tendril_session_connect_with_options(
                 idle_timeout,
                 stream: opts.stream.unwrap_or(false),
             },
+            None,
+        )
+    })
+}
+
+/// Waits up to `timeout_ms` for host confirmation (`refused_pending`) on Wire v2.
+///
+/// `options_json` is `NULL` or as in [`tendril_session_connect_with_options`]; `wire` defaults to
+/// `2`, and `wire != 2` or `timeout_ms == 0` return `NULL` and set `tendril_last_error`.
+///
+/// # Safety
+/// `ep` and `target_host_id` must be valid non-null pointers; `options_json` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tendril_session_await_host_confirmation(
+    ep: *mut TendrilEndpoint,
+    target_host_id: *const c_char,
+    timeout_ms: u64,
+    options_json: *const c_char,
+) -> *mut TendrilSession {
+    ffi_ptr(|| {
+        if ep.is_null() {
+            set_last_error("null endpoint");
+            return ptr::null_mut();
+        }
+        if timeout_ms == 0 {
+            set_last_error("timeout_ms must be >= 1");
+            return ptr::null_mut();
+        }
+        let Ok(target_s) = (unsafe { cstr_to_str(target_host_id, "target_host_id") }) else {
+            return ptr::null_mut();
+        };
+        let Ok(opts_raw) = (unsafe { opt_cstr_to_str(options_json, "options_json") }) else {
+            return ptr::null_mut();
+        };
+        let opts: ConnectOptionsInput = match parse_options(opts_raw, "options_json") {
+            Ok(o) => o,
+            Err(e) => {
+                set_last_error(e);
+                return ptr::null_mut();
+            }
+        };
+        let wire = opts.wire.unwrap_or(2);
+        if wire != 2 {
+            set_last_error(format!(
+                "invalid wire {wire}: await_host_confirmation requires wire 2"
+            ));
+            return ptr::null_mut();
+        }
+        if opts.idle_timeout_ms == Some(0) {
+            set_last_error("idle_timeout_ms must be >= 1");
+            return ptr::null_mut();
+        }
+        let idle_timeout = opts.idle_timeout_ms.map(Duration::from_millis);
+        let ep = unsafe { &*ep };
+        connect_session(
+            ep,
+            ConnectRequest {
+                wire,
+                target: target_s,
+                grant: opts.grant,
+                skip_held_grant: opts.skip_held_grant.unwrap_or(false),
+                endpoint: opts.endpoint.as_deref(),
+                relay_host: opts.relay_host.as_deref(),
+                recovery_uri: opts.recovery_uri.filter(|u| !u.is_empty()),
+                replace_routes: opts.replace_routes.unwrap_or(false),
+                route_policy: opts.route_policy,
+                idle_timeout,
+                stream: opts.stream.unwrap_or(false),
+            },
+            Some(Duration::from_millis(timeout_ms)),
         )
     })
 }
@@ -11608,6 +11764,7 @@ mod direct_pair_classification_tests {
                 session: SessionBackend::V1(Arc::new(c_res.unwrap().into_concurrent())),
                 #[cfg(feature = "p2p-iroh")]
                 p2p_v2_sync: Arc::new(P2pV2RosterSync::default()),
+                relay_v2_sync: Arc::new(RelayV2RosterSync::new()),
             }));
             let s_sess = s_res.unwrap().into_concurrent();
             (c_sess, s_sess)

@@ -55,8 +55,8 @@ use tendril_runtime::{
     RouteAnnouncer, RouteSetSink, RuntimeError, SessionDriver, SessionEvent, StateStore,
     V2ResponderState, V2SessionDriver, WakeAdapterKind, WakeConfigSpec, WakeDialOptions,
     WakeOutcome, WakeSecret, WebRtcUpgradeEndpoint, WebRtcUpgradeHandle, WtListener,
-    build_wake_provider, check_relay_url, connect_with_wake_policy,
-    default_p2p_dialer_port_mapping, default_p2p_listener_port_mapping,
+    await_host_confirmation_until, build_wake_provider, check_relay_url, connect_with_wake_policy,
+    default_p2p_dialer_port_mapping, default_p2p_listener_port_mapping, desired_relay_v2_mailboxes,
     dial_endpoint_with_auth as runtime_dial_endpoint_with_auth,
     drive_m2m_enroll_initiator_with_routes, drive_pair_initiator_with_policy,
     drive_pair_responder_with_store, drive_v2_pair_initiator_with_policy,
@@ -609,6 +609,9 @@ enum Command {
         /// Limit of one write on an established session, for slow links (default 30000).
         #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u64).range(1000..=120_000))]
         write_timeout_ms: Option<u64>,
+        /// Wait up to this many seconds for host confirmation (`refused_pending`) on Wire v2.
+        #[arg(long, value_name = "SECS")]
+        await_confirmation_secs: Option<u64>,
         #[arg(long, allow_hyphen_values = true)]
         grant: Option<String>,
         #[arg(long, allow_hyphen_values = true)]
@@ -3121,6 +3124,7 @@ async fn await_pong_v2(
 struct V2RelaySync {
     added: Vec<String>,
     pending: Vec<String>,
+    next_pending_expiry: Option<u64>,
 }
 
 /// Adds and removes `/v2/relay` listeners to match `roster`. With `defer` the relay is known to
@@ -3136,15 +3140,13 @@ async fn sync_v2_relay_listeners_with_profile(
     power_profile: PowerProfile,
     mut defer: bool,
 ) -> Result<V2RelaySync, Box<dyn std::error::Error>> {
-    let relay_url = check_relay_url(v2_relay_url)?;
-    let mut desired: HashMap<String, [u8; 32]> = HashMap::new();
-    for (peer_id, entry) in roster.entries() {
-        if entry.state == PeerState::Active
-            && let Some(ref secrets) = entry.v2_secrets
-        {
-            desired.insert(peer_id.clone(), *secrets.mailbox_secret());
-        }
-    }
+    let relay_url = tendril_runtime::validate_relay_v2_url(v2_relay_url, expected_host, false)?;
+    let desired_set = desired_relay_v2_mailboxes(roster, now_unix());
+    let desired: HashMap<String, [u8; 32]> = desired_set
+        .entries
+        .into_iter()
+        .map(|(pid, entry)| (pid, *entry.secret))
+        .collect();
     let to_remove: Vec<String> = active
         .iter()
         .filter(|(pid, (sec, _))| desired.get(*pid) != Some(sec))
@@ -3155,7 +3157,10 @@ async fn sync_v2_relay_listeners_with_profile(
             let _ = stop_tx.send(true);
         }
     }
-    let mut sync = V2RelaySync::default();
+    let mut sync = V2RelaySync {
+        next_pending_expiry: desired_set.next_pending_expiry,
+        ..V2RelaySync::default()
+    };
     let handle = tokio::runtime::Handle::current();
     for (pid, secret) in desired {
         if active.contains_key(&pid) {
@@ -3701,6 +3706,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut active_v2_relays: HashMap<String, ([u8; 32], watch::Sender<bool>)> =
                 HashMap::new();
             let mut last_v2_roster_stamp = None;
+            let mut next_v2_pending_expiry: Option<u64> = None;
             let relay_v2_endpoints = if let Some(ref v2_url) = v2_relay_url {
                 let (roster_now, stamp_now) = store.load_roster_with_stamp()?;
                 last_v2_roster_stamp = stamp_now;
@@ -3715,6 +3721,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     !pending_endpoints.is_empty(),
                 )
                 .await?;
+                next_v2_pending_expiry = sync.next_pending_expiry;
                 pending_endpoints.extend(sync.pending);
                 sync.added
             } else {
@@ -4242,38 +4249,62 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 let store_changed = tendril_runtime::store_change_seq() != last_store_seq;
+                let expiry_wait = next_v2_pending_expiry
+                    .map(|exp| Duration::from_secs(exp.saturating_sub(now_unix())));
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => break,
                     () = async {
-                        if store_changed {
+                        if store_changed || expiry_wait.is_some_and(|d| d.is_zero()) {
                             return;
                         }
                         tokio::select! {
                             () = &mut notified => {}
                             _ = relay_sync_interval.tick() => {}
+                            () = async {
+                                match expiry_wait {
+                                    Some(d) => tokio::time::sleep(d).await,
+                                    None => std::future::pending().await,
+                                }
+                            } => {}
                         }
                     } => {
                         last_store_seq = tendril_runtime::store_change_seq();
                         group_hub.refresh();
-                        if let Some(ref v2_url) = v2_relay_url
-                            && let Ok(curr_stamp) = store.roster_stamp()
-                            && curr_stamp != last_v2_roster_stamp
-                            && let Ok((roster_now, fresh_stamp)) = store.load_roster_with_stamp()
-                        {
-                            last_v2_roster_stamp = fresh_stamp;
-                            if let Err(err) = sync_v2_relay_listeners_with_profile(
-                                &router,
-                                v2_url,
-                                effective_host.as_deref(),
-                                &resolved_relay_auth,
-                                &roster_now,
-                                &mut active_v2_relays,
-                                serve_power_profile,
-                                false,
-                            )
-                            .await
+                        if let Some(ref v2_url) = v2_relay_url {
+                            let now = now_unix();
+                            let expiry_due =
+                                next_v2_pending_expiry.is_some_and(|exp| now >= exp);
+                            let stamp_changed = store
+                                .roster_stamp()
+                                .ok()
+                                .is_some_and(|curr| curr != last_v2_roster_stamp);
+                            if (stamp_changed || expiry_due)
+                                && let Ok((roster_now, fresh_stamp)) =
+                                    store.load_roster_with_stamp()
                             {
-                                tracing::warn!(error = %err, "failed to sync v2 relay listeners");
+                                last_v2_roster_stamp = fresh_stamp;
+                                match sync_v2_relay_listeners_with_profile(
+                                    &router,
+                                    v2_url,
+                                    effective_host.as_deref(),
+                                    &resolved_relay_auth,
+                                    &roster_now,
+                                    &mut active_v2_relays,
+                                    serve_power_profile,
+                                    false,
+                                )
+                                .await
+                                {
+                                    Ok(sync) => {
+                                        next_v2_pending_expiry = sync.next_pending_expiry;
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            error = %err,
+                                            "failed to sync v2 relay listeners"
+                                        );
+                                    }
+                                }
                             }
                         }
                         if let Some(ref opts) = p2p_v2_opts
@@ -4718,12 +4749,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             power_profile,
             idle_timeout_ms,
             write_timeout_ms,
+            await_confirmation_secs,
             grant,
             message,
         } => {
             validate_explicit_p2p_args(&p2p_args)?;
             if idle_timeout_ms == Some(0) {
                 return Err("--idle-timeout-ms must be >= 1".into());
+            }
+            if await_confirmation_secs == Some(0) {
+                return Err("--await-confirmation-secs must be >= 1".into());
+            }
+            if await_confirmation_secs.is_some() && !wire_v2 {
+                return Err("--await-confirmation-secs requires --wire-v2".into());
             }
             let dial_power_profile: PowerProfile = power_profile.into();
             let idle_timeout = idle_timeout_ms.map(Duration::from_millis);
@@ -4836,18 +4874,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let identity = Arc::new(identity);
 
             let mut out = if wire_v2 {
-                let (res, wake_outcome) = match &wake {
-                    Some(wake) => {
-                        wake_connect_v2(&identity, &target, &access, make_opts, wake).await
+                let connect_once = || async {
+                    match &wake {
+                        Some(wake) => {
+                            wake_connect_v2(&identity, &target, &access, make_opts, wake).await
+                        }
+                        None => V2SessionDriver::connect_with_policy_and_store(
+                            Arc::clone(&identity),
+                            &target,
+                            &access,
+                            make_opts(),
+                        )
+                        .await
+                        .map(|res| (res, None)),
                     }
-                    None => V2SessionDriver::connect_with_policy_and_store(
-                        Arc::clone(&identity),
-                        &target,
-                        &access,
-                        make_opts(),
-                    )
-                    .await
-                    .map(|res| (res, None)),
+                };
+                let (res, wake_outcome) = match await_confirmation_secs {
+                    Some(secs) => {
+                        let (cancel_tx, cancel_rx) = watch::channel(false);
+                        let ctrl = tokio::spawn(async move {
+                            if tokio::signal::ctrl_c().await.is_ok() {
+                                let _ = cancel_tx.send(true);
+                            }
+                        });
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+                        let awaited =
+                            await_host_confirmation_until(deadline, cancel_rx, connect_once).await;
+                        ctrl.abort();
+                        awaited
+                    }
+                    None => connect_once().await,
                 }
                 .map_err(attempt_failed)?;
                 let mut roster = store.load_roster()?;
