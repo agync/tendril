@@ -6,6 +6,45 @@ export interface BenchmarkResult {
   maxMs: number;
 }
 
+export type ShareAudienceName = "any" | "claim" | "device" | "anchor";
+
+export interface ShareUriInfo {
+  v: number;
+  host: string;
+  sid: string;
+  k: string;
+  sh: string;
+  id: string | null;
+  seq: number | null;
+  aud: ShareAudienceName;
+  sub: string | null;
+  rp: string | null;
+  ep: string[];
+  exp: number | null;
+  rq: number;
+  rs: string;
+}
+
+export interface ConnectShareOptions {
+  endpoint?: string | null;
+  name?: string | null;
+  stream?: boolean;
+  anchorSigningPubB64?: string | null;
+  anchorGrantJson?: string | null;
+  ephemeralIdentity?: boolean;
+  useClientIdentity?: boolean;
+  idleTimeoutMs?: number | null;
+  relayAuthTicket?: string | Record<string, unknown> | null;
+  relayAuthSecret?: string | Uint8Array | null;
+  relayAuthOrigins?: string[] | null;
+  allowInsecureWs?: boolean;
+  p2pRelayUrls?: string[] | null;
+  p2pRelayAuthToken?: string | Uint8Array | null;
+  p2pApiSecret?: never | null;
+  timeoutMs?: number;
+  signal?: AbortSignal | null;
+}
+
 export interface ParsedPairingUri {
   host_name: string;
   code: string;
@@ -602,6 +641,7 @@ export function verifyGrantJson(
   crlJson?: string | null
 ): boolean;
 export function parsePairingUri(uri: string): ParsedPairingUri;
+export function parseShareUri(uri: string): ShareUriInfo;
 export function computeRelayAuthHmacB64(
   secretBytes: Uint8Array,
   op: "register" | "dial",
@@ -900,6 +940,13 @@ export class WasmV2SessionInitiator {
     grant_json?: string | null,
     crl_seq?: number | null
   );
+  static new_share(
+    identity: unknown,
+    share_uri: string,
+    options_json: string | null | undefined,
+    now_unix: number
+  ): WasmV2SessionInitiator;
+  is_share_session(): boolean;
   with_upgrade_caps(caps_json: string): void;
   negotiated_upgrade_caps_json(): string;
   can_send_path_upgrade(): boolean;
@@ -1224,6 +1271,12 @@ export class TendrilWebClient {
         crlSeq?: number | null;
       }
   ): Promise<TendrilWebSession>;
+  /**
+   * Connects to a host using a mandatory-signed `tendril://share` URI (or `#` fragment wrapper).
+   * Uses a fresh ephemeral identity by default for `any` audience shares, never writes to the
+   * client roster, and forbids `webrtc/v1` upgrades.
+   */
+  connectShare(shareUri: string, opts?: ConnectShareOptions): Promise<TendrilWebSession>;
   /**
    * Waits up to `timeoutMs` (default `60000`) for host confirmation (`refused_pending`) on Wire
    * v2 using jittered `[0.75 * base, base]` delays (`2, 5, 10, 30 s` cap). Retries

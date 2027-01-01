@@ -3826,6 +3826,135 @@ public final class TendrilJniConformanceTest {
     verifyGroupV2();
     verifyGroupV2RemoveMember();
     System.out.println("JNI_GROUP_V2_OK=true");
+    verifyShares();
+    System.out.println("JNI_SHARE_OK=true");
+  }
+
+  private static void checkShareCode(String expectedCode, Runnable call) {
+    try {
+      call.run();
+    } catch (TendrilCodedException e) {
+      check(
+          expectedCode.equals(e.getCode()),
+          "expected TendrilCodedException code " + expectedCode + ", got " + e.getCode());
+      return;
+    }
+    throw new AssertionError("expected TendrilCodedException code " + expectedCode);
+  }
+
+  private static String extractShareQueryParam(String uri, String name) {
+    int q = uri.indexOf('?');
+    if (q < 0) {
+      return null;
+    }
+    for (String pair : uri.substring(q + 1).split("&")) {
+      int eq = pair.indexOf('=');
+      if (eq > 0 && pair.substring(0, eq).equals(name)) {
+        return pair.substring(eq + 1);
+      }
+    }
+    return null;
+  }
+
+  private static void verifyShares() throws Exception {
+    long ep = TendrilNative.endpointNew(null, "jni-share-host");
+    try {
+      Map<String, Object> info = asObj(Json.parse(TendrilNative.endpointInfoJson(ep)));
+      String k = asStr(info.get("static_pub"));
+      String sh = asStr(info.get("signing_pub_hash"));
+      String rp = asStr(info.get("relay_pub"));
+
+      String issueOpts =
+          Json.stringify(
+              Map.of(
+                  "caps", List.of("fs.read"),
+                  "label", "jni-share",
+                  "ttl_secs", 600L,
+                  "audience", "claim",
+                  "max_devices", 2,
+                  "max_concurrent", 4));
+      Map<String, Object> issued = asObj(Json.parse(TendrilNative.issueShareUri(ep, issueOpts)));
+      String sid = asStr(issued.get("share_id"));
+      String uri = asStr(issued.get("uri"));
+      String sk = extractShareQueryParam(uri, "sk");
+      check(sid.startsWith("shr_"), "expected shr_ share id: " + sid);
+      check(sk != null && sk.length() == 43, "missing sk in issued share URI");
+      check("claim".equals(issued.get("audience")), "unexpected audience: " + issued.get("audience"));
+
+      for (String wrapped : List.of(uri, "#" + uri, "https://app.example/open#" + uri)) {
+        String parsedRaw = TendrilNative.parseShareUriJson(wrapped);
+        check(!parsedRaw.contains("\"sk\""), "parseShareUriJson leaked sk key");
+        check(!parsedRaw.contains(sk), "parseShareUriJson leaked sk value");
+        Map<String, Object> parsed = asObj(Json.parse(parsedRaw));
+        check(((Number) parsed.get("v")).intValue() == 1, "expected v=1");
+        check(sid.equals(parsed.get("sid")), "sid mismatch");
+        check("claim".equals(parsed.get("aud")), "aud mismatch");
+      }
+
+      String dummyRs = "A".repeat(86);
+      String base =
+          "tendril://share?v=1&host=share-host&sid=shr_0123456789abcdef&sk="
+              + sk
+              + "&k="
+              + k
+              + "&sh="
+              + sh;
+      String unsigned = base + "&ep=wt%3A%2F%2F127.0.0.1%3A4433";
+      String missingRs = unsigned + "&rq=1";
+      String longHint = "wss%3A%2F%2Frelay.example%2F" + "a".repeat(220);
+      List<String> badUris =
+          List.of(
+              "https://app.example/open?sk=" + sk + "#" + uri,
+              "https://app.example/open?%73%6b%3dabc#" + uri,
+              "https://app.example/open?u=tendril://share#" + uri,
+              "https://app.example/open?u=tendril%3A%2F%2Fshare#" + uri,
+              "https://app.example/" + "a".repeat(2050) + "#" + uri,
+              base + "&rp=" + rp + "&ep=" + longHint + "," + longHint + "," + longHint + "," + longHint + "&rq=1&rs=" + dummyRs,
+              unsigned,
+              missingRs,
+              base + "&ep=wss%3A%2F%2Frelay.example%2Fv2%2Frelay&rq=1&rs=" + dummyRs,
+              base + "&ep=iroh%3A%2F%2Fv2&rq=1&rs=" + dummyRs,
+              base + "&ep=local%3Atendril&rq=1&rs=" + dummyRs,
+              base + "&ep=unix%3A%2F%2F%2Ftmp%2Ftendril.sock&rq=1&rs=" + dummyRs);
+      for (String bad : badUris) {
+        checkShareCode("invalid_share_uri", () -> TendrilNative.parseShareUriJson(bad));
+      }
+
+      long pastExp = java.time.Instant.now().getEpochSecond() - 120L;
+      String expiredUri = base + "&ep=wt%3A%2F%2F127.0.0.1%3A4433&exp=" + pastExp + "&rq=1&rs=" + dummyRs;
+      checkShareCode("share_expired", () -> TendrilNative.connectShare(ep, expiredUri, null));
+      checkShareCode("invalid_share_uri", () -> TendrilNative.connectShare(ep, unsigned, null));
+
+      String listRaw = TendrilNative.listSharesJson(ep);
+      check(!listRaw.contains("\"sk\""), "listSharesJson leaked sk");
+      check(!listRaw.contains("transport_seed"), "listSharesJson leaked transport_seed");
+      List<Object> list = asArr(Json.parse(listRaw));
+      check(list.size() == 1, "expected 1 share, got " + list.size());
+      check(sid.equals(asObj(list.get(0)).get("share_id")), "list share_id mismatch");
+
+      checkShareCode(
+          "peer_not_found", () -> TendrilNative.kickShareDevice(ep, sid, "dev_0000000000000000"));
+      TendrilNative.withdrawShare(ep, sid);
+      checkShareCode("share_not_found", () -> TendrilNative.withdrawShare(ep, sid));
+      checkShareCode(
+          "share_not_found", () -> TendrilNative.kickShareDevice(ep, sid, "dev_0000000000000000"));
+      check(asArr(Json.parse(TendrilNative.listSharesJson(ep))).isEmpty(), "expected empty share list");
+
+      for (List<String> disallowed :
+          List.of(
+              List.<String>of(),
+              List.of("session.open"),
+              List.of("pair.mint"),
+              List.of("roster.write"),
+              List.of("group.add"),
+              List.of("share.redeem"))) {
+        String badOpts = Json.stringify(Map.of("caps", disallowed));
+        checkShareCode("share_capability_disallowed", () -> TendrilNative.issueShareUri(ep, badOpts));
+      }
+    } finally {
+      TendrilNative.endpointClose(ep);
+      TendrilNative.endpointFree(ep);
+    }
   }
 
   private static void checkGroupV2Code(String expectedCode, Runnable call) {

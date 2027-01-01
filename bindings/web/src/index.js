@@ -10,6 +10,7 @@ import initWasm, {
   WasmV2SessionInitiator,
   canonical_relay_host,
   check_pairing_uri_expiry,
+  check_share_uri_not_expired,
   host_confirm_delay_ms,
   classify_pairing_code,
   compute_code_mac,
@@ -24,6 +25,7 @@ import initWasm, {
   meeting_mailbox_pub_for_url_bytes,
   pairing_sas,
   parse_pairing_uri_json,
+  parse_share_uri_json,
   relay_auth_origin_allowed,
   session_route_json,
   v2_epoch_within_skew,
@@ -586,10 +588,28 @@ const ERROR_SEVERITY = {
   refused_revoked: 5,
   refused_pending: 5,
   refused: 5,
+  share_device_kicked: 5,
+  share_claim_limit_reached: 5,
+  share_expired: 5,
   version_downgrade: 4,
   host_key_unverified: 3,
+  invalid_signature: 3,
+  invalid_share_uri: 2,
   invalid_pairing_uri: 2,
 };
+
+const SHARE_FATAL_CODES = new Set([
+  "rotation_fork_detected",
+  "peer_revoked",
+  "host_key_unverified",
+  "invalid_signature",
+  "version_downgrade",
+  "share_expired",
+  "share_device_kicked",
+  "share_claim_limit_reached",
+  "share_not_found",
+  "invalid_share_uri",
+]);
 
 function errorSeverity(err) {
   return ERROR_SEVERITY[err?.code] ?? 1;
@@ -1058,6 +1078,14 @@ export function verifyGrantJson(
 export function parsePairingUri(uri) {
   try {
     return JSON.parse(parse_pairing_uri_json(uri));
+  } catch (err) {
+    throw toError(err);
+  }
+}
+
+export function parseShareUri(uri) {
+  try {
+    return JSON.parse(parse_share_uri_json(uri));
   } catch (err) {
     throw toError(err);
   }
@@ -3107,6 +3135,406 @@ export class TendrilWebClient {
       );
     }
     return this.#withHold(() => this.#connectWithPolicy(2, options));
+  }
+
+  async connectShare(shareUri, opts = {}) {
+    if (opts?.p2pApiSecret) {
+      throw new Error(
+        "p2pApiSecret is not permitted in browser clients; pass a scoped p2pRelayAuthToken"
+      );
+    }
+    return this.#withHold(() => this.#connectShare(shareUri, opts ?? {}));
+  }
+
+  async #connectShare(shareUri, opts) {
+    const {
+      endpoint = null,
+      name = null,
+      stream = undefined,
+      anchorSigningPubB64 = null,
+      anchorGrantJson = null,
+      ephemeralIdentity = undefined,
+      useClientIdentity = undefined,
+      idleTimeoutMs = null,
+      relayAuthTicket = null,
+      relayAuthSecret = null,
+      relayAuthOrigins = null,
+      allowInsecureWs = false,
+      p2pRelayUrls = null,
+      p2pRelayAuthToken = null,
+      timeoutMs = 15000,
+      signal = null,
+    } = opts;
+    if (signal?.aborted) {
+      throw makeAbortError(signal);
+    }
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      throw new RangeError("timeoutMs must be a positive finite number");
+    }
+    if (stream !== undefined && typeof stream !== "boolean") {
+      throw new TypeError("stream must be a boolean");
+    }
+    if (
+      ephemeralIdentity !== undefined &&
+      ephemeralIdentity !== null &&
+      typeof ephemeralIdentity !== "boolean"
+    ) {
+      throw new TypeError("ephemeralIdentity must be a boolean");
+    }
+    if (
+      useClientIdentity !== undefined &&
+      useClientIdentity !== null &&
+      typeof useClientIdentity !== "boolean"
+    ) {
+      throw new TypeError("useClientIdentity must be a boolean");
+    }
+    let normalizedIdleTimeoutMs = null;
+    if (idleTimeoutMs !== null && idleTimeoutMs !== undefined) {
+      if (
+        typeof idleTimeoutMs !== "number" ||
+        !Number.isFinite(idleTimeoutMs) ||
+        idleTimeoutMs < 1 ||
+        idleTimeoutMs > MAX_IDLE_TIMEOUT_MS
+      ) {
+        throw new RangeError(`idleTimeoutMs must be between 1 and ${MAX_IDLE_TIMEOUT_MS}`);
+      }
+      normalizedIdleTimeoutMs = Math.floor(idleTimeoutMs);
+    }
+    const origins = normalizeOrigins(relayAuthOrigins);
+    const parsed = parseShareUri(shareUri);
+    const nowUnix = nowUnixSecs();
+    try {
+      check_share_uri_not_expired(shareUri, nowUnix);
+    } catch (err) {
+      throw toError(err);
+    }
+
+    let candidates;
+    let skipped = [];
+    if (endpoint !== null && endpoint !== undefined && endpoint !== "") {
+      if (typeof endpoint !== "string") {
+        throw new TypeError("endpoint must be a string");
+      }
+      const strippedRelay = endpoint.startsWith("relay:") ? endpoint.slice(6) : endpoint;
+      const endpointSplit = splitRelayKey(strippedRelay);
+      const rawExplicit = endpointSplit.url;
+      let explicitProvider;
+      let normalizedExplicit;
+      if (rawExplicit.startsWith("p2p:iroh://") || rawExplicit.startsWith("iroh://")) {
+        explicitProvider = "p2p";
+        normalizedExplicit = rawExplicit.startsWith("p2p:") ? rawExplicit.slice(4) : rawExplicit;
+      } else if (rawExplicit.startsWith("wt://")) {
+        explicitProvider = "direct";
+        normalizedExplicit = rawExplicit;
+      } else if (/^broker\+/i.test(rawExplicit)) {
+        explicitProvider = "broker";
+        normalizedExplicit = rawExplicit.replace(/^broker\+/i, "");
+      } else {
+        explicitProvider = "relay";
+        normalizedExplicit = rawExplicit;
+      }
+      if (
+        normalizedExplicit.startsWith("local:") ||
+        normalizedExplicit.startsWith("unix://") ||
+        (explicitProvider === "p2p" && isV2P2pUrl(normalizedExplicit)) ||
+        (explicitProvider === "relay" && isV2RelayUrl(normalizedExplicit))
+      ) {
+        throw codedError(
+          "invalid_share_uri",
+          "endpoint transport is disallowed for share links"
+        );
+      }
+      candidates = [
+        {
+          hint: null,
+          endpoint: normalizedExplicit,
+          provider: explicitProvider,
+          explicit: true,
+          relayKey: endpointSplit.relayKey,
+        },
+      ];
+    } else {
+      const p2p = parsed.ep.some(isIrohHint) ? await hasP2pSupport() : false;
+      const webtransport = typeof globalThis.WebTransport === "function";
+      ({ candidates, skipped } = filterWebCompatibleEndpoints(parsed.ep, {
+        p2p,
+        allowInsecureWs,
+        webtransport,
+      }));
+    }
+
+    const shareOpts = {};
+    if (name !== null && name !== undefined) {
+      shareOpts.name = name;
+    }
+    if (stream !== undefined) {
+      shareOpts.stream = stream;
+    }
+    if (anchorSigningPubB64 !== null && anchorSigningPubB64 !== undefined) {
+      shareOpts.anchor_signing_pub_b64 = anchorSigningPubB64;
+    }
+    if (anchorGrantJson !== null && anchorGrantJson !== undefined) {
+      shareOpts.anchor_grant_json = anchorGrantJson;
+    }
+    const shareOptionsJson = Object.keys(shareOpts).length > 0 ? JSON.stringify(shareOpts) : null;
+
+    const secretMaster = copySecret(relayAuthSecret);
+    const tokenMaster = copySecret(p2pRelayAuthToken);
+    let tempIdentity = null;
+    let firstSession = null;
+    try {
+      if (candidates.some((c) => c.provider === "p2p")) {
+        await initTendrilP2p();
+      }
+      this.#ensureOpen();
+      const isAnyAudience =
+        parsed.aud === "any" || parsed.aud === undefined || parsed.aud === null;
+      const useEphemeral =
+        ephemeralIdentity !== undefined && ephemeralIdentity !== null
+          ? ephemeralIdentity
+          : useClientIdentity !== undefined && useClientIdentity !== null
+            ? !useClientIdentity
+            : isAnyAudience;
+      let dialIdentity = this.#identity;
+      if (useEphemeral) {
+        tempIdentity = WasmIdentity.generate(null);
+        dialIdentity = tempIdentity;
+      }
+      // Pre-validate share options (e.g. name, anchor credentials, expiry) before any dial.
+      firstSession = WasmV2SessionInitiator.new_share(
+        dialIdentity,
+        shareUri,
+        shareOptionsJson,
+        nowUnixSecs()
+      );
+      const deadlineMs = performance.now() + timeoutMs;
+      const failures = [];
+      const errors = [];
+      for (let i = 0; i < candidates.length; i += 1) {
+        if (signal?.aborted) {
+          throw attemptError(makeAbortError(signal), { skipped, failures });
+        }
+        const cand = candidates[i];
+        const remaining = deadlineMs - performance.now();
+        if (remaining <= 0) {
+          const timeoutErr = codedError("timeout", "share session timed out");
+          errors.push(timeoutErr);
+          failures.push({
+            hint: cand.hint ?? cand.endpoint,
+            provider: cand.provider,
+            error: errorText(timeoutErr),
+          });
+          break;
+        }
+        const rungMs =
+          i === candidates.length - 1 ? remaining : Math.min(remaining, RUNG_BUDGET_MS);
+        const session =
+          firstSession ??
+          WasmV2SessionInitiator.new_share(dialIdentity, shareUri, shareOptionsJson, nowUnixSecs());
+        firstSession = null;
+        const outcome = await this.#connectShareCandidate({
+          session,
+          cand,
+          parsed,
+          origins,
+          relayAuthTicket,
+          secretMaster,
+          p2pRelayUrls,
+          tokenMaster,
+          allowInsecureWs,
+          normalizedIdleTimeoutMs,
+          skipped,
+          failures,
+          attemptDeadlineMs: performance.now() + rungMs,
+          signal,
+        });
+        if (outcome.session) {
+          return outcome.session;
+        }
+        if (outcome.committed || outcome.fatal) {
+          throw attemptError(outcome.error, {
+            committed: outcome.committed,
+            skipped,
+            failures,
+          });
+        }
+        errors.push(outcome.error);
+        failures.push({
+          hint: cand.hint ?? cand.endpoint,
+          provider: cand.provider,
+          error: errorText(outcome.error),
+        });
+      }
+      throw attemptError(
+        mostSevere(errors) ?? new Error("share session failed: all candidates exhausted"),
+        { skipped, failures }
+      );
+    } finally {
+      if (firstSession) {
+        try {
+          firstSession.free();
+        } catch {}
+      }
+      if (tempIdentity) {
+        try {
+          tempIdentity.free();
+        } catch {}
+      }
+      if (secretMaster instanceof Uint8Array) {
+        secretMaster.fill(0);
+      }
+      if (tokenMaster instanceof Uint8Array) {
+        tokenMaster.fill(0);
+      }
+      if (relayAuthSecret instanceof Uint8Array) {
+        relayAuthSecret.fill(0);
+      }
+      if (p2pRelayAuthToken instanceof Uint8Array) {
+        p2pRelayAuthToken.fill(0);
+      }
+    }
+  }
+
+  async #connectShareCandidate({
+    session,
+    cand,
+    parsed,
+    origins,
+    relayAuthTicket,
+    secretMaster,
+    p2pRelayUrls,
+    tokenMaster,
+    allowInsecureWs,
+    normalizedIdleTimeoutMs,
+    skipped,
+    failures,
+    attemptDeadlineMs,
+    signal,
+  }) {
+    // Share sessions never read or write the client's roster.
+    const shareRoster = new WasmRoster();
+    let releasedShareRoster = false;
+    const freeShareRoster = () => {
+      if (!releasedShareRoster) {
+        releasedShareRoster = true;
+        try {
+          shareRoster.free();
+        } catch {}
+      }
+    };
+    let stream = null;
+    let webSession = null;
+    let creds = null;
+    try {
+      const target = cand.endpoint;
+      const isRelay = cand.provider === "relay";
+      const explicitRelayUrl = cand.explicit ? target : null;
+      creds = isRelay
+        ? relayCredsFor(target, explicitRelayUrl, origins, relayAuthTicket, secretMaster)
+        : { relayAuthTicket: null, relayAuthSecret: null };
+      const targetPub = isRelay ? (cand.relayKey ?? parsed.rp ?? null) : null;
+      const startedMs = performance.now();
+      const preBytes = isRelay ? session.start(nowUnixSecs()) : null;
+      stream = await dialWebStream({
+        provider: cand.provider,
+        endpoint: target,
+        relayUrl: isRelay ? target : null,
+        targetPub,
+        p2pRelayUrls,
+        p2pRelayAuthToken: copySecret(tokenMaster),
+        relayAuthTicket: creds.relayAuthTicket,
+        relayAuthSecret: creds.relayAuthSecret,
+        allowInsecureWs,
+        irohHint: !cand.explicit,
+        initFrame: preBytes,
+        timeoutMs: remainingBudgetMs(
+          attemptDeadlineMs,
+          "share session handshake timed out connecting to transport"
+        ),
+        signal,
+      });
+      this.#ensureOpen();
+      const initialEvents = await this.#driveHandshake(
+        { wire: 2, base: "share session" },
+        session,
+        stream,
+        shareRoster,
+        attemptDeadlineMs,
+        startedMs,
+        false,
+        preBytes ? { bytes: preBytes, fastOpenSent: Boolean(stream.fastOpenSent) } : null
+      );
+      this.#ensureOpen();
+      let releaseSession = null;
+      webSession = new TendrilWebSession(
+        SESSION_TOKEN,
+        session,
+        stream,
+        shareRoster,
+        startedMs,
+        {
+          withRoster: async (fn) => fn({ persist: async () => {} }),
+          lockClient: noop,
+          snapshotRoster: () => null,
+          rosterChangedSince: () => false,
+          peerId: null,
+          routePolicy: "none",
+          recoveryRoutes: null,
+          routeProvider: cand.provider,
+          routeEndpoint: target,
+          dialUpgradeSession: null,
+          grantJson: null,
+          grantWriter: new HeldGrantWriter(async () => {}),
+          idleTimeoutMs: normalizedIdleTimeoutMs,
+        },
+        [],
+        () => {
+          freeShareRoster();
+          if (releaseSession) {
+            releaseSession();
+            releaseSession = null;
+          }
+        },
+        true,
+        null
+      );
+      releaseSession = this.#attachSession(webSession);
+      webSession.route = {
+        hint: cand.hint,
+        endpoint: cand.endpoint,
+        provider: cand.provider,
+      };
+      webSession.skipped = skipped;
+      webSession.failures = failures;
+      await webSession._applyInitialEvents(initialEvents);
+      webSession._throwIfStopped();
+      return { session: webSession };
+    } catch (err) {
+      let committed = false;
+      try {
+        committed = !webSession?.isClosed() && session.is_established();
+      } catch {}
+      if (webSession) {
+        await webSession.close().catch(() => {});
+      } else {
+        try {
+          session.free();
+        } catch {}
+        freeShareRoster();
+        if (stream) {
+          try {
+            await stream.close();
+          } catch {}
+        }
+      }
+      const mapped = candidateError(err, creds);
+      const fatal =
+        mapped?.name === "AbortError" ||
+        SHARE_FATAL_CODES.has(mapped?.code) ||
+        this.#freed ||
+        this.#wasmFreed;
+      return { error: mapped, committed, fatal };
+    }
   }
 
   async awaitHostConfirmation(options = {}) {

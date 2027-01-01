@@ -597,6 +597,19 @@ class Endpoint:
         call takes within 10 s is dropped.
         """
     def accept_v2(self, timeout_ms: int = 5000) -> Session: ...
+    def issue_share_uri(self, options_json: str) -> str:
+        """Creates a revocable `tendril://share` link and returns JSON with `share_id`, `uri`,
+        `uri_len`, `qr_version_m`, `route_seq`, `expires_at`, `audience`, `caps` and `dropped`."""
+    def list_shares(self) -> str:
+        """JSON array of live share summaries without `sk` or `transport_seed`."""
+    def withdraw_share(self, share_id: str) -> None:
+        """Withdraws `share_id` immediately and cuts open guest sessions."""
+    def kick_share_device(self, share_id: str, device_id: str) -> None:
+        """Marks `device_id` as kicked on a `claim` share without revoking any paired entry."""
+    def connect_share(
+        self, share_uri: str, options_json: str | None = None
+    ) -> Session:
+        """Connects to a revocable `tendril://share` URI without mutating the caller roster."""
     def close(self) -> None: ...
     def group_create(
         self, name: str, min_wire_version: int, endpoints: list[str] | None = None
@@ -640,6 +653,10 @@ def verify_route_set(payload: bytes, signing_pub: bytes) -> str:
 
 def verify_wake_tag(wake_secret: bytes, wake_tag_b64: str, now_unix_secs: int) -> bool:
     """Verifies an epoch-blinded wake tag over the +-1 hour window against a 32-byte secret."""
+
+def parse_share_uri(uri: str) -> str:
+    """Parses a `tendril://share` URI (raw or fragment-wrapped) and returns redacted JSON
+    omitting `sk`."""
 
 def device_id(static_pub: bytes) -> str: ...
 def fingerprint_host(static_pub: bytes) -> str: ...

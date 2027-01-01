@@ -342,6 +342,43 @@ func grantErr(rc C.int32_t) error {
 	return &GrantError{Code: code, Message: msg}
 }
 
+// ShareError reports a share-link call that failed with a stable code such as
+// "invalid_share_uri", "share_capability_disallowed", "share_not_found",
+// "share_limit_reached", "share_expired", "share_claim_limit_reached", or
+// "share_device_kicked". Match it with errors.As. A refusal is a *RefusedError.
+type ShareError struct {
+	Code string
+	// Message is the redacted last-error text of the failing call.
+	Message string
+}
+
+func (e *ShareError) Error() string {
+	return fmt.Sprintf("tendril: share (%s): %s", e.Code, e.Message)
+}
+
+func shareErr(rc C.int32_t) error {
+	msg, code := failure()
+	if code == "" || refusalFromCode(code, msg) != nil {
+		return ffiErr(rc)
+	}
+	return &ShareError{Code: code, Message: msg}
+}
+
+// shareCallFailed is the error of a pointer-returning share call that returned NULL.
+func shareCallFailed(call string) error {
+	msg, code := failure()
+	if refused := refusalFromCode(code, msg); refused != nil {
+		return refused
+	}
+	if err := streamCodeErr(code, msg); err != nil {
+		return err
+	}
+	if code != "" {
+		return &ShareError{Code: code, Message: msg}
+	}
+	return fmt.Errorf("%s failed: %s", call, msg)
+}
+
 // callFailed is the error of a pointer-returning call that returned NULL.
 func callFailed(call string) error {
 	msg, code := failure()
@@ -2842,4 +2879,230 @@ func (ep *Endpoint) SetExternalPathMonitor(active bool) error {
 		}
 		return nil
 	})
+}
+
+// ShareUriInfo is the redacted view of a parsed tendril://share URI.
+// It strictly omits the bearer secret sk.
+type ShareUriInfo struct {
+	V    uint8    `json:"v"`
+	Host string   `json:"host"`
+	SID  string   `json:"sid"`
+	K    string   `json:"k"`
+	SH   string   `json:"sh"`
+	ID   *string  `json:"id"`
+	Seq  *uint64  `json:"seq"`
+	Aud  string   `json:"aud"`
+	Sub  *string  `json:"sub"`
+	RP   *string  `json:"rp"`
+	EP   []string `json:"ep"`
+	Exp  *uint64  `json:"exp"`
+	RQ   uint64   `json:"rq"`
+	RS   string   `json:"rs"`
+}
+
+// IssueShareOptions configures Endpoint.IssueShareURI.
+type IssueShareOptions struct {
+	Caps           []string `json:"caps"`
+	Label          string   `json:"label,omitempty"`
+	TTLSecs        *uint64  `json:"ttl_secs,omitempty"`
+	Audience       string   `json:"audience,omitempty"`
+	MaxDevices     uint8    `json:"max_devices,omitempty"`
+	SubjectB64     string   `json:"subject_b64,omitempty"`
+	MaxConcurrent  uint16   `json:"max_concurrent,omitempty"`
+	HostName       string   `json:"host_name,omitempty"`
+	AdvertiseLocal bool     `json:"advertise_local,omitempty"`
+}
+
+// IssuedShareURI is the result of Endpoint.IssueShareURI.
+type IssuedShareURI struct {
+	ShareID    string        `json:"share_id"`
+	URI        string        `json:"uri"`
+	URILen     int           `json:"uri_len"`
+	QRVersionM uint8         `json:"qr_version_m"`
+	RouteSeq   uint64        `json:"route_seq"`
+	ExpiresAt  *uint64       `json:"expires_at"`
+	Audience   string        `json:"audience"`
+	Caps       []string      `json:"caps"`
+	Dropped    []DroppedHint `json:"dropped"`
+}
+
+// ClaimedShareDevice is the redacted summary of a device that claimed a slot on a claim share.
+type ClaimedShareDevice struct {
+	DeviceID  string  `json:"device_id"`
+	Name      *string `json:"name"`
+	ClaimedAt uint64  `json:"claimed_at"`
+	Kicked    bool    `json:"kicked"`
+}
+
+// ShareSummary is the redacted summary of a host share link.
+// It never includes sk or transport_seed.
+type ShareSummary struct {
+	ShareID        string               `json:"share_id"`
+	Label          *string              `json:"label"`
+	Audience       string               `json:"audience"`
+	SubjectB64     *string              `json:"subject_b64"`
+	Caps           []string             `json:"caps"`
+	CreatedAt      uint64               `json:"created_at"`
+	ExpiresAt      *uint64              `json:"expires_at"`
+	MaxDevices     *uint8               `json:"max_devices"`
+	MaxConcurrent  uint16               `json:"max_concurrent"`
+	P2PMode        string               `json:"p2p_mode"`
+	ClaimedDevices []ClaimedShareDevice `json:"claimed_devices"`
+}
+
+// ConnectShareOptions configures Endpoint.ConnectShare.
+type ConnectShareOptions struct {
+	Endpoint            string `json:"endpoint,omitempty"`
+	Name                string `json:"name,omitempty"`
+	Stream              bool   `json:"stream,omitempty"`
+	AnchorSigningPubB64 string `json:"anchor_signing_pub_b64,omitempty"`
+	AnchorGrantJSON     string `json:"anchor_grant_json,omitempty"`
+	IdleTimeoutMs       uint64 `json:"idle_timeout_ms,omitempty"`
+	EphemeralIdentity   *bool  `json:"ephemeral_identity,omitempty"`
+}
+
+// ParseShareURI parses a signed tendril://share URI (or # fragment wrapper) and returns its
+// redacted fields without sk.
+func ParseShareURI(uri string) (ShareUriInfo, error) {
+	var info ShareUriInfo
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	curi, err := toCStr(uri, "uri")
+	if err != nil {
+		return info, err
+	}
+	defer wipeFree(curi)
+	var out *C.char
+	if rc := C.tendril_parse_share_uri_json(curi, &out); rc != C.TENDRIL_OK {
+		return info, shareErr(rc)
+	}
+	if err := decodeOut(out, &info); err != nil {
+		return ShareUriInfo{}, err
+	}
+	return info, nil
+}
+
+// IssueShareURI creates and persists a revocable share link and returns its signed URI.
+func (ep *Endpoint) IssueShareURI(opts IssueShareOptions) (IssuedShareURI, error) {
+	var res IssuedShareURI
+	if ep == nil {
+		return res, errors.New("tendril: endpoint closed")
+	}
+	if opts.Caps == nil {
+		opts.Caps = []string{}
+	}
+	rawOpts, err := json.Marshal(opts)
+	if err != nil {
+		return res, fmt.Errorf("tendril: issue share options: %w", err)
+	}
+	err = ep.withHandle(func(h *C.TendrilEndpoint) error {
+		copts, err := toCStr(string(rawOpts), "options")
+		for i := range rawOpts {
+			rawOpts[i] = 0
+		}
+		if err != nil {
+			return err
+		}
+		defer wipeFree(copts)
+		var out *C.char
+		if rc := C.tendril_endpoint_issue_share_uri(h, copts, &out); rc != C.TENDRIL_OK {
+			return shareErr(rc)
+		}
+		return decodeOut(out, &res)
+	})
+	return res, err
+}
+
+// ListShares returns redacted summaries of all live share links without sk or transport_seed.
+func (ep *Endpoint) ListShares() ([]ShareSummary, error) {
+	if ep == nil {
+		return nil, errors.New("tendril: endpoint closed")
+	}
+	var shares []ShareSummary
+	err := ep.withHandle(func(h *C.TendrilEndpoint) error {
+		var out *C.char
+		if rc := C.tendril_endpoint_list_shares_json(h, &out); rc != C.TENDRIL_OK {
+			return shareErr(rc)
+		}
+		return decodeOut(out, &shares)
+	})
+	return shares, err
+}
+
+// WithdrawShare immediately withdraws shareID and tears down its isolated listeners.
+func (ep *Endpoint) WithdrawShare(shareID string) error {
+	if ep == nil {
+		return errors.New("tendril: endpoint closed")
+	}
+	return ep.withHandle(func(h *C.TendrilEndpoint) error {
+		csid, err := toCStr(shareID, "shareID")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(csid))
+		if rc := C.tendril_endpoint_withdraw_share(h, csid); rc != C.TENDRIL_OK {
+			return shareErr(rc)
+		}
+		return nil
+	})
+}
+
+// KickShareDevice marks deviceID as kicked on claim share shareID without revoking paired peers.
+func (ep *Endpoint) KickShareDevice(shareID, deviceID string) error {
+	if ep == nil {
+		return errors.New("tendril: endpoint closed")
+	}
+	return ep.withHandle(func(h *C.TendrilEndpoint) error {
+		csid, err := toCStr(shareID, "shareID")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(csid))
+		cdev, err := toCStr(deviceID, "deviceID")
+		if err != nil {
+			return err
+		}
+		defer C.free(unsafe.Pointer(cdev))
+		if rc := C.tendril_endpoint_kick_share_device(h, csid, cdev); rc != C.TENDRIL_OK {
+			return shareErr(rc)
+		}
+		return nil
+	})
+}
+
+// ConnectShare connects to a signed tendril://share URI without reading or mutating the roster.
+func (ep *Endpoint) ConnectShare(shareURI string, opts *ConnectShareOptions) (*Session, error) {
+	if ep == nil {
+		return nil, errors.New("tendril: endpoint closed")
+	}
+	var sess *Session
+	err := ep.withHandle(func(h *C.TendrilEndpoint) error {
+		curi, err := toCStr(shareURI, "shareURI")
+		if err != nil {
+			return err
+		}
+		defer wipeFree(curi)
+		var copts *C.char
+		if opts != nil {
+			enc, err := json.Marshal(opts)
+			if err != nil {
+				return fmt.Errorf("tendril: connect share options: %w", err)
+			}
+			copts, err = toCStr(string(enc), "options")
+			for i := range enc {
+				enc[i] = 0
+			}
+			if err != nil {
+				return err
+			}
+			defer wipeFree(copts)
+		}
+		raw := C.tendril_session_connect_share(h, curi, copts)
+		if raw == nil {
+			return shareCallFailed("tendril_session_connect_share")
+		}
+		sess = newSession(raw)
+		return nil
+	})
+	return sess, err
 }

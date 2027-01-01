@@ -185,6 +185,18 @@ final class TendrilNative {
 
   public static native void endpointSetExternalPathMonitor(long ptr, boolean active);
 
+  public static native String parseShareUriJson(String uri);
+
+  public static native String issueShareUri(long epPtr, String optionsJson);
+
+  public static native String listSharesJson(long epPtr);
+
+  public static native void withdrawShare(long epPtr, String shareId);
+
+  public static native void kickShareDevice(long epPtr, String shareId, String deviceId);
+
+  public static native long connectShare(long epPtr, String shareUri, String optionsJsonOpt);
+
   public static native long sessionConnectWithOptions(
       long epPtr, String targetHostId, String optionsJson);
 

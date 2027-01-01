@@ -1052,6 +1052,81 @@ class TendrilEndpoint private constructor(handle: Long) : Closeable {
     withHandle { TendrilNative.endpointSetExternalPathMonitor(it, active) }
 
   /**
+   * Issues and persists a revocable share link and returns
+   * `{share_id, uri, uri_len, qr_version_m, route_seq, expires_at, audience, caps, dropped}`.
+   */
+  @JvmOverloads
+  fun issueShareUri(
+    caps: List<String>,
+    label: String? = null,
+    ttlSecs: Long? = null,
+    audience: String? = null,
+    maxDevices: Int? = null,
+    subjectB64: String? = null,
+    maxConcurrent: Int? = null,
+    hostName: String? = null,
+    advertiseLocal: Boolean? = null,
+  ): String {
+    if (ttlSecs != null) {
+      require(ttlSecs >= 0) { "ttlSecs must not be negative" }
+    }
+    val options =
+      requireNotNull(
+        optionsJson(
+          "caps" to caps,
+          "label" to label,
+          "ttl_secs" to ttlSecs,
+          "audience" to audience,
+          "max_devices" to maxDevices,
+          "subject_b64" to subjectB64,
+          "max_concurrent" to maxConcurrent,
+          "host_name" to hostName,
+          "advertise_local" to advertiseLocal,
+        )
+      )
+    return withHandle { TendrilNative.issueShareUri(it, options) }
+  }
+
+  /** Lists redacted summaries of all live share links without `sk` or `transport_seed`. */
+  fun listShares(): String = withHandle { TendrilNative.listSharesJson(it) }
+
+  /** Immediately withdraws [shareId] and tears down its isolated listeners. */
+  fun withdrawShare(shareId: String) =
+    withHandle { TendrilNative.withdrawShare(it, shareId) }
+
+  /** Marks [deviceId] as kicked on claim share [shareId] without revoking paired peers. */
+  fun kickShareDevice(shareId: String, deviceId: String) =
+    withHandle { TendrilNative.kickShareDevice(it, shareId, deviceId) }
+
+  /** Connects to a signed `tendril://share` URI without reading or mutating the roster. */
+  @JvmOverloads
+  fun connectShare(
+    shareUri: String,
+    endpoint: String? = null,
+    name: String? = null,
+    stream: Boolean? = null,
+    anchorSigningPubB64: String? = null,
+    anchorGrantJson: String? = null,
+    idleTimeoutMs: Long? = null,
+    ephemeralIdentity: Boolean? = null,
+  ): TendrilSession {
+    if (idleTimeoutMs != null) {
+      require(idleTimeoutMs >= 0) { "idleTimeoutMs must not be negative" }
+    }
+    val options =
+      optionsJson(
+        "endpoint" to endpoint,
+        "name" to name,
+        "stream" to stream,
+        "anchor_signing_pub_b64" to anchorSigningPubB64,
+        "anchor_grant_json" to anchorGrantJson,
+        "idle_timeout_ms" to idleTimeoutMs,
+        "ephemeral_identity" to ephemeralIdentity,
+      )
+    return withHandle { TendrilSession(TendrilNative.connectShare(it, shareUri, options)) }
+  }
+
+  /**
    * Sets the pairing-URI, route and session keys of the transport configuration, keeping every
    * other key (relay credentials, P2P, wake) of the last configuration sent.
    * [sessionWriteTimeoutMs] (`session_write_timeout_ms`, 1000 to 120000, default 30000) limits one
@@ -1584,6 +1659,12 @@ class TendrilGroup internal constructor(handle: Long) : Closeable {
     }
   }
 }
+
+/**
+ * Parses a signed `tendril://share` URI (or `#` fragment wrapper) and returns its redacted JSON
+ * view without `sk`.
+ */
+fun parseShareUri(uri: String): String = TendrilNative.parseShareUriJson(uri)
 
 fun groupV2DeriveGenesis(genesisAnchorJson: String): String =
   TendrilNative.groupV2DeriveGenesisJson(genesisAnchorJson)

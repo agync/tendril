@@ -28,6 +28,12 @@ export function verifyWakeTag(
   nowUnixSecs: number
 ): boolean;
 
+/**
+ * Parses a `tendril://share` URI (raw or fragment-wrapped) and returns redacted JSON omitting
+ * `sk`. Throws an error with `code` `invalid_share_uri` on malformed, unsigned, or unsafe input.
+ */
+export function parseShareUri(uri: string): string;
+
 /** Options of `Session.openStream`. An unknown name is refused. */
 export interface StreamOptions {
   /** How many bytes the peer may send ahead of your reads: 64 KiB to 16 MiB, 1 MiB by default. */
@@ -539,6 +545,19 @@ export class Endpoint {
    */
   setExternalPathMonitor(active: boolean): void;
   acceptV2(timeoutMs?: number | null): Promise<Session>;
+  /**
+   * Creates a revocable `tendril://share` link and resolves to JSON with `share_id`, `uri`,
+   * `uri_len`, `qr_version_m`, `route_seq`, `expires_at`, `audience`, `caps`, and `dropped`.
+   */
+  issueShareUri(optionsJson: string): Promise<string>;
+  /** Resolves to a JSON array of live share summaries without `sk` or `transport_seed`. */
+  listShares(): Promise<string>;
+  /** Withdraws `shareId` immediately and cuts open guest sessions. */
+  withdrawShare(shareId: string): Promise<void>;
+  /** Marks `deviceId` as kicked on a `claim` share without revoking any paired entry. */
+  kickShareDevice(shareId: string, deviceId: string): Promise<void>;
+  /** Connects to a revocable `tendril://share` URI without mutating the caller roster. */
+  connectShare(shareUri: string, optionsJson?: string | null): Promise<Session>;
   groupCreate(
     name: string,
     minWireVersion: number,

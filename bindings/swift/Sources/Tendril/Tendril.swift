@@ -50,6 +50,10 @@ public enum TendrilError: Error, Equatable, Sendable {
   /// `peer_revoked`; more may be added. A new connection can help after `stream_open_timeout`,
   /// `stream_busy` (wait first), `stream_reset` and `stream_timeout`. A refusal is `refused`.
   case stream(code: String, message: String)
+  /// A share-link call failed with a stable core code: `invalid_share_uri`,
+  /// `share_capability_disallowed`, `share_not_found`, `share_limit_reached`, `share_expired`,
+  /// `share_claim_limit_reached` or `share_device_kicked`. A refusal is `refused`.
+  case share(code: String, message: String)
 }
 
 /// A failed native call with its stable code, `""` when the C ABI gave none. `TendrilError.ffi`
@@ -426,6 +430,24 @@ internal func groupV2Error(_ code: Int32, fallback: String) -> TendrilError {
   let message = msg.isEmpty ? fallback : msg
   if !stableCode.isEmpty {
     return .groupV2(code: stableCode, message: message)
+  }
+  return .ffi(code: code, message: message)
+}
+
+/// `ffiError` for share-link calls: preserves `.refused` and `.stream`, and maps any other
+/// failure with a stable core code to `.share(code:message:)`.
+private func shareError(_ code: Int32, fallback: String) -> TendrilError {
+  let msg = lastFfiError()
+  let stableCode = lastFfiErrorCode()
+  if let refusal = TendrilRefusal(code: stableCode) {
+    return .refused(refusal)
+  }
+  let message = msg.isEmpty ? fallback : msg
+  if stableCode.hasPrefix("stream_") {
+    return .stream(code: stableCode, message: message)
+  }
+  if !stableCode.isEmpty {
+    return .share(code: stableCode, message: message)
   }
   return .ffi(code: code, message: message)
 }
@@ -3410,6 +3432,314 @@ public final class TendrilGroup: @unchecked Sendable {
       }
       guard rc == TENDRIL_OK.rawValue else {
         throw ffiError(rc, fallback: "tendril_group_authorize_peer failed")
+      }
+    }
+  }
+}
+
+// MARK: Revocable Share Links
+
+/// Redacted view of a parsed `tendril://share` URI (strictly omits `sk`).
+public struct ShareUriInfo: Codable, Equatable, Sendable {
+  public let v: UInt8
+  public let host: String
+  public let sid: String
+  public let k: String
+  public let sh: String
+  public let id: String?
+  public let seq: UInt64?
+  public let aud: String
+  public let sub: String?
+  public let rp: String?
+  public let ep: [String]
+  public let exp: UInt64?
+  public let rq: UInt64
+  public let rs: String
+
+  private enum CodingKeys: String, CodingKey {
+    case v, host, sid, k, sh, id, seq, aud, sub, rp, ep, exp, rq, rs
+  }
+}
+
+/// Hint dropped while building a signed share URI.
+public struct ShareDroppedHint: Codable, Equatable, Sendable {
+  public let hint: String
+  public let reason: String
+}
+
+/// Options for `TendrilEndpoint.issueShareUri(_:)`.
+public struct IssueShareOptions: Codable, Equatable, Sendable {
+  public var caps: [String]
+  public var label: String?
+  public var ttlSecs: UInt64?
+  public var audience: String?
+  public var maxDevices: UInt8?
+  public var subjectB64: String?
+  public var maxConcurrent: UInt16?
+  public var hostName: String?
+  public var advertiseLocal: Bool
+
+  public init(
+    caps: [String],
+    label: String? = nil,
+    ttlSecs: UInt64? = nil,
+    audience: String? = nil,
+    maxDevices: UInt8? = nil,
+    subjectB64: String? = nil,
+    maxConcurrent: UInt16? = nil,
+    hostName: String? = nil,
+    advertiseLocal: Bool = false
+  ) {
+    self.caps = caps
+    self.label = label
+    self.ttlSecs = ttlSecs
+    self.audience = audience
+    self.maxDevices = maxDevices
+    self.subjectB64 = subjectB64
+    self.maxConcurrent = maxConcurrent
+    self.hostName = hostName
+    self.advertiseLocal = advertiseLocal
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case caps
+    case label
+    case ttlSecs = "ttl_secs"
+    case audience
+    case maxDevices = "max_devices"
+    case subjectB64 = "subject_b64"
+    case maxConcurrent = "max_concurrent"
+    case hostName = "host_name"
+    case advertiseLocal = "advertise_local"
+  }
+}
+
+/// Result of `TendrilEndpoint.issueShareUri(_:)`.
+public struct IssuedShareUri: Codable, Equatable, Sendable {
+  public let shareId: String
+  public let uri: String
+  public let uriLen: Int
+  public let qrVersionM: UInt8
+  public let routeSeq: UInt64
+  public let expiresAt: UInt64?
+  public let audience: String
+  public let caps: [String]
+  public let dropped: [ShareDroppedHint]
+
+  private enum CodingKeys: String, CodingKey {
+    case shareId = "share_id"
+    case uri
+    case uriLen = "uri_len"
+    case qrVersionM = "qr_version_m"
+    case routeSeq = "route_seq"
+    case expiresAt = "expires_at"
+    case audience
+    case caps
+    case dropped
+  }
+}
+
+/// Redacted summary of a device that claimed a slot on a `claim` share.
+public struct ClaimedShareDevice: Codable, Equatable, Sendable {
+  public let deviceId: String
+  public let name: String?
+  public let claimedAt: UInt64
+  public let kicked: Bool
+
+  private enum CodingKeys: String, CodingKey {
+    case deviceId = "device_id"
+    case name
+    case claimedAt = "claimed_at"
+    case kicked
+  }
+}
+
+/// Redacted summary of a host share link (never includes `sk` or `transport_seed`).
+public struct ShareSummary: Codable, Equatable, Sendable {
+  public let shareId: String
+  public let label: String?
+  public let audience: String
+  public let subjectB64: String?
+  public let caps: [String]
+  public let createdAt: UInt64
+  public let expiresAt: UInt64?
+  public let maxDevices: UInt8?
+  public let maxConcurrent: UInt16
+  public let p2pMode: String
+  public let claimedDevices: [ClaimedShareDevice]
+
+  private enum CodingKeys: String, CodingKey {
+    case shareId = "share_id"
+    case label
+    case audience
+    case subjectB64 = "subject_b64"
+    case caps
+    case createdAt = "created_at"
+    case expiresAt = "expires_at"
+    case maxDevices = "max_devices"
+    case maxConcurrent = "max_concurrent"
+    case p2pMode = "p2p_mode"
+    case claimedDevices = "claimed_devices"
+  }
+}
+
+/// Options for `TendrilEndpoint.connectShare(_:options:)`.
+public struct ConnectShareOptions: Codable, Equatable, Sendable {
+  public var endpoint: String?
+  public var name: String?
+  public var stream: Bool?
+  public var anchorSigningPubB64: String?
+  public var anchorGrantJson: String?
+  public var idleTimeoutMs: UInt64?
+  public var ephemeralIdentity: Bool?
+
+  public init(
+    endpoint: String? = nil,
+    name: String? = nil,
+    stream: Bool? = nil,
+    anchorSigningPubB64: String? = nil,
+    anchorGrantJson: String? = nil,
+    idleTimeoutMs: UInt64? = nil,
+    ephemeralIdentity: Bool? = nil
+  ) {
+    self.endpoint = endpoint
+    self.name = name
+    self.stream = stream
+    self.anchorSigningPubB64 = anchorSigningPubB64
+    self.anchorGrantJson = anchorGrantJson
+    self.idleTimeoutMs = idleTimeoutMs
+    self.ephemeralIdentity = ephemeralIdentity
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case endpoint
+    case name
+    case stream
+    case anchorSigningPubB64 = "anchor_signing_pub_b64"
+    case anchorGrantJson = "anchor_grant_json"
+    case idleTimeoutMs = "idle_timeout_ms"
+    case ephemeralIdentity = "ephemeral_identity"
+  }
+}
+
+private func encodeShareOptionsJson<T: Encodable>(_ value: T) throws -> String {
+  let encoder = JSONEncoder()
+  encoder.outputFormatting = [.sortedKeys]
+  var data = try encoder.encode(value)
+  defer { data.resetBytes(in: 0..<data.count) }
+  return String(decoding: data, as: UTF8.self)
+}
+
+private func decodeShareJson<T: Decodable>(_ json: String, as type: T.Type) throws -> T {
+  do {
+    return try JSONDecoder().decode(T.self, from: Data(json.utf8))
+  } catch {
+    throw TendrilError.ffi(code: TENDRIL_ERR_INTERNAL.rawValue, message: "unexpected share result")
+  }
+}
+
+/// Parses a signed `tendril://share` URI (or `#` fragment wrapper) and returns its redacted
+/// fields without `sk`.
+public func parseShareUri(_ uri: String) throws -> ShareUriInfo {
+  let json: String = try withValidatedCString(uri, name: "uri") { cUri in
+    var out: UnsafeMutablePointer<CChar>?
+    let rc = tendril_parse_share_uri_json(cUri, &out)
+    guard rc == TENDRIL_OK.rawValue else {
+      throw shareError(rc, fallback: "tendril_parse_share_uri_json failed")
+    }
+    return takeOutCString(out)
+  }
+  return try decodeShareJson(json, as: ShareUriInfo.self)
+}
+
+extension TendrilEndpoint {
+  /// Creates and persists a revocable share link and returns its signed URI.
+  public func issueShareUri(_ options: IssueShareOptions) throws -> IssuedShareUri {
+    let optionsJson = try encodeShareOptionsJson(options)
+    let json: String = try withExpiringStateActivityIfNeeded {
+      try self.withHandle { h in
+        var out: UnsafeMutablePointer<CChar>?
+        let rc = try withValidatedCString(optionsJson, name: "options") { cOpts in
+          tendril_endpoint_issue_share_uri(h, cOpts, &out)
+        }
+        guard rc == TENDRIL_OK.rawValue else {
+          throw shareError(rc, fallback: "tendril_endpoint_issue_share_uri failed")
+        }
+        return takeOutCString(out)
+      }
+    }
+    return try decodeShareJson(json, as: IssuedShareUri.self)
+  }
+
+  /// Lists redacted summaries of all live share links without `sk` or `transport_seed`.
+  public func listShares() throws -> [ShareSummary] {
+    let json: String = try withExpiringStateActivityIfNeeded {
+      try self.withHandle { h in
+        var out: UnsafeMutablePointer<CChar>?
+        let rc = tendril_endpoint_list_shares_json(h, &out)
+        guard rc == TENDRIL_OK.rawValue else {
+          throw shareError(rc, fallback: "tendril_endpoint_list_shares_json failed")
+        }
+        return takeOutCString(out)
+      }
+    }
+    return try decodeShareJson(json, as: [ShareSummary].self)
+  }
+
+  /// Immediately withdraws `shareId` and tears down its isolated listeners.
+  public func withdrawShare(_ shareId: String) throws {
+    try withExpiringStateActivityIfNeeded {
+      try self.withHandle { h in
+        let rc = try withValidatedCString(shareId, name: "shareId") { cSid in
+          tendril_endpoint_withdraw_share(h, cSid)
+        }
+        guard rc == TENDRIL_OK.rawValue else {
+          throw shareError(rc, fallback: "tendril_endpoint_withdraw_share failed")
+        }
+      }
+    }
+  }
+
+  /// Marks `deviceId` as kicked on claim share `shareId` without revoking paired peers.
+  public func kickShareDevice(_ shareId: String, _ deviceId: String) throws {
+    try withExpiringStateActivityIfNeeded {
+      try self.withHandle { h in
+        let rc = try withValidatedCString(shareId, name: "shareId") { cSid in
+          try withValidatedCString(deviceId, name: "deviceId") { cDev in
+            tendril_endpoint_kick_share_device(h, cSid, cDev)
+          }
+        }
+        guard rc == TENDRIL_OK.rawValue else {
+          throw shareError(rc, fallback: "tendril_endpoint_kick_share_device failed")
+        }
+      }
+    }
+  }
+
+  /// Connects to a signed `tendril://share` URI without reading or mutating the roster.
+  public func connectShare(
+    _ shareUri: String,
+    options: ConnectShareOptions? = nil
+  ) throws -> TendrilSession {
+    let optionsJson = try options.map { try encodeShareOptionsJson($0) }
+    return try withExpiringStateActivityIfNeeded(allowExpireClose: true) {
+      try self.withHandle { h in
+        let raw = try withValidatedCString(shareUri, name: "shareUri") { cUri in
+          try withOptionalValidatedCString(optionsJson, name: "options") { cOpts in
+            tendril_session_connect_share(h, cUri, cOpts)
+          }
+        }
+        guard let raw else {
+          throw shareError(
+            TENDRIL_ERR_INTERNAL.rawValue,
+            fallback: "tendril_session_connect_share failed"
+          )
+        }
+        return TendrilSession(
+          handle: raw,
+          hasSealedStore: self.hasSealedStore,
+          isExtensionProfile: self.isExtensionProfile
+        )
       }
     }
   }

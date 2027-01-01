@@ -39,6 +39,7 @@ use tendril_core::policy::ProviderId;
 use tendril_core::relay_auth::{RelayAuthRole, RelayAuthSecret, RelayTicket, origin_allowed};
 use tendril_core::roster::{AnchorState, RefusalPolicy, Roster, RouteSource, StoredRoute};
 use tendril_core::session::SessionCloseCode;
+use tendril_core::share::{ShareAudience, ShareUri};
 use tendril_core::v2::{V2PairOutcome, V2PinnedHost, canonical_relay_host};
 use tendril_runtime::advertise::{AdvertiseInputs, AdvertiseMode, NetworkSnapshot, ServedListener};
 use tendril_runtime::announce::{
@@ -59,25 +60,26 @@ use tendril_runtime::redact::{redact_error, redact_hint, redact_json_error, reda
 use tendril_runtime::v2_driver::drive_v2_pair_initiator_with_policy;
 use tendril_runtime::{
     AcceptPump, ApnsPushMode, BroadcastReport, BrokerDialer, BurnExit, ConcurrentSession,
-    ConcurrentV2Session, DEFAULT_PRE_AUTH_TIMEOUT, DEFAULT_WRITE_TIMEOUT, DirectDialer,
-    DirectListener, GroupEvent, GroupFrameKind, GroupFrameOutcome, GroupPool, GroupPoolConfig,
-    GroupPoolV2, HalfOpenGuard, InboundRouter, LocalDialer, LocalReachability, M2mEnrollOptions,
-    MAX_OUTER_FRAME_LEN, OverlayDialer, P2pDialer, P2pListener, P2pOptions, P2pRelayAuth,
-    P2pRelayMode, P2pV2RosterSync, PairAccepted, PairAttempt, PairDriveResult, PairPump,
-    PairStream, PathDialer, PathListener, PathStream, PowerProfile, PreAuthRateLimiter, PumpNext,
-    RelayClientAuth, RelayDialer, RelayListener, RelayListenerConfig, RelayV2Dialer,
-    RelayV2ReloadFn, RelayV2RosterSync, RelayV2SlotOptions, RoutedInbound, RuntimeError,
-    SessionDriver, SessionEvent, SessionStream, SessionStreamConfig, StateStore, V2PairDriveResult,
-    V2ResponderState, V2SessionDriver, WakeAdapterKind, WakeConfigSpec, WakeTag,
+    ConcurrentV2Session, ConnectShareOptions, DEFAULT_PRE_AUTH_TIMEOUT, DEFAULT_WRITE_TIMEOUT,
+    DirectDialer, DirectListener, GroupEvent, GroupFrameKind, GroupFrameOutcome, GroupPool,
+    GroupPoolConfig, GroupPoolV2, HalfOpenGuard, InboundRouter, IssueShareOptions, LocalDialer,
+    LocalReachability, M2mEnrollOptions, MAX_OUTER_FRAME_LEN, OverlayDialer, P2pDialer,
+    P2pListener, P2pOptions, P2pRelayAuth, P2pRelayMode, P2pV2RosterSync, PairAccepted,
+    PairAttempt, PairDriveResult, PairPump, PairStream, PathDialer, PathListener, PathStream,
+    PowerProfile, PreAuthRateLimiter, PumpNext, RelayClientAuth, RelayDialer, RelayListener,
+    RelayListenerConfig, RelayV2Dialer, RelayV2ReloadFn, RelayV2RosterSync, RelayV2SlotOptions,
+    RoutedInbound, RuntimeError, SessionDriver, SessionEvent, SessionStream, SessionStreamConfig,
+    ShareGuestQuota, ShareHostSupervisor, ShareP2pConfig, ShareRelayConfig, StateStore,
+    V2PairDriveResult, V2ResponderState, V2SessionDriver, WakeAdapterKind, WakeConfigSpec, WakeTag,
     WakeTransportSettings, accept_pair_until, await_host_confirmation_until, build_wake_provider,
-    connect_with_wake_policy, default_p2p_dialer_port_mapping, default_p2p_listener_port_mapping,
-    dial_endpoint_with_auth, drive_m2m_enroll_initiator_with_floor,
-    drive_m2m_enroll_initiator_with_routes, drive_pair_initiator_with_store,
-    drive_pair_responder_with_policy_and_store, drive_pair_responder_with_store,
-    drive_v2_pake_pair_initiator_with_store, drive_v2_pake_pair_initiator_with_timeout,
-    drive_v2_pake_pair_responder_with_options, drive_v2_pake_pair_responder_with_store,
-    group_add_member as rt_group_add_member, group_create as rt_group_create,
-    group_ingest_manifest as rt_group_ingest_manifest,
+    connect_share as rt_connect_share, connect_with_wake_policy, default_p2p_dialer_port_mapping,
+    default_p2p_listener_port_mapping, dial_endpoint_with_auth,
+    drive_m2m_enroll_initiator_with_floor, drive_m2m_enroll_initiator_with_routes,
+    drive_pair_initiator_with_store, drive_pair_responder_with_policy_and_store,
+    drive_pair_responder_with_store, drive_v2_pake_pair_initiator_with_store,
+    drive_v2_pake_pair_initiator_with_timeout, drive_v2_pake_pair_responder_with_options,
+    drive_v2_pake_pair_responder_with_store, group_add_member as rt_group_add_member,
+    group_create as rt_group_create, group_ingest_manifest as rt_group_ingest_manifest,
     group_remove_member as rt_group_remove_member, handle_session_group_frame,
     lookup_v2_mailbox_secret_for_pair, lookup_v2_mailbox_secret_for_target,
     pairing_path_kind_for_stream, parse_p2p_relay_mode, parse_p2p_relay_modes,
@@ -181,6 +183,7 @@ fn session_err_msg(err: &RuntimeError, msg: &str) -> PyErr {
     match (err.refusal(), err) {
         (Some(reason), _) => refused_err(reason, msg),
         (None, RuntimeError::Stream(_)) => stream::coded_err(err, msg),
+        (None, other) if is_share_core_err(other) => coded_py_err(other.code(), msg),
         (None, _) => PyRuntimeError::new_err(redact_text(msg)),
     }
 }
@@ -189,6 +192,7 @@ fn session_err_msg(err: &RuntimeError, msg: &str) -> PyErr {
 fn accept_err(err: RuntimeError) -> PyErr {
     match err {
         RuntimeError::CapacityExceeded(_) => stream::coded_err(&err, &redact_error(&err)),
+        ref other if is_share_core_err(other) => coded_py_err(other.code(), &redact_error(other)),
         other => py_err(other),
     }
 }
@@ -213,6 +217,40 @@ fn grant_err(err: &RuntimeError) -> PyErr {
 
 fn rt_value_err(err: RuntimeError) -> PyErr {
     PyValueError::new_err(redact_error(&err))
+}
+
+const fn is_share_core_err(err: &RuntimeError) -> bool {
+    matches!(
+        err,
+        RuntimeError::Core(
+            CoreError::InvalidShareUri(_)
+                | CoreError::ShareCapabilityDisallowed(_)
+                | CoreError::ShareNotFound(_)
+                | CoreError::ShareLimitReached
+                | CoreError::ShareExpired
+                | CoreError::ShareClaimLimitReached
+                | CoreError::ShareDeviceKicked
+        )
+    )
+}
+
+fn coded_py_err(code: &str, msg: &str) -> PyErr {
+    let err = PyRuntimeError::new_err(redact_text(msg));
+    Python::attach(|py| {
+        let _ = err.value(py).setattr("code", code);
+    });
+    err
+}
+
+fn share_core_err(err: &CoreError) -> PyErr {
+    coded_py_err(err.code(), &err.to_string())
+}
+
+fn share_rt_err(err: &RuntimeError) -> PyErr {
+    match err.refusal() {
+        Some(reason) => refused_err(reason, &err.to_string()),
+        None => coded_py_err(err.code(), &redact_error(err)),
+    }
 }
 
 /// A `ValueError` naming the JSON error's category and position, never its input.
@@ -1129,6 +1167,13 @@ fn verify_wake_tag(wake_secret: &[u8], wake_tag_b64: &str, now_unix_secs: u64) -
     Ok(verify_epoch_wake_tag_window(&secret, &tag, now_unix_secs))
 }
 
+/// Parses a `tendril://share` URI (raw or fragment-wrapped) and returns redacted JSON omitting `sk`.
+#[pyfunction]
+fn parse_share_uri(uri: &str) -> PyResult<String> {
+    let parsed = ShareUri::parse(uri).map_err(|e| share_core_err(&e))?;
+    parsed.to_redacted_json().map_err(|e| share_core_err(&e))
+}
+
 /// Arguments of one Day-2 connect.
 #[derive(Default)]
 struct ConnectArgs {
@@ -1182,6 +1227,110 @@ struct PairUriOptions {
 struct ApplyRouteOptions {
     replace_routes: Option<bool>,
     route_policy: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShareIssueOptionsInput {
+    caps: Vec<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+    #[serde(default)]
+    audience: Option<String>,
+    #[serde(default)]
+    max_devices: Option<u8>,
+    #[serde(default)]
+    subject_b64: Option<String>,
+    #[serde(default)]
+    max_concurrent: Option<u16>,
+    #[serde(default)]
+    host_name: Option<String>,
+    #[serde(default)]
+    advertise_local: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ShareConnectOptionsInput {
+    #[serde(default)]
+    endpoint: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    stream: Option<bool>,
+    #[serde(default)]
+    anchor_signing_pub_b64: Option<String>,
+    #[serde(default)]
+    anchor_grant_json: Option<String>,
+    #[serde(default)]
+    idle_timeout_ms: Option<u64>,
+    #[serde(default)]
+    ephemeral_identity: Option<bool>,
+}
+
+fn parse_share_audience(
+    audience: Option<&str>,
+    max_devices: Option<u8>,
+    subject_b64: Option<&str>,
+) -> Result<ShareAudience, CoreError> {
+    match audience.unwrap_or("any") {
+        "any" => {
+            if max_devices.is_some() {
+                return Err(CoreError::InvalidShareUri(
+                    "max_devices is only valid for claim audience".into(),
+                ));
+            }
+            if subject_b64.is_some() {
+                return Err(CoreError::InvalidShareUri(
+                    "subject_b64 is forbidden for any audience".into(),
+                ));
+            }
+            Ok(ShareAudience::Any)
+        }
+        "claim" => {
+            if subject_b64.is_some() {
+                return Err(CoreError::InvalidShareUri(
+                    "subject_b64 is forbidden for claim audience".into(),
+                ));
+            }
+            let aud = ShareAudience::Claim {
+                max_devices: max_devices.unwrap_or(1),
+            };
+            aud.validate()?;
+            Ok(aud)
+        }
+        "device" => {
+            if max_devices.is_some() {
+                return Err(CoreError::InvalidShareUri(
+                    "max_devices is only valid for claim audience".into(),
+                ));
+            }
+            let raw = subject_b64.ok_or_else(|| {
+                CoreError::InvalidShareUri("device audience requires subject_b64".into())
+            })?;
+            let static_pub = b64url_decode_array::<32>(raw)
+                .map_err(|_| CoreError::InvalidShareUri("invalid device subject_b64".into()))?;
+            let aud = ShareAudience::Device { static_pub };
+            aud.validate()?;
+            Ok(aud)
+        }
+        "anchor" => {
+            if max_devices.is_some() {
+                return Err(CoreError::InvalidShareUri(
+                    "max_devices is only valid for claim audience".into(),
+                ));
+            }
+            let raw = subject_b64.ok_or_else(|| {
+                CoreError::InvalidShareUri("anchor audience requires subject_b64".into())
+            })?;
+            let signing_pub_hash = b64url_decode_array::<32>(raw)
+                .map_err(|_| CoreError::InvalidShareUri("invalid anchor subject_b64".into()))?;
+            Ok(ShareAudience::Anchor { signing_pub_hash })
+        }
+        _ => Err(CoreError::InvalidShareUri("unknown audience".into())),
+    }
 }
 
 /// Parses an optional JSON options object; `None` and `""` mean all defaults.
@@ -1504,6 +1653,13 @@ impl AnnouncerSlot {
         self.inputs_changed();
     }
 
+    fn served_endpoints_snapshot(&self) -> Vec<String> {
+        self.served_endpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Ends the timer for good: the slot never creates another announcer.
     fn stop(&self) {
         let previous = std::mem::replace(
@@ -1582,6 +1738,11 @@ struct Endpoint {
     p2p_v2_sync: Arc<P2pV2RosterSync>,
     relay_v2_sync: Arc<RelayV2RosterSync>,
     meetings: MeetingState,
+    share_guest_quota: ShareGuestQuota,
+    share_relay_cfg: Arc<StdMutex<Option<ShareRelayConfig>>>,
+    share_p2p_cfg: Arc<StdMutex<Option<ShareP2pConfig>>>,
+    share_supervisor: Arc<StdMutex<Option<Arc<ShareHostSupervisor>>>>,
+    share_closed: Arc<AtomicBool>,
     v1_pairs: Arc<PairPump<PairDriveResult>>,
     v2_pairs: Arc<PairPump<V2PairDriveResult>>,
     v1_sessions: Arc<AcceptPump<SessionDriver, PyErr>>,
@@ -1784,6 +1945,94 @@ impl Responder {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn refresh_share_supervisor(
+    identity: &EndpointIdentity,
+    access: &RosterAccess,
+    router: &Arc<InboundRouter>,
+    guest_quota: &ShareGuestQuota,
+    share_relay_cfg: &StdMutex<Option<ShareRelayConfig>>,
+    share_p2p_cfg: &StdMutex<Option<ShareP2pConfig>>,
+    share_supervisor: &StdMutex<Option<Arc<ShareHostSupervisor>>>,
+    share_closed: &AtomicBool,
+) -> Result<(), RuntimeError> {
+    if share_closed.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let existing = share_supervisor
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let has_live_shares = if existing.is_some() {
+        true
+    } else {
+        let access_c = access.clone();
+        if access_c.store().is_some() {
+            tokio::task::spawn_blocking(move || {
+                access_c
+                    .load()
+                    .map(|r| !r.shares().list_live_summaries(now_unix()).is_empty())
+            })
+            .await
+            .map_err(|e| RuntimeError::Storage(format!("share roster load failed: {e}")))??
+        } else {
+            access_c
+                .load()
+                .map(|r| !r.shares().list_live_summaries(now_unix()).is_empty())?
+        }
+    };
+    if !has_live_shares {
+        return Ok(());
+    }
+    if let Some(prev) = existing {
+        prev.shutdown().await;
+    }
+    if share_closed.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let relay_cfg = share_relay_cfg
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let p2p_cfg = share_p2p_cfg
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let mut sup = ShareHostSupervisor::with_roster_access(
+        identity.clone(),
+        access.clone(),
+        Arc::clone(router),
+        guest_quota.clone(),
+    );
+    if let Some(rcfg) = relay_cfg {
+        sup = sup.with_relay(rcfg);
+    }
+    if let Some(pcfg) = p2p_cfg {
+        sup = sup.with_p2p(pcfg);
+    }
+    let sup = Arc::new(sup);
+    sup.rehydrate_from_roster().await?;
+    let (installed, displaced) = {
+        let mut guard = share_supervisor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if share_closed.load(Ordering::Acquire) {
+            (false, None)
+        } else {
+            (true, guard.replace(Arc::clone(&sup)))
+        }
+    };
+    if installed {
+        sup.start_expiry_sweep();
+        if let Some(old) = displaced {
+            old.shutdown().await;
+        }
+    } else {
+        sup.shutdown().await;
+    }
+    Ok(())
+}
+
 impl Drop for Endpoint {
     fn drop(&mut self) {
         self.p2p_v2_sync.stop_all();
@@ -1805,6 +2054,97 @@ impl Endpoint {
             p2p_v2_sync: Arc::clone(&self.p2p_v2_sync),
             relay_v2_sync: Arc::clone(&self.relay_v2_sync),
         }
+    }
+
+    fn share_base_direct_hints(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let cfg_endpoints = self
+            .transport_cfg
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .advertised_endpoints
+            .clone();
+        for ep in self.announce.served_endpoints_snapshot() {
+            if let Ok(addr) = ep.parse::<SocketAddr>() {
+                if !addr.ip().is_unspecified() {
+                    let hint = format!("direct:{addr}");
+                    if !out.contains(&hint) {
+                        out.push(hint);
+                    }
+                }
+            } else if (ep.starts_with("direct:")
+                || ep.starts_with("overlay://")
+                || ep.starts_with("wt://"))
+                && !out.contains(&ep)
+            {
+                out.push(ep);
+            }
+        }
+        for ep in cfg_endpoints {
+            if (ep.starts_with("direct:")
+                || ep.starts_with("overlay://")
+                || ep.starts_with("wt://"))
+                && !out.contains(&ep)
+            {
+                out.push(ep);
+            }
+        }
+        out
+    }
+
+    fn existing_share_supervisor(&self) -> Option<Arc<ShareHostSupervisor>> {
+        self.share_supervisor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn temp_share_supervisor(&self) -> ShareHostSupervisor {
+        ShareHostSupervisor::with_roster_access(
+            (*self.identity).clone(),
+            self.stream_access.clone(),
+            Arc::clone(&self.router),
+            self.share_guest_quota.clone(),
+        )
+    }
+
+    fn get_or_init_share_supervisor(&self) -> PyResult<Arc<ShareHostSupervisor>> {
+        if self.share_closed.load(Ordering::Acquire) {
+            return Err(coded_py_err("closed", "endpoint is closed"));
+        }
+        if let Some(existing) = self.existing_share_supervisor() {
+            return Ok(existing);
+        }
+        let relay_cfg = self
+            .share_relay_cfg
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let p2p_cfg = self
+            .share_p2p_cfg
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut sup = self.temp_share_supervisor();
+        if let Some(rcfg) = relay_cfg {
+            sup = sup.with_relay(rcfg);
+        }
+        if let Some(pcfg) = p2p_cfg {
+            sup = sup.with_p2p(pcfg);
+        }
+        let sup = Arc::new(sup);
+        let mut guard = self
+            .share_supervisor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.share_closed.load(Ordering::Acquire) {
+            return Err(coded_py_err("closed", "endpoint is closed"));
+        }
+        if let Some(existing) = guard.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+        *guard = Some(Arc::clone(&sup));
+        Ok(sup)
     }
 
     fn v2_sync_ctx(&self) -> P2pV2SyncCtx {
@@ -2220,6 +2560,7 @@ impl Endpoint {
             let router = Arc::new(InboundRouter::new());
             let (v1_pairs, v1_sessions) = router.split_queues();
             let (v2_pairs, v2_sessions) = router.split_v2_queues();
+            let share_guest_quota = ShareGuestQuota::new();
             Ok(Self {
                 v1_pairs: Arc::new(PairPump::pairings(v1_pairs)),
                 v2_pairs: Arc::new(PairPump::pairings(v2_pairs)),
@@ -2233,12 +2574,13 @@ impl Endpoint {
                 roster,
                 pair_mgr: Arc::new(StdMutex::new(PairingManager::new(PairingConfig::default()))),
                 router,
-                v2_state: Arc::new(V2ResponderState::with_config(
-                    tendril_runtime::V2ResponderConfig {
+                v2_state: Arc::new(
+                    V2ResponderState::with_config(tendril_runtime::V2ResponderConfig {
                         jitter: PowerProfile::platform_default().v2_jitter(),
                         ..Default::default()
-                    },
-                )),
+                    })
+                    .with_share_guest_quota(share_guest_quota.clone()),
+                ),
                 transport_cfg,
                 cached_dialers: StdMutex::new(None),
                 lkg_routes: StdMutex::new(HashMap::new()),
@@ -2257,6 +2599,11 @@ impl Endpoint {
                 ))),
                 relay_v2_sync: Arc::new(RelayV2RosterSync::new()),
                 meetings: MeetingState::new(),
+                share_guest_quota,
+                share_relay_cfg: Arc::new(StdMutex::new(None)),
+                share_p2p_cfg: Arc::new(StdMutex::new(None)),
+                share_supervisor: Arc::new(StdMutex::new(None)),
+                share_closed: Arc::new(AtomicBool::new(false)),
             })
         })
     }
@@ -2756,6 +3103,32 @@ impl Endpoint {
         self.v2_state.set_accept_streams(parsed.accept_streams);
         let (total, per_peer) = parsed.stream_limits;
         self.v2_state.set_stream_limits(total, per_peer);
+        let new_share_auth = (!matches!(parsed.relay_auth, RelayClientAuth::None))
+            .then(|| parsed.relay_auth.clone());
+        let new_lcfg = RelayListenerConfig::new()
+            .with_write_timeout(DEFAULT_WRITE_TIMEOUT)
+            .with_power_profile(parsed.power_profile);
+        let share_relay_present = {
+            let mut guard = self
+                .share_relay_cfg
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(ref mut rcfg) = *guard {
+                rcfg.auth = new_share_auth;
+                rcfg.listener_config = new_lcfg;
+                true
+            } else {
+                false
+            }
+        };
+        let share_p2p_present = self
+            .share_p2p_cfg
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        let share_supervisor_present = self.existing_share_supervisor().is_some();
+        let should_refresh_shares =
+            share_relay_present || share_p2p_present || share_supervisor_present;
         *self
             .transport_cfg
             .lock()
@@ -2764,13 +3137,34 @@ impl Endpoint {
         // Publishing waits on the state directory lock; other Python threads keep running.
         let announce = Arc::clone(&self.announce);
         let rt = Arc::clone(&self.rt);
-        py.detach(move || {
+        let router = Arc::clone(&self.router);
+        let share_relay_cfg = Arc::clone(&self.share_relay_cfg);
+        let share_p2p_cfg = Arc::clone(&self.share_p2p_cfg);
+        let share_supervisor = Arc::clone(&self.share_supervisor);
+        let share_closed = Arc::clone(&self.share_closed);
+        let share_guest_quota = self.share_guest_quota.clone();
+        let identity = Arc::clone(&self.identity);
+        let stream_access = self.stream_access.clone();
+        py.detach(move || -> PyResult<()> {
             if let Some(d) = prev_dialers {
                 rt.block_on(d.close());
             }
             announce.inputs_changed();
-        });
-        Ok(())
+            if should_refresh_shares {
+                rt.block_on(refresh_share_supervisor(
+                    &identity,
+                    &stream_access,
+                    &router,
+                    &share_guest_quota,
+                    &share_relay_cfg,
+                    &share_p2p_cfg,
+                    &share_supervisor,
+                    &share_closed,
+                ))
+                .map_err(|e| share_rt_err(&e))?;
+            }
+            Ok(())
+        })
     }
 
     #[pyo3(signature = (relay_host, role=None, target_pub_or_wildcard=None, ttl_secs=None))]
@@ -2816,6 +3210,13 @@ impl Endpoint {
         let rt = Arc::clone(&self.rt);
         let router = Arc::clone(&self.router);
         let announce = Arc::clone(&self.announce);
+        let share_relay_cfg = Arc::clone(&self.share_relay_cfg);
+        let share_p2p_cfg = Arc::clone(&self.share_p2p_cfg);
+        let share_supervisor = Arc::clone(&self.share_supervisor);
+        let share_closed = Arc::clone(&self.share_closed);
+        let share_guest_quota = self.share_guest_quota.clone();
+        let identity = Arc::clone(&self.identity);
+        let stream_access = self.stream_access.clone();
         py.detach(move || {
             let listener = rt
                 .block_on(DirectListener::bind(addr, None))
@@ -2824,6 +3225,17 @@ impl Endpoint {
             let served = ServedListener::from_listener(listener.tcp_listener()).map_err(py_err)?;
             router.spawn_listener(rt.handle(), Box::new(listener));
             announce.record_served(&ep, Some(served));
+            rt.block_on(refresh_share_supervisor(
+                &identity,
+                &stream_access,
+                &router,
+                &share_guest_quota,
+                &share_relay_cfg,
+                &share_p2p_cfg,
+                &share_supervisor,
+                &share_closed,
+            ))
+            .map_err(|e| share_rt_err(&e))?;
             Ok(ep)
         })
     }
@@ -2842,11 +3254,24 @@ impl Endpoint {
         let key = self.identity.signing_key().ed25519_signing_key();
         let cfg = self.snapshot_transport_cfg();
         let served = Arc::clone(&self.served_v1_relays);
+        let share_relay_cfg = Arc::clone(&self.share_relay_cfg);
+        let share_p2p_cfg = Arc::clone(&self.share_p2p_cfg);
+        let share_supervisor = Arc::clone(&self.share_supervisor);
+        let share_closed = Arc::clone(&self.share_closed);
+        let share_guest_quota = self.share_guest_quota.clone();
+        let identity = Arc::clone(&self.identity);
+        let stream_access = self.stream_access.clone();
         let announce = Arc::clone(&self.announce);
         py.detach(move || {
             let lcfg = RelayListenerConfig::new()
                 .with_write_timeout(DEFAULT_WRITE_TIMEOUT)
                 .with_power_profile(cfg.power_profile);
+            let share_auth =
+                (!matches!(cfg.relay_auth, RelayClientAuth::None)).then(|| cfg.relay_auth.clone());
+            let share_relay = ShareRelayConfig::new(url.clone())
+                .with_auth(share_auth)
+                .with_expected_host(exp.clone())
+                .with_listener_config(lcfg);
             let listener = rt
                 .block_on(RelayListener::bind_with_config(
                     url.clone(),
@@ -2858,11 +3283,25 @@ impl Endpoint {
                 .map_err(py_err)?;
             let ep = listener.local_endpoint();
             router.spawn_listener(rt.handle(), Box::new(listener));
+            *share_relay_cfg
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(share_relay);
             served
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(url);
             announce.record_served(&ep, None);
+            rt.block_on(refresh_share_supervisor(
+                &identity,
+                &stream_access,
+                &router,
+                &share_guest_quota,
+                &share_relay_cfg,
+                &share_p2p_cfg,
+                &share_supervisor,
+                &share_closed,
+            ))
+            .map_err(|e| share_rt_err(&e))?;
             Ok(ep)
         })
     }
@@ -2973,14 +3412,36 @@ impl Endpoint {
         };
         let rt = Arc::clone(&self.rt);
         let router = Arc::clone(&self.router);
+        let share_relay_cfg = Arc::clone(&self.share_relay_cfg);
+        let share_p2p_cfg = Arc::clone(&self.share_p2p_cfg);
+        let share_supervisor = Arc::clone(&self.share_supervisor);
+        let share_closed = Arc::clone(&self.share_closed);
+        let share_guest_quota = self.share_guest_quota.clone();
+        let identity = Arc::clone(&self.identity);
+        let stream_access = self.stream_access.clone();
         let announce = Arc::clone(&self.announce);
         py.detach(move || {
+            let share_p2p = ShareP2pConfig::from_options(opts.clone());
             let listener = rt
                 .block_on(P2pListener::bind_with_options(opts, seed))
                 .map_err(py_err)?;
             let ep = listener.local_endpoint();
             router.spawn_listener(rt.handle(), Box::new(listener));
+            *share_p2p_cfg
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(share_p2p);
             announce.record_served(&ep, None);
+            rt.block_on(refresh_share_supervisor(
+                &identity,
+                &stream_access,
+                &router,
+                &share_guest_quota,
+                &share_relay_cfg,
+                &share_p2p_cfg,
+                &share_supervisor,
+                &share_closed,
+            ))
+            .map_err(|e| share_rt_err(&e))?;
             Ok(ep)
         })
     }
@@ -2996,6 +3457,7 @@ impl Endpoint {
         let opts = cfg
             .build_p2p_v2_listener_options(relay_mode)
             .map_err(value_err)?;
+        let share_p2p = ShareP2pConfig::from_options(opts.clone());
         let store = self.store.clone();
         let store_lock = Arc::clone(&self.store_lock);
         let roster = Arc::clone(&self.roster);
@@ -3006,6 +3468,12 @@ impl Endpoint {
         let p2p_v2_sync = Arc::clone(&self.p2p_v2_sync);
         let relay_v2_sync = Arc::clone(&self.relay_v2_sync);
         let sync_ctx = self.v2_sync_ctx();
+        let share_relay_cfg = Arc::clone(&self.share_relay_cfg);
+        let share_p2p_cfg = Arc::clone(&self.share_p2p_cfg);
+        let share_supervisor = Arc::clone(&self.share_supervisor);
+        let share_closed = Arc::clone(&self.share_closed);
+        let share_guest_quota = self.share_guest_quota.clone();
+        let stream_access = self.stream_access.clone();
         let peer_opt = peer_id.filter(|s| !s.is_empty()).map(ToOwned::to_owned);
         py.detach(move || {
             sync_roster_blocking(
@@ -3037,7 +3505,21 @@ impl Endpoint {
                     None => rt.block_on(probe_p2p_v2_endpoint(opts)).map_err(py_err)?,
                 }
             };
+            *share_p2p_cfg
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(share_p2p);
             announce.record_served(&local_ep, None);
+            rt.block_on(refresh_share_supervisor(
+                &identity,
+                &stream_access,
+                &router,
+                &share_guest_quota,
+                &share_relay_cfg,
+                &share_p2p_cfg,
+                &share_supervisor,
+                &share_closed,
+            ))
+            .map_err(|e| share_rt_err(&e))?;
             Ok(local_ep)
         })
     }
@@ -4620,6 +5102,12 @@ impl Endpoint {
 
     fn close(&self, py: Python<'_>) {
         self.meetings.close();
+        self.share_closed.store(true, Ordering::Release);
+        let share_supervisor = self
+            .share_supervisor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         self.p2p_v2_sync.stop_all();
         self.relay_v2_sync.stop_all();
         let router = Arc::clone(&self.router);
@@ -4642,6 +5130,9 @@ impl Endpoint {
         let cached_dialers = self.take_cached_dialers();
         py.detach(move || {
             announce.stop();
+            if let Some(sup) = share_supervisor {
+                rt.block_on(sup.shutdown());
+            }
             router.close();
             if let Some(d) = cached_dialers {
                 rt.block_on(d.close());
@@ -4654,6 +5145,157 @@ impl Endpoint {
                 pool.close();
             }
         });
+    }
+
+    /// Creates a revocable share link and returns its signed URI and metadata JSON.
+    fn issue_share_uri(&self, py: Python<'_>, options_json: &str) -> PyResult<String> {
+        let input: ShareIssueOptionsInput =
+            serde_json::from_str(options_json).map_err(|e| json_err("options_json", &e))?;
+        let audience = parse_share_audience(
+            input.audience.as_deref(),
+            input.max_devices,
+            input.subject_b64.as_deref(),
+        )
+        .map_err(|e| share_core_err(&e))?;
+        let opts = IssueShareOptions {
+            caps: input.caps,
+            label: input.label,
+            ttl_secs: input.ttl_secs,
+            audience,
+            max_concurrent: input.max_concurrent,
+            host_name: input.host_name,
+            advertise_local: input.advertise_local.unwrap_or(false),
+        };
+        let base_direct_hints = self.share_base_direct_hints();
+        let sup = self.get_or_init_share_supervisor()?;
+        let rt = Arc::clone(&self.rt);
+        py.detach(move || {
+            let issued = rt
+                .block_on(async move {
+                    sup.start_expiry_sweep();
+                    sup.issue_share_uri(opts, base_direct_hints).await
+                })
+                .map_err(|e| share_rt_err(&e))?;
+            let dropped: Vec<serde_json::Value> = issued
+                .dropped
+                .iter()
+                .map(|d| serde_json::json!({ "hint": redact_hint(&d.hint), "reason": d.reason }))
+                .collect();
+            Ok(serde_json::json!({
+                "share_id": issued.share_id,
+                "uri": issued.uri,
+                "uri_len": issued.uri_len,
+                "qr_version_m": issued.qr_version_m,
+                "route_seq": issued.route_seq,
+                "expires_at": issued.expires_at,
+                "audience": issued.audience.as_str(),
+                "caps": issued.caps,
+                "dropped": dropped,
+            })
+            .to_string())
+        })
+    }
+
+    /// Lists live share summaries as a JSON array without exposing `sk` or `transport_seed`.
+    fn list_shares(&self, py: Python<'_>) -> PyResult<String> {
+        let sup = self.existing_share_supervisor();
+        let access = self.stream_access.clone();
+        py.detach(move || {
+            let list = match sup {
+                Some(sup) => sup.list_shares().map_err(|e| share_rt_err(&e))?,
+                None => access
+                    .load()
+                    .map_err(|e| share_rt_err(&e))?
+                    .shares()
+                    .list_live_summaries(now_unix()),
+            };
+            serde_json::to_string(&list).map_err(py_err)
+        })
+    }
+
+    /// Withdraws a share link immediately and cuts open guest sessions.
+    fn withdraw_share(&self, py: Python<'_>, share_id: &str) -> PyResult<()> {
+        let sup = self
+            .existing_share_supervisor()
+            .unwrap_or_else(|| Arc::new(self.temp_share_supervisor()));
+        let rt = Arc::clone(&self.rt);
+        let sid = share_id.to_owned();
+        py.detach(move || {
+            rt.block_on(sup.withdraw_share(&sid))
+                .map_err(|e| share_rt_err(&e))
+        })
+    }
+
+    /// Marks `device_id` as kicked on a `claim` share without revoking any paired entry.
+    fn kick_share_device(&self, py: Python<'_>, share_id: &str, device_id: &str) -> PyResult<()> {
+        let sup = self
+            .existing_share_supervisor()
+            .unwrap_or_else(|| Arc::new(self.temp_share_supervisor()));
+        let rt = Arc::clone(&self.rt);
+        let sid = share_id.to_owned();
+        let dev = device_id.to_owned();
+        py.detach(move || {
+            rt.block_on(sup.kick_share_device(&sid, &dev))
+                .map_err(|e| share_rt_err(&e))
+        })
+    }
+
+    /// Connects to a revocable `tendril://share` URI without mutating the caller roster.
+    #[pyo3(signature = (share_uri, options_json=None))]
+    fn connect_share(
+        &self,
+        py: Python<'_>,
+        share_uri: &str,
+        options_json: Option<&str>,
+    ) -> PyResult<Session> {
+        let input: ShareConnectOptionsInput = parse_options(options_json, "options_json")?;
+        if input.idle_timeout_ms == Some(0) {
+            return Err(PyValueError::new_err("idle_timeout_ms must be >= 1"));
+        }
+        let anchor_signing_pub = match input.anchor_signing_pub_b64.as_deref() {
+            None | Some("") => None,
+            Some(raw) => Some(HybridSigningPublicKey::from_b64url(raw).map_err(|_| {
+                share_core_err(&CoreError::InvalidShareUri(
+                    "invalid anchor_signing_pub_b64".into(),
+                ))
+            })?),
+        };
+        let anchor_grant = match input.anchor_grant_json.as_deref() {
+            None | Some("") => None,
+            Some(raw) => Some(
+                serde_json::from_str::<Grant>(raw)
+                    .map_err(|e| json_err("anchor_grant_json", &e))?,
+            ),
+        };
+        let endpoint = input.endpoint.filter(|e| !e.is_empty());
+        let cfg = self.snapshot_transport_cfg();
+        let dialer_config = cfg
+            .hint_dialers(None, endpoint.as_deref())
+            .map_err(|e| share_rt_err(&e))?
+            .config()
+            .clone();
+        let relay_auth_origins = cfg.relay_auth_origins.clone();
+        let opts = ConnectShareOptions {
+            endpoint,
+            name: input.name,
+            stream: input.stream.unwrap_or(false),
+            anchor_signing_pub,
+            anchor_grant,
+            idle_timeout_ms: input.idle_timeout_ms,
+            ephemeral_identity: input.ephemeral_identity,
+            dialer_config,
+            relay_auth_origins,
+        };
+        let rt = Arc::clone(&self.rt);
+        let identity = Arc::clone(&self.identity);
+        let uri = share_uri.to_owned();
+        let driver = py.detach(move || {
+            rt.block_on(rt_connect_share(&identity, &uri, opts))
+                .map_err(|e| share_rt_err(&e))
+        })?;
+        let backend = SessionBackend::V2(Arc::new(driver.into_concurrent()));
+        backend.set_write_timeout(cfg.session_write_timeout);
+        Ok(self.new_session(backend, true))
     }
 }
 
@@ -5330,6 +5972,7 @@ fn _tendril(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(verify_grant_json, m)?)?;
     m.add_function(wrap_pyfunction!(route_set::verify_route_set, m)?)?;
     m.add_function(wrap_pyfunction!(verify_wake_tag, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_share_uri, m)?)?;
     m.add_function(wrap_pyfunction!(meeting::meeting_mailbox_pub, m)?)?;
     m.add_function(wrap_pyfunction!(
         meeting::meeting_mailbox_pub_for_url_py,

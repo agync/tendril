@@ -107,6 +107,11 @@ wrap(native.Endpoint.prototype, [
   "pairV2Accept",
   "pairUri",
   "pairV2Uri",
+  "issueShareUri",
+  "listShares",
+  "withdrawShare",
+  "kickShareDevice",
+  "connectShare",
   "enrollInitiate",
   "groupV2InitSingle",
   "groupV2RemoveMember",
@@ -139,6 +144,7 @@ wrapSync(native.GroupV2.prototype, [
   "authorizePeer",
 ]);
 for (const name of [
+  "parseShareUri",
   "groupV2DeriveGenesis",
   "groupV2AssembleManifest",
   "groupV2AssembleGrant",
@@ -512,6 +518,7 @@ module.exports.verifyRotationChainJson = native.verifyRotationChainJson;
 module.exports.verifyGrantJson = native.verifyGrantJson;
 module.exports.verifyWakeTag = native.verifyWakeTag;
 module.exports.verifyRouteSet = native.verifyRouteSet;
+module.exports.parseShareUri = native.parseShareUri;
 module.exports.meetingMailboxPub = native.meetingMailboxPub;
 module.exports.meetingMailboxPubForUrl = native.meetingMailboxPubForUrl;
 module.exports.groupV2DeriveGenesis = native.groupV2DeriveGenesis;

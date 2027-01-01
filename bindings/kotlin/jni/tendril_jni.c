@@ -1882,6 +1882,146 @@ JNIEXPORT void JNICALL Java_dev_tendril_TendrilNative_endpointSetExternalPathMon
   }
 }
 
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_parseShareUriJson(
+    JNIEnv *env, jclass cls, jstring uri) {
+  (void)cls;
+  if (uri == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "uri must not be null");
+    return NULL;
+  }
+  char *c_uri = NULL;
+  if (!dup_opt_utf8(env, uri, &c_uri)) {
+    return NULL;
+  }
+  char *out = NULL;
+  int32_t rc = tendril_parse_share_uri_json(c_uri, &out);
+  zeroize_cstr_free(c_uri);
+  if (rc != TENDRIL_OK) {
+    throw_ffi_error(env, rc, "tendril_parse_share_uri_json failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_issueShareUri(
+    JNIEnv *env, jclass cls, jlong ptr, jstring options_json) {
+  (void)cls;
+  if (ptr == 0) {
+    throw_ex(env, "java/lang/IllegalStateException", "endpoint closed");
+    return NULL;
+  }
+  if (options_json == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "optionsJson must not be null");
+    return NULL;
+  }
+  char *c_opts = NULL;
+  if (!dup_opt_utf8(env, options_json, &c_opts)) {
+    return NULL;
+  }
+  char *out = NULL;
+  int32_t rc = tendril_endpoint_issue_share_uri((TendrilEndpoint *)(uintptr_t)ptr, c_opts, &out);
+  zeroize_cstr_free(c_opts);
+  if (rc != TENDRIL_OK) {
+    throw_ffi_error(env, rc, "tendril_endpoint_issue_share_uri failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_tendril_TendrilNative_listSharesJson(
+    JNIEnv *env, jclass cls, jlong ptr) {
+  (void)cls;
+  if (ptr == 0) {
+    throw_ex(env, "java/lang/IllegalStateException", "endpoint closed");
+    return NULL;
+  }
+  char *out = NULL;
+  int32_t rc = tendril_endpoint_list_shares_json((TendrilEndpoint *)(uintptr_t)ptr, &out);
+  if (rc != TENDRIL_OK) {
+    throw_ffi_error(env, rc, "tendril_endpoint_list_shares_json failed");
+    return NULL;
+  }
+  return take_out_string(env, out);
+}
+
+JNIEXPORT void JNICALL Java_dev_tendril_TendrilNative_withdrawShare(
+    JNIEnv *env, jclass cls, jlong ptr, jstring share_id) {
+  (void)cls;
+  if (ptr == 0) {
+    throw_ex(env, "java/lang/IllegalStateException", "endpoint closed");
+    return;
+  }
+  if (share_id == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "shareId must not be null");
+    return;
+  }
+  char *c_sid = NULL;
+  if (!dup_opt_utf8(env, share_id, &c_sid)) {
+    return;
+  }
+  int32_t rc = tendril_endpoint_withdraw_share((TendrilEndpoint *)(uintptr_t)ptr, c_sid);
+  free(c_sid);
+  if (rc != TENDRIL_OK) {
+    throw_ffi_error(env, rc, "tendril_endpoint_withdraw_share failed");
+  }
+}
+
+JNIEXPORT void JNICALL Java_dev_tendril_TendrilNative_kickShareDevice(
+    JNIEnv *env, jclass cls, jlong ptr, jstring share_id, jstring device_id) {
+  (void)cls;
+  if (ptr == 0) {
+    throw_ex(env, "java/lang/IllegalStateException", "endpoint closed");
+    return;
+  }
+  if (share_id == NULL || device_id == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "shareId and deviceId must not be null");
+    return;
+  }
+  char *c_sid = NULL;
+  char *c_dev = NULL;
+  int32_t rc = TENDRIL_ERR_INTERNAL;
+  if (dup_opt_utf8(env, share_id, &c_sid) && dup_opt_utf8(env, device_id, &c_dev)) {
+    rc = tendril_endpoint_kick_share_device((TendrilEndpoint *)(uintptr_t)ptr, c_sid, c_dev);
+  }
+  free(c_sid);
+  free(c_dev);
+  if ((*env)->ExceptionCheck(env)) {
+    return;
+  }
+  if (rc != TENDRIL_OK) {
+    throw_ffi_error(env, rc, "tendril_endpoint_kick_share_device failed");
+  }
+}
+
+JNIEXPORT jlong JNICALL Java_dev_tendril_TendrilNative_connectShare(
+    JNIEnv *env, jclass cls, jlong ptr, jstring share_uri, jstring options_json) {
+  (void)cls;
+  if (ptr == 0) {
+    throw_ex(env, "java/lang/IllegalStateException", "endpoint closed");
+    return 0;
+  }
+  if (share_uri == NULL) {
+    throw_ex(env, "java/lang/IllegalArgumentException", "shareUri must not be null");
+    return 0;
+  }
+  char *c_uri = NULL;
+  char *c_opts = NULL;
+  TendrilSession *sess = NULL;
+  if (dup_opt_utf8(env, share_uri, &c_uri) && dup_opt_utf8(env, options_json, &c_opts)) {
+    sess = tendril_session_connect_share((TendrilEndpoint *)(uintptr_t)ptr, c_uri, c_opts);
+  }
+  zeroize_cstr_free(c_uri);
+  zeroize_cstr_free(c_opts);
+  if ((*env)->ExceptionCheck(env)) {
+    return 0;
+  }
+  if (sess == NULL) {
+    throw_ffi_error(env, TENDRIL_ERR_INTERNAL, "tendril_session_connect_share failed");
+    return 0;
+  }
+  return (jlong)(uintptr_t)sess;
+}
+
 JNIEXPORT jlong JNICALL Java_dev_tendril_TendrilNative_sessionConnectWithOptions(
     JNIEnv *env, jclass cls, jlong ep_ptr, jstring target_host_id, jstring options_json) {
   (void)cls;

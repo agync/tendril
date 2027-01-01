@@ -106,6 +106,7 @@ bindings/web: bindings/wasm bindings/wasm-p2p examples/node-addon ## Run Web SDK
 	node --test bindings/web/test/group.test.mjs
 	node --test bindings/web/test/group_v2_observer.test.mjs
 	node --test bindings/web/test/pairing_uri.test.mjs
+	node --test bindings/web/test/share.test.mjs
 	node --test bindings/web/test/connect_lock.test.mjs
 	node --test bindings/web/test/await_host_confirmation.test.mjs
 	node --test bindings/web/test/routes_vectors.test.mjs
