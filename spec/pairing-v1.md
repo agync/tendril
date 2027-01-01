@@ -208,7 +208,25 @@ A host can tell a known initiator that it is revoked or still pending, instead o
 - Listeners that serve groups never refuse (`spec/wire-v1.md` Section 5.4.3).
 - Every refusal is subject to the refusal limiter (`spec/wire-v1.md` Section 5.4.2). A denied refusal falls back to the silent behaviour.
 
-**Initiator handling.** A refusal does not change the initiator's roster or pin: the application decides. `4001` means the host blocks this device's static key permanently (Section 5.2), so a new pairing needs a new device identity. `4004` means the host has not run `pair.confirm` yet; the initiator MAY retry with backoff. Forgetting a host pin on the initiator is specified in Section 5.3; serving `/v2/relay` mailboxes to `pending` peers is specified separately, and `revoked` peers are never served a `/v2/relay` mailbox.
+**Initiator handling.** A refusal does not change the initiator's roster or pin: the application decides. `4001` means the host blocks this device's static key permanently (Section 5.2), so a new pairing needs a new device identity. `4004` means the host has not run `pair.confirm` yet; the initiator MAY retry with backoff. Forgetting a host pin on the initiator is specified in Section 5.3.
+
+**Pending `/v2/relay` mailboxes.** A host serving `/v2/relay` dynamically (without naming a single target peer) supervises per-peer mailboxes from its live roster so relay-only clients can receive `4004` while awaiting `pair.confirm`:
+
+- Starting the dynamic `/v2/relay` supervisor with `0` peers MUST succeed after validating the relay URL and expected host.
+- Every `active` entry that is not CRL-revoked and holds `v2_secrets` is served unconditionally.
+- A `pending` entry holding `v2_secrets` is served only when `refusal_policy.pending` is `true`, it is not CRL-revoked, and its recorded `paired_at` timestamp satisfies `now_unix < paired_at + 900` (`15` minutes). Legacy `pending` entries lacking `paired_at` are excluded.
+- At most `8` `pending` mailboxes are served per configured relay URL at once; when more are eligible, the `8` newest (`paired_at` descending, tie-break `device_id` ascending) are kept and older ones are stopped.
+- Promoting a peer from `pending` to `active` keeps the existing mailbox listener running without rebinding or dropping sockets.
+- `revoked` entries, CRL-revoked entries, and removed entries are NEVER served a `/v2/relay` mailbox and are stopped immediately when revoked or removed.
+- Explicit single-peer `/v2/relay` registration remains restricted to `active`, non-CRL-revoked peers holding `v2_secrets`.
+
+**Waiting for host confirmation (`await_host_confirmation`).** Initiators on Wire v2 MAY wait for `pair.confirm` using `await_host_confirmation(target, deadline)`:
+
+- Wire v2 only (Wire v1 delivers `4004` after session establishment, not synchronously during connect).
+- Uses jittered backoff with base steps `2 s`, `5 s`, `10 s`, and `30 s` cap; each delay is uniformly chosen in `[0.75 * base, base]`, keeping the `30 s` ceiling with jitter preserved.
+- Retries only uncommitted attempts where there is no non-pending refusal (on either the ending error or any candidate failure) and the error is `refused_pending` (`4004`), a wakeable transport miss (`io`, `timeout`, `closed`, `relay_offline`), or `host_key_unverified` within `REFUSAL_LIMIT_WINDOW_SECS + 1` (`11 s`) of loop start or the last authenticated `4004`. Because the host refusal limiter emits a decoy `msg2` for extra refusal-class attempts inside `10 s` (`spec/wire-v1.md` Section 5.4.2), a decoy inside that `11 s` window is retried without extending the window; outside it, `host_key_unverified` fails closed.
+- Stops immediately on success, any non-pending refusal (`4001` or `4400..=4499`), any committed error, any security, identity, policy, or local-state error (`host_key_unverified` outside the `11 s` decoy window, `version_downgrade`, `rotation_fork_detected`, `peer_revoked`, local `peer_pending`, `peer_not_found`, `grant_denied`, `egress`, `storage`, `protocol`), cancellation, or reaching `deadline`.
+- When the next retry delay is greater than or equal to the remaining time before `deadline`, the loop stops immediately and returns the last retryable error without overshooting `deadline`. If `deadline` has already elapsed before the first attempt, it returns `timeout`.
 
 ### 5.2 Permanent Revocation
 

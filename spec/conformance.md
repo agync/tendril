@@ -122,3 +122,19 @@ Initiator-side `forget_host` is specified in `spec/pairing-v1.md` Section 5.3. I
 | `FGT-05` | Two-way pair stored under distinct keys (`dev_*` inbound peer and `host-*` host pin), then forget `host-*` | `host-*` is removed; `dev_*` (including any `revoked` state) stays intact |
 | `FGT-06` | Legacy entry without provenance metadata: `active` with `kind = "host"` vs `revoked` without fork sequence or carrying minted grant or refusal notice | Active host pin succeeds; revoked, granted, or noticed legacy entries fail closed |
 | `FGT-07` | Store-backed `forget_host(host_id, true)` on a forked or revoked host while peer B is concurrently revoked in memory | `host_id` does not reappear on subsequent `load`, `commit_held_revocations`, or `update`; peer B's revocation is preserved |
+
+---
+
+## 7. Pending `/v2/relay` Supervision and `await_host_confirmation`
+
+Pending `/v2/relay` mailbox supervision and `await_host_confirmation` are specified in `spec/pairing-v1.md` Section 5.1. They add no wire frame or vector. An implementation that exposes them MUST satisfy each case below.
+
+| ID | Case | Expected |
+|---|---|---|
+| `PND-01` | Start dynamic `/v2/relay` supervisor with `0` peers and valid URL; with invalid URL | Valid URL succeeds and binds mailboxes as peers appear; invalid URL fails immediately |
+| `PND-02` | Pair v2 client while `refusal_policy.pending = true`, then dial over `/v2/relay` | Host auto-binds mailbox for the `pending` peer; relay-only client receives `refused_pending` (`4004`) |
+| `PND-03` | `pending` entry with `refusal_policy.pending = false`, missing `paired_at`, or `now_unix >= paired_at + 900` | Excluded from dynamic `/v2/relay` supervision; expired listener stops without any roster write |
+| `PND-04` | `10` eligible `pending` peers on one relay URL | Exactly the `8` newest (`paired_at` desc, `device_id` asc) are served; older ones are stopped |
+| `PND-05` | Promote a supervised `pending` peer to `active` (`pair.confirm`), then revoke it | Promotion keeps the existing mailbox listener running without rebinding; revocation stops it immediately and never serves revoked or CRL-revoked peers |
+| `PND-06` | `await_host_confirmation` receives `refused_pending` (or uncommitted wakeable miss), then host runs `pair.confirm` | Retries with jittered `[0.75 * base, base]` delays (`2, 5, 10, 30 s` cap) and returns the established Wire v2 session |
+| `PND-07` | `await_host_confirmation` receives `refused_revoked`, `refused` (`4450`), a candidate-level non-pending refusal, a committed error, a security/local error, cancellation, or hits `deadline` | Stops immediately without retrying past the fatal error, cancellation, or deadline |
