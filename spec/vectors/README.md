@@ -32,6 +32,13 @@ ML-KEM-768) handshake transcripts.
   - `hellos`: a host offer, a `SessionHello`, and the `result` a real Wire v1 responder gave: `stream`, `messages` or `close_1002`.
   - `transcripts`: one endpoint with its `window` and `max_send_window`, driven step by step. `write`, `shutdown` and `read` are application calls (`read` has a `result` of `data`, `pending`, `eof`, or `error` after a `RESET`), `send` is the frame the endpoint must send next, `idle` means it has none, `recv` is a received payload (`result` `ok` or `protocol`, which closes with `1002`), and `done` tells whether both directions ended.
   - The Go verifier runs its own endpoint that tracks positions only.
+- `share.json`: revocable share link vectors (`spec/share-v1.md`):
+  - `constants`: HKDF info labels (`share_rv_info`, `share_claim_info`, `share_relay_info`, `share_p2p_info`), domain prefixes (`share_routes_domain_hex`, `share_claim_mac_domain_hex`, `share_key_proof_domain_hex`), and bounds (`max_share_uri_len`, `max_share_wrapper_len`, `max_active_shares`).
+  - `sid_cases`: positive and negative `parse_share_id` (`^shr_[0-9a-f]{16}$`) cases.
+  - `subkeys`: deterministic `share_rendezvous_key`, `share_claim_key`, `share_relay_seed` / `relay_pub`, and `share_p2p_seed` outputs confirming `sk` cannot derive `transport_seed` subkeys.
+  - `uris` and `uri_rejections`: canonical `tendril://share` encoding, fragment wrapper extraction and pre-`#` secret-leak rejection, strict parameter ordering, `aud`/`sub` rules, `rp` + `/v1/relay` pairing, and Ed25519 `rs` verification.
+  - `rotated_rs_checks`: chain-anchored `rs` verification across a dual-signed `RotationRecord` (`sig` + `new_sig`) using `verified_chain[0].prev_signing_pub.ed25519`.
+  - `share_claims`: deterministic `ShareClaim.proof` (`HMAC-SHA256`), hybrid `ShareClaim.key_proof` (`Ed25519 || ML-DSA-65`), and strict `ShareClaim` JSON payloads.
 - `verify_go/`: independent Go test suite reproducing every vector byte-for-byte (`crypto/mlkem` + `circl/mldsa65`)
 
 ## Commands
@@ -41,5 +48,6 @@ cargo run -p tendril-core --example gen_vectors   # regenerate canonical vectors
 cargo run -p tendril-core --example gen_group_vectors   # regenerate groups.json
 cargo run -p tendril-core --example gen_route_vectors   # regenerate routes.json
 cargo run -p tendril-core --example gen_meeting_vectors   # regenerate meeting.json
+cargo run -p tendril-core --example gen_share_vectors     # regenerate share.json
 make vectors/check                                # verify Rust and Go suites
 ```

@@ -132,6 +132,7 @@ Before or inside the constant-time loop, the responder assigns each entry a clas
 - Otherwise, when several candidates verify, the result is the highest class in the strict order `Silent > Refusal(4001) > Genuine > Refusal(4004)`.
 - The order of entries in the roster never decides the result. Rendezvous alternates of a CRL-revoked entry are never `Genuine`.
 - `Silent` and no match route to the decoy. `Genuine` routes to the genuine path. `Refusal(code)` routes to the refusal path below.
+- **Share-link `msg1` candidates (`spec/share-v1.md` Section 4.1):** Stored entries in `roster.shares` (`ShareTable`) are scanned in the same constant-time pass without early exit using each entry's cached `RendezvousMacMidstate` (derived from `share_rendezvous_key`), gating `mac_ok && entry.is_live_at(now_unix)`. Share entries never produce `Refusal`: expired, withdrawn, or unknown shares route silently to the decoy `msg2` path.
 
 ##### 3.1.3.2 Replay Caches and Refusal Limiter
 
@@ -179,6 +180,8 @@ Before transmitting `msg3`, the initiator:
 On `msg3`, the responder MUST verify that `peer_static` matches the exact `RosterEntry` whose `reconnect_secret` authenticated `msg1`, enforce `PeerState::Active`, CRLs, and `SessionHello.device_id == device_id(peer_static)`. It then verifies any presented `Grant`; one that fails counts as no grant and the session opens without it (`spec/grants-v1.md` Section 5.1).
 
 An entry can change state between `msg1` and `msg3`. The responder refuses at `msg3` only when all of these hold: the entry is revoked with a live refusal notice, or `pending` with pending notices enabled (`spec/pairing-v1.md` Section 5.1); the entry is not manifest-pinned; `msg1` was not authenticated by a rendezvous alternate; the listener is refusal-enabled; and the refusal limiter allows. A revocation between `msg1` and `msg3` without a live notice (with `notify: false`, by a CRL ingested without notices, after `clear_refusal_notice`, or by fork detection) is silent. When the conditions hold, the responder seals one `0x07 CLOSE` with the refusal code under the session's padding policy (Section 5.1) and runs the refusal close sequence (`spec/wire-v1.md` Section 5.4.4). Otherwise it drops the connection as before. The initiator has already reported `Established`, so this refusal arrives after establishment, as on Wire v1.
+
+**Share-link sessions (`SessionHello.share_claim`):** When a connection is established from a `tendril://share` link (`spec/share-v1.md` Section 4), `msg2` leaves `HostHello.upgrade` unchanged while the share initiator verifies `HostHello.key_proof`, any `RotationRecord` chain, and the chain-anchored `rs` route signature before writing `msg3`. `SessionHello` carries `share_claim` (mutually exclusive with `grant`, `crl_seq`, `groups`, `route_seq`, `group_v2`, `groups_v2`, and `quorum_grant`, with `upgrade` at most `["stream/v1"]`). Wire v2 responders MUST enforce `hello.share_claim.is_some() == matched_share_sid.is_some()` (`ProtocolViolation`), and Wire v1 responders MUST reject `hello.share_claim.is_some()` (`ProtocolViolation`). Share-admitted sessions never write guest entries into `Roster.entries` and never call `persist_v2_session_secrets_post_establish`.
 
 #### 3.1.5 Sealed Refusal Envelope
 
@@ -293,6 +296,8 @@ An endpoint that sends from more than one task MUST write frames in the order in
 `0x02 GRANT` follows the direction and receive rules of `spec/wire-v1.md` Section 5.6, sealed inside `0x09 PADDED` like any other frame.
 
 Receivers MUST reject `0x08` and `0x09` on v1 (`0x01`) sessions (`UnknownInnerFrameType`). Direct application `seal()` calls MUST reject `0x04 REKEY`, `0x08 PADDING`, and `0x09 PADDED` (callers use `seal_rekey()` and `seal_dummy_cover()`). Bare unpadded `0x0A..=0x0F` frames on v2 are rejected (`UnknownInnerFrameType`).
+
+**Share-link transport restrictions (`spec/share-v1.md` Section 5.1):** On any session admitted via `SessionHello.share_claim`, both responder and initiator enforce a bilateral frame gate rejecting `0x02 GRANT`, `0x03 REVOCATION`, and `0x0A..=0x0F` both inbound and outbound (`ProtocolViolation`), and `deliver_grant` fails closed (`ProtocolViolation`). Only `0x01 DATA` (or negotiated `stream/v1`), `0x04 REKEY`, `0x05 PING`, `0x06 PONG`, `0x07 CLOSE`, `0x08 PADDING`, and `0x09 PADDED` enclosing those allowed inner frames are permitted.
 
 ### 5.2 Standard Padding Buckets and Validation
 
