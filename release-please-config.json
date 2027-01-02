@@ -107,6 +107,10 @@
         },
         {
           "type": "generic",
+          "path": "site/relay.html"
+        },
+        {
+          "type": "generic",
           "path": "site/use-cases.html"
         }
       ]

@@ -45,6 +45,7 @@
       <a href="/how-it-works">How it works</a>
       <a class="nav-wide" href="#trust">Security</a>
       <a href="/docs/">Docs</a>
+      <a class="nav-mid" href="/relay">Relay</a>
       <a class="nav-mid" href="https://github.com/agync/tendril">GitHub</a>
     </nav>
     <span class="tag">v0.9.0</span> <!-- x-release-please-version -->
@@ -713,7 +714,7 @@ tendril --state-dir ./mac-mini-state mint &lt;device_id&gt; --cap backup.write
     <div class="relay-col"><p class="col-head">A relay can see</p><ul><li>IP addresses</li><li>When devices connect, and how much they send</li><li>The key a waiting device uses as its mailbox. By default it never changes, so a relay can link that device's sessions</li></ul></div>
   </div>
   <p class="small muted relay-foot">Wire v2, an opt-in mode, changes the mailbox key every hour, rounds sizes up to fixed steps and varies the timing of keepalives. A host can also give the peer-to-peer path a new identity every hour. Addresses, and when devices send, stay visible. <a href="/how-it-works#limits">What it hides</a></p>
-  <p class="more-row"><a class="more" href="/docs/design/wire-and-pairing.html">Read the pairing design</a><a class="more" href="/docs/adr/0004-hybrid-post-quantum-v1.html">Why the handshake is hybrid</a><a class="more" href="/docs/usage/share-links.html">Share links guide</a></p>
+  <p class="more-row"><a class="more" href="/relay">Run your own relay</a><a class="more" href="/docs/design/wire-and-pairing.html">Read the pairing design</a><a class="more" href="/docs/adr/0004-hybrid-post-quantum-v1.html">Why the handshake is hybrid</a><a class="more" href="/docs/usage/share-links.html">Share links guide</a></p>
 </section>
 
 <section class="band wrap split" aria-labelledby="h-plat">
@@ -751,6 +752,7 @@ tendril --state-dir ./mac-mini-state mint &lt;device_id&gt; --cap backup.write
   <div class="wrap foot-row">
     <span><span class="wordmark">tendril</span> Apache-2.0. No analytics, no cookies.</span>
     <nav aria-label="Footer">
+      <a href="/relay">Relay</a>
       <a href="/for-users">For app users</a>
       <a href="/docs/overview.html">Overview</a>
       <a href="/docs/architecture/">Architecture</a>

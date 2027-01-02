@@ -1,0 +1,481 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Run a Tendril relay: single node or HA</title>
+<meta name="description" content="Deploy a private Tendril ciphertext relay with Cloudflare Workers, Linux systemd, Fly.io, Oracle Cloud Always Free, Railway, Render, or a home tunnel. Compare single-node, multi-origin Geo-HA, sharded Durable Objects, and the native mTLS HA mesh.">
+<link rel="canonical" href="{{SITE_URL}}/relay">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Tendril">
+<meta property="og:title" content="Run a Tendril relay: single node or HA">
+<meta property="og:url" content="{{SITE_URL}}/relay">
+<meta property="og:description" content="Self-host a blind ciphertext relay on Cloudflare Workers, systemd, Fly.io, Oracle Cloud, or home tunnels, from a single node to an mTLS HA mesh.">
+<meta property="og:image" content="{{SITE_URL}}/assets/img/og.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The Tendril logo with the words &quot;Pair two devices. No account, no server to trust.&quot; and &quot;Open source SDK. Rust core. Apache-2.0.&quot; Along the bottom, a filled square is linked to an outlined square.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="{{SITE_URL}}/assets/img/og.png">
+<meta name="twitter:image:alt" content="The Tendril logo with the words &quot;Pair two devices. No account, no server to trust.&quot; and &quot;Open source SDK. Rust core. Apache-2.0.&quot; Along the bottom, a filled square is linked to an outlined square.">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="stylesheet" href="/assets/css/fonts.css">
+<link rel="stylesheet" href="/assets/css/tokens.css">
+<link rel="stylesheet" href="/assets/css/site.css">
+<link rel="stylesheet" href="/assets/css/how.css">
+<link rel="stylesheet" href="/assets/css/relay.css">
+<script src="/assets/js/theme.js"></script>
+<script src="/assets/js/how.js" defer></script>
+<script src="/assets/js/code.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="top">
+  <div class="wrap top-row">
+    <a class="brand" href="/" aria-label="Tendril home">
+      <span class="mark" aria-hidden="true"><span class="mark-a"></span><span class="mark-l"></span><span class="mark-b"></span></span>
+      <span class="wordmark">tendril</span>
+    </a>
+    <nav class="top-nav" aria-label="Site">
+      <a href="/use-cases">Use cases</a>
+      <a href="/how-it-works">How it works</a>
+      <a class="nav-wide" href="/#trust">Security</a>
+      <a href="/docs/">Docs</a>
+      <a class="nav-mid" href="/relay" aria-current="page">Relay</a>
+      <a class="nav-mid" href="https://github.com/agync/tendril">GitHub</a>
+    </nav>
+    <span class="tag">v0.9.0</span> <!-- x-release-please-version -->
+    <button class="theme-toggle" type="button" aria-label="Switch colour theme" data-theme-toggle>
+      <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M8 1.75a6.25 6.25 0 0 1 0 12.5z" fill="currentColor"/></svg>
+    </button>
+  </div>
+</header>
+
+<main id="main">
+
+<header class="doc-head wrap">
+  <p class="eyebrow">Relay deployment</p>
+  <h1>Run your own blind relay</h1>
+  <p class="doc-lede">Tendril tries direct, LAN, overlay and peer-to-peer links first. When a strict firewall blocks them all, a relay forwards sealed frames between a laptop and a phone without being able to read them. Run one node for personal use, or scale to high availability with or without Cloudflare.</p>
+  <p class="doc-note">Every topology runs the same protocol rules. Open <em>The details</em> under each part for exact flags, limits and links to the hosting guide and ADR.</p>
+  <div class="relay-links">
+    <a class="btn btn-primary" href="#deploy">Choose a deployment</a>
+    <a class="btn" href="/docs/usage/relay-hosting.html">Read the hosting guide</a>
+  </div>
+</header>
+
+<div class="doc wrap">
+  <nav class="toc" aria-label="On this page">
+    <details class="toc-d" data-toc>
+      <summary>On this page</summary>
+      <ol>
+        <li><a href="#role"><span class="n">01</span>Blind role</a></li>
+        <li><a href="#topologies"><span class="n">02</span>Single vs HA</a></li>
+        <li><a href="#deploy"><span class="n">03</span>Where to run</a></li>
+        <li><a href="#mesh"><span class="n">04</span>mTLS HA mesh</a></li>
+        <li><a href="#admission"><span class="n">05</span>Admission</a></li>
+      </ol>
+    </details>
+  </nav>
+
+  <div class="doc-body">
+
+<section id="role" class="part" aria-labelledby="h-role">
+  <p class="part-n">01</p>
+  <h2 id="h-role">Why a relay exists, and what it sees</h2>
+  <p class="part-lead">Sessions between a phone and a laptop are sealed end to end inside <code>tendril-core</code> using the hybrid post-quantum handshake <code>Noise_XXhfs_25519+<wbr>MLKEM768_ChaChaPoly_SHA256</code>. Hybrid means the session stays secure as long as either the classic or the post-quantum algorithm holds. A relay copies sealed bytes over WebSockets on <code>/v1/relay</code> and <code>/v2/relay</code> and holds no session keys or grants.</p>
+  <figure class="fig">
+    <svg class="dia" viewBox="0 0 400 150" role="img" aria-label="A phone and a laptop connect to a blind relay over WebSockets. The sealed session passes straight through the relay unchanged.">
+      <text class="t-xs t-acc" x="200" y="18" text-anchor="middle">sealed end-to-end session</text>
+      <rect class="b" x="4" y="44" width="90" height="56"/>
+      <text class="t-s t-strong" x="49" y="69" text-anchor="middle">phone</text>
+      <text class="t-xs t-mut" x="49" y="85" text-anchor="middle">dials mailbox</text>
+      <rect class="b b-dash" x="145" y="30" width="110" height="86"/>
+      <text class="t-s t-strong" x="200" y="50" text-anchor="middle">relay</text>
+      <text class="t-xs t-mut" x="200" y="69" text-anchor="middle">/v1/relay</text>
+      <text class="t-xs t-mut" x="200" y="84" text-anchor="middle">/v2/relay</text>
+      <text class="t-xs t-mut" x="200" y="106" text-anchor="middle">zero session keys</text>
+      <rect class="b" x="306" y="44" width="90" height="56"/>
+      <text class="t-s t-strong" x="351" y="69" text-anchor="middle">laptop</text>
+      <text class="t-xs t-mut" x="351" y="85" text-anchor="middle">parks mailbox</text>
+      <path class="w-acc" d="M94 64H145M255 64H306M94 80H145M255 80H306"/>
+      <path class="w w-dash" d="M145 72H255"/>
+      <text class="t-xs t-mut" x="200" y="140" text-anchor="middle">hosting your own keeps traffic off shared relays and isolates rate limits</text>
+    </svg>
+    <div class="sees">
+      <div><p class="sees-h">A relay can see</p><ul><li>IP addresses and when devices connect</li><li>How much traffic moves and frame sizes</li><li>Mailbox key (static on v1; rotated hourly on opt-in Wire v2)</li></ul></div>
+      <div><p class="sees-h">A relay cannot see</p><ul><li>Your data or message contents</li><li>Capability grants or revocations</li><li>Device names or pairing codes</li></ul></div>
+    </div>
+  </figure>
+  <details class="more">
+    <summary><svg class="chev" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M4 2.5 7.5 6 4 9.5"/></svg>The details</summary>
+    <div class="more-body">
+      <p><strong>What stays non-hybrid.</strong> Relay mailbox ownership proofs are Ed25519-only signatures over a fresh server challenge, and the iroh transport below the peer-to-peer path is not hybrid post-quantum. The session carried inside the relay is always hybrid post-quantum.</p>
+      <p><strong>Wire v2 privacy mode.</strong> By default, on wire version 1, the mailbox key never changes and can link sessions, sizes are exact and keepalive and rekey timing is regular. Opt-in Wire v2 changes the mailbox key every hour on <code>/v2/relay</code>, rounds sizes up to fixed steps, varies keepalive and rekey timing, and answers strangers who probe a host with a decoy. Addresses, when devices send, and roughly how much stay visible. A Wire v2 host still answers version 1 for older peers.</p>
+      <p class="more-link">Read more: <a href="/how-it-works#relays">What a relay can see</a> and <a href="/docs/design/relay-and-runtime.html">Relay and runtime design</a></p>
+    </div>
+  </details>
+</section>
+
+<section id="topologies" class="part" aria-labelledby="h-topologies">
+  <p class="part-n">02</p>
+  <h2 id="h-topologies">Single node or high availability</h2>
+  <p class="part-lead">In default standalone mode, <code>tendril-relay</code> keeps registered mailboxes in process memory. Placing a load balancer in front of two unclustered instances breaks incoming dials with <code>offline</code> whenever a phone lands on the node that does not hold the laptop's socket. Pick the topology that matches your uptime goal and infrastructure.</p>
+  <div class="topo-grid">
+    <article class="topo-card">
+      <div class="topo-head">
+        <h3>Standalone single node</h3>
+        <span class="topo-tag">1 instance</span>
+      </div>
+      <p>One <code>tendril-relay</code> process or container holds every mailbox in memory. Lowest cost and simplest to run for personal devices or small teams.</p>
+      <dl class="topo-meta">
+        <div><dt>Cloudflare needed</dt><dd>no</dd></div>
+        <div><dt>External database</dt><dd>none</dd></div>
+        <div><dt>Best for</dt><dd>personal, dev</dd></div>
+        <div><dt>Failover</dt><dd>process restart</dd></div>
+      </dl>
+    </article>
+
+    <article class="topo-card">
+      <div class="topo-head">
+        <h3>Multi-origin Geo-HA</h3>
+        <span class="topo-tag">2..6 URLs</span>
+      </div>
+      <p>Run independent single-node relays in different regions or providers and pass repeatable <code>--relay</code> flags to <code>tendril serve</code>. Zero mesh network and zero shared state.</p>
+      <dl class="topo-meta">
+        <div><dt>Cloudflare needed</dt><dd>no</dd></div>
+        <div><dt>External database</dt><dd>none</dd></div>
+        <div><dt>Best for</dt><dd>simple multi-region</dd></div>
+        <div><dt>Failover</dt><dd>client route list</dd></div>
+      </dl>
+    </article>
+
+    <article class="topo-card">
+      <div class="topo-head">
+        <h3>Cloudflare sharded DO</h3>
+        <span class="topo-tag">1..256 shards</span>
+      </div>
+      <p>Serverless Worker backed by SQLite Durable Objects and WebSocket Hibernation. Default <code>1</code> uses the free <code>global</code> singleton; <code>2..=256</code> enables SHA-256 HRW sharding across objects.</p>
+      <dl class="topo-meta">
+        <div><dt>Cloudflare needed</dt><dd>yes (Workers)</dd></div>
+        <div><dt>External database</dt><dd>DO SQLite</dd></div>
+        <div><dt>Best for</dt><dd>zero-ops, global</dd></div>
+        <div><dt>Failover</dt><dd>managed edge</dd></div>
+      </dl>
+    </article>
+
+    <article class="topo-card topo-card-acc">
+      <div class="topo-head">
+        <h3>Native mTLS HA mesh</h3>
+        <span class="topo-tag">N &gt;= 3 nodes</span>
+      </div>
+      <p>Self-hosted <code>tendril-relay</code> cluster on any Linux hosts, VMs, bare metal, systemd, or Fly 6PN. Owner-sharded rendezvous mesh with mutual-clique majority quorum and 1-hop mTLS 1.3 data splices.</p>
+      <dl class="topo-meta">
+        <div><dt>Cloudflare needed</dt><dd>no</dd></div>
+        <div><dt>External database</dt><dd>none</dd></div>
+        <div><dt>Best for</dt><dd>single-origin HA</dd></div>
+        <div><dt>Failover</dt><dd>quorum + drain</dd></div>
+      </dl>
+    </article>
+  </div>
+  <ul class="gains" aria-label="What this means">
+    <li>No topology depends on Cloudflare unless you choose the Workers template.</li>
+    <li>Multi-origin Geo-HA keeps every relay completely independent, with no private network required.</li>
+    <li>Both HA designs preserve zero external databases: SQLite Durable Objects on Cloudflare, pure in-memory sharded mesh in Rust.</li>
+  </ul>
+  <details class="more">
+    <summary><svg class="chev" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M4 2.5 7.5 6 4 9.5"/></svg>The details</summary>
+    <div class="more-body">
+      <p><strong>Multi-origin limits.</strong> <code>tendril serve</code> deduplicates identical <code>--relay</code> URLs in order and accepts up to <code>6</code> distinct URLs (<code>MAX_ROUTE_SET_ROUTES</code>). Pairing URIs and signed <code>0x0C ROUTE_SET</code> frames advertise up to <code>2</code> relay hints per provider, while the host stays parked on every configured URL. Multiple origins cannot be combined with <code>--relay-host</code>, and typed-code <code>--meeting</code> pairing requires exactly one <code>/v1/relay</code> URL.</p>
+      <p><strong>Why <code>N &gt;= 3</code> on the native mesh.</strong> Majority quorum is <code>floor(N / 2) + 1</code>. A 2-node cluster has quorum <code>2</code>, so losing either node fences both. Three or more nodes survive single-node loss or rolling restarts while rejecting split-brain minorities.</p>
+      <p class="more-link">Read more: <a href="/docs/adr/0009-relay-ha-and-sharding.html">ADR 0009: Relay HA and sharding</a></p>
+    </div>
+  </details>
+</section>
+
+<section id="deploy" class="part" aria-labelledby="h-deploy">
+  <p class="part-n">03</p>
+  <h2 id="h-deploy">Where to run it</h2>
+  <p class="part-lead">Compare the maintained templates under <code>deploy/</code>. Every option exposes <code>/v1/relay</code>, <code>/v2/relay</code> and <code>GET /healthz</code>.</p>
+  <div class="matrix-wrap" tabindex="0" role="region" aria-label="Deployment options comparison">
+    <table class="matrix">
+      <thead>
+        <tr>
+          <th scope="col">Platform</th>
+          <th scope="col">Mode</th>
+          <th scope="col">Idle listeners</th>
+          <th scope="col">Cost envelope</th>
+          <th scope="col">Template</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Cloudflare Workers + DO</td>
+          <td data-col="Mode"><span class="badge-ha">Single or HA</span></td>
+          <td data-col="Idle listeners">Stay connected (WebSocket Hibernation)</td>
+          <td data-col="Cost envelope">Free tier for 1 DO (100k req/day, 20:1 WS ratio); paid plan recommended for shards 2..256</td>
+          <td data-col="Template"><code>deploy/cloudflare/</code></td>
+        </tr>
+        <tr>
+          <td>Linux systemd</td>
+          <td data-col="Mode"><span class="badge-ha">Single or HA</span></td>
+          <td data-col="Idle listeners">Always on</td>
+          <td data-col="Cost envelope">Own VM or bare metal only</td>
+          <td data-col="Template"><code>deploy/systemd/</code></td>
+        </tr>
+        <tr>
+          <td>Fly.io</td>
+          <td data-col="Mode"><span class="badge-ha">Single or HA</span></td>
+          <td data-col="Idle listeners">Always on (<code>min_machines_running</code>)</td>
+          <td data-col="Cost envelope">$5/mo free allowance covers 1 machine (~$2/mo); 3-node HA is ~$6/mo</td>
+          <td data-col="Template"><code>deploy/fly/</code></td>
+        </tr>
+        <tr>
+          <td>Oracle Cloud Always Free</td>
+          <td data-col="Mode"><span class="badge-single">Single</span></td>
+          <td data-col="Idle listeners">Always on (Podman + Caddy)</td>
+          <td data-col="Cost envelope">Always Free E2.1.Micro (card check at signup)</td>
+          <td data-col="Template"><code>deploy/oracle/</code></td>
+        </tr>
+        <tr>
+          <td>Railway</td>
+          <td data-col="Mode"><span class="badge-single">Single</span></td>
+          <td data-col="Idle listeners">Always on while credit covers runtime</td>
+          <td data-col="Cost envelope">Usage trial, then Hobby tier</td>
+          <td data-col="Template"><code>deploy/railway/</code></td>
+        </tr>
+        <tr>
+          <td>Render</td>
+          <td data-col="Mode"><span class="badge-single">Single</span></td>
+          <td data-col="Idle listeners">Sleeps after 15 min on Free; Starter stays on</td>
+          <td data-col="Cost envelope">Free (sleep) or Starter</td>
+          <td data-col="Template"><code>deploy/render/</code></td>
+        </tr>
+        <tr>
+          <td>Tailscale Funnel / Tunnel</td>
+          <td data-col="Mode"><span class="badge-single">Single</span></td>
+          <td data-col="Idle listeners">While home host stays awake</td>
+          <td data-col="Cost envelope">Free with existing account</td>
+          <td data-col="Template"><code>tendril-relay</code> / <code>--embedded-relay</code></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="code-card deploy-code" data-tabs>
+    <div class="code-tabs" role="tablist" aria-label="Deployment examples">
+      <button type="button" role="tab" id="tab-cloudflare" aria-controls="panel-cloudflare" aria-selected="true" data-lang="cloudflare">Cloudflare</button>
+      <button type="button" role="tab" id="tab-systemd" aria-controls="panel-systemd" aria-selected="false" data-lang="systemd">systemd HA</button>
+      <button type="button" role="tab" id="tab-fly" aria-controls="panel-fly" aria-selected="false" data-lang="fly">Fly.io HA</button>
+      <button type="button" role="tab" id="tab-geo" aria-controls="panel-geo" aria-selected="false" data-lang="geo">Geo-HA</button>
+      <button type="button" role="tab" id="tab-tunnel" aria-controls="panel-tunnel" aria-selected="false" data-lang="tunnel">Tunnel</button>
+    </div>
+
+    <div class="code-panel" role="tabpanel" id="panel-cloudflare" aria-labelledby="tab-cloudflare" data-lang="cloudflare">
+      <div class="install"><code tabindex="0" aria-label="Cloudflare install command"><span class="c-p" aria-hidden="true">$ </span>cd deploy/cloudflare &amp;&amp; npm ci &amp;&amp; npx wrangler deploy</code><button type="button" class="copy" data-copy="cd deploy/cloudflare && npm ci && npx wrangler deploy">Copy</button></div>
+      <pre tabindex="0" aria-label="Cloudflare Workers deployment example"><code># Free-plan singleton (TENDRIL_RELAY_SHARDS defaults to 1, routed to "global")
+npx wrangler secret put TENDRIL_RELAY_AUTH_SECRET
+npx wrangler deploy
+
+# Scale horizontally with 8 SQLite Durable Object shards (SHA-256 HRW)
+npx wrangler deploy --var TENDRIL_RELAY_SHARDS:8
+
+# External requests to /internal/* always return 404.
+# Verify healthz:
+curl -fsS https://&lt;your-worker&gt;.workers.dev/healthz</code></pre>
+    </div>
+
+    <div class="code-panel" role="tabpanel" id="panel-systemd" aria-labelledby="tab-systemd" data-lang="systemd">
+      <div class="install"><code tabindex="0" aria-label="systemd PKI command"><span class="c-p" aria-hidden="true">$ </span>./deploy/systemd/gen-cluster-pki.sh ./cluster-pki node-1 node-2 node-3</code><button type="button" class="copy" data-copy="./deploy/systemd/gen-cluster-pki.sh ./cluster-pki node-1 node-2 node-3">Copy</button></div>
+      <pre tabindex="0" aria-label="Linux systemd mTLS HA cluster example"><code># Write auth.secret without a trailing newline (mode 0600)
+umask 077 &amp;&amp; printf '%s' "$(openssl rand -hex 32)" &gt; /etc/tendril-relay/auth.secret
+
+# On each host (node-1, node-2, node-3): copy ca.crt, &lt;id&gt;.crt -&gt; node.crt, &lt;id&gt;.key -&gt; node.key (0600)
+install -d -m 0750 -o root -g tendril-relay /etc/tendril-relay/pki
+install -m 0644 ./cluster-pki/ca.crt /etc/tendril-relay/pki/ca.crt
+install -m 0644 ./cluster-pki/node-1.crt /etc/tendril-relay/pki/node.crt
+install -m 0600 ./cluster-pki/node-1.key /etc/tendril-relay/pki/node.key
+
+# Configure private LAN/VPC/WireGuard peers in /etc/tendril-relay/relay-ha.env, then start
+install -m 0640 -o root -g tendril-relay deploy/systemd/relay-ha.env.example /etc/tendril-relay/relay-ha.env
+install -m 0644 deploy/systemd/tendril-relay-ha.service /etc/systemd/system/tendril-relay-ha.service
+systemctl daemon-reload &amp;&amp; systemctl enable --now tendril-relay-ha</code></pre>
+    </div>
+
+    <div class="code-panel" role="tabpanel" id="panel-fly" aria-labelledby="tab-fly" data-lang="fly">
+      <div class="install"><code tabindex="0" aria-label="Fly.io deploy command"><span class="c-p" aria-hidden="true">$ </span>fly deploy --config deploy/fly/fly.ha.toml</code><button type="button" class="copy" data-copy="fly deploy --config deploy/fly/fly.ha.toml">Copy</button></div>
+      <pre tabindex="0" aria-label="Fly.io mTLS HA deployment example"><code># Single-machine lowest-cost mode:
+#   fly launch --config deploy/fly/fly.toml --ha=false --no-deploy
+
+# 3-machine mTLS HA cluster over Fly 6PN private IPv6 ([::]:9443):
+./deploy/systemd/gen-cluster-pki.sh ./cluster-pki node-1 node-2 node-3
+fly apps create my-tendril-relay
+fly secrets set --app my-tendril-relay --stage \
+  TENDRIL_RELAY_AUTH_SECRET="$(openssl rand -hex 32)" \
+  TENDRIL_CLUSTER_CA_CERT_PEM="$(cat ./cluster-pki/ca.crt)"
+
+# Assign per-machine NODE_ID, 6PN [fdaa:...]:9443 advertise/peers, and leaf cert/key secrets.
+# fly.ha.toml runs install -m 0600 on node.key so the 0600 check passes as UID 65532.
+fly deploy --config deploy/fly/fly.ha.toml</code></pre>
+    </div>
+
+    <div class="code-panel" role="tabpanel" id="panel-geo" aria-labelledby="tab-geo" data-lang="geo">
+      <div class="install"><code tabindex="0" aria-label="Multi-origin Geo-HA command"><span class="c-p" aria-hidden="true">$ </span>tendril --state-dir ./host-state serve --relay wss://eu.example/v1/relay --relay wss://us.example/v1/relay</code><button type="button" class="copy" data-copy="tendril --state-dir ./host-state serve --relay wss://eu.example/v1/relay --relay wss://us.example/v1/relay">Copy</button></div>
+      <pre tabindex="0" aria-label="Multi-origin Geo-HA CLI example"><code># Run independent standalone relays in two or more regions (no mesh needed).
+# Pass up to 6 repeatable --relay URLs to tendril serve:
+tendril --state-dir ./host-state serve \
+  --relay "wss://relay-eu.example.org/v1/relay" \
+  --relay "wss://relay-us.example.org/v1/relay" \
+  --relay-auth-secret-file ./relay-auth.secret \
+  --wire-v2 --relay-v2 \
+  --issue-code remote
+
+# Each /v1/relay URL gets its own listener; pairing hints advertise up to 2 per provider.</code></pre>
+    </div>
+
+    <div class="code-panel" role="tabpanel" id="panel-tunnel" aria-labelledby="tab-tunnel" data-lang="tunnel">
+      <div class="install"><code tabindex="0" aria-label="Tailscale Funnel command"><span class="c-p" aria-hidden="true">$ </span>tailscale funnel --bg 8443</code><button type="button" class="copy" data-copy="tailscale funnel --bg 8443">Copy</button></div>
+      <pre tabindex="0" aria-label="Tailscale Funnel home relay example"><code># Run standalone tendril-relay on loopback behind Tailscale Funnel or cloudflared
+tendril-relay \
+  --listen 127.0.0.1:8443 \
+  --host "laptop.example.ts.net" \
+  --trusted-proxy 127.0.0.1/32 \
+  --auth-secret-file ./relay-auth.secret
+
+tailscale funnel --bg 8443
+
+# Or use the built-in --embedded-relay flag on tendril serve for quick local testing.</code></pre>
+    </div>
+  </div>
+  <details class="more">
+    <summary><svg class="chev" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M4 2.5 7.5 6 4 9.5"/></svg>The details</summary>
+    <div class="more-body">
+      <p><strong>Secret file checks.</strong> On Unix, <code>tendril-relay</code> enforces regular non-symlink files with owner-only permissions (<code>0600</code> or stricter) on <code>--auth-secret-file</code>, <code>--tls-key</code> and <code>--cluster-key</code>. The systemd units use <code>LoadCredential=</code> with <code>%d/&lt;name&gt;</code>; <code>deploy/fly/fly.ha.toml</code> installs <code>node.key</code> with mode <code>0600</code> inside <code>/tmp</code> for UID <code>65532</code>.</p>
+      <p><strong>Configuration precedence.</strong> <code>--listen</code> overrides <code>TENDRIL_RELAY_LISTEN</code>, which overrides <code>PORT</code> (binding <code>0.0.0.0:$PORT</code>), defaulting to <code>127.0.0.1:8443</code>. Platform host detection reads <code>TENDRIL_RELAY_HOST</code>, <code>RAILWAY_PUBLIC_DOMAIN</code>, <code>RENDER_EXTERNAL_HOSTNAME</code>, <code>KOYEB_PUBLIC_DOMAIN</code> and <code>&lt;FLY_APP_NAME&gt;.fly.dev</code>.</p>
+      <p><strong>Literal peer addresses.</strong> <code>--cluster-advertise</code> and <code>--cluster-peer</code> parse as literal <code>ip:port</code> or <code>[ipv6]:port</code> socket addresses, not DNS hostnames. Keep <code>--cluster-listen</code> bound to a private LAN, VPC, WireGuard or Fly 6PN interface only.</p>
+      <p class="more-link">Read more: <a href="/docs/usage/relay-hosting.html">Full hosting guide</a> and <a href="https://github.com/agync/tendril/tree/main/deploy">All templates on GitHub</a></p>
+    </div>
+  </details>
+</section>
+
+<section id="mesh" class="part" aria-labelledby="h-mesh">
+  <p class="part-n">04</p>
+  <h2 id="h-mesh">How the mTLS mesh stays consistent</h2>
+  <p class="part-lead">In a native cluster, every node exposes the same public endpoints behind a load balancer and talks to peers over a private mTLS 1.3 mesh. Highest Random Weight (HRW) hashing maps each mailbox key, connection ID and meeting issuer to one owner node. Control lookups hop to the owner; once matched, data frames splice directly in one hop between the two edge nodes.</p>
+  <figure class="fig">
+    <svg class="dia dia-wide" viewBox="0 0 520 220" role="img" aria-label="Three relay nodes node-1, node-2 and node-3 connected by a private mTLS 1.3 mesh behind one load balancer. A phone dials on node-1, node-1 queries owner node-2 for the laptop mailbox, and data splices directly between node-1 and node-3 in one hop.">
+      <rect class="b" x="195" y="6" width="130" height="30"/>
+      <text class="t-xs t-strong" x="260" y="25" text-anchor="middle">load balancer /healthz</text>
+
+      <path class="w w-dot" d="M230 36 86 76M260 36V76M290 36 434 76"/>
+
+      <rect class="b" x="20" y="76" width="132" height="62"/>
+      <text class="t-s t-m t-strong" x="86" y="99" text-anchor="middle">node-1</text>
+      <text class="t-xs t-mut" x="86" y="116" text-anchor="middle">edge: phone dial</text>
+      <text class="t-xs t-mut" x="86" y="130" text-anchor="middle">200 OK</text>
+
+      <rect class="b b-acc" x="194" y="76" width="132" height="62"/>
+      <text class="t-s t-m t-strong" x="260" y="99" text-anchor="middle">node-2</text>
+      <text class="t-xs t-acc" x="260" y="116" text-anchor="middle">HRW owner (dir)</text>
+      <text class="t-xs t-mut" x="260" y="130" text-anchor="middle">200 OK</text>
+
+      <rect class="b" x="368" y="76" width="132" height="62"/>
+      <text class="t-s t-m t-strong" x="434" y="99" text-anchor="middle">node-3</text>
+      <text class="t-xs t-mut" x="434" y="116" text-anchor="middle">edge: laptop socket</text>
+      <text class="t-xs t-mut" x="434" y="130" text-anchor="middle">200 OK</text>
+
+      <path class="w w-dash" d="M152 96H194M326 96H368"/>
+      <text class="t-xs t-mut" x="173" y="88" text-anchor="middle">lookup</text>
+      <text class="t-xs t-mut" x="347" y="88" text-anchor="middle">notify</text>
+
+      <path class="w-acc" d="M86 138V172H434V138"/>
+      <text class="t-xs t-acc" x="260" y="165" text-anchor="middle">1-hop mTLS 1.3 data splice (2-frame credit window)</text>
+      <text class="t-xs t-mut" x="260" y="200" text-anchor="middle">mutual-clique quorum: floor(N / 2) + 1 peers within 5 s clock skew</text>
+    </svg>
+    <dl class="mesh-facts">
+      <div><dt>Quorum rule</dt><dd>floor(N / 2) + 1</dd></div>
+      <div><dt>Clock skew bound</dt><dd>&lt;= 5 s median</dd></div>
+      <div><dt>Drain signal</dt><dd>SIGTERM -&gt; 503 + 1012</dd></div>
+    </dl>
+  </figure>
+  <ul class="gains" aria-label="What this means">
+    <li>A partitioned minority fences itself automatically: <code>/healthz</code> flips to <code>503 draining</code> and parked sockets close with <code>1012</code>.</li>
+    <li>Rolling restarts drain one node at a time without dropping healthy peers' sessions or losing HRW consistency.</li>
+    <li>The same five SHA-256 HRW domains run in both Rust and Cloudflare Durable Objects.</li>
+  </ul>
+  <details class="more">
+    <summary><svg class="chev" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M4 2.5 7.5 6 4 9.5"/></svg>The details</summary>
+    <div class="more-body">
+      <p><strong>Mutual-clique quorum.</strong> Each node checks that it belongs to a unique mutually reachable clique of at least <code>floor(N / 2) + 1</code> peers whose wall clocks sit within <code>5 s</code> of the clique median. Ties break deterministically by lexicographically smallest member IDs so partial partitions cannot elect two active groups.</p>
+      <p><strong>Canonical node IDs and PKI.</strong> <code>--cluster-node-id</code> must be lowercase ASCII matching the leaf certificate DNS SAN or CN (for example <code>node-1</code>). Peer certificates verify against <code>--cluster-ca-cert</code> over TLS 1.3 mutual auth.</p>
+      <p><strong>Graceful drain.</strong> On <code>SIGTERM</code> or <code>SIGINT</code>, a node immediately flips <code>GET /healthz</code> to <code>503</code>, rejects new upgrades with <code>503</code>, stops accepting new HRW ownership, and closes parked control and standby sockets in jittered waves with WebSocket close code <code>1012</code> (<code>Service Restart</code>) during <code>--drain-grace-secs</code> (default <code>10 s</code>).</p>
+      <p><strong>Backpressure.</strong> Cross-node data splices use a 2-frame ACK credit window (at most <code>131,042 B</code> in flight per direction) so a slow receiver applies backpressure rather than growing heap memory.</p>
+      <p class="more-link">Read more: <a href="/docs/usage/relay-hosting.html#native-mtls-ha-cluster-mode">Native mTLS HA cluster flags</a> and <a href="/docs/adr/0009-relay-ha-and-sharding.html">ADR 0009</a></p>
+    </div>
+  </details>
+</section>
+
+<section id="admission" class="part" aria-labelledby="h-admission">
+  <p class="part-n">05</p>
+  <h2 id="h-admission">Locking down your relay</h2>
+  <p class="part-lead">Never leave a public relay open without admission control. Any public URL can receive unauthenticated probes and bandwidth abuse. Choose one or more stateless tiers below; the relay evaluates admission before checking mailbox presence or epoch skew so strangers cannot learn whether a device is online.</p>
+  <dl class="tiers">
+    <div>
+      <dt>Tier 2: Shared secret<span>personal relays</span></dt>
+      <dd>Generate a 32-byte random secret into <code>TENDRIL_RELAY_AUTH_SECRET</code> or a <code>0600</code> file (<code>--auth-secret-file</code>). Devices prove knowledge via HMAC-SHA256 without transmitting the secret itself.</dd>
+    </div>
+    <div>
+      <dt>Tier 3: Signed tickets<span>multi-tenant apps</span></dt>
+      <dd>Configure <code>--issuer-pub</code> on the relay and mint short-lived Ed25519 <code>RelayTicket</code> credentials (<code>1..=86400 s</code>) with <code>tendril relay-ticket</code>. Supports scoped roles (<code>register</code>, <code>dial</code>, <code>any</code>).</dd>
+    </div>
+    <div>
+      <dt>Tier 1: Allowlist<span>closed fleets</span></dt>
+      <dd>List permitted Ed25519 mailbox keys via <code>--allow-mailbox</code> or <code>--allow-mailboxes-file</code>. Combine with <code>--delegated-meeting-tickets</code> to support typed-code meeting pairing with per-issuer quotas.</dd>
+    </div>
+  </dl>
+  <details class="more">
+    <summary><svg class="chev" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M4 2.5 7.5 6 4 9.5"/></svg>The details</summary>
+    <div class="more-body">
+      <p><strong>Zero presence leak (<code>--auth-scope all</code>).</strong> Whenever a shared secret or ticket issuer is set, <code>--auth-scope</code> defaults to <code>all</code>, requiring valid admission on <code>register</code>, <code>accept</code> and <code>dial</code> before mailbox lookup. With Tier 1 allowlist alone, the default is <code>register-only</code> (and <code>all</code> fails closed at startup).</p>
+      <p><strong>Client IP limits.</strong> Default caps allow <code>64</code> sockets per address (grouped by <code>/64</code> for IPv6). Behind Fly.io, Render or Railway, the relay reads <code>Fly-Client-IP</code>, <code>CF-Connecting-IP</code> or <code>X-Real-IP</code> automatically. Behind Caddy, nginx or HAProxy, pass <code>--trusted-proxy 127.0.0.1/32</code>.</p>
+      <p><strong>Credentials stay scoped.</strong> Clients only send a secret or ticket to origins listed in <code>--relay-auth-origin</code> (or <code>relayAuthOrigins</code> in SDK bindings), never to an unknown relay discovered from a QR code or route update.</p>
+      <p class="more-link">Read more: <a href="/docs/usage/relay-hosting.html#relay-admission-control">Relay admission control</a> and <a href="/docs/usage/cli-demo.html">CLI demo</a></p>
+    </div>
+  </details>
+</section>
+
+<section class="further" aria-labelledby="h-further">
+  <h2 id="h-further">Go deeper</h2>
+  <ul class="further-l">
+    <li><a href="/docs/usage/relay-hosting.html">Relay hosting guide</a><span>Step-by-step setup for every platform and admission tier</span></li>
+    <li><a href="/docs/adr/0009-relay-ha-and-sharding.html">ADR 0009: Relay HA</a><span>HRW sharding, mutual-clique quorum, drain semantics and DO SQLite</span></li>
+    <li><a href="/docs/design/relay-and-runtime.html">Relay and runtime design</a><span>Wire framing, rate limits and trusted-proxy rules</span></li>
+    <li><a href="https://github.com/agync/tendril/tree/main/deploy">Deploy templates</a><span>Cloudflare, systemd, Fly.io, Oracle Cloud, Railway and Render</span></li>
+  </ul>
+</section>
+
+  </div>
+</div>
+
+</main>
+
+<footer class="foot">
+  <div class="wrap foot-row">
+    <span><span class="wordmark">tendril</span> Apache-2.0. No analytics, no cookies.</span>
+    <nav aria-label="Footer">
+      <a href="/relay" aria-current="page">Relay</a>
+      <a href="/for-users">For app users</a>
+      <a href="/docs/overview.html">Overview</a>
+      <a href="/docs/architecture/">Architecture</a>
+      <a href="/docs/reference/">Reference</a>
+      <a href="/docs/usage/cli-demo.html">CLI demo</a>
+      <a href="https://github.com/agync/tendril">GitHub</a>
+    </nav>
+  </div>
+</footer>
+</body>
+</html>

@@ -36,11 +36,12 @@ const pages = [
   { name: "landing", path: "/", shoot: true },
   { name: "how-it-works", path: "/how-it-works", shoot: true },
   { name: "use-cases", path: "/use-cases", shoot: true },
+  { name: "relay", path: "/relay", shoot: true },
   { name: "for-users", path: "/for-users", shoot: true },
   { name: "docs-home", path: "/docs/", shoot: true },
   { name: "docs-overview", path: "/docs/overview.html", shoot: false },
   { name: "docs-cli-demo", path: "/docs/usage/cli-demo.html", shoot: false },
-  { name: "docs-relay-hosting", path: "/docs/usage/relay-hosting.html", shoot: false },
+  { name: "docs-relay-hosting", path: "/docs/usage/relay-hosting.html", shoot: true },
   { name: "not-found", path: "/no-such-page", shoot: false },
 ];
 const sizes = [
@@ -121,7 +122,7 @@ try {
             for (const v of step.violations) fail(`pairing step ${i + 1} ${theme} ${size.name}: axe ${v.id} ${v.help}`);
           }
         }
-        if (["how-it-works", "use-cases", "for-users"].includes(p.name)) {
+        if (["how-it-works", "use-cases", "for-users", "relay"].includes(p.name)) {
           await page.evaluate(() => document.querySelectorAll("details.more").forEach((d) => (d.open = true)));
           const open = await page.evaluate(() => [...document.querySelectorAll("details.more")].every((d) => d.open));
           if (!open) fail(`${p.name} ${theme} ${size.name}: a details panel did not open`);
@@ -130,6 +131,15 @@ try {
           const wideOpen = await sideways(page);
           if (wideOpen > 0) fail(`${p.name} details open ${theme} ${size.name}: scrolls sideways by ${wideOpen}px`);
           await page.evaluate(() => document.querySelectorAll("details.more").forEach((d) => (d.open = false)));
+        }
+        if (p.name === "relay") {
+          const tabs = page.locator('[data-tabs] [role="tab"]');
+          for (let i = 1; i < (await tabs.count()); i++) {
+            await tabs.nth(i).click();
+            const tabAxe = await new AxeBuilder({ page }).include("#deploy").withTags(tags).analyze();
+            for (const v of tabAxe.violations) fail(`relay tab ${i + 1} ${theme} ${size.name}: axe ${v.id} ${v.help}`);
+          }
+          await tabs.nth(0).click();
         }
         const wide = await sideways(page);
         if (wide > 0) fail(`${p.name} ${theme} ${size.name}: scrolls sideways by ${wide}px`);
@@ -157,7 +167,7 @@ try {
   else console.log("ok landing 360: no sideways scroll");
   // The header fits on every page with a nav: nothing past the right edge, and the visible nav
   // links start after the wordmark ends and end before the theme toggle starts.
-  for (const where of ["/", "/how-it-works", "/use-cases", "/for-users"]) {
+  for (const where of ["/", "/how-it-works", "/use-cases", "/for-users", "/relay"]) {
     const narrow = await context.newPage();
     await narrow.goto(`${origin}${where}`, { waitUntil: "networkidle" });
     await narrow.evaluate(() => document.fonts.ready);
@@ -216,6 +226,14 @@ try {
   else if (!hiddenCtl) fail("how-it-works without script shows controls that need script");
   else if (bodyBox.width > 390) fail(`how-it-works without script is ${bodyBox.width}px wide`);
   else console.log("ok how-it-works without script: all six steps, no script-only controls");
+  await bare.goto(`${origin}/relay`, { waitUntil: "load" });
+  const relayParts = await bare.locator(".part:visible").count();
+  const relayPanels = await bare.locator(".code-panel:visible").count();
+  const relayBox = await bare.locator("body").boundingBox();
+  if (relayParts !== 5) fail(`relay without script shows ${relayParts} of 5 parts`);
+  else if (relayPanels !== 5) fail(`relay without script shows ${relayPanels} of 5 deploy panels`);
+  else if (relayBox.width > 390) fail(`relay without script is ${relayBox.width}px wide`);
+  else console.log("ok relay without script: all five parts and five deploy panels");
   await plain.close();
 } finally {
   await browser.close();

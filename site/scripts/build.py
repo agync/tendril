@@ -22,7 +22,7 @@ import re
 import shutil
 import sys
 
-PAGES = ("index.html", "how-it-works.html", "use-cases.html", "for-users.html", "404.html")
+PAGES = ("index.html", "how-it-works.html", "use-cases.html", "relay.html", "for-users.html", "404.html")
 STATIC = ("favicon.svg", "favicon-32.png", "apple-touch-icon.png", "robots.txt")
 INLINE_SCRIPT = re.compile(r"<script(?![^>]*\bsrc=)([^>]*)>(.*?)</script>", re.S)
 

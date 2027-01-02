@@ -12,8 +12,13 @@
     kotlin: "import|val|var|return|true|false",
     rust: "let|mut|use|fn|async|await|else|Some|None|Ok|Err|move",
     cli: "tendril",
+    cloudflare: "cd|npm|ci|npx|wrangler|secret|put|deploy|curl",
+    systemd: "install|systemctl|daemon-reload|enable|now",
+    fly: "fly|apps|create|secrets|set|deploy|openssl|rand|cat",
+    geo: "tendril",
+    tunnel: "tendril-relay|tailscale|funnel",
   };
-  var COMMENT = { python: "#", cli: "#" };
+  var COMMENT = { python: "#", cli: "#", cloudflare: "#", systemd: "#", fly: "#", geo: "#", tunnel: "#" };
 
   function escape(s) {
     return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");

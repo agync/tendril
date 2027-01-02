@@ -1,0 +1,331 @@
+/* Relay deployment page. Builds on site.css and how.css: same tokens, square corners,
+   hairline borders, no shadows, no gradients. */
+
+.topo-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin: 0 0 24px;
+}
+
+.topo-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface);
+  min-width: 0;
+}
+
+.topo-card-acc {
+  border-color: var(--accent);
+}
+
+.topo-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.topo-head h3 {
+  font: 600 17px/1.3 var(--sans);
+  color: var(--text);
+}
+
+.topo-tag {
+  font: 12px/1.2 var(--mono);
+  color: var(--text-3);
+  padding: 3px 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+  background: var(--sunken);
+  white-space: nowrap;
+}
+
+.topo-card-acc .topo-tag {
+  border-color: var(--accent);
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
+.topo-card p {
+  font-size: 14.5px;
+  line-height: 1.55;
+  color: var(--text-2);
+}
+
+.topo-meta {
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 12px;
+  font-size: 13px;
+}
+
+.topo-meta dt {
+  color: var(--text-4);
+  font-size: 12px;
+}
+
+.topo-meta dd {
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12.5px;
+}
+
+/* Deployment matrix */
+.matrix-wrap {
+  margin: 0 0 28px;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface);
+}
+
+.matrix {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.5px;
+}
+
+.matrix th {
+  padding: 10px 10px;
+  border-bottom: 1px solid var(--line-strong);
+  background: var(--sunken);
+  text-align: left;
+  font: 500 12px var(--sans);
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.matrix td {
+  padding: 11px 10px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+  color: var(--text-2);
+  line-height: 1.45;
+}
+
+.matrix tr:last-child td {
+  border-bottom: 0;
+}
+
+.matrix td:first-child {
+  font-weight: 500;
+  color: var(--text);
+  max-width: 132px;
+}
+
+.matrix td:last-child {
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.matrix td:last-child code {
+  white-space: nowrap;
+}
+
+.matrix-wrap:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.install code:focus-visible {
+  outline: 2px solid #A9C76B;
+  outline-offset: -2px;
+}
+
+.matrix .badge-ha {
+  display: inline-block;
+  padding: 2px 6px;
+  border: 1px solid var(--accent);
+  border-radius: 2px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font: 500 12px/1.3 var(--mono);
+  white-space: nowrap;
+}
+
+.matrix .badge-single {
+  display: inline-block;
+  padding: 2px 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+  background: var(--sunken);
+  color: var(--text-3);
+  font: 500 12px/1.3 var(--mono);
+  white-space: nowrap;
+}
+
+/* Deployment snippet card spacing inside a part */
+.deploy-code {
+  margin: 0 0 24px;
+}
+
+.deploy-code .code-tabs button {
+  padding: 11px 15px;
+}
+
+.deploy-code pre {
+  font-size: 12.5px;
+  line-height: 1.68;
+}
+
+/* Mesh diagram wider cap */
+.dia-wide {
+  max-width: 560px;
+}
+
+.mesh-facts {
+  margin-top: 20px;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.mesh-facts > div {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface);
+}
+
+.mesh-facts dt {
+  font: 12px var(--mono);
+  color: var(--text-4);
+  margin-bottom: 4px;
+}
+
+.mesh-facts dd {
+  font: 600 15px/1.35 var(--mono);
+  color: var(--text);
+}
+
+/* Admission tier list */
+.tiers {
+  margin: 0 0 24px;
+  border-top: 1px solid var(--line-strong);
+}
+
+.tiers > div {
+  display: grid;
+  grid-template-columns: minmax(0, 160px) minmax(0, 1fr);
+  gap: 6px 24px;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--line);
+  align-items: baseline;
+}
+
+.tiers dt {
+  font: 600 14px/1.4 var(--sans);
+  color: var(--text);
+}
+
+.tiers dt span {
+  display: block;
+  margin-top: 2px;
+  font: 12px var(--mono);
+  font-weight: 400;
+  color: var(--text-4);
+}
+
+.tiers dd {
+  font-size: 14.5px;
+  line-height: 1.55;
+  color: var(--text-2);
+}
+
+.relay-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 20px;
+}
+
+@media (max-width: 760px) {
+  .topo-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mesh-facts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .tiers > div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 640px) {
+  .matrix-wrap {
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    overflow-x: visible;
+  }
+  .matrix,
+  .matrix thead,
+  .matrix tbody,
+  .matrix tr,
+  .matrix td {
+    display: block;
+    width: 100%;
+  }
+  .matrix thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .matrix tr {
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    background: var(--surface);
+    padding: 12px 14px;
+    margin-bottom: 12px;
+  }
+  .matrix tr:last-child {
+    margin-bottom: 0;
+  }
+  .matrix td {
+    position: relative;
+    border-bottom: 0;
+    padding: 4px 0 4px 104px;
+    font-size: 13.5px;
+    overflow-wrap: anywhere;
+  }
+  .matrix td::before {
+    content: attr(data-col);
+    position: absolute;
+    left: 0;
+    top: 5px;
+    width: 96px;
+    font: 500 12px/1.45 var(--mono);
+    color: var(--text-4);
+  }
+  .matrix td:first-child {
+    max-width: none;
+    padding: 0 0 8px;
+    margin-bottom: 6px;
+    border-bottom: 1px solid var(--line);
+    white-space: normal;
+    font-size: 15px;
+  }
+  .matrix td:first-child::before {
+    content: none;
+  }
+  .matrix td:last-child,
+  .matrix td:last-child code {
+    white-space: normal;
+  }
+}

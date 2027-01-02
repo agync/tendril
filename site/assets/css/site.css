@@ -532,7 +532,7 @@ ul, ol { list-style: none; }
   .top-row { gap: 12px; }
   .top-nav { justify-content: flex-end; gap: 14px; }
 }
-@media (max-width: 460px) {
+@media (max-width: 580px) {
   .top-nav .nav-mid { display: none; }
 }
 @media (max-width: 400px) {
