@@ -36,7 +36,7 @@ use tendril_core::roster::{
     AlsoRevoked, AnchorState, PeerState, RevokedKind, RevokedReason, Roster, RouteSource,
     StoredRoute,
 };
-use tendril_core::routes::MAX_ROUTE_SEQ;
+use tendril_core::routes::{MAX_ROUTE_SEQ, MAX_ROUTE_SET_ROUTES};
 use tendril_core::session::SessionPeer;
 use tendril_core::share::{
     ShareAudience, ShareCreateParams, ShareDroppedHint, ShareSummary, ShareUri, ShareUriAudience,
@@ -597,8 +597,8 @@ enum Command {
     Serve {
         #[arg(long, default_value = "127.0.0.1:0")]
         listen: SocketAddr,
-        #[arg(long, conflicts_with = "embedded_relay")]
-        relay: Option<String>,
+        #[arg(long = "relay", conflicts_with = "embedded_relay")]
+        relay: Vec<String>,
         #[arg(long)]
         relay_host: Option<String>,
         #[arg(long)]
@@ -1660,6 +1660,16 @@ fn ws_path(endpoint: &str) -> &str {
 fn is_v2_relay_endpoint(endpoint: &str) -> bool {
     (endpoint.starts_with("ws://") || endpoint.starts_with("wss://"))
         && ws_path(endpoint) == "v2/relay"
+}
+
+fn dedup_preserve_order(values: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(values.len());
+    for value in values {
+        if !out.contains(&value) {
+            out.push(value);
+        }
+    }
+    out
 }
 
 fn derive_v2_relay_url(url: &str) -> String {
@@ -4291,7 +4301,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if p2p_v2 && !wire_v2 {
                 return Err("--p2p-v2 requires --wire-v2".into());
             }
-            if relay_v2 && !embedded_relay && relay.is_none() {
+            let relay = dedup_preserve_order(
+                relay
+                    .into_iter()
+                    .map(|u| check_relay_url(&u))
+                    .collect::<Result<Vec<_>, _>>()?,
+            );
+            if relay.len() > MAX_ROUTE_SET_ROUTES {
+                return Err(format!(
+                    "at most {MAX_ROUTE_SET_ROUTES} --relay URLs are supported (got {})",
+                    relay.len()
+                )
+                .into());
+            }
+            let distinct_relay_origins = {
+                let mut origins = Vec::new();
+                for u in &relay {
+                    let no_frag = u.split('#').next().unwrap_or(u);
+                    let no_q = no_frag.split('?').next().unwrap_or(no_frag);
+                    let origin = if let Some((scheme, rest)) = no_q.split_once("://") {
+                        let authority = rest.split('/').next().unwrap_or(rest);
+                        format!(
+                            "{}://{}",
+                            scheme.to_ascii_lowercase(),
+                            authority.to_ascii_lowercase()
+                        )
+                    } else {
+                        no_q.to_owned()
+                    };
+                    if !origins.contains(&origin) {
+                        origins.push(origin);
+                    }
+                }
+                origins.len()
+            };
+            if distinct_relay_origins > 1 && relay_host.is_some() {
+                return Err("--relay-host cannot be combined with multiple --relay origins".into());
+            }
+            if relay_v2 && !embedded_relay && relay.is_empty() {
                 return Err("--relay-v2 requires --relay or --embedded-relay".into());
             }
 
@@ -4303,37 +4350,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let (
                 embedded_relay_handle,
                 embedded_relay_url,
-                v1_relay_url,
-                v2_relay_url,
+                v1_relay_urls,
+                v2_relay_urls,
                 effective_host,
             ) = if embedded_relay {
                 let host_name = relay_host.clone().unwrap_or_else(|| "localhost".to_owned());
                 let emb = EmbeddedRelay::bind_local(host_name.clone()).await?;
                 let ws_url = emb.ws_url();
-                let ws_v2_url = relay_v2.then(|| emb.ws_v2_url());
+                let ws_v2_url = relay_v2.then(|| emb.ws_v2_url()).into_iter().collect();
                 (
                     Some(emb),
                     Some(ws_url.clone()),
-                    Some(ws_url),
+                    vec![ws_url],
                     ws_v2_url,
                     Some(host_name),
                 )
-            } else if let Some(r_url) = relay {
-                if is_v2_relay_endpoint(&r_url) {
-                    (None, None, None, Some(r_url), relay_host)
-                } else if relay_v2 {
-                    let v2_u = derive_v2_relay_url(&r_url);
-                    (None, None, Some(r_url), Some(v2_u), relay_host)
-                } else {
-                    (None, None, Some(r_url), None, relay_host)
+            } else if !relay.is_empty() {
+                let mut v1_urls = Vec::new();
+                let mut v2_urls = Vec::new();
+                for r_url in relay {
+                    if is_v2_relay_endpoint(&r_url) {
+                        v2_urls.push(r_url);
+                    } else {
+                        if relay_v2 {
+                            v2_urls.push(derive_v2_relay_url(&r_url));
+                        }
+                        v1_urls.push(r_url);
+                    }
                 }
+                let v2_urls = dedup_preserve_order(v2_urls);
+                (None, None, v1_urls, v2_urls, relay_host)
             } else {
-                (None, None, None, None, relay_host)
+                (None, None, Vec::new(), Vec::new(), relay_host)
             };
 
-            let served_v1_relay = v1_relay_url.clone();
+            if meeting && v1_relay_urls.len() != 1 {
+                return Err("--meeting requires exactly one /v1/relay URL in --relay".into());
+            }
+
+            let served_v1_relays = v1_relay_urls.clone();
             let mut pending_endpoints = Vec::new();
-            let relay_ep = if let Some(relay_url) = v1_relay_url {
+            let mut relay_endpoints = Vec::new();
+            for relay_url in v1_relay_urls {
                 let relay_url = check_relay_url(&relay_url)?;
                 let endpoint = format!(
                     "{relay_url}#{}",
@@ -4367,35 +4425,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     pending_endpoints.push(ep.clone());
                 }
                 router.spawn_listener(&handle, listener);
-                Some(ep)
-            } else {
-                None
-            };
+                relay_endpoints.push(ep);
+            }
+            let relay_ep = relay_endpoints.first().cloned();
 
-            let mut active_v2_relays: HashMap<String, ([u8; 32], watch::Sender<bool>)> =
-                HashMap::new();
+            type ActiveV2RelayPool = (String, HashMap<String, ([u8; 32], watch::Sender<bool>)>);
+            let mut active_v2_relay_pools: Vec<ActiveV2RelayPool> = v2_relay_urls
+                .into_iter()
+                .map(|url| (url, HashMap::new()))
+                .collect();
             let mut last_v2_roster_stamp = None;
             let mut next_v2_pending_expiry: Option<u64> = None;
-            let relay_v2_endpoints = if let Some(ref v2_url) = v2_relay_url {
+            let mut relay_v2_endpoints = Vec::new();
+            if !active_v2_relay_pools.is_empty() {
                 let (roster_now, stamp_now) = store.load_roster_with_stamp()?;
                 last_v2_roster_stamp = stamp_now;
-                let sync = sync_v2_relay_listeners_with_profile(
-                    &router,
-                    v2_url,
-                    effective_host.as_deref(),
-                    &resolved_relay_auth,
-                    &roster_now,
-                    &mut active_v2_relays,
-                    serve_power_profile,
-                    !pending_endpoints.is_empty(),
-                )
-                .await?;
-                next_v2_pending_expiry = sync.next_pending_expiry;
-                pending_endpoints.extend(sync.pending);
-                sync.added
-            } else {
-                Vec::new()
-            };
+                for (v2_url, active_pool) in &mut active_v2_relay_pools {
+                    let defer = pending_endpoints.iter().any(|ep| {
+                        let base = ep.split_once('#').map_or(ep.as_str(), |(u, _)| u);
+                        let canon = check_relay_url(base).unwrap_or_else(|_| base.to_owned());
+                        derive_v2_relay_url(&canon) == *v2_url
+                    });
+                    let sync = sync_v2_relay_listeners_with_profile(
+                        &router,
+                        v2_url,
+                        effective_host.as_deref(),
+                        &resolved_relay_auth,
+                        &roster_now,
+                        active_pool,
+                        serve_power_profile,
+                        defer,
+                    )
+                    .await?;
+                    next_v2_pending_expiry = next_v2_pending_expiry
+                        .into_iter()
+                        .chain(sync.next_pending_expiry)
+                        .min();
+                    pending_endpoints.extend(sync.pending);
+                    relay_v2_endpoints.extend(sync.added);
+                }
+            }
             let relay_v2_endpoint = relay_v2_endpoints.first().cloned();
 
             let p2p_ep = if want_p2p {
@@ -4484,19 +4553,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Explicit advertising only: concrete listener binds and
             // `--advertise-endpoint`; unspecified binds are dropped, never enumerated.
-            let served_endpoints: Vec<String> = [
-                Some(direct_ep.clone()),
-                wt_ep.clone(),
-                relay_ep.clone(),
-                v2_relay_url.clone(),
-                p2p_ep.clone(),
-                p2p_v2_ep.clone(),
-                overlay_ep.clone(),
-                broker_ep.clone(),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
+            let mut served_endpoints = vec![direct_ep.clone()];
+            if let Some(ep) = wt_ep.clone() {
+                served_endpoints.push(ep);
+            }
+            served_endpoints.extend(relay_endpoints.iter().cloned());
+            served_endpoints.extend(active_v2_relay_pools.iter().map(|(url, _)| url.clone()));
+            served_endpoints.extend(
+                [
+                    p2p_ep.clone(),
+                    p2p_v2_ep.clone(),
+                    overlay_ep.clone(),
+                    broker_ep.clone(),
+                ]
+                .into_iter()
+                .flatten(),
+            );
             let announcer = Arc::new(RouteAnnouncer::new(
                 (*identity).clone(),
                 RosterAccess::from_store(Arc::clone(&store))?.with_local_signer(
@@ -4586,7 +4658,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Arc::clone(&router),
                 share_guest_quota,
             );
-            if let Some(ref relay_url) = served_v1_relay {
+            if let Some(relay_url) = served_v1_relays.first() {
                 let mut relay_cfg = ShareRelayConfig::new(relay_url.clone())
                     .with_expected_host(effective_host.clone())
                     .with_listener_config(
@@ -4633,6 +4705,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "device_id": identity.device_id(),
                 "direct_endpoint": direct_ep,
                 "relay_endpoint": relay_ep,
+                "relay_endpoints": relay_endpoints,
                 "relay_v2_endpoint": relay_v2_endpoint,
                 "relay_v2_endpoints": relay_v2_endpoints,
                 "embedded_relay_url": embedded_relay_url,
@@ -4665,8 +4738,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let meeting_host = if meeting {
-                let relay_url = served_v1_relay
-                    .clone()
+                let relay_url = served_v1_relays
+                    .first()
+                    .cloned()
                     .ok_or("--meeting needs a /v1/relay URL in --relay")?;
                 let access = RosterAccess::from_store(Arc::clone(&store))?.with_local_signer(
                     identity.host_id(),
@@ -4712,7 +4786,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Arc::clone(&identity),
                 group_dialers,
                 resolved_relay_auth.clone(),
-                served_v1_relay,
+                served_v1_relays,
                 group::ServeP2pConfig {
                     dialer_options: group_p2p_opts,
                     listener_port_mapping: listener_port_mapping_override(&p2p_args),
@@ -4979,7 +5053,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } => {
                         last_store_seq = tendril_runtime::store_change_seq();
                         group_hub.refresh();
-                        if let Some(ref v2_url) = v2_relay_url {
+                        if !active_v2_relay_pools.is_empty() {
                             let now = now_unix();
                             let expiry_due =
                                 next_v2_pending_expiry.is_some_and(|exp| now >= exp);
@@ -4992,28 +5066,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     store.load_roster_with_stamp()
                             {
                                 last_v2_roster_stamp = fresh_stamp;
-                                match sync_v2_relay_listeners_with_profile(
-                                    &router,
-                                    v2_url,
-                                    effective_host.as_deref(),
-                                    &resolved_relay_auth,
-                                    &roster_now,
-                                    &mut active_v2_relays,
-                                    serve_power_profile,
-                                    false,
-                                )
-                                .await
-                                {
-                                    Ok(sync) => {
-                                        next_v2_pending_expiry = sync.next_pending_expiry;
-                                    }
-                                    Err(err) => {
+                                for (v2_url, active_pool) in &mut active_v2_relay_pools {
+                                    if let Err(err) = sync_v2_relay_listeners_with_profile(
+                                        &router,
+                                        v2_url,
+                                        effective_host.as_deref(),
+                                        &resolved_relay_auth,
+                                        &roster_now,
+                                        active_pool,
+                                        serve_power_profile,
+                                        false,
+                                    )
+                                    .await
+                                    {
                                         tracing::warn!(
                                             error = %err,
+                                            relay = %redact_url_str(v2_url),
                                             "failed to sync v2 relay listeners"
                                         );
                                     }
                                 }
+                                next_v2_pending_expiry =
+                                    desired_relay_v2_mailboxes(&roster_now, now_unix())
+                                        .next_pending_expiry;
                             }
                         }
                         if let Some(ref opts) = p2p_v2_opts
@@ -5052,8 +5127,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 let _ = stop_tx.send(true);
             }
-            for (_, stop_tx) in active_v2_relays.into_values() {
-                let _ = stop_tx.send(true);
+            for (_, active_pool) in active_v2_relay_pools {
+                for (_, stop_tx) in active_pool.into_values() {
+                    let _ = stop_tx.send(true);
+                }
             }
             share_supervisor.shutdown().await;
             drop(meeting_host);

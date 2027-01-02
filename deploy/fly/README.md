@@ -4,7 +4,12 @@ Run a single-machine `tendril-relay` instance from the prebuilt OCI image `ghcr.
 
 ## Why `--ha=false` matters
 
-`tendril-relay` holds registered mailboxes in process memory. Always run exactly one machine (`--ha=false` during launch, or `fly scale count 1`) so incoming dials always land on the same instance as the registered listener.
+In default standalone mode, `tendril-relay` holds registered mailboxes in process memory. Keep one machine (`--ha=false` during launch, or `fly scale count 1`) so incoming dials land on the same instance as the registered listener.
+
+For high availability, either:
+
+- Run separate single-machine relays in multiple regions or apps and pass repeatable `--relay` flags to `tendril serve` (multi-origin Geo-HA, zero mesh setup).
+- Run `N >= 3` replicas connected over Fly private networking (`.internal`) in native mTLS HA cluster mode using `--cluster-*` and `--drain-grace-secs` (see [the relay hosting guide](../../docs/usage/relay-hosting.md#native-mtls-ha-cluster-mode)). Keep `--cluster-listen` on the private network only.
 
 ## Deploy
 

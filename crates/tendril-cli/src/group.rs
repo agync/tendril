@@ -543,15 +543,15 @@ pub struct ServeP2pConfig {
 
 impl ServeGroups {
     /// Builds the serving hub. Its pools register the identity's relay mailboxes
-    /// (`relay_listen`) with `relay_auth`, except on `served_v1_relay`, the `/v1/relay` URL
-    /// whose mailbox `serve` already registers and routes to the hub itself.
+    /// (`relay_listen`) with `relay_auth`, except on `served_v1_relays`, the `/v1/relay` URLs
+    /// whose mailboxes `serve` already registers and routes to the hub itself.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         store: Arc<StateStore>,
         identity: Arc<EndpointIdentity>,
         dialers: Vec<Arc<dyn PathDialer>>,
         relay_auth: RelayClientAuth,
-        served_v1_relay: Option<String>,
+        served_v1_relays: Vec<String>,
         p2p: ServeP2pConfig,
         redact_logs: bool,
         power_profile: PowerProfile,
@@ -560,7 +560,7 @@ impl ServeGroups {
         let mut config = GroupPoolConfig::new(dialers)
             .with_relay_auth(relay_auth)
             .with_relay_listen(true)
-            .with_served_v1_relays(served_v1_relay.into_iter().collect())
+            .with_served_v1_relays(served_v1_relays)
             .with_power_profile(power_profile)
             .with_p2p_listener_port_mapping(p2p.listener_port_mapping)
             .with_mesh_routes_edges(mesh_routes_edges);

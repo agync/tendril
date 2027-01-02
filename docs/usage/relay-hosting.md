@@ -39,7 +39,7 @@ Tendril tries `local`, `direct`, `overlay`, and `p2p` (`iroh`) links before fall
 | **Fly.io (`--ha=false`)** | Developers wanting regional placement | Free plan: $5/mo credit with card ($1 for 7 days without card; over $5 bills full month) | Yes with `min_machines_running = 1` | [Fly.io config](https://github.com/agync/tendril/tree/main/deploy/fly) |
 
 > [!IMPORTANT]
-> Run `tendril-relay` as a single instance (`numReplicas: 1`, `numInstances: 1`, or `fly launch --ha=false`), and keep the Cloudflare Worker routed to one named Durable Object (`global`). Registered mailboxes live in single-instance memory or attached sockets, so load-balancing across two replicas causes dials to fail `"offline"`.
+> **Standalone vs HA modes.** In standalone mode (`numReplicas: 1`, `numInstances: 1`, or `fly launch --ha=false`), `tendril-relay` holds registered mailboxes in process memory and load-balancing across unclustered replicas causes dials to fail `"offline"`. For single-origin HA, either enable the native mTLS HA cluster mesh (`--cluster-*`, `--drain-grace-secs`, `N >= 3` for partition-tolerant quorum) or scale Cloudflare Durable Objects with `TENDRIL_RELAY_SHARDS` (`2..=256`; default `1` keeps the Free-plan `"global"` singleton). For multi-origin Geo-HA across independent relays with no mesh, pass repeatable `--relay` flags to `tendril serve`.
 
 ## Track 1: Cloudflare Workers and Durable Objects
 
@@ -61,6 +61,15 @@ npx wrangler deploy
 ### Cloudflare Free-plan envelope and design rules
 
 `deploy/cloudflare/wrangler.jsonc` declares `new_sqlite_classes: ["TendrilRelay"]`, which satisfies Cloudflare Free's requirement that Durable Objects use SQLite storage. Quiet registered `/v1/relay`, `/v2/relay`, and `standby` control sockets hibernate with zero wall-clock duration billing until a frame arrives, and Durable Object alarms never close quiet listeners at the `300 s` stream-idle ceiling. Incoming WebSocket frames count against the Free `100,000` requests/day cap at a `20:1` ratio, and Tendril only uses the relay when `local`, `direct`, `overlay`, and `p2p` links cannot connect.
+
+Set `TENDRIL_RELAY_SHARDS` to scale beyond one Durable Object:
+
+| Value | Behavior |
+|---|---|
+| Unset or `1` (default) | Routes straight to the `"global"` singleton Durable Object with zero extra internal RPCs (Free-plan zero overhead). |
+| `2..=256` | Distributes upgrades across `shard-0`..`shard-<N-1>` with no URL hints, persists remote `register`, `standby`, `pending`, and delegated meeting state in SQLite across hibernation, and forwards cross-shard control and binary frames over internal Durable Object HTTP `POST` RPCs. |
+
+Invalid, blank, `0`, or `> 256` values fail closed with HTTP `500`. External requests to `/internal/*` return `404`, and client-supplied `x-tendril-*` headers are stripped at the Worker edge.
 
 Set `TENDRIL_RELAY_AUTH_SECRET` for Tier 2 HMAC, `TENDRIL_RELAY_ISSUER_PUBS` for Tier 3 signed `RelayTicket` issuers (comma-separated base64url Ed25519 keys), `TENDRIL_RELAY_ALLOW_MAILBOXES` for Tier 1 allowlisted keys, and `TENDRIL_RELAY_AUTH_SCOPE` (`"all"` or `"register-only"`; the default is `"register-only"` when only `TENDRIL_RELAY_ALLOW_MAILBOXES` is set and `"all"` otherwise, and `"all"` with only an allowlist fails closed). On `dial`, `TendrilRelay` verifies admission inside `tendril-core` WASM before decoding `init_frame`, checking epoch skew, or looking up mailboxes so unauthenticated callers cannot probe peer presence.
 
@@ -300,6 +309,46 @@ tendril-relay --host relay.example.org --write-timeout-secs 60
 ```
 
 Hosts and clients have their own limit for one write on an established session, `30 s` by default. Set it with `--write-timeout-ms` (`1000..=120000`) on `tendril serve` and `tendril dial`.
+
+## Native mTLS HA cluster mode
+
+To run multiple `tendril-relay` replicas behind one origin with zero external database, configure the mTLS 1.3 owner-sharded rendezvous mesh ([ADR 0009](../adr/0009-relay-ha-and-sharding.md)):
+
+| Flag | Env fallback | Purpose |
+|---|---|---|
+| `--cluster-node-id <id>` | `TENDRIL_RELAY_CLUSTER_NODE_ID` | Unique canonical UTF-8 node ID (bound to certificate DNS SAN or CN). |
+| `--cluster-listen <ip:port>` | `TENDRIL_RELAY_CLUSTER_LISTEN` | Private bind address for inter-node mTLS RPC and 1-hop data splices. |
+| `--cluster-advertise <ip:port>` | `TENDRIL_RELAY_CLUSTER_ADVERTISE` | Reachable private address other cluster peers dial for this node. |
+| `--cluster-peer <id=ip:port>` | `TENDRIL_RELAY_CLUSTER_PEERS` | Repeatable peer entry (an exact self `node_id` entry is ignored for StatefulSet convenience). |
+| `--cluster-ca-cert <path>` | `TENDRIL_RELAY_CLUSTER_CA_CERT` | CA certificate verifying mesh peers. |
+| `--cluster-cert <path>` | `TENDRIL_RELAY_CLUSTER_CERT` | Node certificate with DNS SAN or CN matching `--cluster-node-id`. |
+| `--cluster-key <path>` | `TENDRIL_RELAY_CLUSTER_KEY` | Node private key (`0600` regular non-symlink file). |
+| `--drain-grace-secs <0..=300>` | (default `10`) | Graceful drain window on `SIGTERM`/`SIGINT` (`503` on `/healthz`, `1012` close frames). |
+
+Passing any `--cluster-*` flag without the complete mTLS, node ID, and listen configuration fails closed at startup.
+
+- **Use `N >= 3` nodes for partition tolerance.** Majority quorum is `floor(N / 2) + 1` mutually reachable peers within `<= 5 s` wall-clock skew of the quorum median. In a 2-node deployment, quorum is `2`, so losing either peer fences both nodes (`503` on `/healthz`, new upgrades rejected, parked sockets closed with `1012`).
+- **Keep cluster links on a private network.** Never expose `--cluster-listen` to the public internet. Mesh links enforce mTLS 1.3 and direct 1-hop data splicing with a 2-frame (`<= 131,042 B`) ACK credit window.
+- **Rolling restarts drain cleanly.** Send `SIGTERM` to remove a node from HRW ownership, flip `GET /healthz` to `503` (`draining`), reject new upgrades with `503`, and close parked control and standby sockets in jittered waves with WebSocket status `1012` (`Service Restart`).
+
+## Multi-origin Geo-HA (`tendril serve --relay`)
+
+For independent relays across regions with no shared cluster mesh, pass `--relay` multiple times to `tendril serve`:
+
+```bash
+tendril --state-dir ./host-state serve \
+  --relay "wss://relay-eu.example.org/v1/relay" \
+  --relay "wss://relay-us.example.org/v1/relay" \
+  --relay-auth-secret-file ./relay-auth.secret \
+  --wire-v2 --relay-v2 \
+  --issue-code remote
+```
+
+- `tendril serve` deduplicates identical URLs preserving order and accepts up to `6` distinct `--relay` URLs (`MAX_ROUTE_SET_ROUTES`).
+- Each `/v1/relay` URL gets its own `RelayListener` (listed in `relay_endpoints`; `relay_endpoint` holds the first), and each `/v2/relay` URL gets its own isolated listener pool (listed in `relay_v2_endpoints`).
+- All served `/v1/relay` URLs are passed to the group hub so group pools do not register competing identity mailboxes. `ShareHostSupervisor` stays bound to the first `/v1/relay` URL.
+- Multiple `--relay` origins cannot be combined with `--relay-host`, and `--meeting` requires exactly one `/v1/relay` URL.
+- Pairing URIs and `0x0C ROUTE_SET` frames cap relay hints at `MAX_ANNOUNCED_HINTS_PER_PROVIDER = 2` (so the first two `/v1/relay` URLs are advertised when both v1 and v2 URLs are active), while `serve` keeps listening on every configured URL.
 
 ## Host and client setup
 
