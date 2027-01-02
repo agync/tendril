@@ -1,0 +1,55 @@
+# Native mTLS HA cluster Fly.io configuration for tendril-relay (N >= 3 machines over 6PN).
+# See deploy/fly/README.md for provisioning unique per-machine node IDs, private IPs, and PKI secrets.
+
+kill_signal = "SIGTERM"
+kill_timeout = "20s"
+
+[build]
+  image = "ghcr.io/agync/tendril-relay:latest"
+
+[deploy]
+  strategy = "rolling"
+
+[experimental]
+  # Fly materializes [[files]] secrets without guaranteeing 0600 owner-only bits for UID 65532.
+  # Copy node.key as mode 0600 so tendril-relay's regular non-symlink check passes across restarts.
+  entrypoint = ["/bin/sh", "-ec"]
+  cmd = ["install -m 0600 /run/fly-secrets/node.key /tmp/cluster-node.key && exec /usr/local/bin/tendril-relay --cluster-ca-cert /run/fly-secrets/ca.crt --cluster-cert /run/fly-secrets/node.crt --cluster-key /tmp/cluster-node.key --drain-grace-secs 10"]
+
+[env]
+  PORT = "8443"
+  TENDRIL_RELAY_CLUSTER_LISTEN = "[::]:9443"
+  # Set per-machine or app secrets for:
+  #   TENDRIL_RELAY_CLUSTER_NODE_ID (lowercase ASCII matching node.crt DNS SAN, e.g. node-1)
+  #   TENDRIL_RELAY_CLUSTER_ADVERTISE (concrete 6PN IPv6 address, e.g. [fdaa:...]:9443)
+  #   TENDRIL_RELAY_CLUSTER_PEERS (comma-separated id=[fdaa:...]:9443 list across all machines)
+
+[[files]]
+  guest_path = "/run/fly-secrets/ca.crt"
+  secret_name = "TENDRIL_CLUSTER_CA_CERT_PEM"
+
+[[files]]
+  guest_path = "/run/fly-secrets/node.crt"
+  secret_name = "TENDRIL_CLUSTER_NODE_CERT_PEM"
+
+[[files]]
+  guest_path = "/run/fly-secrets/node.key"
+  secret_name = "TENDRIL_CLUSTER_NODE_KEY_PEM"
+
+[http_service]
+  internal_port = 8443
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 3
+
+  [[http_service.checks]]
+    interval = "10s"
+    timeout = "3s"
+    grace_period = "5s"
+    method = "GET"
+    path = "/healthz"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

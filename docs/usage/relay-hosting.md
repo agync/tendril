@@ -36,7 +36,8 @@ Tendril tries `local`, `direct`, `overlay`, and `p2p` (`iroh`) links before fall
 | **Oracle Cloud Always Free** | Developers and self-hosters | Always Free E2.1.Micro (card required for signup verification) | Yes | [Oracle Cloud stack](https://github.com/agync/tendril/tree/main/deploy/oracle) |
 | **Render Blueprint (`free`)** | Testing and wake-assisted peers | Free web service, sleeps after 15 min idle | Sleeps on `free` (paid `starter` stays up) | [Render Blueprint](https://github.com/agync/tendril/tree/main/deploy/render) |
 | **Railway Docker image** | Developers and small teams | Usage trial then Hobby credit tier, bills active CPU and RAM | Yes while credit covers runtime | [Railway config](https://github.com/agync/tendril/tree/main/deploy/railway) |
-| **Fly.io (`--ha=false`)** | Developers wanting regional placement | Free plan: $5/mo credit with card ($1 for 7 days without card; over $5 bills full month) | Yes with `min_machines_running = 1` | [Fly.io config](https://github.com/agync/tendril/tree/main/deploy/fly) |
+| **Fly.io (`--ha=false` or `fly.ha.toml`)** | Developers wanting regional placement or 6PN HA | Free plan: $5/mo credit with card (covers 1 machine; 3-machine HA is ~USD 6/mo) | Yes with `min_machines_running = 1` or `3` | [Fly.io config](https://github.com/agync/tendril/tree/main/deploy/fly) |
+| **Linux systemd (standalone or HA)** | Self-hosters and operators on bare metal or VMs | Own host cost only | Yes | [systemd templates](https://github.com/agync/tendril/tree/main/deploy/systemd) |
 
 > [!IMPORTANT]
 > **Standalone vs HA modes.** In standalone mode (`numReplicas: 1`, `numInstances: 1`, or `fly launch --ha=false`), `tendril-relay` holds registered mailboxes in process memory and load-balancing across unclustered replicas causes dials to fail `"offline"`. For single-origin HA, either enable the native mTLS HA cluster mesh (`--cluster-*`, `--drain-grace-secs`, `N >= 3` for partition-tolerant quorum) or scale Cloudflare Durable Objects with `TENDRIL_RELAY_SHARDS` (`2..=256`; default `1` keeps the Free-plan `"global"` singleton). For multi-origin Geo-HA across independent relays with no mesh, pass repeatable `--relay` flags to `tendril serve`.
@@ -67,7 +68,7 @@ Set `TENDRIL_RELAY_SHARDS` to scale beyond one Durable Object:
 | Value | Behavior |
 |---|---|
 | Unset or `1` (default) | Routes straight to the `"global"` singleton Durable Object with zero extra internal RPCs (Free-plan zero overhead). |
-| `2..=256` | Distributes upgrades across `shard-0`..`shard-<N-1>` with no URL hints, persists remote `register`, `standby`, `pending`, and delegated meeting state in SQLite across hibernation, and forwards cross-shard control and binary frames over internal Durable Object HTTP `POST` RPCs. |
+| `2..=256` | Distributes upgrades across `shard-0`..`shard-<N-1>` with SHA-256 HRW over five NUL-terminated domains (`mailbox-v1`, `mailbox-v2`, `conn-v1`, `conn-v2`, `issuer-v1`) and no URL hints, persists remote `register`, `standby`, `pending`, and delegated meeting state in SQLite across hibernation, and forwards cross-shard control and binary frames over internal Durable Object HTTP `POST` RPCs. |
 
 Invalid, blank, `0`, or `> 256` values fail closed with HTTP `500`. External requests to `/internal/*` return `404`, and client-supplied `x-tendril-*` headers are stripped at the Worker edge.
 
@@ -98,17 +99,28 @@ The `--listen` flag takes precedence over `TENDRIL_RELAY_LISTEN` (`ip:port`), wh
 
 Render Free spins down after 15 minutes with no inbound traffic and drops open `/v1/relay` and `/v2/relay` control sockets. Pair Render Free with LAN/P2P routes or out-of-band [Opaque wake providers](../design/wake-providers.md), or switch `plan: free` to `plan: starter` for always-on listeners.
 
-### Fly.io single-machine setup
+### Fly.io single-machine and HA setup
 
 Use `deploy/fly/fly.toml` with `--ha=false` so Fly creates one machine instead of two regional replicas:
 
 ```bash
-fly launch --copy-config --ha=false --no-deploy
+fly launch --config deploy/fly/fly.toml --ha=false --no-deploy
 fly secrets set TENDRIL_RELAY_AUTH_SECRET="$(openssl rand -hex 32)"
-fly deploy --ha=false
+fly deploy --config deploy/fly/fly.toml --ha=false
 ```
 
 `tendril-relay` detects `FLY_APP_NAME` automatically and binds challenge nonces to `<app>.fly.dev`. One `shared-cpu-1x` (`256 MB`) machine (~USD 2/mo) fits within Fly.io's Free plan ($5/mo allowance once a card is added, or a $1 one-time 7-day credit without a card; exceeding $5 in a month moves the organization to Pay As You Go and bills the entire month from the first cent). Pin a release tag (`ghcr.io/agync/tendril-relay:vX.Y.Z`) matching a release that includes PaaS env support instead of `:latest` for production deployments.
+
+For single-origin HA over Fly 6PN private networking, use `deploy/fly/fly.ha.toml` (`min_machines_running = 3`, `strategy = "rolling"`, `kill_signal = "SIGTERM"`, `kill_timeout = "20s"`). It binds `--cluster-listen` to `[::]:9443` and runs `install -m 0600 /run/fly-secrets/node.key /tmp/cluster-node.key` so `tendril-relay`'s regular non-symlink `0600` key check passes as UID `65532` across restarts. Because three `shared-cpu-1x` machines run ~USD 6/mo, the HA layout exceeds the $5/mo free allowance. See `deploy/fly/README.md` for per-machine node IDs, concrete `[fdaa:...]:9443` peer addresses, and PKI secret setup.
+
+### Linux systemd (standalone and mTLS HA)
+
+`deploy/systemd/` ships hardened systemd unit files (`LoadCredential=` for secrets and cluster PKI, `KillSignal=SIGTERM`, `TimeoutStopSec=20s`, `ProtectSystem=strict`, `CapabilityBoundingSet=`, `MemoryDenyWriteExecute=yes`) plus `gen-cluster-pki.sh` to mint an ECDSA P-256 CA and per-node leaf certificates with lowercase DNS SANs:
+
+- **Standalone:** `tendril-relay.service` + `relay.env.example` (place behind Caddy, nginx, or HAProxy on `443` with `--trusted-proxy 127.0.0.1/32`).
+- **mTLS HA cluster (`N >= 3`):** `tendril-relay-ha.service` + `relay-ha.env.example` (bind `TENDRIL_RELAY_CLUSTER_LISTEN` to a private LAN, VPC, or WireGuard IP only and keep clocks within `5 s` via `chrony` or `systemd-timesyncd`).
+
+See `deploy/systemd/README.md` for install and rolling-restart steps.
 
 ### Railway container service
 
@@ -316,7 +328,7 @@ To run multiple `tendril-relay` replicas behind one origin with zero external da
 
 | Flag | Env fallback | Purpose |
 |---|---|---|
-| `--cluster-node-id <id>` | `TENDRIL_RELAY_CLUSTER_NODE_ID` | Unique canonical UTF-8 node ID (bound to certificate DNS SAN or CN). |
+| `--cluster-node-id <id>` | `TENDRIL_RELAY_CLUSTER_NODE_ID` | Unique canonical lowercase ASCII node ID (bound to certificate DNS SAN or CN). |
 | `--cluster-listen <ip:port>` | `TENDRIL_RELAY_CLUSTER_LISTEN` | Private bind address for inter-node mTLS RPC and 1-hop data splices. |
 | `--cluster-advertise <ip:port>` | `TENDRIL_RELAY_CLUSTER_ADVERTISE` | Reachable private address other cluster peers dial for this node. |
 | `--cluster-peer <id=ip:port>` | `TENDRIL_RELAY_CLUSTER_PEERS` | Repeatable peer entry (an exact self `node_id` entry is ignored for StatefulSet convenience). |
@@ -327,7 +339,7 @@ To run multiple `tendril-relay` replicas behind one origin with zero external da
 
 Passing any `--cluster-*` flag without the complete mTLS, node ID, and listen configuration fails closed at startup.
 
-- **Use `N >= 3` nodes for partition tolerance.** Majority quorum is `floor(N / 2) + 1` mutually reachable peers within `<= 5 s` wall-clock skew of the quorum median. In a 2-node deployment, quorum is `2`, so losing either peer fences both nodes (`503` on `/healthz`, new upgrades rejected, parked sockets closed with `1012`).
+- **Use `N >= 3` nodes for partition tolerance.** Majority quorum is the unique winning mutually reachable clique of size `>= floor(N / 2) + 1` (breaking ties deterministically by lexicographically smallest member IDs) within `<= 5 s` wall-clock skew of the clique median. In a 2-node deployment, quorum is `2`, so losing either peer fences both nodes (`503` on `/healthz`, new upgrades rejected, parked sockets closed with `1012`).
 - **Keep cluster links on a private network.** Never expose `--cluster-listen` to the public internet. Mesh links enforce mTLS 1.3 and direct 1-hop data splicing with a 2-frame (`<= 131,042 B`) ACK credit window.
 - **Rolling restarts drain cleanly.** Send `SIGTERM` to remove a node from HRW ownership, flip `GET /healthz` to `503` (`draining`), reject new upgrades with `503`, and close parked control and standby sockets in jittered waves with WebSocket status `1012` (`Service Restart`).
 

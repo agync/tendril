@@ -12,7 +12,7 @@ tags: [usage, cli, relay, conformance]
 
 ## Running a standalone relay
 
-Launch `tendril-relay` locally, from the root `Containerfile`, or via a PaaS blueprint in `deploy/` (see [Private relay hosting and deployment](relay-hosting.md)):
+Launch `tendril-relay` locally, from the root `Containerfile`, via systemd units (`deploy/systemd/`), or via a PaaS blueprint in `deploy/` (including `deploy/fly/fly.ha.toml` for 3-machine Fly 6PN mTLS HA; see [Private relay hosting and deployment](relay-hosting.md)):
 
 ```bash
 cargo run -p tendril-relay -- --listen 127.0.0.1:8443 --host localhost

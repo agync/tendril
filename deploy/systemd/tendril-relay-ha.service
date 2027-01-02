@@ -1,0 +1,51 @@
+[Unit]
+Description=Tendril ciphertext relay (mTLS HA cluster node)
+Documentation=https://tendril.agync.dev/docs/usage/relay-hosting.html#native-mtls-ha-cluster-mode
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tendril-relay
+Group=tendril-relay
+EnvironmentFile=/etc/tendril-relay/relay-ha.env
+LoadCredential=auth-secret:/etc/tendril-relay/auth.secret
+LoadCredential=cluster-ca-cert:/etc/tendril-relay/pki/ca.crt
+LoadCredential=cluster-cert:/etc/tendril-relay/pki/node.crt
+LoadCredential=cluster-key:/etc/tendril-relay/pki/node.key
+ExecStart=/usr/local/bin/tendril-relay \
+  --auth-secret-file %d/auth-secret \
+  --cluster-ca-cert %d/cluster-ca-cert \
+  --cluster-cert %d/cluster-cert \
+  --cluster-key %d/cluster-key \
+  --drain-grace-secs 10
+KillSignal=SIGTERM
+TimeoutStopSec=20s
+Restart=on-failure
+RestartSec=3s
+UMask=0077
+LimitNOFILE=65536
+
+# Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target
