@@ -10,6 +10,7 @@ Conventions follow `spec/wire-v2.md`. The relay is an untrusted byte forwarder: 
 
 - WebSocket endpoint: `wss://<host>/v2/relay` (`ws://<host>/v2/relay` permitted on loopback `127.0.0.1` / `::1` test fixtures).
 - Relays MAY answer unauthenticated plain HTTP `GET /healthz` and `HEAD /healthz` liveness probes (carrying no `Upgrade` or `Sec-WebSocket-Key` header) with `200 OK` (`Content-Type: text/plain; charset=utf-8`, `Cache-Control: no-store`, body `ok` on `GET`).
+- While draining, relays MAY answer plain HTTP `GET /healthz` and `HEAD /healthz` probes with `503 Service Unavailable` (`Content-Type: text/plain; charset=utf-8`, `Cache-Control: no-store`, body `draining` on `GET`), remove themselves from ownership routing, and reject new WebSocket upgrade requests on `/v2/relay` before completing the upgrade (for example with HTTP `503 Service Unavailable`).
 - WebSocket upgrade requests targeting `/healthz` and requests to any other HTTP path MUST be rejected before completing the WebSocket upgrade (note that `/v1/relay` remains served independently per `spec/relay-v1.md` for legacy peers).
 - Every forwarded data unit inside binary bridge mode is one WebSocket **binary** frame carrying verbatim Tendril wire bytes (`2 B uint16_be len || body`, total `<= 65521` bytes).
 - Relays MUST NOT log application payloads, client device names, pairing codes, unhashed peer messages, or long-term device identifiers.
@@ -103,6 +104,8 @@ epoch_be      ( 8 B) = big-endian uint64(epoch)
 { "op": "registered", "mailbox_id": string, "epoch": uint64 }
 ```
 
+During graceful drain, a relay MAY close a parked control socket with WebSocket status `1012` (`Service Restart`) so listeners reconnect to another healthy node or shard. Listeners MUST treat `1012` as a restart rather than `"replaced"`; pending dials on the closing registration fail immediately with `"offline"` (Section 3.2).
+
 ### 3.1.1 Standby Acceptor Sockets (`standby`)
 
 When `challenge.standby == true`, a registered listener MAY park up to `max_standby_per_mailbox = 4` pre-authenticated standby WebSocket connections per `(mailbox_id, epoch)`. Each standby socket connects independently (never chaining multiple epochs on one socket per Section 4.1), verifies `challenge`, signs the exact Section 3.1 `register` input under `mailbox_sk`, attaches `auth` covering `"register"` when admission requires it, and sends:
@@ -124,7 +127,7 @@ If `(mailbox_id, epoch)` is not actively registered or its registered epoch diff
 { "op": "standby_ready", "mailbox_id": string, "epoch": uint64 }
 ```
 
-Parked standby sockets are bound to that `(mailbox_id, epoch)` primary control connection and close when it unregisters, disconnects, or rotates out of the active epoch window.
+Parked standby sockets are bound to that `(mailbox_id, epoch)` primary control connection and close when it unregisters, disconnects, or rotates out of the active epoch window. During graceful drain, a relay MAY close parked standby sockets with WebSocket status `1012` (`Service Restart`) so listeners reconnect and replenish standby capacity elsewhere.
 
 ### 3.2 Authenticated Dial Request, 0-RTT `init_frame`, and Pending Notification
 
@@ -254,3 +257,15 @@ Once `ready` has been sent, binary forwarding and abuse limits (`max_frame = 655
 - **Single-socket chaining warning:** Registering multiple epoch `mailbox_id` values `(epoch - 1, epoch, epoch + 1)` on a single persistent WebSocket control connection allows the relay to link consecutive epochs via that shared socket. Clients requiring cross-epoch unlinkability MUST open a separate control WebSocket per epoch `mailbox_id`. Listeners MAY maintain separate independent sockets for `(epoch - 1, epoch, epoch + 1)` continuously (`Standard` profile) or operate in `LowPower` listener mode: holding a single control socket for `epoch` mid-hour, registering the adjacent skew-window socket only during `+-120 s` around the hour boundary on a separate fresh connection scheduled with exact boundary sleep timers, omitting standby acceptor sockets (`0` parked), and spacing WebSocket keepalive pings (`55 s..=75 s`) within the `90 s` client idle timeout (`300 s` relay idle window). Both modes keep consecutive `mailbox_id` keys cryptographically unlinkable across separate sockets; simultaneous window registration trades boundary-jitter complexity for coarse socket-arrival timing correlation while keeping `mailbox_id` keys unlinkable across separate sockets. Note also that network-layer IP correlation remains outside the relay mailbox layer unless routed over an anonymous transport.
 - **No online enumeration:** An unauthenticated party lacking `mailbox_secret` cannot predict `mailbox_id` or forge a valid `dial_token` for any host.
 - **No trusted relay:** End-to-end `Noise_XXhfs_25519+MLKEM768_ChaChaPoly_SHA256` with v2 pseudonymous reconnect and bucketed inner padding ensures the relay observes neither identity metadata nor plaintext message lengths.
+
+### 4.2 Multi-Node and Multi-Shard Invariants
+
+When a `/v2/relay` deployment runs across multiple nodes or shards (architecture in `docs/adr/0009-relay-ha-and-sharding.md`), externally observable behavior MUST match a single node while preserving epoch unlinkability:
+
+- **Cross-epoch unlinkability without URL hints:** Routing uses only the per-epoch `mailbox_id` (and `conn_id` for classic `accept`) obtained after the WebSocket upgrades, with zero URL query hints. Consecutive epochs `mailbox_id(E)` and `mailbox_id(E + 1)` therefore route independently across nodes and shards and remain unlinkable to ingress proxies and shard routers (subject to Section 3.5's wildcard Tier 3 ticket caveat).
+- **Edge-first `dial.auth` verification:** Whenever `auth_scope` covers `dial` (`"all"`), the ingress node or shard MUST verify `dial.auth` locally before decoding `init_frame`, checking epoch skew, or performing any cross-node or cross-shard directory lookup, returning `"unauthorized"` with zero mailbox presence leak.
+- **`"replaced"` takeover and atomic standby dequeue:** Last-writer-wins replacement for `mailbox_id` across nodes or shards follows `spec/relay-v1.md` Section 2.4 and Section 3.1. Standby dequeue is atomic across the cluster and bounded by `max_standby_per_mailbox = 4`.
+- **Unowned or mismatched `accept`:** An `accept` arriving at any ingress node whose `mailbox_id` or `epoch` does not match the pending dial, or whose signature or proof fails, MUST return `{ "op": "error", "code": "unauthorized" }` without claiming, canceling, or disturbing the pending dial. Withdrawn or expired `conn_id` entries are eagerly deleted (with `15 s` ceiling) and fail with `"invalid_request"`.
+- **Cluster-wide vs per-node limits and splice bound:** `max_standby_per_mailbox`, `max_pending_per_mailbox`, and `max_active_per_mailbox` apply cluster-wide; `max_total_connections`, `max_mailboxes`, `max_tracked_ips`, and `max_active_per_ip` apply per node or per shard. Cross-node splices bound in-flight buffering to at most 2 frames (`<= 131,042 B`) per direction under an ACK credit window while preserving `bridge_write_timeout`.
+- **Majority quorum and wall-clock skew fencing:** Configured membership size `N` requires a strict majority quorum (`>= floor(N / 2) + 1` mutually reachable peers) within `<= 5 s` wall-clock skew of the quorum median (`N = 1` trivially satisfied; partition-tolerant HA requires `N >= 3`). Any node outside a skew-coherent majority quorum MUST fence itself immediately (`503` `draining` on `/healthz`, new upgrades refused, local pending dials failed with `"offline"`, parked control and standby sockets closed with `1012`). `accept_timeout` (`15 s`) and `idle_timeout` (`300 s`) use local monotonic timers rather than cross-node wall-clock timestamps.
+- **Soft-state reconciliation:** On membership changes within the quorum, surviving socket-holding nodes reconcile active `register` and `standby` bindings without dropping live control or standby sockets, while pending dials targeting a dead node fail immediately with `"offline"`.

@@ -10,6 +10,7 @@ Conventions follow `spec/wire-v1.md`. The relay is an untrusted byte forwarder: 
 
 - WebSocket endpoint: `wss://<host>/v1/relay` (`ws://<host>/v1/relay` permitted on loopback `127.0.0.1` / `::1` test fixtures).
 - Relays MAY answer unauthenticated plain HTTP `GET /healthz` and `HEAD /healthz` liveness probes (carrying no `Upgrade` or `Sec-WebSocket-Key` header) with `200 OK` (`Content-Type: text/plain; charset=utf-8`, `Cache-Control: no-store`, body `ok` on `GET`).
+- While draining, relays MAY answer plain HTTP `GET /healthz` and `HEAD /healthz` probes with `503 Service Unavailable` (`Content-Type: text/plain; charset=utf-8`, `Cache-Control: no-store`, body `draining` on `GET`), remove themselves from ownership routing, and reject new WebSocket upgrade requests on `/v1/relay` before completing the upgrade (for example with HTTP `503 Service Unavailable`).
 - WebSocket upgrade requests targeting `/healthz` and requests to any other HTTP path MUST be rejected before completing the WebSocket upgrade.
 - Every forwarded data unit inside binary bridge mode is one WebSocket **binary** frame carrying verbatim Tendril wire bytes (`2 B uint16_be len || body`, total `<= 65521` bytes).
 - Relays MUST NOT log application payloads, client device names, pairing codes, or unhashed peer messages.
@@ -64,6 +65,8 @@ On valid signature verification, the relay binds `pub` to that control WebSocket
 { "op": "registered", "pub": string }
 ```
 
+During graceful drain, a relay MAY close a parked control socket with WebSocket status `1012` (`Service Restart`) so listeners reconnect to another healthy node or shard. Listeners MUST treat `1012` as a restart rather than `"replaced"`; pending dials on the closing registration fail immediately with `"offline"` (Section 2.2).
+
 ### 2.1.1 Standby Acceptor Sockets (`standby`)
 
 When `challenge.standby == true`, a registered listener MAY park up to `max_standby_per_mailbox = 4` pre-authenticated standby WebSocket connections so incoming dials bridge without a post-dial `accept` round-trip. On each standby connection, the listener verifies `challenge`, signs the identical Section 2.1 `register` input under `pub`, attaches `auth` covering `"register"` when admission requires it, and sends:
@@ -84,7 +87,7 @@ If `pub` is not actively registered, the relay fails closed (`"offline"` or `"un
 { "op": "standby_ready" }
 ```
 
-Parked standby sockets are bound to the primary mailbox registration and close when the primary control socket unregisters or disconnects.
+Parked standby sockets are bound to the primary mailbox registration and close when the primary control socket unregisters or disconnects. During graceful drain, a relay MAY close parked standby sockets with WebSocket status `1012` (`Service Restart`) so listeners reconnect and replenish standby capacity elsewhere.
 
 ### 2.2 Dial Request, 0-RTT `init_frame`, and Pending Notification
 
@@ -261,7 +264,7 @@ window(I)  = #{ admission times t of I : now - t < 900 }
 streams(I) = #{ stream claim times t of I : now - t < 960 }   // 900 + MEETING_STREAM_MAX_SECS
 ```
 
-An expired binding and an expired registration are dropped when `register` or `dial` looks them up, not only when the mailbox table is full. State kept in memory is lost with the process; a relay whose runtime can evict state, such as a Durable Object, MUST keep `live(I)`, `window(I)`, `streams(I)`, the bindings, the spent-stream flag, the byte count and the stream deadline in storage that survives eviction.
+An expired binding and an expired registration are dropped when `register` or `dial` looks them up, not only when the mailbox table is full. State kept in memory is lost with the process; a relay whose runtime can evict state, such as a Durable Object, MUST keep `live(I)`, `window(I)`, `streams(I)`, the bindings, the spent-stream flag, the byte count and the stream deadline in storage that survives eviction. In multi-node or multi-shard deployments, `live(I)`, `window(I)`, and `streams(I)` MUST be serialized per issuer `I` (with 1-backup replication at `Backup(I)` on native meshes or durable shard storage on Durable Objects), and `binding[K]` MUST be serialized per mailbox key `K` (with 1-backup replication at `Backup(K)` on native meshes), so concurrent operations across ingress nodes cannot exceed quotas or bypass issuer binding.
 
 **Operation rules.** The first failing step answers.
 
@@ -311,7 +314,7 @@ Once `ready` has been sent:
 | `accept_timeout` | `15 s` | Fail pending dial with `"timeout"` if unaccepted |
 | `idle_timeout` | `300 s` | Close idle streams without activity. MUST be greater than `bridge_write_timeout`; a relay refuses to start otherwise |
 | `write_timeout` | `1 s` | Terminate a socket that does not drain a control message (`challenge`, `ready`, `error`, an injected initial frame) |
-| `bridge_write_timeout` | `30 s` (`1..=120`) | Terminate a bridged socket that does not drain one forwarded frame. Both halves close; the relay buffers nothing beyond that frame |
+| `bridge_write_timeout` | `30 s` (`1..=120`) | Terminate a bridged socket that does not drain one forwarded frame. Both halves close; the relay buffers nothing beyond that frame (cross-node splices bound in-flight buffering to at most 2 frames, `<= 131,042 B`, per direction) |
 | `max_meeting_ttl` | `1200 s` (`1140..=86400`) | Refuse a longer delegated meeting ticket with `"unauthorized"` (Section 2.5.1) |
 | `meeting_issuer_live_quota` | `12` | Return `"rate_limited"` above cap (Section 2.5.1) |
 | `meeting_issuer_window_admits` | `16` per `900 s` | Return `"rate_limited"` above cap, on both `register` admissions and claimed streams (Section 2.5.1) |
@@ -323,3 +326,18 @@ A relay whose platform cannot time a write MAY instead bound the bytes queued fo
 A relay with register admission MAY stop counting a socket toward `max_active_per_ip` once its `register` or `standby` is admitted. The socket still counts toward `max_total_connections`. A relay without register admission MUST keep counting it.
 
 A relay behind a proxy MAY key `max_tracked_ips` and `max_active_per_ip` by a client address the proxy sets in a request header, and then applies both once the request headers are read. It MAY refuse an over-limit request with HTTP `429` before the upgrade. A relay MUST read such a header only when it is configured for, or detects, a platform whose proxy overwrites it. The operator MUST turn it off where clients can connect without that proxy. A request without exactly one address in the header has no per-address limit; `max_total_connections` still applies.
+
+### 3.1 Multi-Node and Multi-Shard Invariants
+
+When a relay operates across multiple nodes or shards (architecture in `docs/adr/0009-relay-ha-and-sharding.md`), all externally observable protocol invariants MUST match a single node:
+
+- **No URL query routing hints:** Ownership routing uses post-upgrade control frame keys (`pub`, `target_pub`, `conn_id`) with zero URL query parameters.
+- **Edge-first `dial.auth` verification:** Whenever `auth_scope` covers `dial` (`"all"`), the ingress node or shard MUST verify `dial.auth` locally before decoding `init_frame` or performing any cross-node or cross-shard directory lookup, returning `"unauthorized"` with zero mailbox presence leak.
+- **`"replaced"` takeover:** Last-writer-wins replacement across nodes or shards MUST fail the prior registration's pending dials with `"offline"`, close its parked standby sockets, and send `{ "op": "error", "code": "replaced" }` on its control socket before closing it (omitting `"replaced"` if the earlier registration already expired).
+- **Atomic standby dequeue:** At most one dial MAY claim any parked standby socket, and `max_standby_per_mailbox = 4` applies cluster-wide.
+- **Unowned or mismatched `accept`:** An `accept` arriving at any ingress node whose `pub` does not match the pending dial's `target_pub`, or whose signature or proof fails, MUST return `{ "op": "error", "code": "unauthorized" }` without claiming, canceling, or disturbing the pending dial. Withdrawn or expired `conn_id` entries are eagerly deleted (with `15 s` ceiling) and fail with `"invalid_request"`.
+- **Delegated meeting issuer quotas:** `live(I)`, `window(I)`, `streams(I)`, and `binding[K]` remain serialized per issuer `I` and per mailbox key `K` (Section 2.5.1), replicating `binding[K]` to `Backup(K)` and quotas to `Backup(I)` on native meshes.
+- **Cluster-wide vs per-node limits:** `max_standby_per_mailbox`, `max_pending_per_mailbox`, `max_active_per_mailbox`, `meeting_issuer_live_quota`, and `meeting_issuer_window_admits` apply cluster-wide; `max_total_connections`, `max_mailboxes`, `max_tracked_ips`, and `max_active_per_ip` apply per node or per shard.
+- **Direct splice buffer bound:** Cross-node splices bound in-flight buffering to at most 2 frames (`<= 131,042 B`) per direction under an ACK credit window while preserving `bridge_write_timeout`.
+- **Majority quorum and wall-clock skew fencing:** Configured membership size `N` requires a strict majority quorum (`>= floor(N / 2) + 1` mutually reachable peers) within `<= 5 s` wall-clock skew of the quorum median (`N = 1` trivially satisfied; partition-tolerant HA requires `N >= 3`). Any node outside a skew-coherent majority quorum MUST fence itself immediately (`503` `draining` on `/healthz`, new upgrades refused, local pending dials failed with `"offline"`, parked control and standby sockets closed with `1012`). `accept_timeout` (`15 s`) and `idle_timeout` (`300 s`) use local monotonic timers rather than cross-node wall-clock timestamps.
+- **Soft-state reconciliation:** On membership changes within the quorum, surviving socket-holding nodes reconcile active `register`, `standby`, and bridged meeting stream bindings without dropping live sockets, surviving `OldOwner`/`Backup` nodes merge unexpired `binding[K]` and `(live(I), window(I), streams(I))` sets to new owners and backups, dead-node cleanup drops orphaned `live(I)` holds, and pending dials targeting a dead node fail immediately with `"offline"`.
