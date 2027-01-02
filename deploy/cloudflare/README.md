@@ -40,4 +40,13 @@ To admit typed-code meeting pairing, add the issuer key to `TENDRIL_RELAY_ALLOW_
 
 - Uses `new_sqlite_classes` so SQLite-backed Durable Objects work on Cloudflare Free plans.
 - Free plans allow 100,000 Worker and Durable Object requests per day, where incoming WebSocket messages count at a 20:1 request ratio while idle hibernated listener sockets consume no request or duration quota.
-- All endpoints share one global Durable Object instance so listener mailboxes and dial requests meet in memory. Maximum binary frame size is 65,521 bytes.
+- With the default `TENDRIL_RELAY_SHARDS=1`, all endpoints share one global Durable Object instance (`"global"`) with zero extra internal RPCs. Maximum binary frame size is 65,521 bytes.
+
+## Multi-shard Durable Objects
+
+Set `TENDRIL_RELAY_SHARDS` to an integer in `1..=256` (default `1`):
+
+- **`1` (default):** Routes every WebSocket upgrade straight to the singleton `"global"` Durable Object with no shard headers and no internal RPCs.
+- **`2..=256`:** Picks a random ingress shard (`shard-0` through `shard-(N-1)`) after stripping caller-supplied `x-tendril-*` headers, with zero client URL query hints. After edge-side cryptographic verification, shards coordinate `Owner(K)`, `Owner(conn_id)`, and `Owner(I)` using ADR 0009 SHA-256 HRW rendezvous hashing over the five NUL-terminated domain separators (`mailbox-v1`, `mailbox-v2`, `conn-v1`, `conn-v2`, `issuer-v1`) with ascending UTF-8 tie-breaking, persist directory and delegated meeting quota state in SQLite so hibernation and eviction never lose state, and forward cross-shard control and binary frames over internal Durable Object HTTP `POST` RPCs (`http://do.internal/internal/...`) while keeping `ctx.acceptWebSocket` hibernation intact. External requests to `/internal/...` return `404`, and blank or out-of-range values fail closed with `500`.
+
+Cluster-wide limits (`max_standby_per_mailbox`, `max_pending_per_mailbox`, `max_active_per_mailbox`, and delegated meeting quotas) apply across all shards; `max_total_connections`, `max_mailboxes`, and `max_active_per_ip` apply per shard.
