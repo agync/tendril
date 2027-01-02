@@ -7,7 +7,7 @@ devices.
 
 <!-- x-release-please-start-version -->
 ```bash
-go get github.com/agync/tendril/bindings/go@v0.9.0
+go get github.com/agync/tendril/bindings/go@v0.10.0
 ```
 <!-- x-release-please-end -->
 
@@ -30,13 +30,13 @@ whoever can replace the archive can replace it too.
 
 <!-- x-release-please-start-version -->
 ```bash
-gh attestation verify tendril-ffi-0.9.0-<platform>.tar.gz --repo agync/tendril \
-  --signer-workflow agync/tendril/.github/workflows/release.yml --source-ref refs/tags/v0.9.0
-# or, with tendril-ffi-0.9.0-<platform>.tar.gz.sigstore.json from the same release
-cosign verify-blob --bundle tendril-ffi-0.9.0-<platform>.tar.gz.sigstore.json \
-  --certificate-identity https://github.com/agync/tendril/.github/workflows/release.yml@refs/tags/v0.9.0 \
+gh attestation verify tendril-ffi-0.10.0-<platform>.tar.gz --repo agync/tendril \
+  --signer-workflow agync/tendril/.github/workflows/release.yml --source-ref refs/tags/v0.10.0
+# or, with tendril-ffi-0.10.0-<platform>.tar.gz.sigstore.json from the same release
+cosign verify-blob --bundle tendril-ffi-0.10.0-<platform>.tar.gz.sigstore.json \
+  --certificate-identity https://github.com/agync/tendril/.github/workflows/release.yml@refs/tags/v0.10.0 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  tendril-ffi-0.9.0-<platform>.tar.gz
+  tendril-ffi-0.10.0-<platform>.tar.gz
 ```
 <!-- x-release-please-end -->
 
