@@ -20,6 +20,7 @@ rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 subtle.workspace = true
 tendril-core.workspace = true
 thiserror.workspace = true
@@ -35,8 +36,13 @@ zeroize.workspace = true
 test-hooks = []
 
 [dev-dependencies]
+rcgen.workspace = true
 tempfile.workspace = true
 tendril-relay = { path = ".", features = ["test-hooks"] }
+
+[[test]]
+name = "relay_cluster_ha"
+required-features = ["test-hooks"]
 
 [[test]]
 name = "relay_hardening"

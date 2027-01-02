@@ -1441,6 +1441,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "sha2",
  "subtle",
  "tendril-core",
  "thiserror",

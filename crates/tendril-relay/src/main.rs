@@ -1,5 +1,6 @@
 //! Standalone Tendril v1 and v2 WebSocket ciphertext relay binary.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
@@ -12,7 +13,8 @@ use tendril_core::relay_auth::validate_relay_auth_secret;
 use tendril_core::v2::canonical_relay_host;
 use tendril_relay::server::{MAX_AUTH_SECRET_FILE_BYTES, read_private_file};
 use tendril_relay::{
-    IpCidr, MeetingTicketConfig, RelayAuthScope, RelayConfig, RelayServer, TrustedProxyHeader,
+    ClusterConfig, ClusterPeer, ClusterTlsConfig, IpCidr, MeetingTicketConfig, RelayAuthScope,
+    RelayConfig, RelayServer, TrustedProxyHeader,
 };
 use zeroize::Zeroizing;
 
@@ -126,6 +128,30 @@ struct Args {
     /// Delegated admissions and claimed streams per issuer in any rolling 900 s (default 16).
     #[arg(long = "meeting-issuer-window-admits")]
     meeting_issuer_window_admits: Option<usize>,
+    /// Graceful drain window on SIGTERM/SIGINT in seconds (0..=300, default 10).
+    #[arg(long = "drain-grace-secs", default_value_t = 10, value_parser = clap::value_parser!(u64).range(0..=300))]
+    drain_grace_secs: u64,
+    /// Stable node identifier in an mTLS HA mesh (falls back to TENDRIL_RELAY_CLUSTER_NODE_ID).
+    #[arg(long = "cluster-node-id")]
+    cluster_node_id: Option<String>,
+    /// Mesh mTLS listen socket address (falls back to TENDRIL_RELAY_CLUSTER_LISTEN).
+    #[arg(long = "cluster-listen")]
+    cluster_listen: Option<SocketAddr>,
+    /// Advertised mesh socket address (falls back to TENDRIL_RELAY_CLUSTER_ADVERTISE).
+    #[arg(long = "cluster-advertise")]
+    cluster_advertise: Option<SocketAddr>,
+    /// Repeatable peer entry `id=ip:port` (falls back to comma-separated TENDRIL_RELAY_CLUSTER_PEERS).
+    #[arg(long = "cluster-peer")]
+    cluster_peers: Vec<String>,
+    /// PEM CA bundle verifying mesh peer certificates (falls back to TENDRIL_RELAY_CLUSTER_CA_CERT).
+    #[arg(long = "cluster-ca-cert")]
+    cluster_ca_cert: Option<PathBuf>,
+    /// PEM certificate chain for this mesh node (falls back to TENDRIL_RELAY_CLUSTER_CERT).
+    #[arg(long = "cluster-cert")]
+    cluster_cert: Option<PathBuf>,
+    /// PEM private key for this mesh node, mode 0600 (falls back to TENDRIL_RELAY_CLUSTER_KEY).
+    #[arg(long = "cluster-key")]
+    cluster_key: Option<PathBuf>,
 }
 
 fn decode_ed25519_key(raw: &str, label: &str) -> Result<[u8; 32], String> {
@@ -403,6 +429,18 @@ where
     }
 
     let meeting = build_meeting_config(meeting_args, !allowed_mailboxes.is_empty())?;
+    let cluster = resolve_cluster_config(
+        ClusterArgs {
+            node_id: args.cluster_node_id,
+            listen: args.cluster_listen,
+            advertise: args.cluster_advertise,
+            peers: args.cluster_peers,
+            ca_cert: args.cluster_ca_cert,
+            cert: args.cluster_cert,
+            key: args.cluster_key,
+        },
+        &mut get_env,
+    )?;
 
     Ok(RelayConfig {
         listen_addr,
@@ -426,8 +464,177 @@ where
             .auth_scope
             .map_or_else(|| default_auth_scope(allowlist_only), Into::into),
         meeting,
+        cluster,
         ..RelayConfig::default()
     })
+}
+
+struct ClusterArgs {
+    node_id: Option<String>,
+    listen: Option<SocketAddr>,
+    advertise: Option<SocketAddr>,
+    peers: Vec<String>,
+    ca_cert: Option<PathBuf>,
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
+}
+
+fn resolve_non_empty_env<F>(name: &str, get_env: &mut F) -> Result<Option<String>, String>
+where
+    F: FnMut(&str) -> Result<Option<String>, String>,
+{
+    let Some(raw) = get_env(name)? else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{name} must not be empty"));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn resolve_cluster_config<F>(
+    args: ClusterArgs,
+    get_env: &mut F,
+) -> Result<Option<ClusterConfig>, String>
+where
+    F: FnMut(&str) -> Result<Option<String>, String>,
+{
+    let node_id = match args.node_id {
+        Some(v) => Some(v),
+        None => resolve_non_empty_env("TENDRIL_RELAY_CLUSTER_NODE_ID", get_env)?,
+    };
+    let listen = match args.listen {
+        Some(v) => Some(v),
+        None => match resolve_non_empty_env("TENDRIL_RELAY_CLUSTER_LISTEN", get_env)? {
+            Some(raw) => Some(
+                raw.parse::<SocketAddr>()
+                    .map_err(|e| format!("invalid TENDRIL_RELAY_CLUSTER_LISTEN '{raw}': {e}"))?,
+            ),
+            None => None,
+        },
+    };
+    let advertise = match args.advertise {
+        Some(v) => Some(v),
+        None => match resolve_non_empty_env("TENDRIL_RELAY_CLUSTER_ADVERTISE", get_env)? {
+            Some(raw) => Some(
+                raw.parse::<SocketAddr>()
+                    .map_err(|e| format!("invalid TENDRIL_RELAY_CLUSTER_ADVERTISE '{raw}': {e}"))?,
+            ),
+            None => None,
+        },
+    };
+    let peer_specs: Vec<String> = if !args.peers.is_empty() {
+        args.peers
+    } else if let Some(raw) = resolve_non_empty_env("TENDRIL_RELAY_CLUSTER_PEERS", get_env)? {
+        raw.split(',').map(|s| s.trim().to_owned()).collect()
+    } else {
+        Vec::new()
+    };
+    let ca_cert = match args.ca_cert {
+        Some(p) => Some(p),
+        None => resolve_non_empty_env("TENDRIL_RELAY_CLUSTER_CA_CERT", get_env)?.map(PathBuf::from),
+    };
+    let cert = match args.cert {
+        Some(p) => Some(p),
+        None => resolve_non_empty_env("TENDRIL_RELAY_CLUSTER_CERT", get_env)?.map(PathBuf::from),
+    };
+    let key = match args.key {
+        Some(p) => Some(p),
+        None => resolve_non_empty_env("TENDRIL_RELAY_CLUSTER_KEY", get_env)?.map(PathBuf::from),
+    };
+
+    let any_cluster_set = node_id.is_some()
+        || listen.is_some()
+        || advertise.is_some()
+        || !peer_specs.is_empty()
+        || ca_cert.is_some()
+        || cert.is_some()
+        || key.is_some();
+    if !any_cluster_set {
+        return Ok(None);
+    }
+
+    let node_id = node_id.ok_or_else(|| {
+        "cluster mode requires --cluster-node-id (or TENDRIL_RELAY_CLUSTER_NODE_ID)".to_owned()
+    })?;
+    if node_id.trim().is_empty()
+        || node_id.bytes().any(|b| {
+            b == 0 || b.is_ascii_uppercase() || b.is_ascii_control() || b.is_ascii_whitespace()
+        })
+    {
+        return Err(
+            "--cluster-node-id must be canonical lowercase non-empty ASCII with no NUL, control, or whitespace bytes"
+                .to_owned(),
+        );
+    }
+    let listen_addr = listen.ok_or_else(|| {
+        "cluster mode requires --cluster-listen (or TENDRIL_RELAY_CLUSTER_LISTEN)".to_owned()
+    })?;
+    let ca_cert_path = ca_cert.ok_or_else(|| {
+        "cluster mode requires mTLS --cluster-ca-cert (or TENDRIL_RELAY_CLUSTER_CA_CERT)".to_owned()
+    })?;
+    let cert_path = cert.ok_or_else(|| {
+        "cluster mode requires mTLS --cluster-cert (or TENDRIL_RELAY_CLUSTER_CERT)".to_owned()
+    })?;
+    let key_path = key.ok_or_else(|| {
+        "cluster mode requires mTLS --cluster-key (or TENDRIL_RELAY_CLUSTER_KEY)".to_owned()
+    })?;
+
+    let mut peers = Vec::new();
+    let mut seen: HashMap<String, SocketAddr> = HashMap::new();
+    for raw in peer_specs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((id, addr_str)) = trimmed.split_once('=') else {
+            return Err(format!(
+                "invalid --cluster-peer '{trimmed}': expected id=ip:port"
+            ));
+        };
+        let id = id.trim();
+        if id.is_empty()
+            || id.bytes().any(|b| {
+                b == 0 || b.is_ascii_uppercase() || b.is_ascii_control() || b.is_ascii_whitespace()
+            })
+        {
+            return Err(format!("invalid --cluster-peer node id in '{trimmed}'"));
+        }
+        let addr: SocketAddr = addr_str
+            .trim()
+            .parse()
+            .map_err(|e| format!("invalid --cluster-peer address in '{trimmed}': {e}"))?;
+        if let Some(&prev) = seen.get(id) {
+            if prev != addr {
+                return Err(format!(
+                    "conflicting addresses for cluster peer '{id}': {prev} vs {addr}"
+                ));
+            }
+            continue;
+        }
+        seen.insert(id.to_owned(), addr);
+        // Ignore exact self node_id entry for StatefulSet/peer-list convenience.
+        if id != node_id {
+            peers.push(ClusterPeer {
+                node_id: id.to_owned(),
+                addr,
+            });
+        }
+    }
+
+    let mut cfg = ClusterConfig::new(
+        node_id,
+        listen_addr,
+        peers,
+        ClusterTlsConfig::Files {
+            ca_cert_path,
+            cert_path,
+            key_path,
+        },
+    );
+    cfg.advertise_addr = advertise;
+    Ok(Some(cfg))
 }
 
 /// The four `--delegated-meeting-tickets` family flags as parsed.
@@ -477,10 +684,32 @@ fn build_relay_config(
     build_relay_config_with_env(args, auth_secret, read_env_var)
 }
 
+#[cfg(unix)]
+async fn wait_for_shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    match signal(SignalKind::terminate()) {
+        Ok(mut term) => {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+        }
+        Err(_) => {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
     let args = Args::parse();
+    let drain_grace = Duration::from_secs(args.drain_grace_secs);
     let auth_secret = load_auth_secret(args.auth_secret_file.as_deref())?;
     let config = build_relay_config(args, auth_secret)?;
 
@@ -490,12 +719,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let server = RelayServer::bind(config).await?;
     let ws_url = server.ws_url();
     tracing::info!(endpoint = %ws_url, "tendril-relay listening");
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        let _ = shutdown_tx.send(());
-    });
-    server.serve_until(shutdown_rx).await?;
+    let handle = server.spawn();
+    wait_for_shutdown_signal().await;
+    tracing::info!(grace_secs = drain_grace.as_secs(), "tendril-relay draining");
+    handle.drain(drain_grace).await?;
     Ok(())
 }
 
@@ -847,5 +1074,79 @@ mod tests {
             let parsed = Args::try_parse_from(["tendril-relay", "--write-timeout-secs", secs]);
             assert_eq!(parsed.is_ok(), ok, "{secs}");
         }
+    }
+
+    #[test]
+    fn drain_grace_and_cluster_flags_fail_closed_and_ignore_self_peer() {
+        let no_env = |_: &str| -> Result<Option<String>, String> { Ok(None) };
+        let build = |argv: &[&str]| {
+            let args = Args::try_parse_from(argv).expect("parse args");
+            build_relay_config_with_env(args, None, no_env)
+        };
+
+        let defaults = Args::try_parse_from(["tendril-relay"]).unwrap();
+        assert_eq!(defaults.drain_grace_secs, 10);
+        for (secs, ok) in [("0", true), ("300", true), ("301", false)] {
+            let parsed = Args::try_parse_from(["tendril-relay", "--drain-grace-secs", secs]);
+            assert_eq!(parsed.is_ok(), ok, "{secs}");
+        }
+
+        // Partial cluster flags fail closed.
+        assert!(build(&["tendril-relay", "--cluster-node-id", "node-1"]).is_err());
+        assert!(
+            build(&[
+                "tendril-relay",
+                "--cluster-node-id",
+                "node-1",
+                "--cluster-listen",
+                "127.0.0.1:9001",
+            ])
+            .is_err()
+        );
+
+        // Complete cluster flags parse, ignore exact self peer, and reject conflicting duplicates.
+        let ok_cfg = build(&[
+            "tendril-relay",
+            "--cluster-node-id",
+            "node-1",
+            "--cluster-listen",
+            "127.0.0.1:9001",
+            "--cluster-peer",
+            "node-1=127.0.0.1:9001",
+            "--cluster-peer",
+            "node-2=127.0.0.1:9002",
+            "--cluster-peer",
+            "node-3=127.0.0.1:9003",
+            "--cluster-ca-cert",
+            "ca.pem",
+            "--cluster-cert",
+            "node1.pem",
+            "--cluster-key",
+            "node1.key",
+        ])
+        .expect("complete cluster config");
+        let cluster = ok_cfg.cluster.expect("cluster present");
+        assert_eq!(cluster.node_id, "node-1");
+        assert_eq!(cluster.peers.len(), 2);
+        assert!(cluster.peers.iter().all(|p| p.node_id != "node-1"));
+
+        let dup_conflict = build(&[
+            "tendril-relay",
+            "--cluster-node-id",
+            "node-1",
+            "--cluster-listen",
+            "127.0.0.1:9001",
+            "--cluster-peer",
+            "node-2=127.0.0.1:9002",
+            "--cluster-peer",
+            "node-2=127.0.0.1:9999",
+            "--cluster-ca-cert",
+            "ca.pem",
+            "--cluster-cert",
+            "node1.pem",
+            "--cluster-key",
+            "node1.key",
+        ]);
+        assert!(dup_conflict.is_err());
     }
 }

@@ -1,6 +1,5 @@
 //! Stateless async WebSocket relay server implementing `spec/relay-v1.md` and `spec/relay-v2.md`.
 
-use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::Read;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -23,8 +22,8 @@ use tendril_core::crypto::{
 };
 use tendril_core::meeting::{
     DEFAULT_MAX_MEETING_TTL_SECS, DEFAULT_MEETING_ISSUER_LIVE_QUOTA,
-    DEFAULT_MEETING_ISSUER_WINDOW_ADMITS, MAX_MEETING_CODE_TTL_SECS, MEETING_ISSUER_WINDOW_SECS,
-    MEETING_SKEW_COVER_SECS, MEETING_STREAM_MAX_BYTES, MEETING_STREAM_MAX_SECS,
+    DEFAULT_MEETING_ISSUER_WINDOW_ADMITS, MAX_MEETING_CODE_TTL_SECS, MEETING_SKEW_COVER_SECS,
+    MEETING_STREAM_MAX_BYTES, MEETING_STREAM_MAX_SECS,
 };
 use tendril_core::relay_auth::{
     MAX_RELAY_TICKET_TTL_SECS, RELAY_TICKET_CLOCK_SKEW_SECS, RelayAuthProof, RelayAuthRole,
@@ -47,15 +46,27 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::{HeaderMap, HeaderName, StatusCode};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::frame::{CloseFrame, Utf8Bytes};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use zeroize::Zeroizing;
 
-use crate::protocol::{
-    MAX_RELAY_FRAME_LEN, MAX_STANDBY_PER_MAILBOX, RELAY_HEALTH_PATH, RELAY_PATH, RELAY_V2_PATH,
-    RelayClientMsg, RelayServerMsg, RelayV2ClientMsg, RelayV2ServerMsg, decode_init_frame,
-    verify_relay_accept, verify_relay_register,
+use crate::cluster::{
+    ClusterConfig, ClusterDialMatch, ClusterDialResult, ClusterNode, ClusterStandbyActivation,
 };
-use crate::rate_limit::{IpTokenLimiter, normalize_rate_limit_ip};
+use crate::protocol::{
+    MAX_RELAY_FRAME_LEN, RELAY_HEALTH_PATH, RELAY_PATH, RELAY_V2_PATH, RelayClientMsg,
+    RelayServerMsg, RelayV2ClientMsg, RelayV2ServerMsg, decode_init_frame, verify_relay_accept,
+    verify_relay_register,
+};
+use crate::rate_limit::ShardedIpLimiter;
+use crate::tables::{
+    DialV1Step, DialV2Step, IncomingV1Notification, IncomingV2Notification, RegisterV1Request,
+    RegisterV2Request, ShardedRelayTables, StandbyDispatch, V1ClaimResult, V2ClaimResult,
+};
+
+const CRYPTO_SEMAPHORE_PERMITS: usize = 64;
+const DEFAULT_START_DRAIN_JITTER_MS: u64 = 250;
 
 fn current_unix_secs() -> u64 {
     SystemTime::now()
@@ -64,7 +75,7 @@ fn current_unix_secs() -> u64 {
         .as_secs()
 }
 
-fn ring_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+pub(crate) fn ring_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     // rustls >=0.23.48 deprecates ring::default_provider() for lacking PQ KX;
     // Tendril negotiates hybrid ML-KEM-768 inside Noise and uses ring across
     // mobile, container, and WASM targets without aws-lc-sys.
@@ -371,6 +382,8 @@ pub struct RelayConfig {
     /// Delegated meeting tickets; `None` leaves them off. [`RelayServer::bind`] requires a mailbox
     /// allowlist and refuses any allowlisted key that is also a trusted issuer.
     pub meeting: Option<MeetingTicketConfig>,
+    /// Multi-node mTLS 1.3 HA mesh configuration; `None` runs as a zero-overhead standalone node.
+    pub cluster: Option<ClusterConfig>,
     /// Test-only clock seam overriding wall-clock Unix seconds for deterministic expiry tests.
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
@@ -434,7 +447,8 @@ impl fmt::Debug for RelayConfig {
             )
             .field("trusted_issuers", &self.trusted_issuers.len())
             .field("auth_scope", &self.auth_scope)
-            .field("meeting", &self.meeting);
+            .field("meeting", &self.meeting)
+            .field("cluster", &self.cluster);
         #[cfg(feature = "test-hooks")]
         let f = f
             .field("clock", &self.clock.as_ref().map(|_| "<clock>"))
@@ -471,6 +485,7 @@ impl Default for RelayConfig {
             trusted_issuers: Vec::new(),
             auth_scope: RelayAuthScope::All,
             meeting: None,
+            cluster: None,
             #[cfg(feature = "test-hooks")]
             clock: None,
             #[cfg(feature = "test-hooks")]
@@ -538,12 +553,23 @@ pub enum RelayError {
 }
 
 /// Handle to a background [`RelayServer`] instance.
-#[derive(Debug)]
 pub struct RelayHandle {
     addr: SocketAddr,
     uses_tls: bool,
+    state: Arc<RelayState>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
+}
+
+impl fmt::Debug for RelayHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayHandle")
+            .field("addr", &self.addr)
+            .field("uses_tls", &self.uses_tls)
+            .field("draining", &self.is_draining())
+            .field("cluster_has_quorum", &self.cluster_has_quorum())
+            .finish()
+    }
 }
 
 impl RelayHandle {
@@ -567,8 +593,66 @@ impl RelayHandle {
         format!("{scheme}://{}{RELAY_V2_PATH}", self.addr)
     }
 
+    /// Returns the bound mesh listener address when clustering is enabled.
+    #[must_use]
+    pub fn cluster_local_addr(&self) -> Option<SocketAddr> {
+        self.state.cluster.as_ref().map(|c| c.local_addr())
+    }
+
+    /// Enters graceful drain mode: switches `/healthz` to `503` (`draining`), refuses new
+    /// WebSocket upgrades with `503`, removes this node from HRW ownership, and closes parked
+    /// control and standby sockets in jittered waves with WebSocket `1012` (`Service Restart`).
+    pub fn start_drain(&self) {
+        self.state.draining.store(true, Ordering::Release);
+        if let Some(cluster) = &self.state.cluster {
+            cluster.notify_draining();
+        }
+        self.state.drain_notify.notify_waiters();
+    }
+
+    /// Reports whether this relay is currently draining.
+    #[must_use]
+    pub fn is_draining(&self) -> bool {
+        self.state.draining.load(Ordering::Acquire)
+    }
+
+    /// Reports whether this node holds a skew-coherent majority quorum (`true` when standalone).
+    #[must_use]
+    pub fn cluster_has_quorum(&self) -> bool {
+        self.state.cluster.as_ref().is_none_or(|c| c.has_quorum())
+    }
+
+    /// Gracefully drains this relay for up to `grace` before stopping the server task.
+    pub async fn drain(self, grace: Duration) -> Result<(), RelayError> {
+        let jitter_max = u64::try_from(grace.as_millis() / 2)
+            .unwrap_or(2000)
+            .min(2000);
+        self.state
+            .drain_jitter_max_ms
+            .store(jitter_max, Ordering::Release);
+        self.start_drain();
+        if !grace.is_zero() {
+            let deadline = TokioInstant::now() + grace;
+            loop {
+                let notified = self.state.conn_zero_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.state.active_connections.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                if timeout_at(deadline, notified).await.is_err() {
+                    break;
+                }
+            }
+        }
+        self.stop().await
+    }
+
     /// Signals graceful shutdown and awaits server task exit.
     pub async fn stop(mut self) -> Result<(), RelayError> {
+        if let Some(cluster) = &self.state.cluster {
+            cluster.shutdown();
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -582,6 +666,9 @@ impl RelayHandle {
 
 impl Drop for RelayHandle {
     fn drop(&mut self) {
+        if let Some(cluster) = &self.state.cluster {
+            cluster.shutdown();
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -591,7 +678,7 @@ impl Drop for RelayHandle {
     }
 }
 
-enum RelayTcpStream {
+pub(crate) enum RelayTcpStream {
     Plain(TcpStream),
     Tls(Box<tokio_rustls::server::TlsStream<TcpStream>>),
 }
@@ -636,77 +723,9 @@ impl AsyncWrite for RelayTcpStream {
     }
 }
 
-#[derive(Clone)]
-struct IncomingV1Notification {
-    conn_id: String,
-    init_frame: Option<String>,
-}
+pub(crate) type RelayWsStream = WebSocketStream<PrefixedStream<RelayTcpStream>>;
 
-#[derive(Clone)]
-struct MailboxEntry {
-    reg_id: u64,
-    fast_open: bool,
-    incoming_tx: mpsc::Sender<IncomingV1Notification>,
-    /// Notified when the relay ends this registration from another handler.
-    ended: Arc<Notify>,
-    /// Set before `ended` is notified when a live registration was displaced by a newer one.
-    displaced: Arc<AtomicBool>,
-    /// Unix second from which this registration has expired, if its admission bounds it.
-    deadline_unix: Option<u64>,
-    /// Set when a delegated meeting ticket admitted this registration.
-    meeting: Option<MeetingEntry>,
-}
-
-/// Delegated state on a mailbox entry (`spec/relay-v1.md` Section 2.5.1).
-#[derive(Clone, Copy)]
-struct MeetingEntry {
-    issuer: [u8; 32],
-    /// Set when an `accept` claimed the registration's one stream.
-    stream_used: bool,
-}
-
-#[derive(Clone)]
-struct IncomingV2Notification {
-    mailbox_id: String,
-    epoch: u64,
-    conn_id: String,
-    dial_nonce: String,
-    dial_token: String,
-    init_frame: Option<String>,
-}
-
-#[derive(Clone)]
-struct MailboxV2Entry {
-    reg_id: u64,
-    epoch: u64,
-    fast_open: bool,
-    incoming_tx: mpsc::Sender<IncomingV2Notification>,
-    /// Notified when the relay ends this registration from another handler.
-    ended: Arc<Notify>,
-    /// Set before `ended` is notified when a live registration was displaced by a newer one.
-    displaced: Arc<AtomicBool>,
-    /// Unix second from which this registration has expired.
-    deadline_unix: Option<u64>,
-}
-
-struct PendingDial {
-    dial_id: u64,
-    reg_id: u64,
-    target_pub: [u8; 32],
-    match_tx: oneshot::Sender<AcceptorTransfer>,
-}
-
-struct PendingV2Dial {
-    dial_id: u64,
-    reg_id: u64,
-    target_mailbox: [u8; 32],
-    epoch: u64,
-    match_tx: oneshot::Sender<AcceptorTransfer>,
-}
-
-type RelayWsStream = WebSocketStream<PrefixedStream<RelayTcpStream>>;
-
-struct AcceptorTransfer {
+pub(crate) struct AcceptorTransfer {
     ws: RelayWsStream,
     _global_guard: GlobalConnGuard,
     _ip_guard: Option<IpConnGuard>,
@@ -724,272 +743,31 @@ struct MeetingStream {
     claimed_unix: u64,
 }
 
-struct StandbyDispatch<N> {
-    notification: N,
-    stream_guard: MailboxStreamGuard,
-    transfer_tx: oneshot::Sender<AcceptorTransfer>,
-}
-
-struct StandbySlot<N> {
-    id: u64,
-    reg_id: u64,
-    deadline_unix: Option<u64>,
-    dispatch_tx: oneshot::Sender<StandbyDispatch<N>>,
-}
-
-impl<N> StandbySlot<N> {
-    /// Reports whether this slot can still take a dial for registration `reg_id` at `now_unix`.
-    fn usable(&self, reg_id: u64, now_unix: u64) -> bool {
-        self.reg_id == reg_id
-            && !self.dispatch_tx.is_closed()
-            && !deadline_passed(self.deadline_unix, now_unix)
-    }
-}
-
-fn deadline_passed(deadline_unix: Option<u64>, now_unix: u64) -> bool {
-    deadline_unix.is_some_and(|deadline| now_unix >= deadline)
-}
-
-/// One delegated registration as the issuer quota sees it.
-struct MeetingReg {
-    issuer: [u8; 32],
-    deadline_unix: u64,
-    control_open: bool,
-    stream_running: bool,
-}
-
-/// The issuer that holds a mailbox key until `deadline_unix`, registered or not.
-#[derive(Clone, Copy)]
-struct MeetingBinding {
-    issuer: [u8; 32],
-    deadline_unix: u64,
-}
-
-#[derive(Default)]
-struct MeetingTables {
-    regs: HashMap<u64, MeetingReg>,
-    windows: HashMap<[u8; 32], Vec<u64>>,
-    /// Claim times of each issuer's streams in the rolling window.
-    stream_windows: HashMap<[u8; 32], Vec<u64>>,
-    bindings: HashMap<[u8; 32], MeetingBinding>,
-}
-
-struct RelayTables {
-    next_id: u64,
-    meeting: MeetingTables,
-    mailboxes: HashMap<[u8; 32], MailboxEntry>,
-    standby: HashMap<[u8; 32], VecDeque<StandbySlot<IncomingV1Notification>>>,
-    pending: HashMap<[u8; 16], PendingDial>,
-    pending_counts: HashMap<[u8; 32], usize>,
-    active_per_mailbox: HashMap<[u8; 32], usize>,
-    v2_mailboxes: HashMap<[u8; 32], MailboxV2Entry>,
-    v2_standby: HashMap<[u8; 32], VecDeque<StandbySlot<IncomingV2Notification>>>,
-    v2_pending: HashMap<[u8; 16], PendingV2Dial>,
-    v2_pending_counts: HashMap<[u8; 32], usize>,
-    v2_active_per_mailbox: HashMap<[u8; 32], usize>,
-}
-
-impl RelayTables {
-    fn new() -> Self {
-        Self {
-            next_id: 1,
-            meeting: MeetingTables::default(),
-            mailboxes: HashMap::new(),
-            standby: HashMap::new(),
-            pending: HashMap::new(),
-            pending_counts: HashMap::new(),
-            active_per_mailbox: HashMap::new(),
-            v2_mailboxes: HashMap::new(),
-            v2_standby: HashMap::new(),
-            v2_pending: HashMap::new(),
-            v2_pending_counts: HashMap::new(),
-            v2_active_per_mailbox: HashMap::new(),
-        }
-    }
-
-    /// Drops expired issuer bindings and admissions that left the rolling window.
-    fn prune_meeting(&mut self, now_unix: u64) {
-        self.meeting
-            .bindings
-            .retain(|_, binding| binding.deadline_unix > now_unix);
-        self.meeting
-            .regs
-            .retain(|_, reg| reg.deadline_unix > now_unix);
-        // A claimed stream keeps sending for up to `MEETING_STREAM_MAX_SECS` after its claim, so
-        // its claim stays in the window that long past the admission window.
-        for (windows, span) in [
-            (&mut self.meeting.windows, MEETING_ISSUER_WINDOW_SECS),
-            (
-                &mut self.meeting.stream_windows,
-                MEETING_ISSUER_WINDOW_SECS + MEETING_STREAM_MAX_SECS,
-            ),
-        ] {
-            windows.retain(|_, admitted| {
-                admitted.retain(|at| now_unix.saturating_sub(*at) < span);
-                !admitted.is_empty()
-            });
-        }
-    }
-
-    /// Counts the delegated registrations and streams `issuer` holds, skipping `exclude`.
-    fn meeting_live(&self, issuer: &[u8; 32], now_unix: u64, exclude: Option<u64>) -> usize {
-        self.meeting
-            .regs
-            .iter()
-            .filter(|(reg_id, reg)| {
-                Some(**reg_id) != exclude
-                    && reg.issuer == *issuer
-                    && now_unix < reg.deadline_unix
-                    && (reg.control_open || reg.stream_running)
-            })
-            .count()
-    }
-
-    /// Reports whether `issuer` already claimed `admits` streams in the rolling window.
-    fn meeting_stream_window_full(&self, issuer: &[u8; 32], admits: usize) -> bool {
-        self.meeting
-            .stream_windows
-            .get(issuer)
-            .is_some_and(|claimed| claimed.len() >= admits)
-    }
-
-    /// Marks the delegated registration `reg_id` of `key` spent, charges the issuer's stream
-    /// window, fails its other pending dials at once, and returns `(reg_id, registration
-    /// deadline, claim time)` when the owner is delegated.
-    fn claim_meeting_stream(
-        &mut self,
-        key: &[u8; 32],
-        reg_id: u64,
-        now_unix: u64,
-    ) -> Option<(u64, u64, u64)> {
-        let entry = self.mailboxes.get_mut(key)?;
-        let deadline_unix = entry.deadline_unix?;
-        let meeting = entry.meeting.as_mut()?;
-        meeting.stream_used = true;
-        self.meeting
-            .stream_windows
-            .entry(meeting.issuer)
-            .or_default()
-            .push(now_unix);
-        if let Some(reg) = self.meeting.regs.get_mut(&reg_id) {
-            reg.stream_running = true;
-        }
-        let before = self.pending.len();
-        self.pending
-            .retain(|_, dial| !(dial.target_pub == *key && dial.reg_id == reg_id));
-        for _ in self.pending.len()..before {
-            decrement_count(&mut self.pending_counts, key);
-        }
-        Some((reg_id, deadline_unix, now_unix))
-    }
-
-    fn meeting_control_closed(&mut self, reg_id: u64) {
-        if let Some(reg) = self.meeting.regs.get_mut(&reg_id) {
-            reg.control_open = false;
-            if !reg.stream_running {
-                self.meeting.regs.remove(&reg_id);
-            }
-        }
-    }
-
-    fn meeting_stream_ended(&mut self, reg_id: u64) {
-        if let Some(reg) = self.meeting.regs.get_mut(&reg_id) {
-            reg.stream_running = false;
-            if !reg.control_open {
-                self.meeting.regs.remove(&reg_id);
-            }
-        }
-    }
-
-    fn total_mailbox_count(&self) -> usize {
-        self.mailboxes.len().saturating_add(self.v2_mailboxes.len())
-    }
-
-    fn alloc_id(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        id
-    }
-
-    /// Ends `/v1/relay` registration `reg_id` of `key`: removes it if it is still current, its
-    /// parked standby sockets, and its pending dials. Dropping a pending dial's `match_tx` fails
-    /// that dial with `offline`.
-    fn end_v1_registration(&mut self, key: &[u8; 32], reg_id: u64) {
-        if self
-            .mailboxes
-            .get(key)
-            .is_some_and(|entry| entry.reg_id == reg_id)
-        {
-            self.mailboxes.remove(key);
-            self.standby.remove(key);
-        }
-        let before = self.pending.len();
-        self.pending
-            .retain(|_, dial| !(dial.target_pub == *key && dial.reg_id == reg_id));
-        for _ in self.pending.len()..before {
-            decrement_count(&mut self.pending_counts, key);
-        }
-    }
-
-    /// Ends every registration whose deadline has passed at `now_unix`, signalling each owner
-    /// to close without `replaced`.
-    fn purge_expired(&mut self, now_unix: u64) {
-        self.prune_meeting(now_unix);
-        let v1: Vec<_> = self
-            .mailboxes
-            .iter()
-            .filter(|(_, entry)| deadline_passed(entry.deadline_unix, now_unix))
-            .map(|(key, entry)| (*key, entry.reg_id, Arc::clone(&entry.ended)))
-            .collect();
-        for (key, reg_id, ended) in v1 {
-            ended.notify_one();
-            self.end_v1_registration(&key, reg_id);
-        }
-        let v2: Vec<_> = self
-            .v2_mailboxes
-            .iter()
-            .filter(|(_, entry)| deadline_passed(entry.deadline_unix, now_unix))
-            .map(|(key, entry)| (*key, entry.reg_id, Arc::clone(&entry.ended)))
-            .collect();
-        for (key, reg_id, ended) in v2 {
-            ended.notify_one();
-            self.end_v2_registration(&key, reg_id);
-        }
-    }
-
-    /// `/v2/relay` counterpart of [`Self::end_v1_registration`].
-    fn end_v2_registration(&mut self, key: &[u8; 32], reg_id: u64) {
-        if self
-            .v2_mailboxes
-            .get(key)
-            .is_some_and(|entry| entry.reg_id == reg_id)
-        {
-            self.v2_mailboxes.remove(key);
-            self.v2_standby.remove(key);
-        }
-        let before = self.v2_pending.len();
-        self.v2_pending
-            .retain(|_, dial| !(dial.target_mailbox == *key && dial.reg_id == reg_id));
-        for _ in self.v2_pending.len()..before {
-            decrement_count(&mut self.v2_pending_counts, key);
-        }
-    }
-}
-
-struct RelayState {
+pub(crate) struct RelayState {
     config: RelayConfig,
     /// [`RelayConfig::client_ip_header`], parsed.
     client_ip_header: Option<HeaderName>,
-    limiter: Mutex<IpTokenLimiter>,
+    ip_limiter: ShardedIpLimiter,
     active_connections: AtomicUsize,
+    conn_zero_notify: Notify,
     pre_upgrade_semaphore: Arc<Semaphore>,
-    active_per_ip: Mutex<HashMap<IpAddr, usize>>,
-    tables: Mutex<RelayTables>,
+    crypto_semaphore: Arc<Semaphore>,
+    tables: ShardedRelayTables,
+    draining: Arc<AtomicBool>,
+    drain_notify: Arc<Notify>,
+    drain_jitter_max_ms: AtomicU64,
+    cluster: Option<Arc<ClusterNode>>,
 }
 
 impl RelayState {
-    fn new(config: RelayConfig, client_ip_header: Option<HeaderName>) -> Self {
-        let limiter = IpTokenLimiter::new(
+    fn new(
+        config: RelayConfig,
+        client_ip_header: Option<HeaderName>,
+        draining: Arc<AtomicBool>,
+        drain_notify: Arc<Notify>,
+        cluster: Option<Arc<ClusterNode>>,
+    ) -> Self {
+        let ip_limiter = ShardedIpLimiter::new(
             config.max_tracked_ips,
             config.ip_burst_capacity,
             config.ip_refill_per_sec,
@@ -998,12 +776,45 @@ impl RelayState {
         Self {
             config,
             client_ip_header,
-            limiter: Mutex::new(limiter),
+            ip_limiter,
             active_connections: AtomicUsize::new(0),
+            conn_zero_notify: Notify::new(),
             pre_upgrade_semaphore: Arc::new(Semaphore::new(pre_upgrade_cap)),
-            active_per_ip: Mutex::new(HashMap::new()),
-            tables: Mutex::new(RelayTables::new()),
+            crypto_semaphore: Arc::new(Semaphore::new(CRYPTO_SEMAPHORE_PERMITS)),
+            tables: ShardedRelayTables::new(),
+            draining,
+            drain_notify,
+            drain_jitter_max_ms: AtomicU64::new(DEFAULT_START_DRAIN_JITTER_MS),
+            cluster,
         }
+    }
+
+    fn is_unavailable(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+            || self.cluster.as_ref().is_some_and(|c| !c.has_quorum())
+    }
+
+    async fn sleep_drain_jitter(&self) {
+        let max_ms = self.drain_jitter_max_ms.load(Ordering::Acquire);
+        if max_ms > 0
+            && let Ok(rand) = random_bytes::<2>()
+        {
+            let delay = u64::from(u16::from_be_bytes(rand)) % (max_ms + 1);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+        }
+    }
+
+    async fn close_parked_ws(&self, ws: &mut RelayWsStream, jitter: bool) {
+        if jitter {
+            self.sleep_drain_jitter().await;
+        }
+        let frame = CloseFrame {
+            code: CloseCode::Restart,
+            reason: Utf8Bytes::from_static("draining"),
+        };
+        let _ = timeout(self.config.write_timeout, ws.close(Some(frame))).await;
     }
 
     fn try_acquire_global(self: &Arc<Self>) -> Option<GlobalConnGuard> {
@@ -1026,22 +837,9 @@ impl RelayState {
     }
 
     fn try_acquire_ip(self: &Arc<Self>, ip: IpAddr) -> Option<IpConnGuard> {
-        let key = normalize_rate_limit_ip(ip);
-        {
-            let mut limiter = self.limiter.lock().expect("limiter mutex poisoned");
-            if !limiter.allow(key, Instant::now()) {
-                return None;
-            }
-        }
-        let mut active = self
-            .active_per_ip
-            .lock()
-            .expect("active_per_ip mutex poisoned");
-        let count = active.entry(key).or_insert(0);
-        if *count >= self.config.max_active_per_ip {
-            return None;
-        }
-        *count += 1;
+        let key = self
+            .ip_limiter
+            .try_acquire(ip, self.config.max_active_per_ip, Instant::now())?;
         Some(IpConnGuard {
             state: Arc::clone(self),
             ip: key,
@@ -1055,13 +853,29 @@ impl RelayState {
     }
 }
 
+async fn with_crypto_permit<T, F>(state: &RelayState, f: F) -> Option<T>
+where
+    F: FnOnce() -> T,
+{
+    let _permit = timeout(
+        state.config.accept_timeout,
+        state.crypto_semaphore.acquire(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    Some(f())
+}
+
 struct GlobalConnGuard {
     state: Arc<RelayState>,
 }
 
 impl Drop for GlobalConnGuard {
     fn drop(&mut self) {
-        self.state.active_connections.fetch_sub(1, Ordering::AcqRel);
+        if self.state.active_connections.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.state.conn_zero_notify.notify_waiters();
+        }
     }
 }
 
@@ -1072,18 +886,7 @@ struct IpConnGuard {
 
 impl Drop for IpConnGuard {
     fn drop(&mut self) {
-        let mut active = self
-            .state
-            .active_per_ip
-            .lock()
-            .expect("active_per_ip mutex poisoned");
-        if let Some(count) = active.get_mut(&self.ip) {
-            if *count <= 1 {
-                active.remove(&self.ip);
-            } else {
-                *count -= 1;
-            }
-        }
+        self.state.ip_limiter.release(self.ip);
     }
 }
 
@@ -1091,33 +894,28 @@ struct MailboxRegGuard {
     state: Arc<RelayState>,
     mailbox_pub: [u8; 32],
     reg_id: u64,
+    meeting_issuer: Option<[u8; 32]>,
 }
 
 impl Drop for MailboxRegGuard {
     fn drop(&mut self) {
-        let mut tables = self
-            .state
+        self.state
             .tables
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tables.end_v1_registration(&self.mailbox_pub, self.reg_id);
-        tables.meeting_control_closed(self.reg_id);
+            .end_v1_registration(&self.mailbox_pub, self.reg_id, self.meeting_issuer);
     }
 }
 
 struct MeetingStreamGuard {
     state: Arc<RelayState>,
+    issuer: [u8; 32],
     reg_id: u64,
 }
 
 impl Drop for MeetingStreamGuard {
     fn drop(&mut self) {
-        let mut tables = self
-            .state
+        self.state
             .tables
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tables.meeting_stream_ended(self.reg_id);
+            .meeting_stream_ended(&self.issuer, self.reg_id);
     }
 }
 
@@ -1131,16 +929,9 @@ struct PendingDialGuard {
 impl PendingDialGuard {
     /// Withdraws this dial unless an `accept` already claimed it; returns whether it withdrew.
     fn withdraw(&self) -> bool {
-        let mut tables = self.state.tables.lock().expect("tables mutex poisoned");
-        let matches = tables
-            .pending
-            .get(&self.conn_id)
-            .is_some_and(|p| p.dial_id == self.dial_id);
-        if matches {
-            tables.pending.remove(&self.conn_id);
-            decrement_count(&mut tables.pending_counts, &self.target_pub);
-        }
-        matches
+        self.state
+            .tables
+            .withdraw_v1_pending(&self.target_pub, &self.conn_id, self.dial_id)
     }
 }
 
@@ -1150,25 +941,23 @@ impl Drop for PendingDialGuard {
     }
 }
 
-struct MailboxStreamGuard {
+pub(crate) struct MailboxStreamGuard {
     state: Arc<RelayState>,
     key: [u8; 32],
     is_v2: bool,
 }
 
+impl MailboxStreamGuard {
+    pub(crate) fn new(state: Arc<RelayState>, key: [u8; 32], is_v2: bool) -> Self {
+        Self { state, key, is_v2 }
+    }
+}
+
 impl Drop for MailboxStreamGuard {
     fn drop(&mut self) {
-        let mut tables = self
-            .state
+        self.state
             .tables
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let map = if self.is_v2 {
-            &mut tables.v2_active_per_mailbox
-        } else {
-            &mut tables.active_per_mailbox
-        };
-        decrement_count(map, &self.key);
+            .decrement_active_stream(self.is_v2, &self.key);
     }
 }
 
@@ -1180,12 +969,9 @@ struct MailboxV2RegGuard {
 
 impl Drop for MailboxV2RegGuard {
     fn drop(&mut self) {
-        let mut tables = self
-            .state
+        self.state
             .tables
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tables.end_v2_registration(&self.mailbox_id, self.reg_id);
+            .end_v2_registration(&self.mailbox_id, self.reg_id);
     }
 }
 
@@ -1199,20 +985,9 @@ struct PendingV2DialGuard {
 impl PendingV2DialGuard {
     /// Withdraws this dial unless an `accept` already claimed it; returns whether it withdrew.
     fn withdraw(&self) -> bool {
-        let mut tables = self
-            .state
+        self.state
             .tables
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let matches = tables
-            .v2_pending
-            .get(&self.conn_id)
-            .is_some_and(|p| p.dial_id == self.dial_id);
-        if matches {
-            tables.v2_pending.remove(&self.conn_id);
-            decrement_count(&mut tables.v2_pending_counts, &self.target_mailbox);
-        }
-        matches
+            .withdraw_v2_pending(&self.target_mailbox, &self.conn_id, self.dial_id)
     }
 }
 
@@ -1229,41 +1004,11 @@ struct StandbySlotGuard {
     is_v2: bool,
 }
 
-fn remove_standby_slot<N>(
-    pool_map: &mut HashMap<[u8; 32], VecDeque<StandbySlot<N>>>,
-    key: &[u8; 32],
-    standby_id: u64,
-) {
-    if let Some(pool) = pool_map.get_mut(key) {
-        pool.retain(|slot| slot.id != standby_id);
-        if pool.is_empty() {
-            pool_map.remove(key);
-        }
-    }
-}
-
 impl Drop for StandbySlotGuard {
     fn drop(&mut self) {
-        let mut tables = self
-            .state
+        self.state
             .tables
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.is_v2 {
-            remove_standby_slot(&mut tables.v2_standby, &self.key, self.standby_id);
-        } else {
-            remove_standby_slot(&mut tables.standby, &self.key, self.standby_id);
-        }
-    }
-}
-
-fn decrement_count(map: &mut HashMap<[u8; 32], usize>, key: &[u8; 32]) {
-    if let Some(count) = map.get_mut(key) {
-        if *count <= 1 {
-            map.remove(key);
-        } else {
-            *count -= 1;
-        }
+            .remove_standby_slot(self.is_v2, &self.key, self.standby_id);
     }
 }
 
@@ -1372,9 +1117,29 @@ impl RelayServer {
                 Some(TlsAcceptor::from(Arc::new(server_cfg)))
             }
         };
+        let draining = Arc::new(AtomicBool::new(false));
+        let drain_notify = Arc::new(Notify::new());
+        let cluster = match &config.cluster {
+            Some(cluster_cfg) => Some(
+                ClusterNode::bind_and_start(
+                    &config,
+                    cluster_cfg,
+                    Arc::clone(&draining),
+                    Arc::clone(&drain_notify),
+                )
+                .await?,
+            ),
+            None => None,
+        };
         let listener = TcpListener::bind(config.listen_addr).await?;
         let addr = listener.local_addr()?;
-        let state = Arc::new(RelayState::new(config, client_ip_header));
+        let state = Arc::new(RelayState::new(
+            config,
+            client_ip_header,
+            draining,
+            drain_notify,
+            cluster,
+        ));
         Ok(Self {
             listener,
             addr,
@@ -1416,6 +1181,9 @@ impl RelayServer {
         loop {
             tokio::select! {
                 _ = &mut shutdown => {
+                    if let Some(cluster) = &self.state.cluster {
+                        cluster.shutdown();
+                    }
                     tracing::info!(addr = %self.addr, "relay shutting down");
                     return Ok(());
                 }
@@ -1485,6 +1253,7 @@ impl RelayServer {
     pub fn spawn(self) -> RelayHandle {
         let addr = self.addr;
         let uses_tls = self.tls_acceptor.is_some();
+        let state = Arc::clone(&self.state);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let task = tokio::spawn(async move {
             let _ = self.serve_until(shutdown_rx).await;
@@ -1492,6 +1261,7 @@ impl RelayServer {
         RelayHandle {
             addr,
             uses_tls,
+            state,
             shutdown_tx: Some(shutdown_tx),
             task: Some(task),
         }
@@ -1752,7 +1522,7 @@ fn earliest_deadline(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 
 /// Resolves once the relay clock reaches `deadline_unix`, or never when it is `None`.
-async fn unix_deadline(
+pub(crate) async fn unix_deadline(
     #[cfg_attr(not(feature = "test-hooks"), allow(unused_variables))] config: &RelayConfig,
     deadline_unix: Option<u64>,
 ) {
@@ -1768,8 +1538,7 @@ async fn unix_deadline(
         }
         return;
     }
-    // Sleep in short chunks against the sub-second wall clock so neither second truncation
-    // nor a wall-clock jump delays the deadline by more than one chunk.
+    // Sleep directly for the remaining duration (single wakeup for sub-second boundary check).
     let deadline_ms = u128::from(deadline).saturating_mul(1000);
     loop {
         let now_ms = SystemTime::now()
@@ -1779,8 +1548,8 @@ async fn unix_deadline(
         let Some(left_ms) = deadline_ms.checked_sub(now_ms).filter(|left| *left > 0) else {
             return;
         };
-        let chunk = u64::try_from(left_ms.min(1000)).unwrap_or(1000);
-        tokio::time::sleep(Duration::from_millis(chunk)).await;
+        let wait_ms = u64::try_from(left_ms).unwrap_or(u64::MAX);
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
     }
 }
 
@@ -1878,7 +1647,7 @@ enum HealthMethod {
     Head,
 }
 
-struct PrefixedStream<S> {
+pub(crate) struct PrefixedStream<S> {
     prefix: Vec<u8>,
     pos: usize,
     inner: S,
@@ -1987,14 +1756,21 @@ fn parse_plain_healthz_request(head: &[u8]) -> Option<HealthMethod> {
 async fn write_healthz_response(
     io: &mut RelayTcpStream,
     method: HealthMethod,
+    unavailable: bool,
     write_timeout: Duration,
 ) {
-    let payload: &[u8] = match method {
-        HealthMethod::Get => {
+    let payload: &[u8] = match (unavailable, method) {
+        (false, HealthMethod::Get) => {
             b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nok"
         }
-        HealthMethod::Head => {
+        (false, HealthMethod::Head) => {
             b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        }
+        (true, HealthMethod::Get) => {
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\ndraining"
+        }
+        (true, HealthMethod::Head) => {
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
         }
     };
     let _ = timeout(write_timeout, async {
@@ -2049,12 +1825,19 @@ async fn handle_connection(
     if let Some(end) = head_end
         && let Some(method) = parse_plain_healthz_request(&head_buf[..end])
     {
-        write_healthz_response(&mut io_stream, method, state.config.write_timeout).await;
+        write_healthz_response(
+            &mut io_stream,
+            method,
+            state.is_unavailable(),
+            state.config.write_timeout,
+        )
+        .await;
         return;
     }
 
     let prefixed_stream = PrefixedStream::new(head_buf, io_stream);
     let ws_config = WebSocketConfig::default()
+        .read_buffer_size(8 * 1024)
         .write_buffer_size(0)
         .max_write_buffer_size(MAX_CONTROL_WS_MSG_LEN * 2)
         .max_message_size(Some(MAX_CONTROL_WS_MSG_LEN))
@@ -2082,6 +1865,11 @@ async fn handle_connection(
                 return Err(err);
             }
         };
+        if limit_state.is_unavailable() {
+            let mut err = ErrorResponse::new(Some("draining".to_owned()));
+            *err.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+            return Err(err);
+        }
         *version_slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(version);
@@ -2260,143 +2048,6 @@ async fn handle_connection(
     }
 }
 
-struct RegisterRequest {
-    mailbox_pub: [u8; 32],
-    fast_open: bool,
-    deadline: Option<u64>,
-    /// The issuer and registration deadline of a delegated meeting admission.
-    delegated: Option<([u8; 32], u64)>,
-    incoming_tx: mpsc::Sender<IncomingV1Notification>,
-    ended: Arc<Notify>,
-    displaced: Arc<AtomicBool>,
-}
-
-/// Inserts a `/v1/relay` registration under the tables lock, applying the issuer binding, the
-/// per-issuer quota and window, and the mailbox cap in that order. Returns the new `reg_id` or
-/// the error code to answer.
-fn register_v1_mailbox(
-    config: &RelayConfig,
-    tables: &mut RelayTables,
-    now: u64,
-    req: RegisterRequest,
-) -> Result<u64, &'static str> {
-    let RegisterRequest {
-        mailbox_pub,
-        fast_open,
-        deadline,
-        delegated,
-        incoming_tx,
-        ended,
-        displaced,
-    } = req;
-    tables.prune_meeting(now);
-    if let Some(stale) = tables
-        .mailboxes
-        .get(&mailbox_pub)
-        .filter(|entry| deadline_passed(entry.deadline_unix, now))
-        .map(|entry| (entry.reg_id, Arc::clone(&entry.ended)))
-    {
-        stale.1.notify_one();
-        tables.end_v1_registration(&mailbox_pub, stale.0);
-    }
-
-    let live_entry = tables
-        .mailboxes
-        .get(&mailbox_pub)
-        .map(|entry| (entry.reg_id, entry.meeting));
-    let bound = tables.meeting.bindings.get(&mailbox_pub).map(|b| b.issuer);
-    match delegated {
-        Some((issuer, _)) => {
-            if bound.is_some_and(|holder| holder != issuer)
-                || live_entry.is_some_and(|(_, meeting)| meeting.is_none())
-            {
-                return Err("unauthorized");
-            }
-        }
-        None => {
-            if bound.is_some() {
-                return Err("unauthorized");
-            }
-        }
-    }
-
-    if let (Some((issuer, _)), Some(meeting)) = (delegated, config.meeting.as_ref()) {
-        let replaced = live_entry
-            .filter(|(_, held)| held.is_some_and(|held| held.issuer == issuer))
-            .map(|(reg_id, _)| reg_id)
-            .filter(|reg_id| {
-                !tables
-                    .meeting
-                    .regs
-                    .get(reg_id)
-                    .is_some_and(|reg| reg.stream_running && now < reg.deadline_unix)
-            });
-        let admitted = tables.meeting.windows.get(&issuer).map_or(0, Vec::len);
-        if tables.meeting_live(&issuer, now, replaced) >= meeting.issuer_live_quota
-            || admitted >= meeting.issuer_window_admits
-        {
-            return Err("rate_limited");
-        }
-    }
-
-    let max_mailboxes = config.max_mailboxes.max(1);
-    if !tables.mailboxes.contains_key(&mailbox_pub) && tables.total_mailbox_count() >= max_mailboxes
-    {
-        tables.purge_expired(now);
-    }
-    if !tables.mailboxes.contains_key(&mailbox_pub) && tables.total_mailbox_count() >= max_mailboxes
-    {
-        return Err("capacity_exceeded");
-    }
-
-    let reg_id = tables.alloc_id();
-    tables.standby.remove(&mailbox_pub);
-    let previous = tables.mailboxes.insert(
-        mailbox_pub,
-        MailboxEntry {
-            reg_id,
-            fast_open,
-            incoming_tx,
-            ended,
-            displaced: Arc::clone(&displaced),
-            deadline_unix: deadline,
-            meeting: delegated.map(|(issuer, _)| MeetingEntry {
-                issuer,
-                stream_used: false,
-            }),
-        },
-    );
-    if let Some((issuer, deadline_unix)) = delegated {
-        tables.meeting.windows.entry(issuer).or_default().push(now);
-        tables.meeting.bindings.insert(
-            mailbox_pub,
-            MeetingBinding {
-                issuer,
-                deadline_unix,
-            },
-        );
-        tables.meeting.regs.insert(
-            reg_id,
-            MeetingReg {
-                issuer,
-                deadline_unix,
-                control_open: true,
-                stream_running: false,
-            },
-        );
-    }
-    if let Some(previous) = previous {
-        // An expired registration is ended quietly; only a live one is displaced.
-        if !deadline_passed(previous.deadline_unix, now) {
-            previous.displaced.store(true, Ordering::Release);
-        }
-        previous.ended.notify_one();
-        tables.end_v1_registration(&mailbox_pub, previous.reg_id);
-        tables.meeting_control_closed(previous.reg_id);
-    }
-    Ok(reg_id)
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn handle_register(
     mut ws: RelayWsStream,
@@ -2409,18 +2060,27 @@ async fn handle_register(
     auth: Option<RelayAuthProof>,
     fast_open: bool,
 ) {
-    let Ok(mailbox_pub) = verify_relay_register(&pub_key_b64, &sig_b64, &state.config.host, nonce)
+    let Some(verified) = with_crypto_permit(&state, || {
+        let Ok(mailbox_pub) =
+            verify_relay_register(&pub_key_b64, &sig_b64, &state.config.host, nonce)
+        else {
+            return None;
+        };
+        let admission = admit_v1_register_or_accept(
+            &state.config,
+            "register",
+            nonce,
+            &mailbox_pub,
+            auth.as_ref(),
+        )?;
+        Some((mailbox_pub, admission))
+    })
+    .await
     else {
-        send_error_and_close(&mut ws, "unauthorized", state.config.write_timeout).await;
+        send_error_and_close(&mut ws, "timeout", state.config.write_timeout).await;
         return;
     };
-    let Some(admission) = admit_v1_register_or_accept(
-        &state.config,
-        "register",
-        nonce,
-        &mailbox_pub,
-        auth.as_ref(),
-    ) else {
+    let Some((mailbox_pub, admission)) = verified else {
         send_error_and_close(&mut ws, "unauthorized", state.config.write_timeout).await;
         return;
     };
@@ -2446,17 +2106,33 @@ async fn handle_register(
     let (incoming_tx, mut incoming_rx) = mpsc::channel::<IncomingV1Notification>(chan_cap);
     let ended = Arc::new(Notify::new());
     let displaced = Arc::new(AtomicBool::new(false));
-    let registered = {
+    let meeting_issuer = delegated.map(|(issuer, _)| issuer);
+
+    let (reg_id, local_guard) = if let Some(cluster) = state.cluster.as_ref() {
+        match cluster
+            .register_v1(
+                mailbox_pub,
+                fast_open,
+                deadline,
+                delegated,
+                incoming_tx,
+                Arc::clone(&ended),
+                Arc::clone(&displaced),
+            )
+            .await
+        {
+            Ok(id) => (id, None),
+            Err(code) => {
+                send_error_and_close(&mut ws, &code, state.config.write_timeout).await;
+                return;
+            }
+        }
+    } else {
         let now = state.config.now_unix_secs();
-        let mut tables = state
-            .tables
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        register_v1_mailbox(
+        let registered = state.tables.register_v1_mailbox(
             &state.config,
-            &mut tables,
             now,
-            RegisterRequest {
+            RegisterV1Request {
                 mailbox_pub,
                 fast_open,
                 deadline,
@@ -2465,19 +2141,23 @@ async fn handle_register(
                 ended: Arc::clone(&ended),
                 displaced: Arc::clone(&displaced),
             },
+        );
+        let reg_id = match registered {
+            Ok(reg_id) => reg_id,
+            Err(code) => {
+                send_error_and_close(&mut ws, code, state.config.write_timeout).await;
+                return;
+            }
+        };
+        (
+            reg_id,
+            Some(MailboxRegGuard {
+                state: Arc::clone(&state),
+                mailbox_pub,
+                reg_id,
+                meeting_issuer,
+            }),
         )
-    };
-    let reg_id = match registered {
-        Ok(reg_id) => reg_id,
-        Err(code) => {
-            send_error_and_close(&mut ws, code, state.config.write_timeout).await;
-            return;
-        }
-    };
-    let reg_guard = MailboxRegGuard {
-        state: Arc::clone(&state),
-        mailbox_pub,
-        reg_id,
     };
     let _ip_guard = state.admitted_slot(ip_guard);
 
@@ -2490,6 +2170,12 @@ async fn handle_register(
     )
     .await
     {
+        drop(local_guard);
+        if let Some(cluster) = state.cluster.as_ref() {
+            cluster
+                .unregister(false, mailbox_pub, reg_id, meeting_issuer)
+                .await;
+        }
         return;
     }
 
@@ -2498,10 +2184,24 @@ async fn handle_register(
     let idle_sleep = tokio::time::sleep(state.config.idle_timeout.max(Duration::from_millis(1)));
     tokio::pin!(idle_sleep);
     let mut awaiting_pong = false;
+    let mut unavailable_close = false;
     loop {
+        let drain_wait = state.drain_notify.notified();
+        tokio::pin!(drain_wait);
+        drain_wait.as_mut().enable();
+        if state.is_unavailable() {
+            unavailable_close = true;
+            break;
+        }
         tokio::select! {
             biased;
             () = ended.notified() => break,
+            () = &mut drain_wait => {
+                if state.is_unavailable() {
+                    unavailable_close = true;
+                    break;
+                }
+            }
             () = &mut expiry => {
                 test_point!(state.config, RegistrationExpired);
                 break;
@@ -2554,12 +2254,23 @@ async fn handle_register(
             }
         }
     }
-    drop(reg_guard);
+    let will_drain_close = !displaced.load(Ordering::Acquire)
+        && (unavailable_close || state.is_unavailable())
+        && state.draining.load(Ordering::Acquire);
+    if will_drain_close {
+        state.sleep_drain_jitter().await;
+    }
+    drop(local_guard);
     drop(incoming_rx);
-    // The flag is set under the tables lock before the newer registration's entry drops this
-    // one's sender, so it is visible here whichever branch ended the loop.
+    if let Some(cluster) = state.cluster.as_ref() {
+        cluster
+            .unregister(false, mailbox_pub, reg_id, meeting_issuer)
+            .await;
+    }
     if displaced.load(Ordering::Acquire) {
         send_error_and_close(&mut ws, "replaced", state.config.write_timeout).await;
+    } else if unavailable_close || state.is_unavailable() {
+        state.close_parked_ws(&mut ws, false).await;
     } else {
         let _ = timeout(state.config.write_timeout, ws.close(None)).await;
     }
@@ -2589,10 +2300,24 @@ async fn park_standby_socket<N, AckMsg, IncMsg>(
     let idle_sleep = tokio::time::sleep(state.config.idle_timeout.max(Duration::from_millis(1)));
     tokio::pin!(idle_sleep);
     let mut awaiting_pong = false;
+    let mut unavailable_close = false;
 
     loop {
+        let drain_wait = state.drain_notify.notified();
+        tokio::pin!(drain_wait);
+        drain_wait.as_mut().enable();
+        if state.is_unavailable() {
+            unavailable_close = true;
+            break;
+        }
         tokio::select! {
             biased;
+            () = &mut drain_wait => {
+                if state.is_unavailable() {
+                    unavailable_close = true;
+                    break;
+                }
+            }
             () = &mut expiry => {
                 test_point!(state.config, StandbyExpired);
                 break;
@@ -2649,7 +2374,134 @@ async fn park_standby_socket<N, AckMsg, IncMsg>(
         }
     }
     drop(standby_guard);
-    let _ = timeout(state.config.write_timeout, ws.close(None)).await;
+    if unavailable_close || state.is_unavailable() {
+        state
+            .close_parked_ws(&mut ws, state.draining.load(Ordering::Acquire))
+            .await;
+    } else {
+        let _ = timeout(state.config.write_timeout, ws.close(None)).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn park_clustered_standby_socket<N, AckMsg, IncMsg>(
+    mut ws: RelayWsStream,
+    _global_guard: GlobalConnGuard,
+    _ip_guard: Option<IpConnGuard>,
+    state: Arc<RelayState>,
+    cluster: Arc<ClusterNode>,
+    is_v2: bool,
+    key: [u8; 32],
+    standby_id: u64,
+    ended: Arc<Notify>,
+    mut dispatch_rx: oneshot::Receiver<ClusterStandbyActivation<N>>,
+    ack_msg: &AckMsg,
+    deadline_unix: Option<u64>,
+    build_incoming: impl FnOnce(N) -> IncMsg,
+) where
+    AckMsg: Serialize,
+    IncMsg: Serialize,
+{
+    if !send_json(&mut ws, ack_msg, state.config.write_timeout).await {
+        cluster.remove_standby(is_v2, key, standby_id).await;
+        return;
+    }
+
+    let expiry = unix_deadline(&state.config, deadline_unix);
+    tokio::pin!(expiry);
+    let idle_sleep = tokio::time::sleep(state.config.idle_timeout.max(Duration::from_millis(1)));
+    tokio::pin!(idle_sleep);
+    let mut awaiting_pong = false;
+    let mut unavailable_close = false;
+
+    loop {
+        let drain_wait = state.drain_notify.notified();
+        tokio::pin!(drain_wait);
+        drain_wait.as_mut().enable();
+        if state.is_unavailable() {
+            unavailable_close = true;
+            break;
+        }
+        tokio::select! {
+            biased;
+            () = ended.notified() => break,
+            () = &mut drain_wait => {
+                if state.is_unavailable() {
+                    unavailable_close = true;
+                    break;
+                }
+            }
+            () = &mut expiry => {
+                test_point!(state.config, StandbyExpired);
+                break;
+            }
+            () = &mut idle_sleep => {
+                if awaiting_pong {
+                    break;
+                }
+                if !timeout(
+                    state.config.write_timeout,
+                    ws.send(Message::Ping(Vec::new().into())),
+                )
+                .await
+                .is_ok_and(|res| res.is_ok())
+                {
+                    break;
+                }
+                awaiting_pong = true;
+                idle_sleep
+                    .as_mut()
+                    .reset(TokioInstant::now() + state.config.pong_timeout.max(Duration::from_millis(1)));
+            }
+            activation = &mut dispatch_rx => {
+                let Ok(act) = activation else {
+                    let _ = timeout(state.config.write_timeout, ws.close(None)).await;
+                    return;
+                };
+                let inc_msg = build_incoming(act.notification);
+                if !send_json(&mut ws, &inc_msg, state.config.write_timeout).await {
+                    let _ = act.ack_tx.send(false);
+                    let _ = timeout(state.config.write_timeout, ws.close(None)).await;
+                    return;
+                }
+                let _ = act.ack_tx.send(true);
+                let wait = state.config.write_timeout + Duration::from_secs(3);
+                if let Ok(Ok((_peer, mut transport))) = timeout(wait, act.bridge_rx).await
+                    && cluster.signal_bridge_ready(&mut transport).await.is_ok()
+                {
+                    cluster
+                        .splice_ws_and_mesh(ws, transport, None, &state.config, None)
+                        .await;
+                } else {
+                    cluster.remove_pending_bridge(&act.bridge_token);
+                }
+                cluster.notify_stream_ended(is_v2, key, act.stream_id, None).await;
+                return;
+            }
+            maybe_ws = ws.next() => {
+                match maybe_ws {
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {
+                        awaiting_pong = false;
+                        idle_sleep
+                            .as_mut()
+                            .reset(TokioInstant::now() + state.config.idle_timeout.max(Duration::from_millis(1)));
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+    let will_drain_close =
+        (unavailable_close || state.is_unavailable()) && state.draining.load(Ordering::Acquire);
+    if will_drain_close {
+        state.sleep_drain_jitter().await;
+    }
+    cluster.remove_standby(is_v2, key, standby_id).await;
+    if unavailable_close || state.is_unavailable() {
+        state.close_parked_ws(&mut ws, false).await;
+    } else {
+        let _ = timeout(state.config.write_timeout, ws.close(None)).await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2663,57 +2515,76 @@ async fn handle_standby(
     sig_b64: String,
     auth: Option<RelayAuthProof>,
 ) {
-    let Ok(mailbox_pub) = verify_relay_register(&pub_key_b64, &sig_b64, &state.config.host, nonce)
+    let Some(verified) = with_crypto_permit(&state, || {
+        let Ok(mailbox_pub) =
+            verify_relay_register(&pub_key_b64, &sig_b64, &state.config.host, nonce)
+        else {
+            return None;
+        };
+        if !verify_register_or_accept_admission(
+            &state.config,
+            "register",
+            nonce,
+            &mailbox_pub,
+            auth.as_ref(),
+        ) {
+            return None;
+        }
+        Some(mailbox_pub)
+    })
+    .await
     else {
+        send_error_and_close(&mut ws, "timeout", state.config.write_timeout).await;
+        return;
+    };
+    let Some(mailbox_pub) = verified else {
         send_error_and_close(&mut ws, "unauthorized", state.config.write_timeout).await;
         return;
     };
-    if !verify_register_or_accept_admission(
-        &state.config,
-        "register",
-        nonce,
-        &mailbox_pub,
-        auth.as_ref(),
-    ) {
-        send_error_and_close(&mut ws, "unauthorized", state.config.write_timeout).await;
-        return;
-    }
     let deadline = admission_deadline_unix(&state.config, &mailbox_pub, auth.as_ref());
 
+    if let Some(cluster) = state.cluster.as_ref().cloned() {
+        let (dispatch_tx, dispatch_rx) = oneshot::channel();
+        let ended = Arc::new(Notify::new());
+        let standby_id = match cluster
+            .park_standby_v1(mailbox_pub, deadline, dispatch_tx, Arc::clone(&ended))
+            .await
+        {
+            Ok(id) => id,
+            Err(code) => {
+                send_error_and_close(&mut ws, &code, state.config.write_timeout).await;
+                return;
+            }
+        };
+        let ip_guard = state.admitted_slot(ip_guard);
+        park_clustered_standby_socket(
+            ws,
+            global_guard,
+            ip_guard,
+            state,
+            cluster,
+            false,
+            mailbox_pub,
+            standby_id,
+            ended,
+            dispatch_rx,
+            &RelayServerMsg::StandbyReady,
+            deadline,
+            |note| RelayServerMsg::Incoming {
+                conn_id: note.conn_id,
+                init_frame: note.init_frame,
+            },
+        )
+        .await;
+        return;
+    }
+
     let (dispatch_tx, dispatch_rx) = oneshot::channel();
-    let enqueue: Result<u64, &'static str> = {
-        let now = state.config.now_unix_secs();
-        let mut tables = state
-            .tables
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match tables.mailboxes.get(&mailbox_pub).cloned() {
-            Some(entry) if deadline_passed(entry.deadline_unix, now) => {
-                tables.end_v1_registration(&mailbox_pub, entry.reg_id);
-                Err("offline")
-            }
-            Some(entry) if entry.meeting.is_some() => Err("unauthorized"),
-            Some(entry) => {
-                let reg_id = entry.reg_id;
-                let standby_id = tables.alloc_id();
-                let pool = tables.standby.entry(mailbox_pub).or_default();
-                pool.retain(|slot| slot.usable(reg_id, now));
-                if pool.len() >= MAX_STANDBY_PER_MAILBOX {
-                    Err("rate_limited")
-                } else {
-                    pool.push_back(StandbySlot {
-                        id: standby_id,
-                        reg_id,
-                        deadline_unix: deadline,
-                        dispatch_tx,
-                    });
-                    Ok(standby_id)
-                }
-            }
-            None => Err("offline"),
-        }
-    };
-    let standby_id = match enqueue {
+    let now = state.config.now_unix_secs();
+    let standby_id = match state
+        .tables
+        .enqueue_v1_standby(&mailbox_pub, now, deadline, dispatch_tx)
+    {
         Ok(id) => id,
         Err(code) => {
             send_error_and_close(&mut ws, code, state.config.write_timeout).await;
@@ -2815,7 +2686,15 @@ async fn handle_dial(
         send_error_and_close(&mut ws, "invalid_request", state.config.write_timeout).await;
         return;
     };
-    if !verify_dial_admission(&state.config, nonce, &target_pub, auth.as_ref()) {
+    let Some(admitted) = with_crypto_permit(&state, || {
+        verify_dial_admission(&state.config, nonce, &target_pub, auth.as_ref())
+    })
+    .await
+    else {
+        send_error_and_close(&mut ws, "timeout", state.config.write_timeout).await;
+        return;
+    };
+    if !admitted {
         send_error_and_close(&mut ws, "unauthorized", state.config.write_timeout).await;
         return;
     }
@@ -2827,113 +2706,185 @@ async fn handle_dial(
         }
     };
 
+    if let Some(cluster) = state.cluster.as_ref().cloned() {
+        let dial_res = cluster
+            .dial(
+                false,
+                target_pub,
+                0,
+                conn_id,
+                conn_id_b64.clone(),
+                target_pub_b64,
+                None,
+                None,
+                init_frame_b64,
+            )
+            .await;
+        let (dial_id, fast_open, mut match_rx) = match dial_res {
+            Ok((
+                _,
+                ClusterDialResult::StandbyHit {
+                    peer_node,
+                    bridge_token,
+                    stream_id,
+                    fast_open,
+                },
+                _,
+            )) => {
+                let Ok(transport) = cluster.connect_data_bridge(&peer_node, bridge_token).await
+                else {
+                    cluster
+                        .notify_stream_ended(false, target_pub, stream_id, None)
+                        .await;
+                    send_error_and_close(&mut ws, "offline", state.config.write_timeout).await;
+                    return;
+                };
+                if !send_json(
+                    &mut ws,
+                    &RelayServerMsg::Ready {
+                        conn_id: conn_id_b64,
+                    },
+                    state.config.write_timeout,
+                )
+                .await
+                {
+                    cluster
+                        .notify_stream_ended(false, target_pub, stream_id, None)
+                        .await;
+                    return;
+                }
+                let inject = if fast_open { None } else { init_bytes };
+                cluster
+                    .splice_ws_and_mesh(ws, transport, inject, &state.config, None)
+                    .await;
+                cluster
+                    .notify_stream_ended(false, target_pub, stream_id, None)
+                    .await;
+                return;
+            }
+            Ok((dial_id, ClusterDialResult::Pending { fast_open }, match_rx)) => {
+                (dial_id, fast_open, match_rx)
+            }
+            Err(code) => {
+                send_error_and_close(&mut ws, &code, state.config.write_timeout).await;
+                return;
+            }
+        };
+
+        let accept_deadline = tokio::time::sleep(state.config.accept_timeout);
+        tokio::pin!(accept_deadline);
+        let mut claimed = false;
+        let (acceptor_node, bridge_token, stream_id, meeting_cap) = loop {
+            tokio::select! {
+                biased;
+                res = &mut match_rx => match res {
+                    Ok(ClusterDialMatch::Claimed {
+                        acceptor_node,
+                        bridge_token,
+                        stream_id,
+                        meeting_cap,
+                    }) => break (acceptor_node, bridge_token, stream_id, meeting_cap),
+                    Ok(ClusterDialMatch::Fail(code)) => {
+                        send_error_and_close(&mut ws, &code, state.config.write_timeout).await;
+                        return;
+                    }
+                    Err(_) => {
+                        send_error_and_close(&mut ws, "offline", state.config.write_timeout).await;
+                        return;
+                    }
+                },
+                () = &mut accept_deadline, if !claimed => {
+                    test_point!(state.config, DialTeardown);
+                    if cluster.withdraw_local_pending(false, &conn_id, dial_id) {
+                        cluster
+                            .withdraw_pending_remote(false, target_pub, conn_id, dial_id)
+                            .await;
+                        send_error_and_close(&mut ws, "timeout", state.config.write_timeout).await;
+                        return;
+                    }
+                    claimed = true;
+                }
+                maybe_ws = ws.next() => {
+                    match maybe_ws {
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                        _ => {
+                            if cluster.withdraw_local_pending(false, &conn_id, dial_id) {
+                                cluster
+                                    .withdraw_pending_remote(false, target_pub, conn_id, dial_id)
+                                    .await;
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+
+        let Ok(transport) = cluster
+            .connect_data_bridge(&acceptor_node, bridge_token)
+            .await
+        else {
+            cluster
+                .notify_stream_ended(false, target_pub, stream_id, meeting_cap.as_ref())
+                .await;
+            send_error_and_close(&mut ws, "offline", state.config.write_timeout).await;
+            return;
+        };
+        if !send_json(
+            &mut ws,
+            &RelayServerMsg::Ready {
+                conn_id: conn_id_b64,
+            },
+            state.config.write_timeout,
+        )
+        .await
+        {
+            cluster
+                .notify_stream_ended(false, target_pub, stream_id, meeting_cap.as_ref())
+                .await;
+            return;
+        }
+        let inject = if fast_open { None } else { init_bytes };
+        cluster
+            .splice_ws_and_mesh(ws, transport, inject, &state.config, meeting_cap.as_ref())
+            .await;
+        cluster
+            .notify_stream_ended(false, target_pub, stream_id, meeting_cap.as_ref())
+            .await;
+        return;
+    }
+
     let (match_tx, mut match_rx) = oneshot::channel::<AcceptorTransfer>();
     let mut match_tx_opt = Some(match_tx);
 
     let dispatch_res: Result<DialDispatchResult<IncomingV1Notification>, &'static str> = loop {
-        enum Step {
-            TryStandby(
-                StandbySlot<IncomingV1Notification>,
-                MailboxStreamGuard,
-                oneshot::Receiver<AcceptorTransfer>,
-                oneshot::Sender<AcceptorTransfer>,
-                bool,
-            ),
-            Fallback(mpsc::Sender<IncomingV1Notification>, u64, bool),
-            Err(&'static str),
-        }
-
-        let step = {
-            let now = state.config.now_unix_secs();
-            let mut tables = state
-                .tables
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            tables.prune_meeting(now);
-            let mut current = tables.mailboxes.get(&target_pub).cloned();
-            if let Some(expired) =
-                current.take_if(|mailbox| deadline_passed(mailbox.deadline_unix, now))
-            {
-                tables.end_v1_registration(&target_pub, expired.reg_id);
-            }
-            if let Some(meeting) = current.as_ref().and_then(|mailbox| mailbox.meeting) {
-                if meeting.stream_used {
-                    current = None;
-                } else if init_frame_b64.is_some() {
-                    break Err("bad_request");
-                }
-            }
-            if let Some(mailbox) = current {
-                let active_count = tables
-                    .active_per_mailbox
-                    .get(&target_pub)
-                    .copied()
-                    .unwrap_or(0);
-                let pending_count = tables.pending_counts.get(&target_pub).copied().unwrap_or(0);
-                if active_count >= state.config.max_active_per_mailbox
-                    || pending_count >= state.config.max_pending_per_mailbox
-                {
-                    Step::Err("rate_limited")
-                } else if tables.pending.contains_key(&conn_id) {
-                    Step::Err("invalid_request")
-                } else {
-                    let mut popped = None;
-                    if let Some(pool) = tables.standby.get_mut(&target_pub) {
-                        while let Some(slot) = pool.pop_front() {
-                            if slot.usable(mailbox.reg_id, now) {
-                                popped = Some(slot);
-                                break;
-                            }
-                        }
-                        if pool.is_empty() {
-                            tables.standby.remove(&target_pub);
-                        }
-                    }
-                    if let Some(slot) = popped {
-                        *tables.active_per_mailbox.entry(target_pub).or_insert(0) += 1;
-                        let stream_guard = MailboxStreamGuard {
-                            state: Arc::clone(&state),
-                            key: target_pub,
-                            is_v2: false,
-                        };
-                        let (transfer_tx, transfer_rx) = oneshot::channel();
-                        Step::TryStandby(
-                            slot,
-                            stream_guard,
-                            transfer_rx,
-                            transfer_tx,
-                            mailbox.fast_open,
-                        )
-                    } else {
-                        let dial_id = tables.alloc_id();
-                        *tables.pending_counts.entry(target_pub).or_insert(0) += 1;
-                        tables.pending.insert(
-                            conn_id,
-                            PendingDial {
-                                dial_id,
-                                reg_id: mailbox.reg_id,
-                                target_pub,
-                                match_tx: match_tx_opt.take().expect("single fallback insert"),
-                            },
-                        );
-                        Step::Fallback(mailbox.incoming_tx, dial_id, mailbox.fast_open)
-                    }
-                }
-            } else {
-                Step::Err("offline")
-            }
-        };
+        let now = state.config.now_unix_secs();
+        let step = state.tables.dial_v1_step(
+            &state.config,
+            &state,
+            target_pub,
+            conn_id,
+            init_frame_b64.is_some(),
+            now,
+            &mut match_tx_opt,
+        );
 
         match step {
-            Step::Err(code) => break Err(code),
-            Step::Fallback(incoming_tx, dial_id, mailbox_fast_open) => {
+            DialV1Step::Err(code) => break Err(code),
+            DialV1Step::Fallback(incoming_tx, dial_id, mailbox_fast_open) => {
                 break Ok(DialDispatchResult::Pending {
                     incoming_tx,
                     dial_id,
                     mailbox_fast_open,
                 });
             }
-            Step::TryStandby(slot, stream_guard, transfer_rx, transfer_tx, mailbox_fast_open) => {
+            DialV1Step::TryStandby(
+                slot,
+                stream_guard,
+                transfer_rx,
+                transfer_tx,
+                mailbox_fast_open,
+            ) => {
                 let dispatch = StandbyDispatch {
                     notification: IncomingV1Notification {
                         conn_id: conn_id_b64.clone(),
@@ -3075,19 +3026,31 @@ async fn handle_accept(
     sig_b64: String,
     auth: Option<RelayAuthProof>,
 ) {
-    let Ok((acceptor_pub, conn_id)) = verify_relay_accept(
-        &pub_key_b64,
-        &conn_id_b64,
-        &sig_b64,
-        &state.config.host,
-        nonce,
-    ) else {
-        send_error_and_close(&mut ws, "unauthorized", state.config.write_timeout).await;
+    let Some(verified) = with_crypto_permit(&state, || {
+        let Ok((acceptor_pub, conn_id)) = verify_relay_accept(
+            &pub_key_b64,
+            &conn_id_b64,
+            &sig_b64,
+            &state.config.host,
+            nonce,
+        ) else {
+            return None;
+        };
+        let admission = admit_v1_register_or_accept(
+            &state.config,
+            "accept",
+            nonce,
+            &acceptor_pub,
+            auth.as_ref(),
+        )?;
+        Some((acceptor_pub, conn_id, admission))
+    })
+    .await
+    else {
+        send_error_and_close(&mut ws, "timeout", state.config.write_timeout).await;
         return;
     };
-    let Some(admission) =
-        admit_v1_register_or_accept(&state.config, "accept", nonce, &acceptor_pub, auth.as_ref())
-    else {
+    let Some((acceptor_pub, conn_id, admission)) = verified else {
         send_error_and_close(&mut ws, "unauthorized", state.config.write_timeout).await;
         return;
     };
@@ -3096,125 +3059,103 @@ async fn handle_accept(
         V1Admission::Standard => None,
     };
 
-    enum ClaimResult {
-        Claimed {
-            target_pub: [u8; 32],
-            match_tx: oneshot::Sender<AcceptorTransfer>,
-            /// The claimed delegated registration and its end, when the owner is delegated.
-            meeting: Option<(u64, u64, u64)>,
-        },
-        NotFound,
-        WrongOwner,
-        RateLimited,
+    if let Some(cluster) = state.cluster.as_ref().cloned() {
+        let accepted = match cluster
+            .accept(false, acceptor_pub, 0, conn_id, accepting_issuer)
+            .await
+        {
+            Ok(a) => a,
+            Err(code) => {
+                send_error_and_close(&mut ws, &code, state.config.write_timeout).await;
+                return;
+            }
+        };
+        test_point!(state.config, AcceptClaimed);
+        if !send_json(
+            &mut ws,
+            &RelayServerMsg::Ready {
+                conn_id: conn_id_b64,
+            },
+            state.config.write_timeout,
+        )
+        .await
+        {
+            cluster.remove_pending_bridge(&accepted.bridge_token);
+            drop(accepted.bridge_rx);
+            cluster
+                .notify_stream_ended(
+                    false,
+                    acceptor_pub,
+                    accepted.stream_id,
+                    accepted.meeting_cap.as_ref(),
+                )
+                .await;
+            return;
+        }
+        let wait = state.config.write_timeout + Duration::from_secs(3);
+        if let Ok(Ok((peer, mut transport))) = timeout(wait, accepted.bridge_rx).await
+            && peer == accepted.dialer_node
+            && cluster.signal_bridge_ready(&mut transport).await.is_ok()
+        {
+            if let Some(cap) = accepted.meeting_cap.as_ref() {
+                cluster.track_local_meeting_stream(accepted.stream_id, acceptor_pub, cap);
+            }
+            cluster
+                .splice_ws_and_mesh(
+                    ws,
+                    transport,
+                    None,
+                    &state.config,
+                    accepted.meeting_cap.as_ref(),
+                )
+                .await;
+        } else {
+            cluster.remove_pending_bridge(&accepted.bridge_token);
+        }
+        cluster
+            .notify_stream_ended(
+                false,
+                acceptor_pub,
+                accepted.stream_id,
+                accepted.meeting_cap.as_ref(),
+            )
+            .await;
+        drop(global_guard);
+        drop(ip_guard);
+        return;
     }
 
-    let claim = {
-        let mut tables = state
-            .tables
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = state.config.now_unix_secs();
-        tables.prune_meeting(now);
-        match tables.pending.get(&conn_id) {
-            None => ClaimResult::NotFound,
-            Some(entry) if entry.target_pub != acceptor_pub => ClaimResult::WrongOwner,
-            Some(entry)
-                if !tables
-                    .mailboxes
-                    .get(&entry.target_pub)
-                    .is_some_and(|owner| {
-                        owner.reg_id == entry.reg_id && !deadline_passed(owner.deadline_unix, now)
-                    }) =>
-            {
-                // The dial's registration has ended or expired: end it, which fails the dial.
-                let (key, reg_id) = (entry.target_pub, entry.reg_id);
-                if let Some(owner) = tables.mailboxes.get(&key).filter(|o| o.reg_id == reg_id) {
-                    owner.ended.notify_one();
-                }
-                tables.end_v1_registration(&key, reg_id);
-                ClaimResult::NotFound
-            }
-            Some(entry)
-                if !tables
-                    .mailboxes
-                    .get(&entry.target_pub)
-                    .is_some_and(|owner| match owner.meeting {
-                        Some(meeting) => {
-                            !meeting.stream_used && accepting_issuer == Some(meeting.issuer)
-                        }
-                        None => accepting_issuer.is_none(),
-                    }) =>
-            {
-                ClaimResult::WrongOwner
-            }
-            Some(entry) => {
-                let active_count = tables
-                    .active_per_mailbox
-                    .get(&entry.target_pub)
-                    .copied()
-                    .unwrap_or(0);
-                let stream_window_full = state.config.meeting.as_ref().is_some_and(|limits| {
-                    tables
-                        .mailboxes
-                        .get(&entry.target_pub)
-                        .and_then(|owner| owner.meeting)
-                        .is_some_and(|held| {
-                            tables.meeting_stream_window_full(
-                                &held.issuer,
-                                limits.issuer_window_admits,
-                            )
-                        })
-                });
-                if stream_window_full || active_count >= state.config.max_active_per_mailbox {
-                    ClaimResult::RateLimited
-                } else {
-                    let pending = tables.pending.remove(&conn_id).expect("checked Some above");
-                    decrement_count(&mut tables.pending_counts, &pending.target_pub);
-                    *tables
-                        .active_per_mailbox
-                        .entry(pending.target_pub)
-                        .or_insert(0) += 1;
-                    let meeting =
-                        tables.claim_meeting_stream(&pending.target_pub, pending.reg_id, now);
-                    ClaimResult::Claimed {
-                        target_pub: pending.target_pub,
-                        match_tx: pending.match_tx,
-                        meeting,
-                    }
-                }
-            }
-        }
-    };
+    let now = state.config.now_unix_secs();
+    let claim = state
+        .tables
+        .accept_v1(&state.config, acceptor_pub, conn_id, accepting_issuer, now);
 
     let (target_pub, match_tx, meeting) = match claim {
-        ClaimResult::Claimed {
+        V1ClaimResult::Claimed {
             target_pub,
             match_tx,
             meeting,
         } => (target_pub, match_tx, meeting),
-        ClaimResult::NotFound => {
+        V1ClaimResult::NotFound => {
             send_error_and_close(&mut ws, "invalid_request", state.config.write_timeout).await;
             return;
         }
-        ClaimResult::WrongOwner => {
+        V1ClaimResult::WrongOwner => {
             send_error_and_close(&mut ws, "unauthorized", state.config.write_timeout).await;
             return;
         }
-        ClaimResult::RateLimited => {
+        V1ClaimResult::RateLimited => {
             send_error_and_close(&mut ws, "rate_limited", state.config.write_timeout).await;
             return;
         }
     };
 
-    let stream_guard = MailboxStreamGuard {
-        state: Arc::clone(&state),
-        key: target_pub,
-        is_v2: false,
-    };
+    let stream_guard = MailboxStreamGuard::new(Arc::clone(&state), target_pub, false);
     let meeting = meeting.map(
-        |(reg_id, registration_deadline_unix, claimed_unix)| MeetingStream {
+        |(issuer, reg_id, registration_deadline_unix, claimed_unix)| MeetingStream {
             _guard: MeetingStreamGuard {
                 state: Arc::clone(&state),
+                issuer,
                 reg_id,
             },
             registration_deadline_unix,
@@ -3406,16 +3347,23 @@ async fn handle_v2_register(
         send_v2_error_and_close(&mut ws, "invalid_request", state.config.write_timeout).await;
         return;
     };
-    if !epoch_within_skew(server_epoch, epoch)
-        || verify_v2_relay_register(&mailbox_id, epoch, canonical_host, nonce, &sig).is_err()
-        || !verify_register_or_accept_admission(
-            &state.config,
-            "register",
-            nonce,
-            &mailbox_id,
-            auth.as_ref(),
-        )
-    {
+    let Some(admitted) = with_crypto_permit(&state, || {
+        epoch_within_skew(server_epoch, epoch)
+            && verify_v2_relay_register(&mailbox_id, epoch, canonical_host, nonce, &sig).is_ok()
+            && verify_register_or_accept_admission(
+                &state.config,
+                "register",
+                nonce,
+                &mailbox_id,
+                auth.as_ref(),
+            )
+    })
+    .await
+    else {
+        send_v2_error_and_close(&mut ws, "timeout", state.config.write_timeout).await;
+        return;
+    };
+    if !admitted {
         send_v2_error_and_close(&mut ws, "unauthorized", state.config.write_timeout).await;
         return;
     }
@@ -3432,55 +3380,55 @@ async fn handle_v2_register(
     let (incoming_tx, mut incoming_rx) = mpsc::channel::<IncomingV2Notification>(chan_cap);
     let ended = Arc::new(Notify::new());
     let displaced = Arc::new(AtomicBool::new(false));
-    let reg_id_opt = {
-        let now = state.config.now_unix_secs();
-        let mut tables = state
-            .tables
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let max_mailboxes = state.config.max_mailboxes.max(1);
-        if !tables.v2_mailboxes.contains_key(&mailbox_id)
-            && tables.total_mailbox_count() >= max_mailboxes
-        {
-            tables.purge_expired(now);
-        }
-        if !tables.v2_mailboxes.contains_key(&mailbox_id)
-            && tables.total_mailbox_count() >= max_mailboxes
-        {
-            None
-        } else {
-            let reg_id = tables.alloc_id();
-            tables.v2_standby.remove(&mailbox_id);
-            let previous = tables.v2_mailboxes.insert(
+    let (reg_id, local_guard) = if let Some(cluster) = state.cluster.as_ref() {
+        match cluster
+            .register_v2(
                 mailbox_id,
-                MailboxV2Entry {
-                    reg_id,
-                    epoch,
-                    fast_open,
-                    incoming_tx,
-                    ended: Arc::clone(&ended),
-                    displaced: Arc::clone(&displaced),
-                    deadline_unix: deadline,
-                },
-            );
-            if let Some(previous) = previous {
-                if !deadline_passed(previous.deadline_unix, now) {
-                    previous.displaced.store(true, Ordering::Release);
-                }
-                previous.ended.notify_one();
-                tables.end_v2_registration(&mailbox_id, previous.reg_id);
+                epoch,
+                fast_open,
+                deadline,
+                incoming_tx,
+                Arc::clone(&ended),
+                Arc::clone(&displaced),
+            )
+            .await
+        {
+            Ok(id) => (id, None),
+            Err(code) => {
+                send_v2_error_and_close(&mut ws, &code, state.config.write_timeout).await;
+                return;
             }
-            Some(reg_id)
         }
-    };
-    let Some(reg_id) = reg_id_opt else {
-        send_v2_error_and_close(&mut ws, "capacity_exceeded", state.config.write_timeout).await;
-        return;
-    };
-    let reg_guard = MailboxV2RegGuard {
-        state: Arc::clone(&state),
-        mailbox_id,
-        reg_id,
+    } else {
+        let now = state.config.now_unix_secs();
+        let registered = state.tables.register_v2_mailbox(
+            &state.config,
+            now,
+            RegisterV2Request {
+                mailbox_id,
+                epoch,
+                fast_open,
+                deadline,
+                incoming_tx,
+                ended: Arc::clone(&ended),
+                displaced: Arc::clone(&displaced),
+            },
+        );
+        let reg_id = match registered {
+            Ok(id) => id,
+            Err(code) => {
+                send_v2_error_and_close(&mut ws, code, state.config.write_timeout).await;
+                return;
+            }
+        };
+        (
+            reg_id,
+            Some(MailboxV2RegGuard {
+                state: Arc::clone(&state),
+                mailbox_id,
+                reg_id,
+            }),
+        )
     };
     let _ip_guard = state.admitted_slot(ip_guard);
 
@@ -3494,6 +3442,10 @@ async fn handle_v2_register(
     )
     .await
     {
+        drop(local_guard);
+        if let Some(cluster) = state.cluster.as_ref() {
+            cluster.unregister(true, mailbox_id, reg_id, None).await;
+        }
         return;
     }
 
@@ -3502,10 +3454,24 @@ async fn handle_v2_register(
     let idle_sleep = tokio::time::sleep(state.config.idle_timeout.max(Duration::from_millis(1)));
     tokio::pin!(idle_sleep);
     let mut awaiting_pong = false;
+    let mut unavailable_close = false;
     loop {
+        let drain_wait = state.drain_notify.notified();
+        tokio::pin!(drain_wait);
+        drain_wait.as_mut().enable();
+        if state.is_unavailable() {
+            unavailable_close = true;
+            break;
+        }
         tokio::select! {
             biased;
             () = ended.notified() => break,
+            () = &mut drain_wait => {
+                if state.is_unavailable() {
+                    unavailable_close = true;
+                    break;
+                }
+            }
             () = &mut expiry => {
                 test_point!(state.config, RegistrationExpired);
                 break;
@@ -3562,10 +3528,21 @@ async fn handle_v2_register(
             }
         }
     }
-    drop(reg_guard);
+    let will_drain_close = !displaced.load(Ordering::Acquire)
+        && (unavailable_close || state.is_unavailable())
+        && state.draining.load(Ordering::Acquire);
+    if will_drain_close {
+        state.sleep_drain_jitter().await;
+    }
+    drop(local_guard);
     drop(incoming_rx);
+    if let Some(cluster) = state.cluster.as_ref() {
+        cluster.unregister(true, mailbox_id, reg_id, None).await;
+    }
     if displaced.load(Ordering::Acquire) {
         send_v2_error_and_close(&mut ws, "replaced", state.config.write_timeout).await;
+    } else if unavailable_close || state.is_unavailable() {
+        state.close_parked_ws(&mut ws, false).await;
     } else {
         let _ = timeout(state.config.write_timeout, ws.close(None)).await;
     }
@@ -3592,16 +3569,23 @@ async fn handle_v2_standby(
         send_v2_error_and_close(&mut ws, "invalid_request", state.config.write_timeout).await;
         return;
     };
-    if !epoch_within_skew(server_epoch, epoch)
-        || verify_v2_relay_register(&mailbox_id, epoch, canonical_host, nonce, &sig).is_err()
-        || !verify_register_or_accept_admission(
-            &state.config,
-            "register",
-            nonce,
-            &mailbox_id,
-            auth.as_ref(),
-        )
-    {
+    let Some(admitted) = with_crypto_permit(&state, || {
+        epoch_within_skew(server_epoch, epoch)
+            && verify_v2_relay_register(&mailbox_id, epoch, canonical_host, nonce, &sig).is_ok()
+            && verify_register_or_accept_admission(
+                &state.config,
+                "register",
+                nonce,
+                &mailbox_id,
+                auth.as_ref(),
+            )
+    })
+    .await
+    else {
+        send_v2_error_and_close(&mut ws, "timeout", state.config.write_timeout).await;
+        return;
+    };
+    if !admitted {
         send_v2_error_and_close(&mut ws, "unauthorized", state.config.write_timeout).await;
         return;
     }
@@ -3610,46 +3594,62 @@ async fn handle_v2_standby(
         admission_deadline_unix(&state.config, &mailbox_id, auth.as_ref()),
     );
 
+    if let Some(cluster) = state.cluster.as_ref().cloned() {
+        let (dispatch_tx, dispatch_rx) = oneshot::channel();
+        let ended = Arc::new(Notify::new());
+        let standby_id = match cluster
+            .park_standby_v2(mailbox_id, epoch, deadline, dispatch_tx, Arc::clone(&ended))
+            .await
+        {
+            Ok(id) => id,
+            Err(code) => {
+                send_v2_error_and_close(&mut ws, &code, state.config.write_timeout).await;
+                return;
+            }
+        };
+        let ip_guard = state.admitted_slot(ip_guard);
+        park_clustered_standby_socket(
+            ws,
+            global_guard,
+            ip_guard,
+            state,
+            cluster,
+            true,
+            mailbox_id,
+            standby_id,
+            ended,
+            dispatch_rx,
+            &RelayV2ServerMsg::StandbyReady {
+                mailbox_id: mailbox_id_b64,
+                epoch,
+            },
+            deadline,
+            |note| RelayV2ServerMsg::Incoming {
+                mailbox_id: note.mailbox_id,
+                epoch: note.epoch,
+                conn_id: note.conn_id,
+                dial_nonce: note.dial_nonce,
+                dial_token: note.dial_token,
+                init_frame: note.init_frame,
+            },
+        )
+        .await;
+        return;
+    }
+
     let (dispatch_tx, dispatch_rx) = oneshot::channel();
-    let enqueue: Result<u64, &'static str> = {
-        let mut tables = state
+    let now = state.config.now_unix_secs();
+    let standby_id =
+        match state
             .tables
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = state.config.now_unix_secs();
-        match tables.v2_mailboxes.get(&mailbox_id).cloned() {
-            Some(entry) if deadline_passed(entry.deadline_unix, now) => {
-                tables.end_v2_registration(&mailbox_id, entry.reg_id);
-                Err("offline")
+            .enqueue_v2_standby(&mailbox_id, epoch, now, deadline, dispatch_tx)
+        {
+            Ok(id) => id,
+            Err(code) => {
+                send_v2_error_and_close(&mut ws, code, state.config.write_timeout).await;
+                return;
             }
-            Some(entry) if entry.epoch != epoch => Err("offline"),
-            Some(entry) => {
-                let reg_id = entry.reg_id;
-                let standby_id = tables.alloc_id();
-                let pool = tables.v2_standby.entry(mailbox_id).or_default();
-                pool.retain(|slot| slot.usable(reg_id, now));
-                if pool.len() >= MAX_STANDBY_PER_MAILBOX {
-                    Err("rate_limited")
-                } else {
-                    pool.push_back(StandbySlot {
-                        id: standby_id,
-                        reg_id,
-                        deadline_unix: deadline,
-                        dispatch_tx,
-                    });
-                    Ok(standby_id)
-                }
-            }
-            None => Err("offline"),
-        }
-    };
-    let standby_id = match enqueue {
-        Ok(id) => id,
-        Err(code) => {
-            send_v2_error_and_close(&mut ws, code, state.config.write_timeout).await;
-            return;
-        }
-    };
+        };
     let guard = StandbySlotGuard {
         state: Arc::clone(&state),
         key: mailbox_id,
@@ -3705,7 +3705,15 @@ async fn handle_v2_dial(
         send_v2_error_and_close(&mut ws, "invalid_request", state.config.write_timeout).await;
         return;
     };
-    if !verify_dial_admission(&state.config, dial_nonce, &target_mailbox, auth.as_ref()) {
+    let Some(admitted) = with_crypto_permit(&state, || {
+        verify_dial_admission(&state.config, dial_nonce, &target_mailbox, auth.as_ref())
+    })
+    .await
+    else {
+        send_v2_error_and_close(&mut ws, "timeout", state.config.write_timeout).await;
+        return;
+    };
+    if !admitted {
         send_v2_error_and_close(&mut ws, "unauthorized", state.config.write_timeout).await;
         return;
     }
@@ -3722,117 +3730,186 @@ async fn handle_v2_dial(
     }
 
     let dial_nonce_b64 = b64url_encode(dial_nonce);
+
+    if let Some(cluster) = state.cluster.as_ref().cloned() {
+        let dial_res = cluster
+            .dial(
+                true,
+                target_mailbox,
+                epoch,
+                conn_id,
+                conn_id_b64.clone(),
+                target_mailbox_b64,
+                Some(dial_nonce_b64),
+                Some(dial_token_b64),
+                init_frame_b64,
+            )
+            .await;
+        let (dial_id, fast_open, mut match_rx) = match dial_res {
+            Ok((
+                _,
+                ClusterDialResult::StandbyHit {
+                    peer_node,
+                    bridge_token,
+                    stream_id,
+                    fast_open,
+                },
+                _,
+            )) => {
+                let Ok(transport) = cluster.connect_data_bridge(&peer_node, bridge_token).await
+                else {
+                    cluster
+                        .notify_stream_ended(true, target_mailbox, stream_id, None)
+                        .await;
+                    send_v2_error_and_close(&mut ws, "offline", state.config.write_timeout).await;
+                    return;
+                };
+                if !send_json(
+                    &mut ws,
+                    &RelayV2ServerMsg::Ready {
+                        conn_id: conn_id_b64,
+                    },
+                    state.config.write_timeout,
+                )
+                .await
+                {
+                    cluster
+                        .notify_stream_ended(true, target_mailbox, stream_id, None)
+                        .await;
+                    return;
+                }
+                let inject = if fast_open { None } else { init_bytes };
+                cluster
+                    .splice_ws_and_mesh(ws, transport, inject, &state.config, None)
+                    .await;
+                cluster
+                    .notify_stream_ended(true, target_mailbox, stream_id, None)
+                    .await;
+                return;
+            }
+            Ok((dial_id, ClusterDialResult::Pending { fast_open }, match_rx)) => {
+                (dial_id, fast_open, match_rx)
+            }
+            Err(code) => {
+                send_v2_error_and_close(&mut ws, &code, state.config.write_timeout).await;
+                return;
+            }
+        };
+
+        let accept_deadline = tokio::time::sleep(state.config.accept_timeout);
+        tokio::pin!(accept_deadline);
+        let mut claimed = false;
+        let (acceptor_node, bridge_token, stream_id) = loop {
+            tokio::select! {
+                biased;
+                res = &mut match_rx => match res {
+                    Ok(ClusterDialMatch::Claimed {
+                        acceptor_node,
+                        bridge_token,
+                        stream_id,
+                        ..
+                    }) => break (acceptor_node, bridge_token, stream_id),
+                    Ok(ClusterDialMatch::Fail(code)) => {
+                        send_v2_error_and_close(&mut ws, &code, state.config.write_timeout).await;
+                        return;
+                    }
+                    Err(_) => {
+                        send_v2_error_and_close(&mut ws, "offline", state.config.write_timeout).await;
+                        return;
+                    }
+                },
+                () = &mut accept_deadline, if !claimed => {
+                    test_point!(state.config, DialTeardown);
+                    if cluster.withdraw_local_pending(true, &conn_id, dial_id) {
+                        cluster
+                            .withdraw_pending_remote(true, target_mailbox, conn_id, dial_id)
+                            .await;
+                        send_v2_error_and_close(&mut ws, "timeout", state.config.write_timeout).await;
+                        return;
+                    }
+                    claimed = true;
+                }
+                maybe_ws = ws.next() => {
+                    match maybe_ws {
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                        _ => {
+                            if cluster.withdraw_local_pending(true, &conn_id, dial_id) {
+                                cluster
+                                    .withdraw_pending_remote(true, target_mailbox, conn_id, dial_id)
+                                    .await;
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+
+        let Ok(transport) = cluster
+            .connect_data_bridge(&acceptor_node, bridge_token)
+            .await
+        else {
+            cluster
+                .notify_stream_ended(true, target_mailbox, stream_id, None)
+                .await;
+            send_v2_error_and_close(&mut ws, "offline", state.config.write_timeout).await;
+            return;
+        };
+        if !send_json(
+            &mut ws,
+            &RelayV2ServerMsg::Ready {
+                conn_id: conn_id_b64,
+            },
+            state.config.write_timeout,
+        )
+        .await
+        {
+            cluster
+                .notify_stream_ended(true, target_mailbox, stream_id, None)
+                .await;
+            return;
+        }
+        let inject = if fast_open { None } else { init_bytes };
+        cluster
+            .splice_ws_and_mesh(ws, transport, inject, &state.config, None)
+            .await;
+        cluster
+            .notify_stream_ended(true, target_mailbox, stream_id, None)
+            .await;
+        return;
+    }
+
     let (match_tx, mut match_rx) = oneshot::channel::<AcceptorTransfer>();
     let mut match_tx_opt = Some(match_tx);
 
     let dispatch_res: Result<DialDispatchResult<IncomingV2Notification>, &'static str> = loop {
-        enum Step {
-            TryStandby(
-                StandbySlot<IncomingV2Notification>,
-                MailboxStreamGuard,
-                oneshot::Receiver<AcceptorTransfer>,
-                oneshot::Sender<AcceptorTransfer>,
-                bool,
-            ),
-            Fallback(mpsc::Sender<IncomingV2Notification>, u64, bool),
-            Err(&'static str),
-        }
-
-        let step = {
-            let now = state.config.now_unix_secs();
-            let mut tables = state
-                .tables
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut current = tables.v2_mailboxes.get(&target_mailbox).cloned();
-            if let Some(expired) =
-                current.take_if(|mailbox| deadline_passed(mailbox.deadline_unix, now))
-            {
-                tables.end_v2_registration(&target_mailbox, expired.reg_id);
-            }
-            if let Some(mailbox) = current {
-                if mailbox.epoch != epoch {
-                    Step::Err("offline")
-                } else {
-                    let active_count = tables
-                        .v2_active_per_mailbox
-                        .get(&target_mailbox)
-                        .copied()
-                        .unwrap_or(0);
-                    let pending_count = tables
-                        .v2_pending_counts
-                        .get(&target_mailbox)
-                        .copied()
-                        .unwrap_or(0);
-                    if active_count >= state.config.max_active_per_mailbox
-                        || pending_count >= state.config.max_pending_per_mailbox
-                    {
-                        Step::Err("rate_limited")
-                    } else if tables.v2_pending.contains_key(&conn_id) {
-                        Step::Err("invalid_request")
-                    } else {
-                        let mut popped = None;
-                        if let Some(pool) = tables.v2_standby.get_mut(&target_mailbox) {
-                            while let Some(slot) = pool.pop_front() {
-                                if slot.usable(mailbox.reg_id, now) {
-                                    popped = Some(slot);
-                                    break;
-                                }
-                            }
-                            if pool.is_empty() {
-                                tables.v2_standby.remove(&target_mailbox);
-                            }
-                        }
-                        if let Some(slot) = popped {
-                            *tables
-                                .v2_active_per_mailbox
-                                .entry(target_mailbox)
-                                .or_insert(0) += 1;
-                            let stream_guard = MailboxStreamGuard {
-                                state: Arc::clone(&state),
-                                key: target_mailbox,
-                                is_v2: true,
-                            };
-                            let (transfer_tx, transfer_rx) = oneshot::channel();
-                            Step::TryStandby(
-                                slot,
-                                stream_guard,
-                                transfer_rx,
-                                transfer_tx,
-                                mailbox.fast_open,
-                            )
-                        } else {
-                            let dial_id = tables.alloc_id();
-                            *tables.v2_pending_counts.entry(target_mailbox).or_insert(0) += 1;
-                            tables.v2_pending.insert(
-                                conn_id,
-                                PendingV2Dial {
-                                    dial_id,
-                                    reg_id: mailbox.reg_id,
-                                    target_mailbox,
-                                    epoch,
-                                    match_tx: match_tx_opt.take().expect("single fallback insert"),
-                                },
-                            );
-                            Step::Fallback(mailbox.incoming_tx, dial_id, mailbox.fast_open)
-                        }
-                    }
-                }
-            } else {
-                Step::Err("offline")
-            }
-        };
+        let now = state.config.now_unix_secs();
+        let step = state.tables.dial_v2_step(
+            &state.config,
+            &state,
+            target_mailbox,
+            epoch,
+            conn_id,
+            now,
+            &mut match_tx_opt,
+        );
 
         match step {
-            Step::Err(code) => break Err(code),
-            Step::Fallback(incoming_tx, dial_id, mailbox_fast_open) => {
+            DialV2Step::Err(code) => break Err(code),
+            DialV2Step::Fallback(incoming_tx, dial_id, mailbox_fast_open) => {
                 break Ok(DialDispatchResult::Pending {
                     incoming_tx,
                     dial_id,
                     mailbox_fast_open,
                 });
             }
-            Step::TryStandby(slot, stream_guard, transfer_rx, transfer_tx, mailbox_fast_open) => {
+            DialV2Step::TryStandby(
+                slot,
+                stream_guard,
+                transfer_rx,
+                transfer_tx,
+                mailbox_fast_open,
+            ) => {
                 let dispatch = StandbyDispatch {
                     notification: IncomingV2Notification {
                         mailbox_id: target_mailbox_b64.clone(),
@@ -3994,115 +4071,107 @@ async fn handle_v2_accept(
         return;
     };
 
-    if !epoch_within_skew(server_epoch, epoch)
-        || verify_v2_relay_accept(
-            &acceptor_mailbox,
-            epoch,
-            canonical_host,
-            nonce,
-            &conn_id,
-            &sig,
-        )
-        .is_err()
-        || !verify_register_or_accept_admission(
-            &state.config,
-            "accept",
-            nonce,
-            &acceptor_mailbox,
-            auth.as_ref(),
-        )
-    {
+    let Some(admitted) = with_crypto_permit(&state, || {
+        epoch_within_skew(server_epoch, epoch)
+            && verify_v2_relay_accept(
+                &acceptor_mailbox,
+                epoch,
+                canonical_host,
+                nonce,
+                &conn_id,
+                &sig,
+            )
+            .is_ok()
+            && verify_register_or_accept_admission(
+                &state.config,
+                "accept",
+                nonce,
+                &acceptor_mailbox,
+                auth.as_ref(),
+            )
+    })
+    .await
+    else {
+        send_v2_error_and_close(&mut ws, "timeout", state.config.write_timeout).await;
+        return;
+    };
+    if !admitted {
         send_v2_error_and_close(&mut ws, "unauthorized", state.config.write_timeout).await;
         return;
     }
 
-    enum ClaimResult {
-        Claimed {
-            target_mailbox: [u8; 32],
-            match_tx: oneshot::Sender<AcceptorTransfer>,
-        },
-        NotFound,
-        WrongOwner,
-        RateLimited,
+    if let Some(cluster) = state.cluster.as_ref().cloned() {
+        let accepted = match cluster
+            .accept(true, acceptor_mailbox, epoch, conn_id, None)
+            .await
+        {
+            Ok(a) => a,
+            Err(code) => {
+                send_v2_error_and_close(&mut ws, &code, state.config.write_timeout).await;
+                return;
+            }
+        };
+        test_point!(state.config, AcceptClaimed);
+        if !send_json(
+            &mut ws,
+            &RelayV2ServerMsg::Ready {
+                conn_id: conn_id_b64,
+            },
+            state.config.write_timeout,
+        )
+        .await
+        {
+            cluster.remove_pending_bridge(&accepted.bridge_token);
+            drop(accepted.bridge_rx);
+            cluster
+                .notify_stream_ended(true, acceptor_mailbox, accepted.stream_id, None)
+                .await;
+            return;
+        }
+        let wait = state.config.write_timeout + Duration::from_secs(3);
+        if let Ok(Ok((peer, mut transport))) = timeout(wait, accepted.bridge_rx).await
+            && peer == accepted.dialer_node
+            && cluster.signal_bridge_ready(&mut transport).await.is_ok()
+        {
+            cluster
+                .splice_ws_and_mesh(ws, transport, None, &state.config, None)
+                .await;
+        } else {
+            cluster.remove_pending_bridge(&accepted.bridge_token);
+        }
+        cluster
+            .notify_stream_ended(true, acceptor_mailbox, accepted.stream_id, None)
+            .await;
+        drop(global_guard);
+        drop(ip_guard);
+        return;
     }
 
-    let claim = {
-        let mut tables = state
-            .tables
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = state.config.now_unix_secs();
-        match tables.v2_pending.get(&conn_id) {
-            None => ClaimResult::NotFound,
-            Some(entry) if entry.target_mailbox != acceptor_mailbox || entry.epoch != epoch => {
-                ClaimResult::WrongOwner
-            }
-            Some(entry)
-                if !tables
-                    .v2_mailboxes
-                    .get(&entry.target_mailbox)
-                    .is_some_and(|owner| {
-                        owner.reg_id == entry.reg_id && !deadline_passed(owner.deadline_unix, now)
-                    }) =>
-            {
-                let (key, reg_id) = (entry.target_mailbox, entry.reg_id);
-                if let Some(owner) = tables.v2_mailboxes.get(&key).filter(|o| o.reg_id == reg_id) {
-                    owner.ended.notify_one();
-                }
-                tables.end_v2_registration(&key, reg_id);
-                ClaimResult::NotFound
-            }
-            Some(entry) => {
-                let active_count = tables
-                    .v2_active_per_mailbox
-                    .get(&entry.target_mailbox)
-                    .copied()
-                    .unwrap_or(0);
-                if active_count >= state.config.max_active_per_mailbox {
-                    ClaimResult::RateLimited
-                } else {
-                    let pending = tables
-                        .v2_pending
-                        .remove(&conn_id)
-                        .expect("checked Some above");
-                    decrement_count(&mut tables.v2_pending_counts, &pending.target_mailbox);
-                    *tables
-                        .v2_active_per_mailbox
-                        .entry(pending.target_mailbox)
-                        .or_insert(0) += 1;
-                    ClaimResult::Claimed {
-                        target_mailbox: pending.target_mailbox,
-                        match_tx: pending.match_tx,
-                    }
-                }
-            }
-        }
-    };
+    let now = state.config.now_unix_secs();
+    let claim = state
+        .tables
+        .accept_v2(&state.config, acceptor_mailbox, epoch, conn_id, now);
 
     let (target_mailbox, match_tx) = match claim {
-        ClaimResult::Claimed {
+        V2ClaimResult::Claimed {
             target_mailbox,
             match_tx,
         } => (target_mailbox, match_tx),
-        ClaimResult::NotFound => {
+        V2ClaimResult::NotFound => {
             send_v2_error_and_close(&mut ws, "invalid_request", state.config.write_timeout).await;
             return;
         }
-        ClaimResult::WrongOwner => {
+        V2ClaimResult::WrongOwner => {
             send_v2_error_and_close(&mut ws, "unauthorized", state.config.write_timeout).await;
             return;
         }
-        ClaimResult::RateLimited => {
+        V2ClaimResult::RateLimited => {
             send_v2_error_and_close(&mut ws, "rate_limited", state.config.write_timeout).await;
             return;
         }
     };
 
-    let stream_guard = MailboxStreamGuard {
-        state: Arc::clone(&state),
-        key: target_mailbox,
-        is_v2: true,
-    };
+    let stream_guard = MailboxStreamGuard::new(Arc::clone(&state), target_mailbox, true);
     test_point!(state.config, AcceptClaimed);
 
     if !send_json(
@@ -4270,9 +4339,9 @@ mod meeting_tests {
         }
     }
 
-    fn request(key: [u8; 32], issuer: [u8; 32], deadline: u64) -> RegisterRequest {
+    fn request(key: [u8; 32], issuer: [u8; 32], deadline: u64) -> RegisterV1Request {
         let (incoming_tx, _rx) = mpsc::channel(8);
-        RegisterRequest {
+        RegisterV1Request {
             mailbox_pub: key,
             fast_open: false,
             deadline: Some(deadline),
@@ -4287,25 +4356,28 @@ mod meeting_tests {
     fn a_stream_past_its_registration_deadline_does_not_count_toward_the_quota() {
         let (issuer, key, other) = ([1; 32], [2; 32], [3; 32]);
         let config = quota_one();
-        let mut tables = RelayTables::new();
-        let reg_id = register_v1_mailbox(&config, &mut tables, 1_000, request(key, issuer, 1_500))
+        let tables = ShardedRelayTables::new();
+        let reg_id = tables
+            .register_v1_mailbox(&config, 1_000, request(key, issuer, 1_500))
             .expect("first registration");
         assert_eq!(
-            tables.claim_meeting_stream(&key, reg_id, 1_000),
+            tables.claim_meeting_stream_for_test(&key, reg_id, 1_000),
             Some((reg_id, 1_500, 1_000))
         );
 
         // The stream runs, so a second key is over the quota.
         assert_eq!(
-            register_v1_mailbox(&config, &mut tables, 1_100, request(other, issuer, 1_600)),
+            tables.register_v1_mailbox(&config, 1_100, request(other, issuer, 1_600)),
             Err("rate_limited")
         );
-        assert_eq!(tables.meeting_live(&issuer, 1_100, None), 1);
+        assert_eq!(tables.meeting_live_for_test(&issuer, 1_100, None), 1);
 
         // Past the deadline the not-yet-cut stream is not counted, and replacing it is free.
-        assert_eq!(tables.meeting_live(&issuer, 1_500, None), 0);
+        assert_eq!(tables.meeting_live_for_test(&issuer, 1_500, None), 0);
         assert!(
-            register_v1_mailbox(&config, &mut tables, 1_500, request(key, issuer, 2_000)).is_ok()
+            tables
+                .register_v1_mailbox(&config, 1_500, request(key, issuer, 2_000))
+                .is_ok()
         );
     }
 
@@ -4313,12 +4385,13 @@ mod meeting_tests {
     fn pruning_drops_registrations_past_their_deadline() {
         let (issuer, key) = ([1; 32], [2; 32]);
         let config = quota_one();
-        let mut tables = RelayTables::new();
-        let reg_id = register_v1_mailbox(&config, &mut tables, 1_000, request(key, issuer, 1_500))
+        let tables = ShardedRelayTables::new();
+        let reg_id = tables
+            .register_v1_mailbox(&config, 1_000, request(key, issuer, 1_500))
             .expect("registration");
-        tables.prune_meeting(1_499);
-        assert!(tables.meeting.regs.contains_key(&reg_id));
-        tables.prune_meeting(1_500);
-        assert!(tables.meeting.regs.is_empty());
+        tables.prune_meeting_for_test(&issuer, 1_499);
+        assert!(tables.has_meeting_reg_for_test(&issuer, reg_id));
+        tables.prune_meeting_for_test(&issuer, 1_500);
+        assert!(tables.meeting_regs_empty_for_test(&issuer));
     }
 }
