@@ -622,6 +622,15 @@ impl RelayHandle {
         self.state.cluster.as_ref().is_none_or(|c| c.has_quorum())
     }
 
+    /// Returns the active quorum member count (`0` when fenced, `1` when standalone).
+    #[must_use]
+    pub fn cluster_active_member_count(&self) -> usize {
+        self.state
+            .cluster
+            .as_ref()
+            .map_or(1, |c| c.active_member_count())
+    }
+
     /// Gracefully drains this relay for up to `grace` before stopping the server task.
     pub async fn drain(self, grace: Duration) -> Result<(), RelayError> {
         let jitter_max = u64::try_from(grace.as_millis() / 2)

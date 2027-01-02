@@ -1564,6 +1564,18 @@ impl ClusterNode {
         self.has_quorum.load(Ordering::Acquire)
     }
 
+    pub(crate) fn active_member_count(&self) -> usize {
+        let mem = self
+            .membership
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if mem.has_quorum {
+            mem.active_members.len()
+        } else {
+            0
+        }
+    }
+
     pub(crate) fn now_unix_ms(&self) -> u64 {
         (self.clock_ms)()
     }
@@ -2553,6 +2565,24 @@ impl ClusterNode {
         }
 
         for (is_v2, target_key, ep, conn_id, dial_id, reg_id) in pending_dials {
+            let conn_domain = if is_v2 {
+                HrwDomain::ConnV2
+            } else {
+                HrwDomain::ConnV1
+            };
+            if let Some(conn_owner) = self.owner_for(conn_domain, &conn_id) {
+                let _ = self
+                    .call_leaf_rpc(
+                        &conn_owner,
+                        LeafRpc::ConnIndexPut {
+                            is_v2,
+                            conn_id,
+                            dial_id,
+                            dialer_node: self.node_id.clone(),
+                        },
+                    )
+                    .await;
+            }
             let domain = if is_v2 {
                 HrwDomain::MailboxV2
             } else {

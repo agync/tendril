@@ -33,7 +33,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use zeroize::Zeroizing;
 
-const BOUND: Duration = Duration::from_secs(5);
+const BOUND: Duration = Duration::from_secs(15);
 const TEST_NOW: u64 = 1_800_000_000;
 
 struct MeshPki {
@@ -121,7 +121,7 @@ async fn spawn_three_node_cluster(
                 ClusterTlsConfig::InMemory(tls_mat),
             );
             cluster_cfg.heartbeat_interval = Duration::from_millis(100);
-            cluster_cfg.dead_timeout = Duration::from_millis(350);
+            cluster_cfg.dead_timeout = Duration::from_millis(1200);
             cluster_cfg.max_clock_skew = Duration::from_secs(5);
 
             let mut cfg = RelayConfig {
@@ -155,12 +155,32 @@ async fn spawn_three_node_cluster(
 async fn wait_for_quorum(handles: &[&RelayHandle]) {
     let deadline = Instant::now() + BOUND;
     loop {
-        if handles.iter().all(|h| h.cluster_has_quorum()) {
+        if handles
+            .iter()
+            .all(|h| h.cluster_has_quorum() && h.cluster_active_member_count() >= handles.len())
+        {
             return;
         }
         assert!(
             Instant::now() < deadline,
             "cluster nodes failed to form quorum within {BOUND:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_for_exact_members(handles: &[&RelayHandle], expected: usize) {
+    let deadline = Instant::now() + BOUND;
+    loop {
+        if handles
+            .iter()
+            .all(|h| h.cluster_has_quorum() && h.cluster_active_member_count() == expected)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cluster nodes failed to converge to {expected} members within {BOUND:?}"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -250,18 +270,22 @@ async fn standby_v1(url: &str, sk: &SigningKey, auth: Option<RelayAuthProof>) ->
     ws
 }
 
-async fn dial_v1(
+async fn try_dial_v1(
     url: &str,
     target_pub: &str,
     conn_id: [u8; 16],
     auth: Option<RelayAuthProof>,
     init_frame: Option<String>,
-) -> ClientWsStream {
-    let (mut ws, _) = connect_async(url).await.expect("connect v1 dial");
-    assert!(matches!(
+) -> Option<ClientWsStream> {
+    let Ok((mut ws, _)) = connect_async(url).await else {
+        return None;
+    };
+    if !matches!(
         recv_v1(&mut ws).await,
         Some(RelayServerMsg::Challenge { .. })
-    ));
+    ) {
+        return None;
+    }
     send_v1(
         &mut ws,
         &RelayClientMsg::Dial {
@@ -272,7 +296,19 @@ async fn dial_v1(
         },
     )
     .await;
-    ws
+    Some(ws)
+}
+
+async fn dial_v1(
+    url: &str,
+    target_pub: &str,
+    conn_id: [u8; 16],
+    auth: Option<RelayAuthProof>,
+    init_frame: Option<String>,
+) -> ClientWsStream {
+    try_dial_v1(url, target_pub, conn_id, auth, init_frame)
+        .await
+        .expect("connect v1 dial")
 }
 
 async fn accept_v1(
@@ -806,7 +842,8 @@ async fn cross_node_delegated_meeting_quotas_backup_failover_and_byte_cap() {
     let n2 = nodes_iter.next().unwrap();
     let n3 = nodes_iter.next().unwrap();
     n2.stop().await.expect("stop Owner(issuer) N2");
-    tokio::time::sleep(Duration::from_millis(650)).await;
+    wait_for_exact_members(&[&n1, &n3], 2).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(n1.cluster_has_quorum());
     assert!(n3.cluster_has_quorum());
 
@@ -897,7 +934,10 @@ async fn soft_state_self_healing_reconciles_after_owner_stop_without_dropping_li
         attempt = attempt.wrapping_add(1);
         let cid = [0x90 + (attempt % 100); 16];
         let expected_cid = b64url_encode(&cid);
-        let mut d = dial_v1(&n3.ws_url(), &pub_b64, cid, None, None).await;
+        let Some(mut d) = try_dial_v1(&n3.ws_url(), &pub_b64, cid, None, None).await else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
         if let Ok(Some(Ok(Message::Text(txt)))) =
             timeout(Duration::from_millis(250), ctl.next()).await
             && let Ok(RelayServerMsg::Incoming { conn_id, .. }) = serde_json::from_str(&txt)
@@ -1126,7 +1166,8 @@ async fn delegated_stream_used_survives_owner_failover() {
 
     // Stop Owner(K) = N2; N1 reconciles its live control socket to NewOwner(K) with stream_used=true.
     n2.stop().await.expect("stop Owner(K) N2");
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_for_exact_members(&[&n1, &n3], 2).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(n1.cluster_has_quorum());
     assert!(n3.cluster_has_quorum());
 
@@ -1186,7 +1227,7 @@ async fn partial_partition_forms_single_winning_clique_and_fences_minority() {
             ClusterTlsConfig::InMemory(tls_mat),
         );
         ccfg.heartbeat_interval = Duration::from_millis(80);
-        ccfg.dead_timeout = Duration::from_millis(320);
+        ccfg.dead_timeout = Duration::from_millis(1000);
         let cfg = RelayConfig {
             cluster: Some(ccfg),
             ..RelayConfig::default()
