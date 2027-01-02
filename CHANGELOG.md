@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.10.0](https://github.com/agync/tendril/compare/v0.9.0...v0.10.0) (2027-01-02)
+
+
+### Features
+
+* **cli,docs:** add repeatable --relay HA and docs ([48a9b10](https://github.com/agync/tendril/commit/48a9b10aa849b6d231bccef65f8fb69ee0ffb58f))
+* **cloudflare:** add sharded Durable Object relay ([85bf27d](https://github.com/agync/tendril/commit/85bf27d51667cd24c200fc98dffb43bbccf341fb))
+* **deploy,docs:** add systemd and Fly HA configs ([9ef5684](https://github.com/agync/tendril/commit/9ef5684377a7189a63e8ac6aa66bb63e2105a5a5))
+* **relay:** add mTLS HA mesh and sharded engine ([03e5ea9](https://github.com/agync/tendril/commit/03e5ea9540505080e6238b87082498fc888367fb))
+* **site:** add dedicated /relay deployment page ([96cd768](https://github.com/agync/tendril/commit/96cd7682c73f0093dc5450954f0c302823938315))
+
+
+### Bug Fixes
+
+* **relay:** sync conn index and test convergence ([e309d33](https://github.com/agync/tendril/commit/e309d33566402e73bbbbc817e800b5f5d7b49231))
+
 ## [0.9.0](https://github.com/agync/tendril/compare/v0.8.0...v0.9.0) (2027-01-01)
 
 
